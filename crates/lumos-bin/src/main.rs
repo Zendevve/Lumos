@@ -121,7 +121,10 @@ fn main() -> ExitCode {
     }
 
     if args.ui {
-        lumos_ui::run_ui();
+        if let Err(err) = lumos_ui::run_ui() {
+            tracing::error!("Lumos UI failed: {err}");
+            std::process::exit(1);
+        }
         return ExitCode::SUCCESS;
     }
 

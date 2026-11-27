@@ -5,12 +5,15 @@
 //! `global-hotkey` shortcuts, HKCU `Run` autostart, single-instance mutex,
 //! console control handler, and async Named Pipe JSON-RPC server/client.
 
+pub mod apps;
 pub mod autostart;
+pub mod flyout;
 pub mod host;
 pub mod hotkey;
 pub mod pipe;
 pub mod power_events;
 pub mod tray;
+pub mod ui_instance;
 pub mod window_watch;
 
 use thiserror::Error;

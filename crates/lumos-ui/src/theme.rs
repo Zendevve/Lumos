@@ -1,0 +1,126 @@
+//! Lumos GPUI dark theme tokens and palette helpers.
+//!
+//! Strictly adheres to the Lumos OLED dark palette specification:
+//! - Canvas: `#0B0B0D`
+//! - Elevated Cards: `#141418`
+//! - 1px Borders: `#24242B`
+//! - Warm Amber accent (temperature indicator): `#F5A623`
+//! - Cool Sky accent (temperature indicator): `#7CC4FA`
+
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::gpui::{App, Hsla, px, rgb};
+
+/// `#0B0B0D` — root OLED-friendly flyout background.
+pub fn bg_canvas() -> Hsla {
+    rgb(0x0B0B0D).into()
+}
+
+/// `#141418` — elevated card and panel surface.
+pub fn bg_card() -> Hsla {
+    rgb(0x141418).into()
+}
+
+/// `#1B1B22` — subtle interactive pill / hover fill.
+pub fn bg_elevated() -> Hsla {
+    rgb(0x1B1B22).into()
+}
+
+/// `#23232C` — pressed / selected neutral surface.
+pub fn bg_active_surface() -> Hsla {
+    rgb(0x23232C).into()
+}
+
+/// `#24242B` — subtle 1px hairline border.
+pub fn border_hairline() -> Hsla {
+    rgb(0x24242B).into()
+}
+
+/// `#32323D` — stronger border for active/selected pills.
+pub fn border_strong() -> Hsla {
+    rgb(0x32323D).into()
+}
+
+/// `#F4F4F6` — high-contrast primary foreground text.
+pub fn text_primary() -> Hsla {
+    rgb(0xF4F4F6).into()
+}
+
+/// `#A1A1AA` — secondary labels and metadata.
+pub fn text_secondary() -> Hsla {
+    rgb(0xA1A1AA).into()
+}
+
+/// `#71717A` — muted helper captions and disabled hints.
+pub fn text_muted() -> Hsla {
+    rgb(0x71717A).into()
+}
+
+/// `#F5A623` — warm amber accent (strictly for warm temperature & sunset indicators).
+pub fn accent_warm() -> Hsla {
+    rgb(0xF5A623).into()
+}
+
+/// `#7CC4FA` — cool sky accent (strictly for cool temperature & daylight/auto indicators).
+pub fn accent_cool() -> Hsla {
+    rgb(0x7CC4FA).into()
+}
+
+/// `#4ADE80` — active status indicator dot.
+pub fn status_green() -> Hsla {
+    rgb(0x4ADE80).into()
+}
+
+/// `#F87171` — warning / error / HDR / gamma-lock alert color.
+pub fn status_alert() -> Hsla {
+    rgb(0xF87171).into()
+}
+
+/// Returns the temperature accent strictly honoring warm amber (`#F5A623`) vs cool sky (`#7CC4FA`).
+#[must_use]
+pub fn kelvin_indicator_color(kelvin: u16) -> Hsla {
+    if kelvin <= 5800 {
+        accent_warm()
+    } else if kelvin >= 6600 {
+        accent_cool()
+    } else {
+        // Gentle blend near 6500K daylight neutral.
+        let t = (f32::from(kelvin) - 5800.0) / 800.0;
+        let warm = accent_warm();
+        let cool = accent_cool();
+        Hsla {
+            h: warm.h + (cool.h - warm.h) * t,
+            s: warm.s + (cool.s - warm.s) * t,
+            l: warm.l + (cool.l - warm.l) * t,
+            a: 1.0,
+        }
+    }
+}
+
+/// Initializes `gpui-component` theme colors to the Lumos dark palette.
+pub fn apply_lumos_theme(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        theme.background = bg_canvas();
+        theme.foreground = text_primary();
+        theme.popover = bg_card();
+        theme.popover_foreground = text_primary();
+        theme.primary = accent_cool();
+        theme.primary_foreground = rgb(0x09090B).into();
+        theme.secondary = bg_elevated();
+        theme.secondary_foreground = text_primary();
+        theme.muted = bg_elevated();
+        theme.muted_foreground = text_secondary();
+        theme.accent = bg_active_surface();
+        theme.accent_foreground = text_primary();
+        theme.danger = status_alert();
+        theme.danger_foreground = text_primary();
+        theme.border = border_hairline();
+        theme.input = border_strong();
+        theme.ring = accent_cool();
+        theme.radius = px(8.0);
+        theme.radius_lg = px(10.0);
+
+        let tokens = theme.semantic_tokens();
+        theme.apply_semantic_tokens(&tokens);
+    });
+}

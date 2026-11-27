@@ -88,8 +88,13 @@ pub fn create_default_tray_icon() -> Result<Icon, Win32Error> {
         .map_err(|e| Win32Error::Platform(format!("failed to create tray icon: {e}")))
 }
 
-/// Spawns `lumos.exe --ui` as a detached child process when left-clicking the tray or choosing Open Lumos.
+/// Spawns `lumos.exe --ui` as a detached child process when left-clicking the tray or choosing Open Lumos,
+/// or wakes an already-running hidden `--ui` process inside its 15 s idle grace window.
 pub fn launch_ui_process() -> Result<(), Win32Error> {
+    crate::flyout::allow_ui_foreground_activation(None);
+    if crate::ui_instance::try_signal_existing_ui() {
+        return Ok(());
+    }
     let exe = std::env::current_exe().map_err(|e| {
         Win32Error::Platform(format!(
             "failed to resolve current executable for --ui: {e}"
@@ -100,8 +105,10 @@ pub fn launch_ui_process() -> Result<(), Win32Error> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .map_err(|e| Win32Error::Platform(format!("failed to spawn lumos --ui: {e}")))?;
+    crate::flyout::allow_ui_foreground_activation(Some(child.id()));
     Ok(())
 }
 

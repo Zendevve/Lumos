@@ -1011,6 +1011,7 @@ impl Coordinator {
             LumosCommand::GetStatus => {
                 serde_json::to_value(self.build_status()).map_err(internal_err)
             }
+            LumosCommand::GetConfig => serde_json::to_value(&self.config).map_err(internal_err),
             LumosCommand::SetOverride(params) => self.rpc_set_override(params),
             LumosCommand::SetPause(params) => self.rpc_set_pause(params),
             LumosCommand::ApplyProfile(params) => self.rpc_apply_profile(params),
@@ -1147,6 +1148,20 @@ impl Coordinator {
             self.hw_runner
                 .backend()
                 .update_ddcci_config(new_cfg.ddcci.clone());
+        }
+
+        for (id, next_mon) in &new_cfg.monitors {
+            let was_synced = self
+                .config
+                .monitors
+                .get(id)
+                .is_none_or(|m| m.sync_with_master);
+            if !was_synced && next_mon.sync_with_master {
+                self.state_machine.monitor_overrides.remove(id);
+                if let Some(mon) = self.monitors.iter_mut().find(|m| &m.info.id.0 == id) {
+                    mon.pending_hw_commit = None;
+                }
+            }
         }
 
         self.config = new_cfg;
@@ -1548,6 +1563,10 @@ mod tests {
         // so interactive BrightnessDown steps 42% -> 37%.
         assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 37);
 
+        let cfg_json = call_rpc(&rpc_tx, LumosCommand::GetConfig).await.unwrap();
+        let live_cfg: LumosConfig = serde_json::from_value(cfg_json).unwrap();
+        assert_eq!(live_cfg.schedule.night_kelvin, 3400);
+
         win32_tx
             .send(Win32Event::TrayAction(TrayAction::Pause15m))
             .unwrap();
@@ -1761,6 +1780,58 @@ mod tests {
             backend.read_gamma_ramp(&mon).unwrap(),
             GammaRamp::neutral(),
             "switching backend_override to overlay must clear previous GDI gamma ramp to neutral"
+        );
+
+        // Bug 6 repro: un-syncing mon2, setting independent override, then re-enabling sync_with_master
+        // must clear mon2's independent override so it returns to scheduled/master immediately.
+        let mon2_id_str = mon2.id.0.clone();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "monitors": {
+                        mon2_id_str.clone(): { "sync_with_master": false }
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon2_id_str.clone()),
+                kelvin: Some(4800),
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "monitors": {
+                        mon2_id_str: { "sync_with_master": true }
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let resynced_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let resynced: DaemonStatus = serde_json::from_value(resynced_json).unwrap();
+        let mon2_status = resynced
+            .monitors
+            .iter()
+            .find(|m| m.id == mon2.id.0)
+            .expect("mon2 status");
+        assert_eq!(
+            mon2_status.override_source, "scheduled",
+            "re-enabling sync_with_master must clear independent override and follow master/schedule"
         );
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();

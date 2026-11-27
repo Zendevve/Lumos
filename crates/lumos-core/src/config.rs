@@ -362,7 +362,7 @@ impl LumosConfig {
     }
 
     /// Resolves a profile by name from user-defined `[profiles]` first,
-    /// falling back to built-in presets (`reading`, `darkroom`, `movie`, `neutral`).
+    /// falling back to built-in presets (`warm`, `reading`, `darkroom`, `movie`, `neutral`).
     pub fn resolve_profile(&self, name: &str) -> Option<ProfileConfig> {
         if let Some(found) = self.profiles.get(name) {
             return Some(found.clone());
@@ -378,6 +378,12 @@ impl LumosConfig {
         let lower = trimmed.to_ascii_lowercase();
 
         match lower.as_str() {
+            "warm" => Some(ProfileConfig {
+                kelvin: 3200,
+                software_brightness: 100,
+                hardware_brightness: None,
+                tint_rgb: None,
+            }),
             "reading" => Some(ProfileConfig {
                 kelvin: 4100,
                 software_brightness: 90,
@@ -752,5 +758,28 @@ mode = "manual"
 latitude = 14.2783
 "#;
         assert!(LumosConfig::from_toml_str(manual_partial).is_ok());
+    }
+
+    #[test]
+    fn resolves_builtin_warm_and_preset_profiles() {
+        let mut cfg = LumosConfig::default();
+        let warm = cfg.resolve_profile("warm").expect("warm preset");
+        assert_eq!(warm.kelvin, 3200);
+        assert_eq!(warm.software_brightness, 100);
+        assert!(cfg.resolve_profile("darkroom").is_some());
+        assert!(cfg.resolve_profile("neutral").is_some());
+        assert!(cfg.resolve_profile("reading").is_some());
+
+        cfg.profiles.insert(
+            "warm".to_string(),
+            ProfileConfig {
+                kelvin: 2800,
+                software_brightness: 90,
+                hardware_brightness: Some(50),
+                tint_rgb: None,
+            },
+        );
+        let custom_warm = cfg.resolve_profile("warm").expect("user warm override");
+        assert_eq!(custom_warm.kelvin, 2800);
     }
 }

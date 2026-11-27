@@ -1,0 +1,1398 @@
+//! Pure deterministic view-model logic and formatting helpers for `lumos-ui`.
+
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use lumos_core::config::{
+    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, LumosConfig, MonitorConfig,
+    ScheduleMode,
+};
+use lumos_core::ipc::{DaemonStatus, MonitorStatus, SetOverrideParams};
+use lumos_core::schedule::{NextSolarEvent, SolarEventKind, SolarPhase};
+use lumos_core::state::OverrideSource;
+use serde_json::{Value, json};
+
+pub const MIN_KELVIN: u16 = 1000;
+pub const MAX_KELVIN: u16 = 10000;
+pub const HARDWARE_DEBOUNCE_MS: u64 = 250;
+pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
+pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
+
+/// Selected target in the monitor pill bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TargetSelection {
+    #[default]
+    All,
+    Monitor(String),
+}
+
+impl TargetSelection {
+    /// Ensures a selected monitor ID still exists after a topology update; falls back to `All`.
+    #[must_use]
+    pub fn reconcile(&self, monitors: &[MonitorStatus]) -> Self {
+        match self {
+            Self::All => Self::All,
+            Self::Monitor(id) if monitors.iter().any(|m| &m.id == id) => Self::Monitor(id.clone()),
+            Self::Monitor(_) => Self::All,
+        }
+    }
+
+    #[must_use]
+    pub fn monitor_id(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Monitor(id) => Some(id.as_str()),
+        }
+    }
+}
+
+/// Hardware or software dimming channel for the brightness slider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrightnessMethod {
+    DdcCi,
+    Wmi,
+    Software,
+}
+
+impl BrightnessMethod {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DdcCi => "DDC/CI",
+            Self::Wmi => "WMI",
+            Self::Software => "Software",
+        }
+    }
+
+    #[must_use]
+    pub fn is_hardware(self) -> bool {
+        matches!(self, Self::DdcCi | Self::Wmi)
+    }
+}
+
+/// Computed slider state for the currently selected monitor(s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrightnessControlState {
+    pub method: BrightnessMethod,
+    pub value: u8,
+    pub enabled: bool,
+    pub hint: Option<&'static str>,
+}
+
+fn sw_fraction_to_percent(frac: f32) -> u8 {
+    if !frac.is_finite() {
+        return 100;
+    }
+    (frac.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+/// Resolves the effective Kelvin value displayed for the current target.
+#[must_use]
+pub fn resolve_kelvin_for_target(status: &DaemonStatus, target: &TargetSelection) -> u16 {
+    resolve_kelvin_for_target_with_config(status, None, target)
+}
+
+/// Resolves the effective Kelvin value displayed for the current target, preferring synced
+/// monitors when viewing [`TargetSelection::All`].
+#[must_use]
+pub fn resolve_kelvin_for_target_with_config(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    target: &TargetSelection,
+) -> u16 {
+    let raw = match target {
+        TargetSelection::Monitor(id) => status
+            .monitors
+            .iter()
+            .find(|m| &m.id == id)
+            .map(|m| m.current_kelvin)
+            .unwrap_or(6500),
+        TargetSelection::All => {
+            let synced: Vec<&MonitorStatus> = status
+                .monitors
+                .iter()
+                .filter(|m| monitor_syncs_with_master(config, &m.id))
+                .collect();
+            let pool: Vec<&MonitorStatus> = if synced.is_empty() {
+                status.monitors.iter().collect()
+            } else {
+                synced
+            };
+            pool.iter()
+                .copied()
+                .find(|m| m.is_primary)
+                .or_else(|| pool.first().copied())
+                .map(|m| m.current_kelvin)
+                .unwrap_or(6500)
+        }
+    };
+    raw.clamp(u32::from(MIN_KELVIN), u32::from(MAX_KELVIN)) as u16
+}
+
+fn monitor_syncs_with_master(config: Option<&LumosConfig>, monitor_id: &str) -> bool {
+    config
+        .and_then(|c| c.monitors.get(monitor_id))
+        .is_none_or(|m| m.sync_with_master)
+}
+
+/// Returns `true` when every connected monitor has `sync_with_master = false`.
+#[must_use]
+pub fn all_monitors_unsynced(status: &DaemonStatus, config: Option<&LumosConfig>) -> bool {
+    !status.monitors.is_empty()
+        && status
+            .monitors
+            .iter()
+            .all(|m| !monitor_syncs_with_master(config, &m.id))
+}
+
+/// Resolves the brightness channel (`DDC/CI`, `WMI`, or `Software`) and percentage (`0..=100`).
+#[must_use]
+pub fn resolve_brightness_for_target(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    target: &TargetSelection,
+) -> BrightnessControlState {
+    match target {
+        TargetSelection::Monitor(id) => {
+            if let Some(m) = status.monitors.iter().find(|m| &m.id == id) {
+                resolve_monitor_brightness(m)
+            } else {
+                BrightnessControlState {
+                    method: BrightnessMethod::Software,
+                    value: 100,
+                    enabled: false,
+                    hint: Some("Monitor disconnected"),
+                }
+            }
+        }
+        TargetSelection::All => {
+            let candidates: Vec<&MonitorStatus> = status
+                .monitors
+                .iter()
+                .filter(|m| monitor_syncs_with_master(config, &m.id))
+                .collect();
+            let all_unlinked = status.monitors.len() > 1 && candidates.is_empty();
+            let pool: Vec<&MonitorStatus> = if candidates.is_empty() {
+                status.monitors.iter().collect()
+            } else {
+                candidates
+            };
+            let unlinked_hint = all_unlinked.then_some("Displays unlinked; adjust monitor tabs");
+
+            if let Some(ddc) = pool
+                .iter()
+                .copied()
+                .find(|m| m.is_primary && m.supports_ddcci)
+                .or_else(|| pool.iter().copied().find(|m| m.supports_ddcci))
+            {
+                BrightnessControlState {
+                    method: BrightnessMethod::DdcCi,
+                    value: ddc.hardware_brightness.unwrap_or(100).min(100),
+                    enabled: true,
+                    hint: unlinked_hint,
+                }
+            } else if let Some(wmi) = pool
+                .iter()
+                .copied()
+                .find(|m| m.is_primary && m.supports_wmi_brightness)
+                .or_else(|| pool.iter().copied().find(|m| m.supports_wmi_brightness))
+            {
+                BrightnessControlState {
+                    method: BrightnessMethod::Wmi,
+                    value: wmi.hardware_brightness.unwrap_or(100).min(100),
+                    enabled: true,
+                    hint: unlinked_hint,
+                }
+            } else {
+                let any_hdr = pool.iter().any(|m| m.hdr_active);
+                let primary_sw = pool
+                    .iter()
+                    .copied()
+                    .find(|m| m.is_primary)
+                    .or_else(|| pool.first().copied())
+                    .map_or(100, |m| sw_fraction_to_percent(m.software_brightness));
+                BrightnessControlState {
+                    method: BrightnessMethod::Software,
+                    value: primary_sw,
+                    enabled: !pool.is_empty() && !pool.iter().all(|m| m.hdr_active),
+                    hint: if any_hdr {
+                        Some("HDR active on display; GDI brightness skipped")
+                    } else {
+                        unlinked_hint
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn resolve_monitor_brightness(monitor: &MonitorStatus) -> BrightnessControlState {
+    if monitor.supports_ddcci {
+        BrightnessControlState {
+            method: BrightnessMethod::DdcCi,
+            value: monitor.hardware_brightness.unwrap_or(100).min(100),
+            enabled: true,
+            hint: if monitor.hdr_active {
+                Some("HDR active: hardware DDC/CI backlight only")
+            } else {
+                None
+            },
+        }
+    } else if monitor.supports_wmi_brightness {
+        BrightnessControlState {
+            method: BrightnessMethod::Wmi,
+            value: monitor.hardware_brightness.unwrap_or(100).min(100),
+            enabled: true,
+            hint: None,
+        }
+    } else if monitor.hdr_active {
+        BrightnessControlState {
+            method: BrightnessMethod::Software,
+            value: sw_fraction_to_percent(monitor.software_brightness),
+            enabled: false,
+            hint: Some("HDR active without DDC/CI; software dimming disabled"),
+        }
+    } else {
+        BrightnessControlState {
+            method: BrightnessMethod::Software,
+            value: sw_fraction_to_percent(monitor.software_brightness),
+            enabled: true,
+            hint: None,
+        }
+    }
+}
+
+/// Visual tone for the header status pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    ActiveWarm,
+    ActiveCool,
+    Paused,
+    Override,
+}
+
+fn label_prefix_before_sentinel(rendered: String, sentinel: &str) -> String {
+    rendered
+        .split_once(sentinel)
+        .map_or(rendered.clone(), |(prefix, _)| prefix.to_owned())
+}
+
+fn parse_pause_like_source(active_source: &str) -> Option<(&'static str, Option<String>)> {
+    if active_source == OverrideSource::ManualPause.label() {
+        return Some(("manual", None));
+    }
+
+    const SENTINEL: &str = "__LUMOS_PROC__";
+    let fs_template = OverrideSource::FullscreenPause {
+        process_name: SENTINEL.to_owned(),
+    }
+    .label();
+    let fs_prefix = label_prefix_before_sentinel(fs_template.clone(), SENTINEL);
+    if let Some(rest) = active_source.strip_prefix(&fs_prefix) {
+        let suffix = fs_template.split_once(SENTINEL).map_or("", |(_, s)| s);
+        let proc_name = rest.strip_suffix(suffix).unwrap_or(rest).trim();
+        return Some(("fullscreen", Some(proc_name.to_owned())));
+    }
+
+    // Compare against `AppRule` without a profile (`Pause` action) separately from `Some(profile)`.
+    let app_pause_exact = OverrideSource::AppRule {
+        process_name: SENTINEL.to_owned(),
+        profile_name: None,
+    }
+    .label();
+    let app_profile_template = OverrideSource::AppRule {
+        process_name: SENTINEL.to_owned(),
+        profile_name: Some("__LUMOS_PROF__".to_owned()),
+    }
+    .label();
+    let app_profile_prefix = label_prefix_before_sentinel(app_profile_template.clone(), SENTINEL);
+    if let Some((pause_prefix, pause_suffix)) = app_pause_exact.split_once(SENTINEL)
+        && let Some(rest) = active_source.strip_prefix(pause_prefix)
+    {
+        // Only classify as pause if it does not look like the profile-rule template (when templates differ).
+        let matches_profile_shape = app_profile_template != app_pause_exact
+            && active_source.starts_with(&app_profile_prefix)
+            && app_profile_template
+                .split_once("__LUMOS_PROF__")
+                .is_some_and(|(between, tail)| {
+                    active_source.contains(between.split(SENTINEL).nth(1).unwrap_or(between))
+                        && (tail.is_empty() || active_source.ends_with(tail))
+                });
+        if !matches_profile_shape {
+            let cleaned = rest.strip_suffix(pause_suffix).unwrap_or(rest).trim();
+            return Some(("app", Some(cleaned.to_owned())));
+        }
+    }
+
+    None
+}
+
+fn extract_app_rule_profile_label(active_source: &str) -> Option<String> {
+    const PROC: &str = "__LUMOS_PROC__";
+    const PROF: &str = "__LUMOS_PROF__";
+    let template = OverrideSource::AppRule {
+        process_name: PROC.to_owned(),
+        profile_name: Some(PROF.to_owned()),
+    }
+    .label();
+    let (prefix, rest_tmpl) = template.split_once(PROC)?;
+    let (mid, suffix) = rest_tmpl.split_once(PROF)?;
+    let rest = active_source.strip_prefix(prefix)?;
+    let rest = rest.strip_suffix(suffix)?;
+    let (proc_name, prof_name) = rest.split_once(mid)?;
+    Some(format!(
+        "{} ({})",
+        shorten_label(proc_name.trim(), 12),
+        shorten_label(prof_name.trim(), 10)
+    ))
+}
+
+fn extract_profile_name(active_source: &str) -> Option<String> {
+    const SENTINEL: &str = "__LUMOS_PROF__";
+    let template = OverrideSource::ManualProfile {
+        name: SENTINEL.to_owned(),
+    }
+    .label();
+    let (prefix, suffix) = template.split_once(SENTINEL)?;
+    let rest = active_source.strip_prefix(prefix)?;
+    let name = rest.strip_suffix(suffix).unwrap_or(rest).trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+/// Returns `true` when the daemon is currently paused (manual, fullscreen, or app pause rule).
+#[must_use]
+pub fn is_status_paused(status: &DaemonStatus) -> bool {
+    status.pause_remaining_secs.is_some()
+        || parse_pause_like_source(&status.active_source).is_some()
+}
+
+/// Formats the header status pill label and tone from daemon status.
+#[must_use]
+pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
+    if let Some((kind, detail)) = parse_pause_like_source(&status.active_source) {
+        let label = match kind {
+            "fullscreen" => match detail.filter(|s| !s.is_empty()) {
+                Some(proc_name) => {
+                    format!("Paused • Fullscreen ({})", shorten_label(&proc_name, 14))
+                }
+                None => "Paused • Fullscreen".to_owned(),
+            },
+            "app" => match detail.filter(|s| !s.is_empty()) {
+                Some(proc_name) => format!("App Rule • {}", shorten_label(&proc_name, 16)),
+                None => "Paused • App Rule".to_owned(),
+            },
+            _ => match status.pause_remaining_secs {
+                Some(secs) => format!("Paused • {} left", format_short_duration(secs)),
+                None => "Paused • Indefinite".to_owned(),
+            },
+        };
+        return (label, StatusTone::Paused);
+    }
+
+    if let Some(secs) = status.pause_remaining_secs {
+        return (
+            format!("Paused • {} left", format_short_duration(secs)),
+            StatusTone::Paused,
+        );
+    }
+
+    if let Some(app_rule) = extract_app_rule_profile_label(&status.active_source) {
+        return (format!("App • {app_rule}"), StatusTone::Override);
+    }
+
+    if let Some(profile) = extract_profile_name(&status.active_source) {
+        let title = match profile.to_ascii_lowercase().as_str() {
+            "warm" => "Warm",
+            "darkroom" => "Darkroom",
+            "neutral" => "Neutral",
+            "reading" => "Reading",
+            "movie" => "Movie",
+            _ => profile.as_str(),
+        };
+        return (format!("Manual • {title}"), StatusTone::Override);
+    }
+
+    if status.active_source == OverrideSource::ManualInteractive.label()
+        || status.active_source == OverrideSource::MonitorIndependent.label()
+    {
+        return ("Manual Override".to_owned(), StatusTone::Override);
+    }
+
+    match status.solar_phase {
+        SolarPhase::Day | SolarPhase::PolarDay => {
+            ("Active • Daylight".to_owned(), StatusTone::ActiveCool)
+        }
+        SolarPhase::SunsetTransition => ("Active • Sunset Ramp".to_owned(), StatusTone::ActiveWarm),
+        SolarPhase::Night | SolarPhase::PolarNight => {
+            ("Active • Night".to_owned(), StatusTone::ActiveWarm)
+        }
+        SolarPhase::SunriseTransition => {
+            ("Active • Sunrise Ramp".to_owned(), StatusTone::ActiveCool)
+        }
+        SolarPhase::Static => ("Active • Static".to_owned(), StatusTone::ActiveCool),
+    }
+}
+
+/// Short human-readable solar phase name for the header subline.
+#[must_use]
+pub fn format_solar_phase_label(phase: SolarPhase) -> &'static str {
+    match phase {
+        SolarPhase::Day => "Daylight",
+        SolarPhase::SunsetTransition => "Sunset Ramp",
+        SolarPhase::Night => "Night",
+        SolarPhase::SunriseTransition => "Sunrise Ramp",
+        SolarPhase::PolarDay => "Polar Day",
+        SolarPhase::PolarNight => "Polar Night",
+        SolarPhase::Static => "Static",
+    }
+}
+
+/// Formats the footer solar countdown (`Sunset in 1h 24m -> 3200K`) using an explicit timestamp.
+#[must_use]
+pub fn format_solar_countdown_at(
+    next_event: Option<&NextSolarEvent>,
+    mode: Option<ScheduleMode>,
+    now: DateTime<Utc>,
+) -> String {
+    if matches!(mode, Some(ScheduleMode::Static)) {
+        return "Static schedule active".to_owned();
+    }
+    let Some(event) = next_event else {
+        return "No solar transition scheduled".to_owned();
+    };
+    let name = match event.kind {
+        SolarEventKind::Sunset => "Sunset",
+        SolarEventKind::Sunrise => "Sunrise",
+    };
+    let secs = (event.at - now).num_seconds().max(0) as u64;
+    let eta = format_short_duration(secs);
+    format!("{name} in {eta} -> {}K", event.target_kelvin)
+}
+
+/// Formats seconds compactly (`1h 24m`, `15m`, `<1m`).
+#[must_use]
+pub fn format_short_duration(secs: u64) -> String {
+    if secs < 60 {
+        return "<1m".to_owned();
+    }
+    let total_mins = secs / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 && mins > 0 {
+        format!("{hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn shorten_label(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > max_chars && max_chars > 3 {
+        let mut s: String = trimmed.chars().take(max_chars - 3).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Identifies which of the 4 quick-preset pills (`auto`, `warm`, `darkroom`, `neutral`) is active.
+#[must_use]
+pub fn active_preset_key(status: &DaemonStatus) -> Option<&'static str> {
+    if is_status_paused(status) {
+        return None;
+    }
+
+    if let Some(profile) = extract_profile_name(&status.active_source) {
+        return match profile.to_ascii_lowercase().as_str() {
+            "warm" => Some("warm"),
+            "darkroom" => Some("darkroom"),
+            "neutral" => Some("neutral"),
+            _ => None,
+        };
+    }
+    if status.active_source == OverrideSource::Scheduled.label() {
+        Some("auto")
+    } else {
+        None
+    }
+}
+
+/// Hardware brightness write emitted by [`HardwareDebounceTracker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHardwareDispatch {
+    pub value: u8,
+    pub commit_hardware: bool,
+}
+
+/// Enforces `>= 250ms` debounce during brightness drags and `commit_hardware: true` on pointer release,
+/// while suppressing status-poll jitter until the daemon completes the queued DDC/CI write.
+#[derive(Debug, Default)]
+pub struct HardwareDebounceTracker {
+    dragging: bool,
+    pending_value: Option<u8>,
+    pending_since: Option<Instant>,
+    last_input_at: Option<Instant>,
+    last_sent_at: Option<Instant>,
+    last_sent_value: Option<u8>,
+    last_sent_committed: bool,
+    suppress_sync_until: Option<Instant>,
+}
+
+impl HardwareDebounceTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Returns true if incoming daemon status ticks should NOT overwrite the brightness slider UI yet.
+    #[must_use]
+    pub fn should_suppress_external_sync(&self, now: Instant) -> bool {
+        if self.dragging || self.pending_value.is_some() {
+            return true;
+        }
+        self.suppress_sync_until.is_some_and(|until| now < until)
+    }
+
+    /// Records a slider `Change` while dragging. Does NOT dispatch immediately on first touch;
+    /// `poll` flushes once `>= 250ms` debounce conditions are met.
+    pub fn on_change(&mut self, value: u8, now: Instant) {
+        let clamped = value.min(100);
+        self.dragging = true;
+        self.pending_value = Some(clamped);
+        if self.pending_since.is_none() {
+            self.pending_since = Some(now);
+        }
+        self.last_input_at = Some(now);
+        self.suppress_sync_until = Some(now + Duration::from_millis(HARDWARE_SYNC_SUPPRESS_MS));
+    }
+
+    /// Checks whether a debounced preview hardware write (`commit_hardware: false`) should be sent.
+    pub fn poll(&mut self, now: Instant) -> Option<PendingHardwareDispatch> {
+        let value = self.pending_value?;
+        let last_input = self.last_input_at?;
+        let pending_since = self.pending_since.unwrap_or(last_input);
+        let debounce = Duration::from_millis(HARDWARE_DEBOUNCE_MS);
+
+        let quiet_elapsed = now.duration_since(last_input) >= debounce;
+        let periodic_drag_elapsed = now.duration_since(pending_since) >= debounce
+            && self
+                .last_sent_at
+                .is_none_or(|t| now.duration_since(t) >= debounce);
+
+        if !(quiet_elapsed || periodic_drag_elapsed) {
+            return None;
+        }
+
+        if self.last_sent_value == Some(value) {
+            self.pending_value = None;
+            self.pending_since = None;
+            return None;
+        }
+
+        self.pending_value = None;
+        self.pending_since = None;
+        self.last_sent_at = Some(now);
+        self.last_sent_value = Some(value);
+        self.last_sent_committed = false;
+        self.suppress_sync_until = Some(now + Duration::from_millis(HARDWARE_SYNC_SUPPRESS_MS));
+
+        Some(PendingHardwareDispatch {
+            value,
+            commit_hardware: false,
+        })
+    }
+
+    /// Records pointer release and immediately emits a committed hardware write (`commit_hardware: true`)
+    /// unless the exact same value was already committed.
+    pub fn on_release(&mut self, value: u8, now: Instant) -> Option<PendingHardwareDispatch> {
+        let clamped = value.min(100);
+        self.dragging = false;
+        self.pending_value = None;
+        self.pending_since = None;
+        self.last_input_at = None;
+        self.suppress_sync_until = Some(now + Duration::from_millis(HARDWARE_SYNC_SUPPRESS_MS));
+
+        if self.last_sent_value == Some(clamped) && self.last_sent_committed {
+            return None;
+        }
+
+        self.last_sent_at = Some(now);
+        self.last_sent_value = Some(clamped);
+        self.last_sent_committed = true;
+
+        Some(PendingHardwareDispatch {
+            value: clamped,
+            commit_hardware: true,
+        })
+    }
+
+    /// Clears pending state when switching monitor targets or resetting presets.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Prevents incoming daemon snapshots from snapping Kelvin or software brightness sliders back to
+/// pre-interpolation values during drags and during the daemon's post-release ramp transition.
+#[derive(Debug, Default)]
+pub struct SliderSyncGuard {
+    dragging: bool,
+    suppress_sync_until: Option<Instant>,
+}
+
+impl SliderSyncGuard {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_change(&mut self, now: Instant) {
+        self.dragging = true;
+        self.suppress_sync_until = Some(now + Duration::from_millis(SLIDER_SYNC_SUPPRESS_MS));
+    }
+
+    pub fn on_release(&mut self, now: Instant) {
+        self.dragging = false;
+        self.suppress_sync_until = Some(now + Duration::from_millis(SLIDER_SYNC_SUPPRESS_MS));
+    }
+
+    #[must_use]
+    pub fn should_suppress_external_sync(&self, now: Instant) -> bool {
+        self.dragging || self.suppress_sync_until.is_some_and(|until| now < until)
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Auto-unlink config patch needed before dispatching a per-monitor override on a synced monitor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorUnlinkPatch {
+    pub monitor_id: String,
+    pub friendly_name: String,
+    pub patch: Value,
+}
+
+/// Target resolution for dispatching slider overrides (`SetOverride` + optional unlink patch).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverrideDispatchPlan {
+    pub monitor_id: Option<String>,
+    pub unlink_sync_patch: Option<MonitorUnlinkPatch>,
+}
+
+/// Resolves the `monitor_id` and any needed `sync_with_master = false` config patch for a slider
+/// override. On 1-monitor setups, a synced monitor tab collapses to master (`monitor_id: None`)
+/// because per-monitor sync controls are hidden; on multi-monitor setups, dragging a synced monitor
+/// unlinks it cleanly so Tier 4a overrides are never masked by active profiles or master overrides.
+#[must_use]
+pub fn resolve_override_dispatch(
+    status: Option<&DaemonStatus>,
+    config: Option<&LumosConfig>,
+    target: &TargetSelection,
+) -> OverrideDispatchPlan {
+    let TargetSelection::Monitor(id) = target else {
+        return OverrideDispatchPlan {
+            monitor_id: None,
+            unlink_sync_patch: None,
+        };
+    };
+
+    let monitors_len = status.map_or(0, |s| s.monitors.len());
+    let synced = monitor_syncs_with_master(config, id);
+
+    if !synced {
+        return OverrideDispatchPlan {
+            monitor_id: Some(id.clone()),
+            unlink_sync_patch: None,
+        };
+    }
+
+    if monitors_len <= 1 {
+        return OverrideDispatchPlan {
+            monitor_id: None,
+            unlink_sync_patch: None,
+        };
+    }
+
+    let unlink_sync_patch = config.map(|cfg| {
+        let friendly_name = status
+            .and_then(|s| s.monitors.iter().find(|m| &m.id == id))
+            .map(|m| m.friendly_name.clone())
+            .or_else(|| cfg.monitors.get(id).map(|m| m.friendly_name.clone()))
+            .unwrap_or_else(|| id.clone());
+        let patch = build_monitor_sync_patch(cfg, id, &friendly_name, false);
+        MonitorUnlinkPatch {
+            monitor_id: id.clone(),
+            friendly_name,
+            patch,
+        }
+    });
+
+    OverrideDispatchPlan {
+        monitor_id: Some(id.clone()),
+        unlink_sync_patch,
+    }
+}
+
+/// Optimistically updates local `config.monitors[monitor_id].sync_with_master` so rapid slider
+/// ticks do not spam duplicate `UpdateConfig` unlink patches before the daemon reply arrives.
+pub fn apply_optimistic_monitor_sync(
+    config: &mut Option<LumosConfig>,
+    monitor_id: &str,
+    friendly_name: &str,
+    sync: bool,
+) {
+    let Some(cfg) = config.as_mut() else {
+        return;
+    };
+    if let Some(existing) = cfg.monitors.get_mut(monitor_id) {
+        existing.sync_with_master = sync;
+    } else {
+        cfg.monitors.insert(
+            monitor_id.to_owned(),
+            MonitorConfig {
+                friendly_name: friendly_name.to_owned(),
+                sync_with_master: sync,
+                kelvin_offset: 0,
+                brightness_offset: 0,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig::default(),
+            },
+        );
+    }
+}
+
+/// Builds a `SetOverrideParams` payload for either hardware or software brightness (`0..=100`).
+#[must_use]
+pub fn build_brightness_override(
+    target: &TargetSelection,
+    method: BrightnessMethod,
+    value: u8,
+    commit_hardware: bool,
+) -> SetOverrideParams {
+    let clamped = value.min(100);
+    if method.is_hardware() {
+        SetOverrideParams {
+            monitor_id: target.monitor_id().map(ToOwned::to_owned),
+            kelvin: None,
+            sw_brightness: None,
+            hw_brightness: Some(clamped),
+            commit_hardware,
+        }
+    } else {
+        let sw_frac = (f32::from(clamped.max(10)) / 100.0).clamp(0.1, 1.0);
+        SetOverrideParams {
+            monitor_id: target.monitor_id().map(ToOwned::to_owned),
+            kelvin: None,
+            sw_brightness: Some(sw_frac),
+            hw_brightness: None,
+            commit_hardware: false,
+        }
+    }
+}
+
+/// Validates and parses latitude and longitude strings.
+pub fn parse_coordinates(lat_str: &str, lon_str: &str) -> Result<(f64, f64), String> {
+    let lat: f64 = lat_str
+        .trim()
+        .parse()
+        .map_err(|_| "Latitude must be a number (-90 to 90)".to_owned())?;
+    let lon: f64 = lon_str
+        .trim()
+        .parse()
+        .map_err(|_| "Longitude must be a number (-180 to 180)".to_owned())?;
+
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err("Latitude must be between -90 and 90".to_owned());
+    }
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err("Longitude must be between -180 and 180".to_owned());
+    }
+    Ok((lat, lon))
+}
+
+/// Validates `HH:MM` 24-hour clock strings.
+pub fn normalize_hhmm(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((h_str, m_str)) = trimmed.split_once(':') else {
+        return Err(format!("{label} must use HH:MM format"));
+    };
+    let hour: u8 = h_str
+        .parse()
+        .map_err(|_| format!("{label} hour must be 00-23"))?;
+    let minute: u8 = m_str
+        .parse()
+        .map_err(|_| format!("{label} minute must be 00-59"))?;
+    if hour > 23 || minute > 59 {
+        return Err(format!("{label} must be 00:00-23:59"));
+    }
+    Ok(format!("{hour:02}:{minute:02}"))
+}
+
+/// Builds a JSON Merge Patch updating `schedule.mode`.
+#[must_use]
+pub fn build_schedule_mode_patch(mode: ScheduleMode) -> Value {
+    json!({
+        "schedule": {
+            "mode": mode
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.latitude` and `schedule.longitude`.
+#[must_use]
+pub fn build_coordinates_patch(lat: f64, lon: f64) -> Value {
+    json!({
+        "schedule": {
+            "mode": ScheduleMode::Solar,
+            "latitude": lat,
+            "longitude": lon
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating manual sunrise and sunset times.
+#[must_use]
+pub fn build_manual_times_patch(sunrise: &str, sunset: &str) -> Value {
+    json!({
+        "schedule": {
+            "mode": ScheduleMode::Manual,
+            "manual_sunrise": sunrise,
+            "manual_sunset": sunset
+        }
+    })
+}
+
+/// Normalizes an executable name (`code` -> `code.exe`, trims whitespace/quotes/paths).
+#[must_use]
+pub fn normalize_app_exe(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_matches('"');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let file_part = cleaned.rsplit(['\\', '/']).next().unwrap_or(cleaned).trim();
+    if file_part.is_empty() {
+        return None;
+    }
+    let lower = file_part.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        Some(lower)
+    } else {
+        Some(format!("{lower}.exe"))
+    }
+}
+
+/// Inserts or updates an app rule in a copy of the configured rules.
+#[must_use]
+pub fn upsert_app_rule(
+    rules: &[AppRule],
+    exe_input: &str,
+    action: AppRuleAction,
+) -> Option<Vec<AppRule>> {
+    let process_name = normalize_app_exe(exe_input)?;
+    let profile_name = match action {
+        AppRuleAction::Pause => None,
+        AppRuleAction::Profile => Some("neutral".to_owned()),
+    };
+    let mut updated = rules.to_vec();
+    if let Some(existing) = updated
+        .iter_mut()
+        .find(|rule| rule.process_name.eq_ignore_ascii_case(&process_name))
+    {
+        existing.action = action;
+        existing.profile_name = match action {
+            AppRuleAction::Pause => None,
+            AppRuleAction::Profile => existing.profile_name.clone().or(profile_name),
+        };
+    } else {
+        updated.push(AppRule {
+            process_name,
+            action,
+            profile_name,
+        });
+    }
+    Some(updated)
+}
+
+/// Human-readable label for an [`AppRule`]'s configured action or profile name.
+#[must_use]
+pub fn format_rule_action_label(rule: &AppRule) -> String {
+    match rule.action {
+        AppRuleAction::Pause => "Pause".to_owned(),
+        AppRuleAction::Profile => match rule.profile_name.as_deref() {
+            Some(name) if !name.trim().is_empty() => match name.to_ascii_lowercase().as_str() {
+                "warm" => "Warm".to_owned(),
+                "darkroom" => "Darkroom".to_owned(),
+                "neutral" => "Neutral".to_owned(),
+                "reading" => "Reading".to_owned(),
+                "movie" => "Movie".to_owned(),
+                _ => name.trim().to_owned(),
+            },
+            _ => "Neutral".to_owned(),
+        },
+    }
+}
+
+/// Removes an app rule by executable name (case-insensitive).
+#[must_use]
+pub fn remove_app_rule(rules: &[AppRule], process_name: &str) -> Vec<AppRule> {
+    rules
+        .iter()
+        .filter(|rule| !rule.process_name.eq_ignore_ascii_case(process_name))
+        .cloned()
+        .collect()
+}
+
+/// Builds a JSON Merge Patch replacing `app_rules`.
+#[must_use]
+pub fn build_app_rules_patch(rules: &[AppRule]) -> Value {
+    json!({ "app_rules": rules })
+}
+
+/// Builds a JSON Merge Patch updating `general.autostart`.
+#[must_use]
+pub fn build_autostart_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "autostart": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `automation.pause_on_fullscreen`.
+#[must_use]
+pub fn build_pause_on_fullscreen_patch(enabled: bool) -> Value {
+    json!({
+        "automation": {
+            "pause_on_fullscreen": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch toggling `sync_with_master` for a specific monitor ID.
+#[must_use]
+pub fn build_monitor_sync_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    sync: bool,
+) -> Value {
+    let mut entry = config
+        .monitors
+        .get(monitor_id)
+        .cloned()
+        .unwrap_or_else(|| MonitorConfig {
+            friendly_name: friendly_name.to_owned(),
+            sync_with_master: sync,
+            kelvin_offset: 0,
+            brightness_offset: 0,
+            backend_override: BackendOverride::Auto,
+            custom_tint: CustomTintConfig::default(),
+        });
+    entry.sync_with_master = sync;
+    json!({
+        "monitors": {
+            monitor_id: entry
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn sample_monitor(id: &str, primary: bool, ddc: bool, wmi: bool, hdr: bool) -> MonitorStatus {
+        MonitorStatus {
+            id: id.to_owned(),
+            friendly_name: format!("Display {id}"),
+            is_primary: primary,
+            hdr_active: hdr,
+            supports_ddcci: ddc,
+            supports_wmi_brightness: wmi,
+            current_kelvin: 4100,
+            software_brightness: 0.88,
+            hardware_brightness: if ddc || wmi { Some(64) } else { None },
+            override_source: OverrideSource::Scheduled.label(),
+        }
+    }
+
+    fn sample_status(monitors: Vec<MonitorStatus>, now: DateTime<Utc>) -> DaemonStatus {
+        DaemonStatus {
+            version: "0.1.0".to_owned(),
+            active_source: OverrideSource::Scheduled.label(),
+            solar_phase: SolarPhase::SunsetTransition,
+            next_event: Some(NextSolarEvent {
+                kind: SolarEventKind::Sunset,
+                at: now + chrono::Duration::seconds(5040),
+                target_kelvin: 3200,
+            }),
+            pause_remaining_secs: None,
+            extended_gamma_unlocked: false,
+            monitors,
+        }
+    }
+
+    #[test]
+    fn target_reconcile_falls_back_to_all_when_monitor_unplugged() {
+        let monitors = vec![sample_monitor("m1", true, true, false, false)];
+        assert_eq!(
+            TargetSelection::Monitor("m1".to_owned()).reconcile(&monitors),
+            TargetSelection::Monitor("m1".to_owned())
+        );
+        assert_eq!(
+            TargetSelection::Monitor("m2".to_owned()).reconcile(&monitors),
+            TargetSelection::All
+        );
+    }
+
+    #[test]
+    fn brightness_channel_selects_ddc_wmi_or_software_cleanly() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let ddc_mon = sample_monitor("m1", true, true, false, false);
+        let wmi_mon = sample_monitor("m2", false, false, true, false);
+        let sw_mon = sample_monitor("m3", false, false, false, false);
+        let hdr_sw_mon = sample_monitor("m4", false, false, false, true);
+
+        let status = sample_status(vec![ddc_mon, wmi_mon, sw_mon, hdr_sw_mon], now);
+
+        assert_eq!(
+            resolve_brightness_for_target(&status, None, &TargetSelection::Monitor("m1".into()))
+                .method,
+            BrightnessMethod::DdcCi
+        );
+        assert_eq!(
+            resolve_brightness_for_target(&status, None, &TargetSelection::Monitor("m2".into()))
+                .method,
+            BrightnessMethod::Wmi
+        );
+        let sw_state =
+            resolve_brightness_for_target(&status, None, &TargetSelection::Monitor("m3".into()));
+        assert_eq!(sw_state.method, BrightnessMethod::Software);
+        assert_eq!(sw_state.value, 88);
+
+        let hdr_state =
+            resolve_brightness_for_target(&status, None, &TargetSelection::Monitor("m4".into()));
+        assert_eq!(hdr_state.method, BrightnessMethod::Software);
+        assert!(!hdr_state.enabled);
+
+        let all_state = resolve_brightness_for_target(&status, None, &TargetSelection::All);
+        assert_eq!(all_state.method, BrightnessMethod::DdcCi);
+        assert_eq!(all_state.value, 64);
+    }
+
+    #[test]
+    fn hardware_debounce_enforces_250ms_and_pointer_release_commit() {
+        let mut tracker = HardwareDebounceTracker::new();
+        let t0 = Instant::now();
+
+        // Rapid drag events inside <250ms window never emit prematurely.
+        tracker.on_change(50, t0);
+        assert!(tracker.should_suppress_external_sync(t0));
+        assert_eq!(tracker.poll(t0 + Duration::from_millis(100)), None);
+
+        tracker.on_change(62, t0 + Duration::from_millis(120));
+        assert_eq!(tracker.poll(t0 + Duration::from_millis(249)), None);
+
+        // At >= 250ms from drag start, throttled preview write fires (`commit_hardware: false`).
+        let debounced = tracker.poll(t0 + Duration::from_millis(250));
+        assert_eq!(
+            debounced,
+            Some(PendingHardwareDispatch {
+                value: 62,
+                commit_hardware: false
+            })
+        );
+
+        // Subsequent drag events stay throttled until another >= 250ms elapses.
+        tracker.on_change(70, t0 + Duration::from_millis(320));
+        assert_eq!(tracker.poll(t0 + Duration::from_millis(569)), None);
+        assert_eq!(
+            tracker.poll(t0 + Duration::from_millis(570)),
+            Some(PendingHardwareDispatch {
+                value: 70,
+                commit_hardware: false
+            })
+        );
+
+        // Pointer release immediately emits a committed hardware write (`commit_hardware: true`).
+        let committed = tracker.on_release(72, t0 + Duration::from_millis(600));
+        assert_eq!(
+            committed,
+            Some(PendingHardwareDispatch {
+                value: 72,
+                commit_hardware: true
+            })
+        );
+
+        // External daemon status updates are suppressed briefly while DDC/CI finishes asynchronously.
+        assert!(tracker.should_suppress_external_sync(t0 + Duration::from_millis(700)));
+        assert!(!tracker.should_suppress_external_sync(t0 + Duration::from_millis(1300)));
+
+        // Fast drag+release inside <250ms writes ONLY once on release.
+        let mut quick = HardwareDebounceTracker::new();
+        let q0 = Instant::now();
+        quick.on_change(40, q0);
+        assert_eq!(quick.poll(q0 + Duration::from_millis(80)), None);
+        assert_eq!(
+            quick.on_release(45, q0 + Duration::from_millis(110)),
+            Some(PendingHardwareDispatch {
+                value: 45,
+                commit_hardware: true
+            })
+        );
+    }
+
+    #[test]
+    fn status_pill_countdown_and_presets_format_accurately() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut status = sample_status(vec![], now);
+        assert_eq!(
+            format_status_pill(&status),
+            ("Active • Sunset Ramp".to_owned(), StatusTone::ActiveWarm)
+        );
+        assert_eq!(active_preset_key(&status), Some("auto"));
+        assert_eq!(
+            format_solar_countdown_at(status.next_event.as_ref(), Some(ScheduleMode::Solar), now),
+            "Sunset in 1h 24m -> 3200K"
+        );
+
+        status.active_source = OverrideSource::ManualPause.label();
+        status.pause_remaining_secs = Some(900);
+        assert_eq!(
+            format_status_pill(&status),
+            ("Paused • 15m left".to_owned(), StatusTone::Paused)
+        );
+        assert_eq!(active_preset_key(&status), None);
+
+        status.pause_remaining_secs = None;
+        status.active_source = OverrideSource::AppRule {
+            process_name: "photoshop.exe".to_owned(),
+            profile_name: Some("neutral".to_owned()),
+        }
+        .label();
+        assert!(!is_status_paused(&status));
+        assert_eq!(format_status_pill(&status).1, StatusTone::Override);
+
+        status.active_source = OverrideSource::AppRule {
+            process_name: "vlc.exe".to_owned(),
+            profile_name: None,
+        }
+        .label();
+        assert!(is_status_paused(&status));
+        assert_eq!(format_status_pill(&status).1, StatusTone::Paused);
+
+        status.active_source = OverrideSource::ManualProfile {
+            name: "darkroom".to_owned(),
+        }
+        .label();
+        assert_eq!(
+            format_status_pill(&status),
+            ("Manual • Darkroom".to_owned(), StatusTone::Override)
+        );
+        assert_eq!(active_preset_key(&status), Some("darkroom"));
+    }
+
+    #[test]
+    fn settings_validation_and_app_rules_normalize_cleanly() {
+        assert_eq!(
+            parse_coordinates("14.5995", "120.9842"),
+            Ok((14.5995, 120.9842))
+        );
+        assert!(parse_coordinates("95", "10").is_err());
+        assert!(parse_coordinates("10", "181").is_err());
+
+        assert_eq!(normalize_hhmm("6:30", "Sunrise"), Ok("06:30".to_owned()));
+        assert!(normalize_hhmm("25:00", "Sunrise").is_err());
+
+        assert_eq!(
+            normalize_app_exe(r#"C:\Apps\Code"#),
+            Some("code.exe".to_owned())
+        );
+        let rules = upsert_app_rule(&[], "Photoshop", AppRuleAction::Pause).expect("rule");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].process_name, "photoshop.exe");
+        let rules = upsert_app_rule(&rules, "PHOTOSHOP.EXE", AppRuleAction::Profile).expect("rule");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].action, AppRuleAction::Profile);
+        assert_eq!(rules[0].profile_name.as_deref(), Some("neutral"));
+        assert!(remove_app_rule(&rules, "photoshop.exe").is_empty());
+    }
+
+    #[test]
+    fn empty_monitors_boundaries_and_config_patches_behave_safely() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let empty_status = sample_status(vec![], now);
+        assert_eq!(
+            resolve_kelvin_for_target(&empty_status, &TargetSelection::All),
+            6500
+        );
+        let empty_b = resolve_brightness_for_target(&empty_status, None, &TargetSelection::All);
+        assert!(!empty_b.enabled);
+
+        let mut weird_mon = sample_monitor("m1", true, false, false, false);
+        weird_mon.current_kelvin = 999_999;
+        weird_mon.software_brightness = f32::NAN;
+        let weird_status = sample_status(vec![weird_mon], now);
+        assert_eq!(
+            resolve_kelvin_for_target(&weird_status, &TargetSelection::Monitor("m1".into())),
+            MAX_KELVIN
+        );
+        let weird_b = resolve_brightness_for_target(
+            &weird_status,
+            None,
+            &TargetSelection::Monitor("m1".into()),
+        );
+        assert_eq!(weird_b.value, 100);
+
+        let sw_floor =
+            build_brightness_override(&TargetSelection::All, BrightnessMethod::Software, 0, false);
+        assert_eq!(sw_floor.sw_brightness, Some(0.1));
+        assert!(!sw_floor.commit_hardware);
+
+        assert!(parse_coordinates("", "10").is_err());
+        assert!(parse_coordinates("NaN", "10").is_err());
+        assert!(parse_coordinates("10", "inf").is_err());
+        assert_eq!(parse_coordinates("-90", "180"), Ok((-90.0, 180.0)));
+        assert!(normalize_hhmm("", "Sunrise").is_err());
+        assert!(normalize_hhmm("12:60", "Sunset").is_err());
+        assert_eq!(normalize_hhmm("0:5", "Sunrise"), Ok("00:05".to_owned()));
+        assert_eq!(normalize_app_exe("   \"\"  "), None);
+        assert_eq!(normalize_app_exe(r"C:\Dir\"), None);
+
+        let fs_patch = build_pause_on_fullscreen_patch(false);
+        assert_eq!(fs_patch["automation"]["pause_on_fullscreen"], false);
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: true,
+                kelvin_offset: -250,
+                brightness_offset: 5,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig::default(),
+            },
+        );
+        let mon_patch = build_monitor_sync_patch(&cfg, "m1", "Primary", false);
+        assert_eq!(mon_patch["monitors"]["m1"]["sync_with_master"], false);
+        assert_eq!(mon_patch["monitors"]["m1"]["kelvin_offset"], -250);
+    }
+
+    #[test]
+    fn slider_sync_guard_suppresses_during_drag_and_post_release_grace() {
+        let t0 = Instant::now();
+        let mut guard = SliderSyncGuard::new();
+        assert!(!guard.should_suppress_external_sync(t0));
+
+        guard.on_change(t0);
+        assert!(guard.should_suppress_external_sync(t0));
+        assert!(guard.should_suppress_external_sync(t0 + Duration::from_secs(2)));
+
+        let release_at = t0 + Duration::from_millis(500);
+        guard.on_release(release_at);
+        assert!(guard.should_suppress_external_sync(release_at + Duration::from_millis(150)));
+        assert!(!guard.should_suppress_external_sync(
+            release_at + Duration::from_millis(SLIDER_SYNC_SUPPRESS_MS + 1)
+        ));
+
+        guard.on_change(t0);
+        guard.reset();
+        assert!(!guard.should_suppress_external_sync(t0));
+    }
+
+    #[test]
+    fn resolve_override_dispatch_handles_single_and_multi_monitor_sync() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let m1 = sample_monitor("m1", true, true, false, false);
+        let m2 = sample_monitor("m2", false, false, false, false);
+        let single_status = sample_status(vec![m1.clone()], now);
+        let multi_status = sample_status(vec![m1, m2], now);
+        let mut cfg = LumosConfig::default();
+
+        // Single synced monitor collapses to master override so presets never mask it.
+        let plan = resolve_override_dispatch(
+            Some(&single_status),
+            Some(&cfg),
+            &TargetSelection::Monitor("m1".into()),
+        );
+        assert_eq!(plan.monitor_id, None);
+        assert_eq!(plan.unlink_sync_patch, None);
+
+        // Multi-monitor synced tab emits an unlink patch plus targeted monitor_id.
+        let plan = resolve_override_dispatch(
+            Some(&multi_status),
+            Some(&cfg),
+            &TargetSelection::Monitor("m2".into()),
+        );
+        assert_eq!(plan.monitor_id.as_deref(), Some("m2"));
+        let unlink = plan.unlink_sync_patch.expect("unlink patch");
+        assert_eq!(unlink.patch["monitors"]["m2"]["sync_with_master"], false);
+
+        // Applying optimistic sync prevents repeated patches and enables unsynced All hint.
+        let mut opt_cfg = Some(cfg.clone());
+        apply_optimistic_monitor_sync(&mut opt_cfg, "m2", "Display m2", false);
+        let second = resolve_override_dispatch(
+            Some(&multi_status),
+            opt_cfg.as_ref(),
+            &TargetSelection::Monitor("m2".into()),
+        );
+        assert_eq!(second.monitor_id.as_deref(), Some("m2"));
+        assert_eq!(second.unlink_sync_patch, None);
+
+        // Unsyncing m1 too makes `all_monitors_unsynced` true and surfaces hint on `All`.
+        apply_optimistic_monitor_sync(&mut opt_cfg, "m1", "Display m1", false);
+        assert!(all_monitors_unsynced(&multi_status, opt_cfg.as_ref()));
+        let all_b =
+            resolve_brightness_for_target(&multi_status, opt_cfg.as_ref(), &TargetSelection::All);
+        assert!(all_b.hint.is_some());
+
+        // Partial unsync keeps `All` targeting the remaining synced monitor.
+        cfg.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Display m1".to_owned(),
+                sync_with_master: false,
+                kelvin_offset: 0,
+                brightness_offset: 0,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig::default(),
+            },
+        );
+        let mut k_status = multi_status;
+        k_status.monitors[0].current_kelvin = 6500;
+        k_status.monitors[1].current_kelvin = 3200;
+        assert_eq!(
+            resolve_kelvin_for_target_with_config(&k_status, Some(&cfg), &TargetSelection::All),
+            3200
+        );
+    }
+
+    #[test]
+    fn upsert_app_rule_clears_profile_when_toggled_to_pause_and_formats_labels() {
+        let initial = vec![AppRule {
+            process_name: "resolve.exe".to_owned(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("darkroom".to_owned()),
+        }];
+        assert_eq!(format_rule_action_label(&initial[0]), "Darkroom");
+
+        let paused = upsert_app_rule(&initial, "resolve.exe", AppRuleAction::Pause).expect("pause");
+        assert_eq!(paused[0].action, AppRuleAction::Pause);
+        assert_eq!(paused[0].profile_name, None);
+        assert_eq!(format_rule_action_label(&paused[0]), "Pause");
+    }
+}

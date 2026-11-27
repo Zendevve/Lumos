@@ -160,6 +160,7 @@ pub struct UpdateConfigParams {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LumosCommand {
     GetStatus,
+    GetConfig,
     SetOverride(SetOverrideParams),
     SetPause(SetPauseParams),
     ApplyProfile(ApplyProfileParams),
@@ -173,6 +174,7 @@ impl LumosCommand {
     pub fn into_request(self, id: Option<RpcId>) -> Result<JsonRpcRequest, serde_json::Error> {
         let (method, params) = match self {
             Self::GetStatus => ("get_status", serde_json::json!({})),
+            Self::GetConfig => ("get_config", serde_json::json!({})),
             Self::SetOverride(p) => ("set_override", serde_json::to_value(p)?),
             Self::SetPause(p) => ("set_pause", serde_json::to_value(p)?),
             Self::ApplyProfile(p) => ("apply_profile", serde_json::to_value(p)?),
@@ -208,6 +210,7 @@ impl LumosCommand {
 
         match req.method.as_str() {
             "get_status" => Ok(Self::GetStatus),
+            "get_config" => Ok(Self::GetConfig),
             "set_override" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::SetOverride)
                 .map_err(|e| invalid_params(e.to_string())),
@@ -310,6 +313,15 @@ mod tests {
         let decoded_req: JsonRpcRequest = serde_json::from_str(&json).unwrap();
         let parsed_cmd = LumosCommand::from_request(&decoded_req).unwrap();
         assert_eq!(parsed_cmd, cmd);
+
+        let get_cfg = LumosCommand::GetConfig;
+        let cfg_req = get_cfg
+            .clone()
+            .into_request(Some(RpcId::Number(43)))
+            .unwrap();
+        let cfg_json = serde_json::to_string(&cfg_req).unwrap();
+        let decoded_cfg: JsonRpcRequest = serde_json::from_str(&cfg_json).unwrap();
+        assert_eq!(LumosCommand::from_request(&decoded_cfg).unwrap(), get_cfg);
     }
 
     #[test]

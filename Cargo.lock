@@ -3981,8 +3981,16 @@ dependencies = [
 name = "lumos-ui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "futures",
  "gpui-kit",
  "lumos-core",
+ "lumos-display",
+ "lumos-win32",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tokio",
  "tracing",
 ]
 
