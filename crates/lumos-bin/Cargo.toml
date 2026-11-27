@@ -18,6 +18,7 @@ lumos-core.workspace = true
 lumos-daemon.workspace = true
 lumos-display.workspace = true
 lumos-ui.workspace = true
+lumos-win32.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

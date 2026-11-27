@@ -1,0 +1,438 @@
+//! Non-blocking coalescing hardware runner routing all GDI, DDC/CI, and WMI calls
+//! off the Tokio `current_thread` coordinator loop onto dedicated `spawn_blocking` tasks.
+//!
+//! GDI gamma (`apply_color` + `check_gamma_drift`) and hardware backlight (`DDC/CI` + `WMI`)
+//! run on independent serialized worker tasks so slow 50-200ms I2C DDC/CI transactions never
+//! stall 30 Hz GDI gamma transitions or the gamma drift watchdog, while `check_gamma_drift`
+//! still orders strictly after any pending `apply_color`.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use lumos_core::color::GammaRamp;
+use lumos_core::config::DdcciConfig;
+use lumos_display::guard::HardwareWriteStatus;
+use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+#[derive(Debug, Clone)]
+struct PendingHwWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    percent: u8,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+}
+
+#[derive(Debug)]
+struct PendingWatchdogCheck {
+    targets: Vec<(MonitorInfo, GammaRamp)>,
+    reply: oneshot::Sender<Vec<WatchdogFinding>>,
+}
+
+#[derive(Debug, Default)]
+struct PendingColorState {
+    color_updates: BTreeMap<MonitorId, (MonitorInfo, DisplayCommand)>,
+    watchdog_checks: Vec<PendingWatchdogCheck>,
+    shutdown: bool,
+}
+
+#[derive(Debug, Default)]
+struct PendingHwState {
+    hw_writes: BTreeMap<MonitorId, PendingHwWrite>,
+    shutdown: bool,
+}
+
+/// Result of a coalesced hardware brightness write reported back to the coordinator.
+#[derive(Debug)]
+pub struct HwWriteOutcome {
+    pub seq: u64,
+    pub monitor_id: MonitorId,
+    pub requested_percent: u8,
+    pub result: Result<HardwareWriteStatus, DisplayError>,
+}
+
+/// Outcome of reading back a monitor's GDI gamma LUT during the watchdog pass.
+#[derive(Debug)]
+pub enum WatchdogFinding {
+    Ok,
+    Drifted(MonitorId),
+    Unsupported(MonitorId),
+}
+
+/// Serialized non-blocking hardware dispatcher preventing 30 Hz frame backlog,
+/// isolating slow DDC/CI I/O from 30 Hz GDI LUT fades, serializing watchdog readbacks
+/// after pending color writes, and ensuring exit `reset_all()` runs strictly after any
+/// in-flight `apply_color()`.
+pub struct HardwareRunner {
+    backend: Arc<dyn DisplayBackend>,
+    pending_color: Arc<Mutex<PendingColorState>>,
+    color_notify: Arc<Notify>,
+    color_handle: Option<JoinHandle<()>>,
+    pending_hw: Arc<Mutex<PendingHwState>>,
+    hw_notify: Arc<Notify>,
+    hw_handle: Option<JoinHandle<()>>,
+}
+
+impl HardwareRunner {
+    pub fn spawn(
+        backend: Arc<dyn DisplayBackend>,
+        outcome_tx: mpsc::UnboundedSender<HwWriteOutcome>,
+    ) -> Self {
+        let pending_color = Arc::new(Mutex::new(PendingColorState::default()));
+        let color_notify = Arc::new(Notify::new());
+        let pending_hw = Arc::new(Mutex::new(PendingHwState::default()));
+        let hw_notify = Arc::new(Notify::new());
+
+        let color_backend = Arc::clone(&backend);
+        let color_state = Arc::clone(&pending_color);
+        let color_wake = Arc::clone(&color_notify);
+        let color_handle = tokio::spawn(async move {
+            loop {
+                let (colors, watchdogs, should_stop) = {
+                    let mut st = color_state.lock().unwrap_or_else(|p| p.into_inner());
+                    let colors = std::mem::take(&mut st.color_updates);
+                    let watchdogs = std::mem::take(&mut st.watchdog_checks);
+                    (colors, watchdogs, st.shutdown)
+                };
+
+                if should_stop {
+                    break;
+                }
+
+                if colors.is_empty() && watchdogs.is_empty() {
+                    color_wake.notified().await;
+                    continue;
+                }
+
+                if !colors.is_empty() {
+                    let b = Arc::clone(&color_backend);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (id, (mon, cmd)) in colors {
+                            match b.apply_color(&mon, &cmd) {
+                                Ok(()) => {}
+                                Err(DisplayError::Unsupported(_)) => {
+                                    debug!(monitor_id = %id.0, "Skipped apply_color on HDR/unsupported monitor");
+                                }
+                                Err(err) => {
+                                    warn!(monitor_id = %id.0, error = %err, "Failed applying GDI color ramp");
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                }
+
+                // Process watchdog checks strictly AFTER pending `color_updates` so
+                // `GetDeviceGammaRamp` never races ahead of a queued `SetDeviceGammaRamp`.
+                for PendingWatchdogCheck { targets, reply } in watchdogs {
+                    let b = Arc::clone(&color_backend);
+                    let findings = tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::with_capacity(targets.len());
+                        for (mon, expected) in targets {
+                            match b.read_gamma_ramp(&mon) {
+                                Ok(actual) => {
+                                    if has_gamma_drifted(&actual, &expected) {
+                                        out.push(WatchdogFinding::Drifted(mon.id));
+                                    } else {
+                                        out.push(WatchdogFinding::Ok);
+                                    }
+                                }
+                                Err(DisplayError::Unsupported(_)) => {
+                                    out.push(WatchdogFinding::Unsupported(mon.id));
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        monitor_id = %mon.id.0,
+                                        error = %err,
+                                        "Gamma watchdog readback failed"
+                                    );
+                                }
+                            }
+                        }
+                        out
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = reply.send(findings);
+                }
+            }
+        });
+
+        let hw_backend = Arc::clone(&backend);
+        let hw_state = Arc::clone(&pending_hw);
+        let hw_wake = Arc::clone(&hw_notify);
+        let hw_handle = tokio::spawn(async move {
+            loop {
+                let (hw_writes, should_stop) = {
+                    let mut st = hw_state.lock().unwrap_or_else(|p| p.into_inner());
+                    let writes = std::mem::take(&mut st.hw_writes);
+                    (writes, st.shutdown)
+                };
+
+                if should_stop {
+                    break;
+                }
+
+                if hw_writes.is_empty() {
+                    hw_wake.notified().await;
+                    continue;
+                }
+
+                let b = Arc::clone(&hw_backend);
+                let tx = outcome_tx.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    for (id, req) in hw_writes {
+                        let res = b.set_hardware_brightness_with_policy(
+                            &req.monitor,
+                            req.percent,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = tx.send(HwWriteOutcome {
+                            seq: req.seq,
+                            monitor_id: id,
+                            requested_percent: req.percent,
+                            result: res,
+                        });
+                    }
+                })
+                .await;
+            }
+        });
+
+        Self {
+            backend,
+            pending_color,
+            color_notify,
+            color_handle: Some(color_handle),
+            pending_hw,
+            hw_notify,
+            hw_handle: Some(hw_handle),
+        }
+    }
+
+    pub fn backend(&self) -> &Arc<dyn DisplayBackend> {
+        &self.backend
+    }
+
+    /// Enqueues a software GDI color update, coalescing any unstarted prior frame for `monitor.id`.
+    pub fn queue_color(&self, monitor: MonitorInfo, cmd: DisplayCommand) {
+        let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.color_updates.insert(monitor.id.clone(), (monitor, cmd));
+        self.color_notify.notify_one();
+    }
+
+    /// Enqueues a DDC/CI or WMI brightness write, coalescing pending updates for `monitor.id`
+    /// without downgrading an already-queued interactive commit to scheduled.
+    pub fn queue_hardware_brightness(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let clamped = percent.min(100);
+        let preserve_interactive = st
+            .hw_writes
+            .get(&monitor.id)
+            .is_some_and(|prev| prev.is_interactive_commit && prev.percent == clamped);
+
+        st.hw_writes.insert(
+            monitor.id.clone(),
+            PendingHwWrite {
+                seq,
+                monitor,
+                percent: clamped,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
+    /// Enumerates monitors and probes initial hardware brightness off the Tokio loop.
+    pub async fn enumerate_with_initial_brightness(
+        &self,
+    ) -> Result<(Vec<MonitorInfo>, BTreeMap<MonitorId, u8>), DisplayError> {
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || {
+            let monitors = b.enumerate_monitors()?;
+            let hw = read_hw_for_list(&*b, &monitors);
+            Ok((monitors, hw))
+        })
+        .await
+        .map_err(|e| DisplayError::BackendFailure(format!("enumerate task panicked: {e}")))?
+    }
+
+    /// Reads initial hardware brightness for newly hotplugged monitors off the Tokio loop.
+    pub async fn read_initial_brightness_for(
+        &self,
+        monitors: Vec<MonitorInfo>,
+    ) -> BTreeMap<MonitorId, u8> {
+        if monitors.is_empty() {
+            return BTreeMap::new();
+        }
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || read_hw_for_list(&*b, &monitors))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Refreshes monitor topology off the Tokio loop.
+    pub async fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>, DisplayError> {
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || b.enumerate_monitors())
+            .await
+            .map_err(|e| DisplayError::BackendFailure(format!("enumerate task panicked: {e}")))?
+    }
+
+    /// Checks active SDR monitors for external GDI gamma LUT drift strictly after any
+    /// queued `apply_color` frames on the GDI color worker.
+    pub async fn check_gamma_drift(
+        &self,
+        targets: Vec<(MonitorInfo, GammaRamp)>,
+    ) -> Vec<WatchdogFinding> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
+            if st.shutdown {
+                return Vec::new();
+            }
+            st.watchdog_checks
+                .push(PendingWatchdogCheck { targets, reply: tx });
+            self.color_notify.notify_one();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    /// Stops pending hardware work, waits for any in-flight `apply_color` to finish,
+    /// and restores neutral `6500K` GDI gamma ramps if `restore_gamma_on_exit` is `true`.
+    pub async fn shutdown_and_restore(&mut self, restore_gamma_on_exit: bool) {
+        {
+            let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
+            st.shutdown = true;
+            st.color_updates.clear();
+            st.watchdog_checks.clear();
+        }
+        self.color_notify.notify_one();
+
+        {
+            let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+            st.shutdown = true;
+            st.hw_writes.clear();
+        }
+        self.hw_notify.notify_one();
+
+        if let Some(handle) = self.color_handle.take() {
+            let _ = handle.await;
+        }
+        if let Some(handle) = self.hw_handle.take() {
+            let _ = handle.await;
+        }
+
+        if restore_gamma_on_exit {
+            let b = Arc::clone(&self.backend);
+            match tokio::task::spawn_blocking(move || b.reset_all()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(error = %err, "Failed restoring neutral gamma ramps during exit");
+                }
+                Err(err) => {
+                    warn!(error = %err, "Gamma reset task failed during exit");
+                }
+            }
+        }
+    }
+}
+
+fn read_hw_for_list(
+    backend: &dyn DisplayBackend,
+    monitors: &[MonitorInfo],
+) -> BTreeMap<MonitorId, u8> {
+    let mut hw = BTreeMap::new();
+    for mon in monitors {
+        if (mon.supports_ddcci || mon.supports_wmi_brightness)
+            && let Ok(pct) = backend.read_hardware_brightness(mon)
+        {
+            hw.insert(mon.id.clone(), pct.min(100));
+        }
+    }
+    hw
+}
+
+/// Compares read-back LUT `actual` against `expected`, tolerating minor 8-bit/10-bit GPU DAC
+/// quantization (`<= 257`) while still catching resets back to neutral even at mild shifts.
+pub fn has_gamma_drifted(actual: &GammaRamp, expected: &GammaRamp) -> bool {
+    let diff = max_lut_diff(actual, expected);
+    if diff <= 16 {
+        return false;
+    }
+    if diff > 257 {
+        return true;
+    }
+
+    let neutral = GammaRamp::neutral();
+    let expected_from_neutral = max_lut_diff(expected, &neutral);
+    let actual_from_neutral = max_lut_diff(actual, &neutral);
+
+    expected_from_neutral > 32 && actual_from_neutral <= 16
+}
+
+fn max_lut_diff(a: &GammaRamp, b: &GammaRamp) -> u16 {
+    let ch_diff = |xs: &[u16; 256], ys: &[u16; 256]| -> u16 {
+        xs.iter()
+            .zip(ys.iter())
+            .map(|(&x, &y)| x.abs_diff(y))
+            .max()
+            .unwrap_or(0)
+    };
+    ch_diff(&a.red, &b.red)
+        .max(ch_diff(&a.green, &b.green))
+        .max(ch_diff(&a.blue, &b.blue))
+}
+
+#[cfg(test)]
+mod tests {
+    use lumos_core::color::{build_gamma_ramp, kelvin_to_rgb};
+
+    use super::*;
+
+    #[test]
+    fn gamma_drift_detector_catches_neutral_reset_and_allows_minor_dac_rounding() {
+        let warm = build_gamma_ramp(kelvin_to_rgb(3400.0), 1.0, false).ramp;
+        assert!(!has_gamma_drifted(&warm, &warm));
+
+        // 8-bit DAC quantization rounding (e.g. +/- 128 in 16-bit space) must NOT trigger spurious re-apply
+        let mut rounded = warm.clone();
+        rounded.blue[255] = rounded.blue[255].saturating_sub(128);
+        assert!(!has_gamma_drifted(&rounded, &warm));
+
+        // Reset back to neutral MUST trigger drift even for mild shifts (6450K)
+        let mild = build_gamma_ramp(kelvin_to_rgb(6450.0), 1.0, false).ramp;
+        let neutral = GammaRamp::neutral();
+        assert!(has_gamma_drifted(&neutral, &mild));
+        assert!(has_gamma_drifted(&neutral, &warm));
+
+        // Neutral corrupted to warm MUST trigger drift
+        assert!(has_gamma_drifted(&warm, &neutral));
+    }
+}

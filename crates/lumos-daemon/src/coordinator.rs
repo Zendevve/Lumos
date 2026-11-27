@@ -1,0 +1,1772 @@
+//! Core async coordinator loop running on Tokio `current_thread`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp};
+use lumos_core::config::{BackendOverride, LumosConfig};
+use lumos_core::ipc::{
+    ApplyProfileParams, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus, PauseMode,
+    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
+    UpdateConfigParams,
+};
+use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
+use lumos_core::state::{
+    DisplayTransitionState, OverrideSource, ResolvedMonitorState, StateMachine, TargetDisplayState,
+};
+use lumos_display::guard::{HardwareWriteStatus, utc_now};
+use lumos_display::{DisplayBackend, DisplayCommand, MonitorId, MonitorInfo};
+use lumos_win32::host::{Win32Control, Win32Event, Win32HostHandle};
+use lumos_win32::hotkey::HotkeyAction;
+use lumos_win32::pipe::IncomingRpc;
+use lumos_win32::tray::{TrayAction, TrayStateUpdate, launch_ui_process};
+use serde_json::Value;
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
+use tracing::{debug, info, warn};
+
+use crate::DaemonOptions;
+use crate::hardware::{HardwareRunner, HwWriteOutcome, WatchdogFinding};
+use crate::patch::apply_config_patch;
+
+const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
+const SCHEDULE_EVAL_INTERVAL: Duration = Duration::from_secs(10);
+const MIN_SLIDER_DEBOUNCE_MS: u64 = 250;
+const HOTKEY_KELVIN_STEP: i32 = 200;
+const HOTKEY_BRIGHTNESS_STEP: i16 = 5;
+
+#[derive(Debug, Clone)]
+struct PendingHwCommit {
+    percent: u8,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InteractiveHwMode<'a> {
+    None,
+    /// `SetOverride` (either master or specific monitor) with `commit_hardware` true/false.
+    Override {
+        target_id: Option<&'a str>,
+        has_hw_value: bool,
+        commit_hardware: bool,
+    },
+    /// `ApplyProfile` or master hotkey brightness adjustment (always immediate commit).
+    MasterCommit,
+}
+
+#[derive(Debug)]
+struct MonitorRuntime {
+    info: MonitorInfo,
+    transition: DisplayTransitionState,
+    resolved: ResolvedMonitorState,
+    last_hw_brightness: Option<u8>,
+    in_flight_hw: Option<(u64, u8)>,
+    last_scheduled_hw_attempt_at: Option<DateTime<Utc>>,
+    pending_hw_commit: Option<PendingHwCommit>,
+    gdi_active: bool,
+}
+
+impl MonitorRuntime {
+    fn new(info: MonitorInfo, resolved: ResolvedMonitorState, initial_hw: Option<u8>) -> Self {
+        let mut transition = DisplayTransitionState::new(resolved.target);
+        transition.set_target(resolved.target, chrono::Duration::zero());
+        Self {
+            info,
+            transition,
+            resolved,
+            last_hw_brightness: initial_hw,
+            in_flight_hw: None,
+            last_scheduled_hw_attempt_at: None,
+            pending_hw_commit: None,
+            gdi_active: false,
+        }
+    }
+}
+
+pub(crate) struct Coordinator {
+    options: DaemonOptions,
+    config: LumosConfig,
+    state_machine: StateMachine,
+    monitors: Vec<MonitorRuntime>,
+    last_schedule_eval: ScheduleEvaluation,
+    hw_runner: HardwareRunner,
+    hw_outcome_rx: mpsc::UnboundedReceiver<HwWriteOutcome>,
+    next_hw_seq: u64,
+    win32_host: Option<Win32HostHandle>,
+    win32_rx: mpsc::UnboundedReceiver<Win32Event>,
+    rpc_rx: mpsc::Receiver<IncomingRpc>,
+    events_tx: broadcast::Sender<DaemonEvent>,
+    shutdown_watch_tx: watch::Sender<bool>,
+    shutdown_notify: Arc<Notify>,
+    last_broadcast_status: Option<DaemonStatus>,
+    last_tray_state: Option<TrayStateUpdate>,
+    last_anim_tick: Instant,
+    exiting: bool,
+    pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl Coordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn initialize(
+        options: DaemonOptions,
+        config: LumosConfig,
+        backend: Arc<dyn DisplayBackend>,
+        win32_host: Option<Win32HostHandle>,
+        win32_rx: mpsc::UnboundedReceiver<Win32Event>,
+        rpc_rx: mpsc::Receiver<IncomingRpc>,
+        events_tx: broadcast::Sender<DaemonEvent>,
+        shutdown_watch_tx: watch::Sender<bool>,
+        shutdown_notify: Arc<Notify>,
+    ) -> Self {
+        let (hw_outcome_tx, hw_outcome_rx) = mpsc::unbounded_channel();
+        let hw_runner = HardwareRunner::spawn(backend, hw_outcome_tx);
+
+        let now = utc_now();
+        let utc_offset = (options.utc_offset_fn)();
+        let mut state_machine = StateMachine::new();
+        let initial_schedule_eval = evaluate_schedule(&config.schedule, now, utc_offset);
+
+        let (mon_infos, initial_hw) = match hw_runner.enumerate_with_initial_brightness().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(error = %err, "Initial monitor enumeration failed; starting with empty monitor list");
+                (Vec::new(), BTreeMap::new())
+            }
+        };
+
+        let mut monitors = Vec::with_capacity(mon_infos.len());
+        for info in mon_infos {
+            let (_, resolved) = state_machine.resolve_monitor(&info.id.0, &config, now, utc_offset);
+            let hw = initial_hw.get(&info.id).copied();
+            monitors.push(MonitorRuntime::new(info, resolved, hw));
+        }
+
+        let mut coord = Self {
+            options,
+            config,
+            state_machine,
+            monitors,
+            last_schedule_eval: initial_schedule_eval,
+            hw_runner,
+            hw_outcome_rx,
+            next_hw_seq: 1,
+            win32_host,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+            last_broadcast_status: None,
+            last_tray_state: None,
+            last_anim_tick: Instant::now(),
+            exiting: false,
+            pending_endsession_ack: None,
+        };
+
+        coord.reconcile_monitors(true, true);
+        coord.sync_tray_and_events();
+        coord
+    }
+
+    pub(crate) async fn run(mut self) {
+        let mut anim_interval = tokio::time::interval(ANIMATION_FRAME_INTERVAL);
+        anim_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut schedule_interval = tokio::time::interval(SCHEDULE_EVAL_INTERVAL);
+        schedule_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // First tick fires immediately; skip duplicate right after init.
+        schedule_interval.tick().await;
+
+        let mut watchdog_interval =
+            make_watchdog_interval(self.config.general.gamma_watchdog_interval_secs);
+
+        while !self.exiting {
+            let any_animating = self.monitors.iter().any(|m| m.transition.is_animating());
+            let next_hw_deadline = self.next_hw_debounce_deadline();
+            let watchdog_enabled = self.config.general.gamma_watchdog_interval_secs > 0;
+
+            tokio::select! {
+                _ = anim_interval.tick(), if any_animating => {
+                    self.on_animation_tick();
+                }
+                _ = sleep_until_opt(next_hw_deadline), if next_hw_deadline.is_some() => {
+                    self.flush_mature_hw_debounces();
+                }
+                _ = schedule_interval.tick() => {
+                    self.reconcile_monitors(false, false);
+                    self.sync_tray_and_events();
+                }
+                _ = watchdog_interval.tick(), if watchdog_enabled => {
+                    self.run_watchdog_pass().await;
+                }
+                Some(outcome) = self.hw_outcome_rx.recv() => {
+                    self.handle_hw_write_outcome(outcome);
+                }
+                Some(ev) = self.win32_rx.recv() => {
+                    self.handle_win32_event(ev).await;
+                }
+                Some(rpc) = self.rpc_rx.recv() => {
+                    let prev_wd = self.config.general.gamma_watchdog_interval_secs;
+                    self.handle_rpc(rpc).await;
+                    let next_wd = self.config.general.gamma_watchdog_interval_secs;
+                    if prev_wd != next_wd {
+                        watchdog_interval = make_watchdog_interval(next_wd);
+                    }
+                }
+                _ = self.shutdown_notify.notified() => {
+                    info!("Shutdown signal received; restoring neutral display state");
+                    self.begin_shutdown();
+                }
+            }
+        }
+
+        self.teardown().await;
+    }
+
+    fn begin_shutdown(&mut self) {
+        self.exiting = true;
+        self.state_machine.request_exit();
+        for mon in &mut self.monitors {
+            mon.pending_hw_commit = None;
+        }
+    }
+
+    async fn teardown(mut self) {
+        let _ = self.shutdown_watch_tx.send(true);
+        // Yield once so any just-enqueued `shutdown` RPC response flushes on its pipe task
+        // before dropping the broadcast channel / runtime.
+        tokio::task::yield_now().await;
+
+        self.hw_runner
+            .shutdown_and_restore(self.config.general.restore_gamma_on_exit)
+            .await;
+
+        if let Some(ack) = self.pending_endsession_ack.take() {
+            let _ = ack.send(());
+        }
+
+        // Drain any concurrent `WM_ENDSESSION` ack waiting in `win32_rx` before joining
+        // the Win32 pump thread so `event_wnd_proc` never stalls for `ENDSESSION_ACK_TIMEOUT`.
+        self.win32_rx.close();
+        while let Ok(ev) = self.win32_rx.try_recv() {
+            if let Win32Event::EndSessionRequested(Some(ack)) = ev {
+                let _ = ack.send(());
+            }
+        }
+
+        if let Some(mut host) = self.win32_host.take() {
+            host.shutdown_and_join();
+        }
+    }
+
+    fn next_hw_debounce_deadline(&self) -> Option<Instant> {
+        self.monitors
+            .iter()
+            .filter_map(|m| m.pending_hw_commit.as_ref().map(|p| p.deadline))
+            .min()
+    }
+
+    fn on_animation_tick(&mut self) {
+        let now_inst = Instant::now();
+        let dt_std = now_inst.saturating_duration_since(self.last_anim_tick);
+        self.last_anim_tick = now_inst;
+        let dt = chrono::Duration::from_std(dt_std)
+            .unwrap_or_else(|_| chrono::Duration::milliseconds(33));
+
+        let mut any_still_animating = false;
+        for mon in &mut self.monitors {
+            if !mon.transition.is_animating() {
+                continue;
+            }
+            let still_running = mon.transition.step(dt);
+            any_still_animating |= still_running;
+
+            let backend_override = self
+                .config
+                .monitors
+                .get(&mon.info.id.0)
+                .map_or(BackendOverride::Auto, |c| c.backend_override);
+            if should_apply_gdi(&mon.info, backend_override)
+                && mon.resolved.source != OverrideSource::MonitorDisabled
+            {
+                let cur = mon.transition.current();
+                self.hw_runner.queue_color(
+                    mon.info.clone(),
+                    DisplayCommand {
+                        rgb_multiplier: cur.rgb_multiplier,
+                        software_brightness: cur.sw_brightness,
+                        hardware_brightness: None,
+                    },
+                );
+                mon.gdi_active = true;
+            }
+        }
+
+        if !any_still_animating {
+            self.sync_tray_and_events();
+        }
+    }
+
+    fn alloc_hw_seq(&mut self) -> u64 {
+        let seq = self.next_hw_seq;
+        self.next_hw_seq = self.next_hw_seq.saturating_add(1);
+        seq
+    }
+
+    fn flush_mature_hw_debounces(&mut self) {
+        let now_inst = Instant::now();
+        let now_utc = utc_now();
+        let ddcci_cfg = self.config.ddcci.clone();
+
+        for idx in 0..self.monitors.len() {
+            let Some(pending) = &self.monitors[idx].pending_hw_commit else {
+                continue;
+            };
+            if now_inst < pending.deadline {
+                continue;
+            }
+            let pct = pending.percent;
+            self.monitors[idx].pending_hw_commit = None;
+
+            let interactive_allowed = matches!(
+                self.monitors[idx].resolved.source,
+                OverrideSource::ManualInteractive
+                    | OverrideSource::MonitorIndependent
+                    | OverrideSource::ManualProfile { .. }
+            );
+            if interactive_allowed
+                && (self.monitors[idx].info.supports_ddcci
+                    || self.monitors[idx].info.supports_wmi_brightness)
+            {
+                let seq = self.alloc_hw_seq();
+                let mon = &mut self.monitors[idx];
+                mon.in_flight_hw = Some((seq, pct));
+                self.hw_runner.queue_hardware_brightness(
+                    seq,
+                    mon.info.clone(),
+                    pct,
+                    now_utc,
+                    true,
+                    ddcci_cfg.clone(),
+                );
+            }
+        }
+    }
+
+    fn reconcile_monitors(&mut self, force_reapply_color: bool, allow_scheduled_hw: bool) {
+        self.reconcile_monitors_inner(
+            force_reapply_color,
+            allow_scheduled_hw,
+            InteractiveHwMode::None,
+        );
+    }
+
+    fn reconcile_monitors_inner(
+        &mut self,
+        force_reapply_color: bool,
+        allow_scheduled_hw: bool,
+        interactive: InteractiveHwMode<'_>,
+    ) {
+        let now = utc_now();
+        let now_inst = Instant::now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        // Always expire timed pauses/overrides even if `self.monitors` is temporarily empty.
+        self.state_machine.expire_timers(now);
+        self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+
+        let debounce_ms = self
+            .config
+            .ddcci
+            .slider_debounce_ms
+            .max(MIN_SLIDER_DEBOUNCE_MS);
+        let debounce_deadline = now_inst + Duration::from_millis(debounce_ms);
+        let ddcci_cfg = self.config.ddcci.clone();
+        let mut any_started_anim = false;
+
+        for idx in 0..self.monitors.len() {
+            let (sched_eval, resolved) = self.state_machine.resolve_monitor(
+                &self.monitors[idx].info.id.0,
+                &self.config,
+                now,
+                utc_offset,
+            );
+            self.last_schedule_eval = sched_eval;
+
+            let backend_override = self
+                .config
+                .monitors
+                .get(&self.monitors[idx].info.id.0)
+                .map_or(BackendOverride::Auto, |c| c.backend_override);
+
+            let prev_target = self.monitors[idx].transition.target();
+            let target_changed = !prev_target.approx_eq(&resolved.target, 0.0005);
+            let prev_source = self.monitors[idx].resolved.source.clone();
+            self.monitors[idx].resolved = resolved.clone();
+
+            let use_gdi = should_apply_gdi(&self.monitors[idx].info, backend_override)
+                && resolved.source != OverrideSource::MonitorDisabled;
+
+            if !use_gdi {
+                if self.monitors[idx].gdi_active
+                    && self.monitors[idx].info.supports_gdi_gamma
+                    && !self.monitors[idx].info.hdr_active
+                {
+                    self.hw_runner
+                        .queue_color(self.monitors[idx].info.clone(), DisplayCommand::neutral());
+                    self.monitors[idx].gdi_active = false;
+                }
+                if resolved.source == OverrideSource::MonitorDisabled {
+                    self.monitors[idx]
+                        .transition
+                        .set_target(TargetDisplayState::neutral(), chrono::Duration::zero());
+                    self.monitors[idx].pending_hw_commit = None;
+                    continue;
+                }
+            }
+
+            if target_changed {
+                let dur = chrono::Duration::milliseconds(resolved.transition_ms as i64);
+                self.monitors[idx]
+                    .transition
+                    .set_target(resolved.target, dur);
+                if self.monitors[idx].transition.is_animating() {
+                    any_started_anim = true;
+                } else if use_gdi {
+                    let cur = self.monitors[idx].transition.current();
+                    self.hw_runner.queue_color(
+                        self.monitors[idx].info.clone(),
+                        DisplayCommand {
+                            rgb_multiplier: cur.rgb_multiplier,
+                            software_brightness: cur.sw_brightness,
+                            hardware_brightness: None,
+                        },
+                    );
+                    self.monitors[idx].gdi_active = true;
+                }
+            } else if force_reapply_color
+                && !self.monitors[idx].transition.is_animating()
+                && use_gdi
+            {
+                let cur = self.monitors[idx].transition.current();
+                self.hw_runner.queue_color(
+                    self.monitors[idx].info.clone(),
+                    DisplayCommand {
+                        rgb_multiplier: cur.rgb_multiplier,
+                        software_brightness: cur.sw_brightness,
+                        hardware_brightness: None,
+                    },
+                );
+                self.monitors[idx].gdi_active = true;
+            }
+
+            // Priority-respecting interactive hardware commit/debounce: only applies when
+            // Tier 4 actually won for this monitor (`ManualInteractive`, `MonitorIndependent`,
+            // or `ManualProfile`), never bypassing `ManualPause` / `AppRule` / `Disabled`.
+            let mut interactive_handled = false;
+            let hw_capable = self.monitors[idx].info.supports_ddcci
+                || self.monitors[idx].info.supports_wmi_brightness;
+            if hw_capable {
+                match interactive {
+                    InteractiveHwMode::None => {}
+                    InteractiveHwMode::Override {
+                        target_id,
+                        has_hw_value,
+                        commit_hardware,
+                    } => {
+                        let id_matches = match target_id {
+                            Some(id) => self.monitors[idx].info.id.0 == id,
+                            None => matches!(resolved.source, OverrideSource::ManualInteractive),
+                        };
+                        let tier_won = match target_id {
+                            Some(_) => matches!(
+                                resolved.source,
+                                OverrideSource::MonitorIndependent
+                                    | OverrideSource::ManualInteractive
+                            ),
+                            None => matches!(resolved.source, OverrideSource::ManualInteractive),
+                        };
+                        if id_matches && tier_won {
+                            if commit_hardware {
+                                let pending = self.monitors[idx].pending_hw_commit.take();
+                                let pct_opt = if has_hw_value {
+                                    resolved.target.hw_brightness
+                                } else {
+                                    pending.map(|p| p.percent)
+                                };
+                                if let Some(pct) = pct_opt {
+                                    let seq = self.alloc_hw_seq();
+                                    let mon = &mut self.monitors[idx];
+                                    mon.in_flight_hw = Some((seq, pct));
+                                    self.hw_runner.queue_hardware_brightness(
+                                        seq,
+                                        mon.info.clone(),
+                                        pct,
+                                        now,
+                                        true,
+                                        ddcci_cfg.clone(),
+                                    );
+                                    interactive_handled = true;
+                                }
+                            } else if has_hw_value && let Some(pct) = resolved.target.hw_brightness
+                            {
+                                self.monitors[idx].pending_hw_commit = Some(PendingHwCommit {
+                                    percent: pct,
+                                    deadline: debounce_deadline,
+                                });
+                                interactive_handled = true;
+                            }
+                        }
+                    }
+                    InteractiveHwMode::MasterCommit => {
+                        if matches!(
+                            resolved.source,
+                            OverrideSource::ManualInteractive
+                                | OverrideSource::ManualProfile { .. }
+                        ) && let Some(pct) = resolved.target.hw_brightness
+                        {
+                            self.monitors[idx].pending_hw_commit = None;
+                            let seq = self.alloc_hw_seq();
+                            let mon = &mut self.monitors[idx];
+                            mon.in_flight_hw = Some((seq, pct));
+                            self.hw_runner.queue_hardware_brightness(
+                                seq,
+                                mon.info.clone(),
+                                pct,
+                                now,
+                                true,
+                                ddcci_cfg.clone(),
+                            );
+                            interactive_handled = true;
+                        }
+                    }
+                }
+            }
+
+            // Scheduled/App-rule hardware brightness (strictly guarded by EEPROM policy;
+            // never runs during interactive debounce, in-flight interactive commit, or animation ticks).
+            if !interactive_handled
+                && self.monitors[idx].pending_hw_commit.is_none()
+                && self.monitors[idx].in_flight_hw.is_none()
+                && !self.monitors[idx].transition.is_animating()
+                && hw_capable
+                && let Some(hw_pct) = resolved.target.hw_brightness
+            {
+                let should_check = allow_scheduled_hw
+                    || prev_source != resolved.source
+                    || self.monitors[idx].last_hw_brightness != Some(hw_pct);
+                let rate_ok = self.monitors[idx]
+                    .last_scheduled_hw_attempt_at
+                    .is_none_or(|prev_at| (now - prev_at).num_seconds() >= 5 || now < prev_at);
+                if should_check && rate_ok && self.monitors[idx].last_hw_brightness != Some(hw_pct)
+                {
+                    self.monitors[idx].last_scheduled_hw_attempt_at = Some(now);
+                    let seq = self.alloc_hw_seq();
+                    let mon = &mut self.monitors[idx];
+                    mon.in_flight_hw = Some((seq, hw_pct));
+                    self.hw_runner.queue_hardware_brightness(
+                        seq,
+                        mon.info.clone(),
+                        hw_pct,
+                        now,
+                        false,
+                        ddcci_cfg.clone(),
+                    );
+                }
+            }
+        }
+
+        if any_started_anim {
+            self.last_anim_tick = Instant::now();
+        }
+    }
+
+    async fn run_watchdog_pass(&mut self) {
+        let extended_unlocked = self.hw_runner.backend().is_extended_gamma_unlocked();
+        let mut checks = Vec::new();
+        for mon in &self.monitors {
+            if mon.transition.is_animating()
+                || mon.resolved.source == OverrideSource::MonitorDisabled
+            {
+                continue;
+            }
+            let backend_override = self
+                .config
+                .monitors
+                .get(&mon.info.id.0)
+                .map_or(BackendOverride::Auto, |c| c.backend_override);
+            if !should_apply_gdi(&mon.info, backend_override) {
+                continue;
+            }
+            let cur = mon.transition.current();
+            let expected = self
+                .hw_runner
+                .backend()
+                .last_applied_gamma_ramp(&mon.info)
+                .unwrap_or_else(|| {
+                    build_gamma_ramp(cur.rgb_multiplier, cur.sw_brightness, extended_unlocked).ramp
+                });
+            checks.push((mon.info.clone(), expected));
+        }
+
+        if checks.is_empty() {
+            return;
+        }
+
+        let findings = self.hw_runner.check_gamma_drift(checks).await;
+        let mut need_topology_refresh = false;
+        for finding in findings {
+            match finding {
+                WatchdogFinding::Ok => {}
+                WatchdogFinding::Drifted(id) => {
+                    if let Some(mon) = self.monitors.iter().find(|m| m.info.id == id) {
+                        info!(monitor_id = %id.0, "GDI gamma ramp drifted externally; restoring active LUT");
+                        let cur = mon.transition.current();
+                        self.hw_runner.queue_color(
+                            mon.info.clone(),
+                            DisplayCommand {
+                                rgb_multiplier: cur.rgb_multiplier,
+                                software_brightness: cur.sw_brightness,
+                                hardware_brightness: None,
+                            },
+                        );
+                    }
+                }
+                WatchdogFinding::Unsupported(id) => {
+                    debug!(monitor_id = %id.0, "Watchdog readback reported unsupported/HDR; refreshing topology");
+                    need_topology_refresh = true;
+                }
+            }
+        }
+
+        if need_topology_refresh {
+            self.refresh_topology().await;
+        }
+    }
+
+    async fn refresh_topology(&mut self) {
+        let fresh = match self.hw_runner.enumerate_monitors().await {
+            Ok(list) => list,
+            Err(err) => {
+                warn!(error = %err, "Failed to re-enumerate display topology");
+                return;
+            }
+        };
+
+        let mut old_by_id: HashMap<MonitorId, MonitorRuntime> = self
+            .monitors
+            .drain(..)
+            .map(|m| (m.info.id.clone(), m))
+            .collect();
+
+        let new_monitors: Vec<MonitorInfo> = fresh
+            .iter()
+            .filter(|info| !old_by_id.contains_key(&info.id))
+            .cloned()
+            .collect();
+        let new_initial_hw = self
+            .hw_runner
+            .read_initial_brightness_for(new_monitors)
+            .await;
+
+        let mut hdr_changes = Vec::new();
+        let mut topology_changed = old_by_id.len() != fresh.len();
+
+        let now = utc_now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        let mut updated = Vec::with_capacity(fresh.len());
+
+        for info in fresh {
+            if let Some(mut existing) = old_by_id.remove(&info.id) {
+                if existing.info.hdr_active != info.hdr_active {
+                    hdr_changes.push((info.id.0.clone(), info.hdr_active));
+                    topology_changed = true;
+                }
+                if existing.info != info {
+                    topology_changed = true;
+                }
+                existing.info = info;
+                updated.push(existing);
+            } else {
+                topology_changed = true;
+                let (_, resolved) =
+                    self.state_machine
+                        .resolve_monitor(&info.id.0, &self.config, now, utc_offset);
+                let hw = new_initial_hw.get(&info.id).copied();
+                updated.push(MonitorRuntime::new(info, resolved, hw));
+            }
+        }
+        if !old_by_id.is_empty() {
+            topology_changed = true;
+        }
+
+        self.monitors = updated;
+        self.reconcile_monitors(true, false);
+
+        for (monitor_id, hdr_active) in hdr_changes {
+            let _ = self.events_tx.send(DaemonEvent::HdrModeChanged {
+                monitor_id,
+                hdr_active,
+            });
+        }
+        if topology_changed {
+            let statuses = self.build_monitor_statuses();
+            let _ = self
+                .events_tx
+                .send(DaemonEvent::TopologyChanged { monitors: statuses });
+        }
+        self.sync_tray_and_events();
+    }
+
+    fn handle_hw_write_outcome(&mut self, outcome: HwWriteOutcome) {
+        if let Some(mon) = self
+            .monitors
+            .iter_mut()
+            .find(|m| m.info.id == outcome.monitor_id)
+        {
+            if let Some((seq, _)) = mon.in_flight_hw
+                && seq == outcome.seq
+            {
+                mon.in_flight_hw = None;
+            }
+            if matches!(outcome.result, Ok(HardwareWriteStatus::Written { .. })) {
+                mon.last_hw_brightness = Some(outcome.requested_percent);
+            }
+        }
+
+        match outcome.result {
+            Ok(HardwareWriteStatus::Written { attempts }) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    percent = outcome.requested_percent,
+                    attempts,
+                    "Committed hardware brightness"
+                );
+                self.sync_tray_and_events();
+            }
+            Ok(HardwareWriteStatus::SkippedByGuard) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    percent = outcome.requested_percent,
+                    "Hardware brightness write skipped by EEPROM guard"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    monitor_id = %outcome.monitor_id.0,
+                    percent = outcome.requested_percent,
+                    error = %err,
+                    "Hardware brightness write failed"
+                );
+            }
+        }
+    }
+
+    async fn handle_win32_event(&mut self, event: Win32Event) {
+        match event {
+            Win32Event::DisplayChanged => {
+                info!("WM_DISPLAYCHANGE received; refreshing topology and restoring gamma");
+                self.refresh_topology().await;
+            }
+            Win32Event::PowerSuspend => {
+                debug!("System suspending");
+            }
+            Win32Event::PowerResume => {
+                info!("Power resume detected; refreshing topology and restoring active LUTs");
+                self.refresh_topology().await;
+            }
+            Win32Event::SessionLocked => {
+                debug!("Session locked");
+            }
+            Win32Event::SessionUnlocked => {
+                info!("Session unlocked; restoring active display LUTs");
+                self.refresh_topology().await;
+            }
+            Win32Event::ForegroundChanged(ctx) => {
+                if self.state_machine.foreground != ctx {
+                    debug!(?ctx, "Foreground window changed");
+                    self.state_machine.foreground = ctx;
+                    self.reconcile_monitors(false, false);
+                    self.sync_tray_and_events();
+                }
+            }
+            Win32Event::TrayAction(action) => {
+                self.handle_tray_action(action);
+            }
+            Win32Event::HotkeyAction(action) => {
+                self.handle_hotkey_action(action);
+            }
+            Win32Event::CloseRequested => {
+                info!("WM_CLOSE received; shutting down daemon cleanly");
+                self.begin_shutdown();
+            }
+            Win32Event::EndSessionRequested(ack) => {
+                info!("WM_ENDSESSION received; restoring neutral gamma immediately");
+                self.pending_endsession_ack = ack;
+                self.begin_shutdown();
+            }
+        }
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction) {
+        let now = utc_now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+
+        match action {
+            TrayAction::OpenUi => {
+                if let Err(err) = launch_ui_process() {
+                    warn!(error = %err, "Failed to launch Lumos UI process");
+                }
+                return;
+            }
+            TrayAction::Pause15m => {
+                self.state_machine
+                    .set_pause(PauseMode::Minutes(15), now, &self.last_schedule_eval);
+            }
+            TrayAction::Pause1h => {
+                self.state_machine
+                    .set_pause(PauseMode::Minutes(60), now, &self.last_schedule_eval);
+            }
+            TrayAction::PauseUntilSunrise => {
+                self.state_machine.set_pause(
+                    PauseMode::UntilSunrise,
+                    now,
+                    &self.last_schedule_eval,
+                );
+            }
+            TrayAction::TogglePause => {
+                let next_mode = if self.state_machine.pause.is_some() {
+                    PauseMode::None
+                } else {
+                    PauseMode::Indefinite
+                };
+                self.state_machine
+                    .set_pause(next_mode, now, &self.last_schedule_eval);
+            }
+            TrayAction::ReturnToAuto => {
+                self.state_machine.return_to_auto();
+                for mon in &mut self.monitors {
+                    mon.pending_hw_commit = None;
+                }
+            }
+            TrayAction::Exit => {
+                info!("Tray Exit activated");
+                self.begin_shutdown();
+                return;
+            }
+        }
+
+        // `muda::CheckMenuItem` toggles its native checkmark immediately upon click;
+        // clear cached tray state so `sync_tray_and_events()` always pushes authoritative state.
+        self.last_tray_state = None;
+        self.reconcile_monitors(false, true);
+        self.sync_tray_and_events();
+    }
+
+    fn handle_hotkey_action(&mut self, action: HotkeyAction) {
+        let now = utc_now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+        let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
+        let mut interactive = InteractiveHwMode::None;
+
+        match action {
+            HotkeyAction::TogglePause => {
+                let next_mode = if self.state_machine.pause.is_some() {
+                    PauseMode::None
+                } else {
+                    PauseMode::Indefinite
+                };
+                self.state_machine
+                    .set_pause(next_mode, now, &self.last_schedule_eval);
+            }
+            HotkeyAction::TempWarmer | HotkeyAction::TempCooler => {
+                let delta = if action == HotkeyAction::TempWarmer {
+                    -HOTKEY_KELVIN_STEP
+                } else {
+                    HOTKEY_KELVIN_STEP
+                };
+                let base_k = self
+                    .state_machine
+                    .master_override
+                    .as_ref()
+                    .and_then(|ov| ov.kelvin)
+                    .map(f64::from)
+                    .or_else(|| {
+                        self.state_machine
+                            .active_profile
+                            .as_deref()
+                            .and_then(|name| self.config.resolve_profile(name))
+                            .map(|p| f64::from(p.kelvin))
+                    })
+                    .unwrap_or(self.last_schedule_eval.kelvin)
+                    .round() as i32;
+                let new_k = (base_k + delta).clamp(MIN_KELVIN as i32, MAX_KELVIN as i32) as u32;
+                self.state_machine
+                    .set_override(None, Some(new_k), None, None, next_transition);
+            }
+            HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
+                let delta = if action == HotkeyAction::BrightnessUp {
+                    HOTKEY_BRIGHTNESS_STEP
+                } else {
+                    -HOTKEY_BRIGHTNESS_STEP
+                };
+                let any_hw = self
+                    .monitors
+                    .iter()
+                    .any(|m| m.info.supports_ddcci || m.info.supports_wmi_brightness);
+                if any_hw {
+                    let cur_hw = self
+                        .state_machine
+                        .master_override
+                        .as_ref()
+                        .and_then(|ov| ov.hw_brightness)
+                        .or_else(|| {
+                            self.state_machine
+                                .active_profile
+                                .as_deref()
+                                .and_then(|name| self.config.resolve_profile(name))
+                                .and_then(|p| p.hardware_brightness)
+                        })
+                        .or_else(|| {
+                            self.monitors
+                                .iter()
+                                .find(|m| {
+                                    (m.info.supports_ddcci || m.info.supports_wmi_brightness)
+                                        && self
+                                            .config
+                                            .monitors
+                                            .get(&m.info.id.0)
+                                            .is_none_or(|c| c.sync_with_master)
+                                })
+                                .or_else(|| {
+                                    self.monitors.iter().find(|m| {
+                                        m.info.supports_ddcci || m.info.supports_wmi_brightness
+                                    })
+                                })
+                                .and_then(|m| {
+                                    let offset = self
+                                        .config
+                                        .monitors
+                                        .get(&m.info.id.0)
+                                        .map_or(0, |c| c.brightness_offset);
+                                    m.last_hw_brightness
+                                        .map(|hw| (i32::from(hw) - offset).clamp(0, 100) as u8)
+                                        .or(m.resolved.target.hw_brightness)
+                                })
+                        })
+                        .or_else(|| {
+                            if self.config.schedule.schedule_hardware_brightness {
+                                Some(self.last_schedule_eval.brightness.round().clamp(0.0, 100.0)
+                                    as u8)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(50);
+                    let new_hw = (i16::from(cur_hw) + delta).clamp(0, 100) as u8;
+                    self.state_machine.set_override(
+                        None,
+                        None,
+                        None,
+                        Some(new_hw),
+                        next_transition,
+                    );
+                    interactive = InteractiveHwMode::MasterCommit;
+                } else {
+                    let cur_sw = self
+                        .state_machine
+                        .master_override
+                        .as_ref()
+                        .and_then(|ov| ov.sw_brightness)
+                        .or_else(|| {
+                            self.state_machine
+                                .active_profile
+                                .as_deref()
+                                .and_then(|name| self.config.resolve_profile(name))
+                                .map(|p| (f32::from(p.software_brightness) / 100.0).clamp(0.1, 1.0))
+                        })
+                        .unwrap_or(1.0);
+                    let step = if delta > 0 { 0.05_f32 } else { -0.05_f32 };
+                    let new_sw = (cur_sw + step).clamp(0.1, 1.0);
+                    self.state_machine.set_override(
+                        None,
+                        None,
+                        Some(new_sw),
+                        None,
+                        next_transition,
+                    );
+                }
+            }
+        }
+
+        self.reconcile_monitors_inner(false, false, interactive);
+        self.sync_tray_and_events();
+    }
+
+    async fn handle_rpc(&mut self, rpc: IncomingRpc) {
+        let res = match rpc.command {
+            LumosCommand::GetStatus => {
+                serde_json::to_value(self.build_status()).map_err(internal_err)
+            }
+            LumosCommand::SetOverride(params) => self.rpc_set_override(params),
+            LumosCommand::SetPause(params) => self.rpc_set_pause(params),
+            LumosCommand::ApplyProfile(params) => self.rpc_apply_profile(params),
+            LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
+            LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
+            LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
+            LumosCommand::Shutdown => {
+                info!("IPC shutdown command received");
+                self.begin_shutdown();
+                Ok(serde_json::json!({ "shutting_down": true }))
+            }
+        };
+
+        let _ = rpc.reply.send(res);
+    }
+
+    fn rpc_set_override(&mut self, params: SetOverrideParams) -> Result<Value, RpcError> {
+        if let Some(ref target_id) = params.monitor_id
+            && !self.monitors.iter().any(|m| &m.info.id.0 == target_id)
+        {
+            return Err(invalid_params(format!("unknown monitor_id '{target_id}'")));
+        }
+        if let Some(k) = params.kelvin
+            && !((MIN_KELVIN as u32)..=(MAX_KELVIN as u32)).contains(&k)
+        {
+            return Err(invalid_params(format!(
+                "kelvin ({k}) must be within 1000..=10000"
+            )));
+        }
+        if let Some(sw) = params.sw_brightness
+            && (!sw.is_finite() || !(0.1..=1.0).contains(&sw))
+        {
+            return Err(invalid_params(format!(
+                "sw_brightness ({sw}) must be finite and within 0.1..=1.0"
+            )));
+        }
+        if let Some(hw) = params.hw_brightness
+            && hw > 100
+        {
+            return Err(invalid_params(format!(
+                "hw_brightness ({hw}) must be <= 100"
+            )));
+        }
+
+        let now = utc_now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+        let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
+
+        self.state_machine.set_override(
+            params.monitor_id.as_deref(),
+            params.kelvin,
+            params.sw_brightness,
+            params.hw_brightness,
+            next_transition,
+        );
+
+        let interactive = InteractiveHwMode::Override {
+            target_id: params.monitor_id.as_deref(),
+            has_hw_value: params.hw_brightness.is_some(),
+            commit_hardware: params.commit_hardware,
+        };
+        self.reconcile_monitors_inner(false, false, interactive);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    fn rpc_set_pause(&mut self, params: SetPauseParams) -> Result<Value, RpcError> {
+        let now = utc_now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+        self.state_machine
+            .set_pause(params.mode, now, &self.last_schedule_eval);
+
+        self.reconcile_monitors(false, false);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    fn rpc_apply_profile(&mut self, params: ApplyProfileParams) -> Result<Value, RpcError> {
+        let Some(prof) = self.config.resolve_profile(&params.name) else {
+            return Err(invalid_params(format!("unknown profile '{}'", params.name)));
+        };
+
+        self.state_machine.apply_profile(params.name);
+        let interactive = if prof.hardware_brightness.is_some() {
+            InteractiveHwMode::MasterCommit
+        } else {
+            InteractiveHwMode::None
+        };
+
+        self.reconcile_monitors_inner(false, false, interactive);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    fn rpc_return_to_auto(&mut self) -> Result<Value, RpcError> {
+        self.state_machine.return_to_auto();
+        for mon in &mut self.monitors {
+            mon.pending_hw_commit = None;
+        }
+        self.reconcile_monitors(false, true);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
+        let new_cfg = apply_config_patch(&self.config, &params.patch)?;
+        if let Err(err) = new_cfg.save_atomic(&self.options.config_path) {
+            return Err(RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: format!(
+                    "failed saving config '{}': {err}",
+                    self.options.config_path.display()
+                ),
+                data: None,
+            });
+        }
+
+        if new_cfg.general.autostart != self.config.general.autostart
+            && self.options.sync_autostart
+            && let Err(err) = lumos_win32::autostart::sync_autostart(new_cfg.general.autostart)
+        {
+            warn!(error = %err, "Failed updating HKCU Run autostart key");
+        }
+
+        if new_cfg.hotkeys != self.config.hotkeys
+            && let Some(host) = &self.win32_host
+        {
+            host.send_control(Win32Control::UpdateHotkeys(new_cfg.hotkeys.clone()));
+        }
+
+        if new_cfg.ddcci != self.config.ddcci {
+            self.hw_runner
+                .backend()
+                .update_ddcci_config(new_cfg.ddcci.clone());
+        }
+
+        self.config = new_cfg;
+        self.reconcile_monitors(true, true);
+        self.sync_tray_and_events();
+
+        Ok(serde_json::json!({
+            "status": self.build_status(),
+            "config": self.config,
+        }))
+    }
+
+    fn build_monitor_statuses(&self) -> Vec<MonitorStatus> {
+        self.monitors
+            .iter()
+            .map(|m| {
+                let cur = m.transition.current();
+                MonitorStatus {
+                    id: m.info.id.0.clone(),
+                    friendly_name: m.info.friendly_name.clone(),
+                    is_primary: m.info.is_primary,
+                    hdr_active: m.info.hdr_active,
+                    supports_ddcci: m.info.supports_ddcci,
+                    supports_wmi_brightness: m.info.supports_wmi_brightness,
+                    current_kelvin: cur.kelvin.round().clamp(MIN_KELVIN, MAX_KELVIN) as u32,
+                    software_brightness: cur.sw_brightness,
+                    hardware_brightness: m.last_hw_brightness.or(m.resolved.target.hw_brightness),
+                    override_source: m.resolved.source.label(),
+                }
+            })
+            .collect()
+    }
+
+    fn build_status(&self) -> DaemonStatus {
+        let now = utc_now();
+        let monitors = self.build_monitor_statuses();
+        let active_source = if let Some(primary) = monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| monitors.first())
+        {
+            primary.override_source.clone()
+        } else if self.state_machine.exiting {
+            OverrideSource::SystemExit.label()
+        } else if self.state_machine.pause.is_some() {
+            OverrideSource::ManualPause.label()
+        } else if let Some(prof) = &self.state_machine.active_profile {
+            OverrideSource::ManualProfile { name: prof.clone() }.label()
+        } else if self.state_machine.master_override.is_some() {
+            OverrideSource::ManualInteractive.label()
+        } else {
+            OverrideSource::Scheduled.label()
+        };
+
+        let pause_remaining_secs = self.state_machine.pause.as_ref().and_then(|p| {
+            p.expires_at
+                .map(|exp| u64::try_from((exp - now).num_seconds().max(0)).unwrap_or(0))
+        });
+
+        DaemonStatus {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            active_source,
+            solar_phase: self.last_schedule_eval.phase,
+            next_event: self.last_schedule_eval.next_event.clone(),
+            pause_remaining_secs,
+            extended_gamma_unlocked: self.hw_runner.backend().is_extended_gamma_unlocked(),
+            monitors,
+        }
+    }
+
+    fn build_tray_state(&self) -> TrayStateUpdate {
+        let pause_mode = self
+            .state_machine
+            .pause
+            .as_ref()
+            .map_or(PauseMode::None, |p| p.mode);
+        let is_manual_override = self.state_machine.active_profile.is_some()
+            || self.state_machine.master_override.is_some()
+            || !self.state_machine.monitor_overrides.is_empty();
+
+        let status = self.build_status();
+        let kelvin_str = status
+            .monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| status.monitors.first())
+            .map_or_else(
+                || format!("{}K", self.last_schedule_eval.kelvin.round() as u32),
+                |m| format!("{}K", m.current_kelvin),
+            );
+        let tooltip = if pause_mode != PauseMode::None {
+            match status.pause_remaining_secs {
+                Some(secs) => {
+                    let mins = secs.div_ceil(60);
+                    format!("Lumos — Paused ({mins}m left)")
+                }
+                None => "Lumos — Paused".to_string(),
+            }
+        } else {
+            format!("Lumos — {kelvin_str} ({})", status.active_source)
+        };
+
+        TrayStateUpdate {
+            tooltip,
+            pause_mode,
+            is_manual_override,
+        }
+    }
+
+    fn sync_tray_and_events(&mut self) {
+        let tray_state = self.build_tray_state();
+        if self.last_tray_state.as_ref() != Some(&tray_state) {
+            if let Some(host) = &self.win32_host {
+                host.send_control(Win32Control::UpdateTray(tray_state.clone()));
+            }
+            self.last_tray_state = Some(tray_state);
+        }
+
+        let status = self.build_status();
+        if self.last_broadcast_status.as_ref() != Some(&status) {
+            self.last_broadcast_status = Some(status.clone());
+            let _ = self.events_tx.send(DaemonEvent::StateChanged(status));
+        }
+    }
+}
+
+fn should_apply_gdi(mon: &MonitorInfo, override_mode: BackendOverride) -> bool {
+    if mon.hdr_active || !mon.supports_gdi_gamma {
+        return false;
+    }
+    matches!(override_mode, BackendOverride::Auto | BackendOverride::Gdi)
+}
+
+fn make_watchdog_interval(secs: u64) -> Interval {
+    let period = Duration::from_secs(secs.max(1));
+    let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn invalid_params(msg: String) -> RpcError {
+    RpcError {
+        code: RPC_INVALID_PARAMS,
+        message: msg,
+        data: None,
+    }
+}
+
+fn internal_err(err: impl std::fmt::Display) -> RpcError {
+    RpcError {
+        code: RPC_INTERNAL_ERROR,
+        message: err.to_string(),
+        data: None,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use lumos_core::color::{GammaRamp, build_gamma_ramp, kelvin_to_rgb};
+    use lumos_core::config::{AppRule, AppRuleAction, ScheduleMode};
+    use lumos_core::state::ForegroundContext;
+    use lumos_display::{MockDisplayBackend, RectI32};
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn test_mon(hdr: bool, ddcci: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId("TEST_MON_1".to_string()),
+            device_name: r"\\.\DISPLAY1".to_string(),
+            friendly_name: "Test Display".to_string(),
+            is_primary: true,
+            is_internal_panel: false,
+            hdr_active: hdr,
+            supports_gdi_gamma: !hdr,
+            supports_ddcci: ddcci,
+            supports_wmi_brightness: false,
+            bounds: RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        }
+    }
+
+    async fn call_rpc(
+        rpc_tx: &mpsc::Sender<IncomingRpc>,
+        command: LumosCommand,
+    ) -> Result<Value, RpcError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        rpc_tx
+            .send(IncomingRpc {
+                command,
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        reply_rx.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_handles_win32_power_session_display_foreground_hotkeys_and_endsession() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "06:31".to_string();
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.night_kelvin = 3400;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.app_rules.push(AppRule {
+            process_name: "Code.exe".to_string(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("reading".to_string()),
+        });
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_1_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // 1. Validate error paths in SetOverride / ApplyProfile
+        let bad_k = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: None,
+                kelvin: Some(500),
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_k.code, RPC_INVALID_PARAMS);
+
+        let bad_mon = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some("NO_SUCH_MON".to_string()),
+                kelvin: Some(3500),
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_mon.code, RPC_INVALID_PARAMS);
+
+        let bad_prof = call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "nonexistent".to_string(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_prof.code, RPC_INVALID_PARAMS);
+
+        // 2. Test pending debounce flush via commit_hardware: true with hw_brightness: None
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: Some(42),
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 42);
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+
+        // 3. Foreground fullscreen game pauses to neutral; ignored explorer.exe does not
+        win32_tx
+            .send(Win32Event::ForegroundChanged(ForegroundContext {
+                process_name: Some("EldenRing.exe".to_string()),
+                is_fullscreen: true,
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), GammaRamp::neutral());
+
+        // AppRule switches to reading (4100K @ 90% sw)
+        win32_tx
+            .send(Win32Event::ForegroundChanged(ForegroundContext {
+                process_name: Some("Code.exe".to_string()),
+                is_fullscreen: false,
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let expected_reading = build_gamma_ramp(kelvin_to_rgb(4100.0), 0.9, false).ramp;
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), expected_reading);
+
+        // 4. PowerResume and SessionUnlocked immediately restore active LUT if Windows cleared it
+        backend.corrupt_gamma_ramp(&mon.id, GammaRamp::neutral());
+        win32_tx.send(Win32Event::PowerResume).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), expected_reading);
+
+        backend.corrupt_gamma_ramp(&mon.id, GammaRamp::neutral());
+        win32_tx.send(Win32Event::SessionUnlocked).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), expected_reading);
+
+        // 5. DisplayChanged toggling HDR emits HdrModeChanged + TopologyChanged
+        backend.set_monitors(vec![test_mon(true, true)]);
+        win32_tx.send(Win32Event::DisplayChanged).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut saw_hdr = false;
+        let mut saw_topo = false;
+        while let Ok(evt) = events_rx.try_recv() {
+            match evt {
+                DaemonEvent::HdrModeChanged {
+                    monitor_id,
+                    hdr_active: true,
+                } if monitor_id == mon.id.0 => saw_hdr = true,
+                DaemonEvent::TopologyChanged { .. } => saw_topo = true,
+                _ => {}
+            }
+        }
+        assert!(saw_hdr, "expected HdrModeChanged event");
+        assert!(saw_topo, "expected TopologyChanged event");
+
+        // Switch back to SDR before testing hotkeys & EndSession
+        backend.set_monitors(vec![test_mon(false, true)]);
+        win32_tx.send(Win32Event::DisplayChanged).unwrap();
+        win32_tx
+            .send(Win32Event::ForegroundChanged(ForegroundContext::default()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 6. Hotkey & Tray actions
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempWarmer))
+            .unwrap();
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::BrightnessDown))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let st_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let st: DaemonStatus = serde_json::from_value(st_json).unwrap();
+        assert_eq!(st.active_source, "manual_override");
+        assert_eq!(st.monitors[0].current_kelvin, 3200);
+        // Step 2 committed 42% (and subsequent ReturnToAuto/AppRule respected 60s EEPROM cooldown),
+        // so interactive BrightnessDown steps 42% -> 37%.
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 37);
+
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Pause15m))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), GammaRamp::neutral());
+
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::ReturnToAuto))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let warm_3400 = build_gamma_ramp(kelvin_to_rgb(3400.0), 1.0, false).ramp;
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), warm_3400);
+
+        // 7. EndSessionRequested must restore neutral gamma BEFORE signaling ack
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        win32_tx
+            .send(Win32Event::EndSessionRequested(Some(ack_tx)))
+            .unwrap();
+        tokio::task::spawn_blocking(move || ack_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .await
+            .unwrap();
+        run_handle.await.unwrap();
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), GammaRamp::neutral());
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("lumos_coord_test_1_{}", std::process::id())),
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn regression_repro_interactive_commit_hotkey_offsets_pause_hotplug_and_overlay() {
+        let mut mon = test_mon(false, true);
+        mon.id = MonitorId("MON_OFF".to_string());
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "06:31".to_string();
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.night_kelvin = 3400;
+        cfg.schedule.schedule_hardware_brightness = false;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.monitors.insert(
+            mon.id.0.clone(),
+            lumos_core::config::MonitorConfig {
+                friendly_name: "Offset Mon".to_string(),
+                sync_with_master: true,
+                kelvin_offset: 500,
+                brightness_offset: 10,
+                ..Default::default()
+            },
+        );
+
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // Bug 1 repro: commit (kelvin=4000, hw=50) [animates, so last_scheduled_hw_attempt_at stays None],
+        // then within 60s commit (hw=49) without kelvin change -> reconcile_monitors must NOT overwrite
+        // is_interactive_commit=true with false!
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: Some(4000),
+                sw_brightness: None,
+                hw_brightness: Some(50),
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 50);
+
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: Some(49),
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            backend.read_hardware_brightness(&mon).unwrap(),
+            49,
+            "interactive commit_hardware=true must not be overwritten as scheduled write"
+        );
+
+        // Bug 2 repro: ReturnToAuto -> TempWarmer on monitor with +500K offset must move 3900K -> 3700K (not 4200K!)
+        // and BrightnessDown on monitor with +10% offset at 49% must move 49% -> 44% (not 54%!)
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempWarmer))
+            .unwrap();
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::BrightnessDown))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let st_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let st: DaemonStatus = serde_json::from_value(st_json).unwrap();
+        assert_eq!(
+            st.monitors[0].current_kelvin, 3700,
+            "TempWarmer must reduce kelvin by 200K even when kelvin_offset=+500"
+        );
+        assert_eq!(
+            backend.read_hardware_brightness(&mon).unwrap(),
+            44,
+            "BrightnessDown must reduce hardware brightness by 5% even when brightness_offset=+10"
+        );
+
+        // Bug 3 repro: ManualPause must block ApplyProfile and SetOverride from mutating hardware brightness
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "darkroom".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            backend.read_hardware_brightness(&mon).unwrap(),
+            44,
+            "ManualPause must prevent ApplyProfile from mutating monitor backlight"
+        );
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Bug 4 repro: hotplugged monitor via DisplayChanged must receive scheduled hardware brightness
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "schedule": { "schedule_hardware_brightness": true }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut mon2 = test_mon(false, true);
+        mon2.id = MonitorId("MON_HOTPLUG".to_string());
+        mon2.is_primary = false;
+        backend.set_monitors(vec![mon.clone(), mon2.clone()]);
+        win32_tx.send(Win32Event::DisplayChanged).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            backend.read_hardware_brightness(&mon2).unwrap(),
+            35,
+            "newly hotplugged monitor must receive scheduled night hardware brightness (35%)"
+        );
+
+        // Bug 5 repro: switching backend_override from Auto to Overlay must restore neutral GDI gamma
+        let mon_id_str = mon.id.0.clone();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "monitors": {
+                        mon_id_str: { "backend_override": "overlay" }
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            backend.read_gamma_ramp(&mon).unwrap(),
+            GammaRamp::neutral(),
+            "switching backend_override to overlay must clear previous GDI gamma ramp to neutral"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("lumos_coord_test_2_{}", std::process::id())),
+        );
+    }
+}

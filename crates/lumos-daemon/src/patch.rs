@@ -1,0 +1,119 @@
+//! RFC 7396 JSON Merge Patch application and validation for `update_config`.
+
+use lumos_core::config::LumosConfig;
+use lumos_core::ipc::{RPC_INVALID_PARAMS, RpcError};
+use serde_json::Value;
+
+/// Applies a JSON Merge Patch object to `current`, validates the resulting [`LumosConfig`],
+/// and returns the new validated config without mutating `current` on error.
+pub fn apply_config_patch(current: &LumosConfig, patch: &Value) -> Result<LumosConfig, RpcError> {
+    if !patch.is_object() {
+        return Err(RpcError {
+            code: RPC_INVALID_PARAMS,
+            message: "update_config patch must be a JSON object".to_string(),
+            data: None,
+        });
+    }
+
+    let mut base = serde_json::to_value(current).map_err(|e| RpcError {
+        code: RPC_INVALID_PARAMS,
+        message: format!("failed to serialize active config: {e}"),
+        data: None,
+    })?;
+
+    merge_json_patch(&mut base, patch);
+
+    let next: LumosConfig = serde_json::from_value(base).map_err(|e| RpcError {
+        code: RPC_INVALID_PARAMS,
+        message: format!("invalid config patch fields: {e}"),
+        data: None,
+    })?;
+
+    next.validate().map_err(|e| RpcError {
+        code: RPC_INVALID_PARAMS,
+        message: format!("config validation failed: {e}"),
+        data: None,
+    })?;
+
+    Ok(next)
+}
+
+fn merge_json_patch(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                } else if let Some(existing) = target_map.get_mut(k)
+                    && existing.is_object()
+                    && v.is_object()
+                {
+                    merge_json_patch(existing, v);
+                } else {
+                    target_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (target_slot, patch_val) => {
+            *target_slot = patch_val.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_patch_updates_nested_fields_and_clears_optional_keys() {
+        let mut base = LumosConfig::default();
+        base.schedule.latitude = Some(14.2783);
+        base.schedule.longitude = Some(121.4150);
+
+        let patched = apply_config_patch(
+            &base,
+            &serde_json::json!({
+                "schedule": {
+                    "night_kelvin": 2700,
+                    "mode": "manual",
+                    "latitude": null,
+                    "longitude": null
+                },
+                "general": {
+                    "autostart": false
+                }
+            }),
+        )
+        .expect("valid patch");
+
+        assert_eq!(patched.schedule.night_kelvin, 2700);
+        assert_eq!(
+            patched.schedule.mode,
+            lumos_core::config::ScheduleMode::Manual
+        );
+        assert_eq!(patched.schedule.latitude, None);
+        assert_eq!(patched.schedule.longitude, None);
+        assert!(!patched.general.autostart);
+        // Unpatched fields remain intact
+        assert_eq!(patched.schedule.day_kelvin, base.schedule.day_kelvin);
+    }
+
+    #[test]
+    fn merge_patch_rejects_invalid_values_and_non_objects() {
+        let base = LumosConfig::default();
+
+        let non_obj = apply_config_patch(&base, &serde_json::json!(42)).unwrap_err();
+        assert_eq!(non_obj.code, RPC_INVALID_PARAMS);
+
+        let bad_kelvin = apply_config_patch(
+            &base,
+            &serde_json::json!({
+                "schedule": {
+                    "night_kelvin": 500
+                }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_kelvin.code, RPC_INVALID_PARAMS);
+    }
+}

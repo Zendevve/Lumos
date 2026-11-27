@@ -2,12 +2,17 @@
 //! `--ui`, `--unlock-gamma`, and `cli` commands.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use lumos_core::ipc::{IPC_PIPE_NAME, LumosCommand, PauseMode, RpcId, SetPauseParams};
+use lumos_core::ipc::{
+    ApplyProfileParams, DaemonStatus, IPC_PIPE_NAME, LumosCommand, PauseMode, SetOverrideParams,
+    SetPauseParams,
+};
 use lumos_display::registry::{
     GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
 };
+use lumos_win32::pipe::send_command_sync;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,15 +62,46 @@ enum CliAction {
         #[arg(long)]
         json: bool,
     },
-    /// Pause color shifting for a duration or until sunrise.
+    /// Pause color shifting for a duration, until sunrise, or indefinitely.
     Pause {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "until_sunrise", value_parser = clap::value_parser!(u32).range(1..))]
         minutes: Option<u32>,
         #[arg(long)]
         until_sunrise: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Return to scheduled circadian curve.
-    Auto,
+    Auto {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Override color temperature and/or brightness on all synced monitors or a specific monitor.
+    Set {
+        #[arg(long)]
+        monitor: Option<String>,
+        #[arg(long)]
+        kelvin: Option<u32>,
+        #[arg(long)]
+        sw_brightness: Option<f32>,
+        #[arg(long)]
+        hw_brightness: Option<u8>,
+        #[arg(long)]
+        commit_hardware: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a configured or built-in preset profile (e.g. reading, darkroom, movie, neutral).
+    Profile {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully shut down the running Lumos daemon.
+    Shutdown {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -99,7 +135,14 @@ fn main() -> ExitCode {
 
     // Default or explicit --daemon
     if let Err(err) = lumos_daemon::run_daemon() {
-        tracing::error!(error = %err, "Lumos daemon exited with error");
+        match err {
+            lumos_daemon::DaemonError::AlreadyRunning => {
+                eprintln!("Lumos daemon is already running.");
+            }
+            other => {
+                tracing::error!(error = %other, "Lumos daemon exited with error");
+            }
+        }
         return ExitCode::FAILURE;
     }
 
@@ -135,12 +178,13 @@ fn handle_cli(action: CliAction) -> ExitCode {
         return handle_cli_monitors(json);
     }
 
-    let cmd = match action {
-        CliAction::Status { .. } => LumosCommand::GetStatus,
+    let (cmd, json, is_shutdown) = match action {
+        CliAction::Status { json } => (LumosCommand::GetStatus, json, false),
         CliAction::Monitors { .. } => unreachable!(),
         CliAction::Pause {
             minutes,
             until_sunrise,
+            json,
         } => {
             let mode = if until_sunrise {
                 PauseMode::UntilSunrise
@@ -149,25 +193,141 @@ fn handle_cli(action: CliAction) -> ExitCode {
             } else {
                 PauseMode::Indefinite
             };
-            LumosCommand::SetPause(SetPauseParams { mode })
+            (LumosCommand::SetPause(SetPauseParams { mode }), json, false)
         }
-        CliAction::Auto => LumosCommand::ReturnToAuto,
+        CliAction::Auto { json } => (LumosCommand::ReturnToAuto, json, false),
+        CliAction::Set {
+            monitor,
+            kelvin,
+            sw_brightness,
+            hw_brightness,
+            commit_hardware,
+            json,
+        } => {
+            if kelvin.is_none() && sw_brightness.is_none() && hw_brightness.is_none() {
+                eprintln!(
+                    "Error: `lumos cli set` requires at least one of --kelvin, --sw-brightness, or --hw-brightness."
+                );
+                return ExitCode::from(2);
+            }
+            (
+                LumosCommand::SetOverride(SetOverrideParams {
+                    monitor_id: monitor,
+                    kelvin,
+                    sw_brightness,
+                    hw_brightness,
+                    commit_hardware,
+                }),
+                json,
+                false,
+            )
+        }
+        CliAction::Profile { name, json } => (
+            LumosCommand::ApplyProfile(ApplyProfileParams { name }),
+            json,
+            false,
+        ),
+        CliAction::Shutdown { json } => (LumosCommand::Shutdown, json, true),
     };
 
-    match cmd.into_request(Some(RpcId::Number(1))) {
-        Ok(req) => {
-            let payload = serde_json::to_string_pretty(&req).unwrap_or_default();
-            println!("IPC client pending Sprint 3 (target pipe: {IPC_PIPE_NAME})\n{payload}");
-            ExitCode::SUCCESS
-        }
+    const IPC_TIMEOUT: Duration = Duration::from_secs(3);
+    let resp = match send_command_sync(IPC_PIPE_NAME, cmd, IPC_TIMEOUT) {
+        Ok(r) => r,
         Err(err) => {
-            eprintln!("Failed to encode IPC request: {err}");
-            ExitCode::FAILURE
+            eprintln!("Failed to communicate with Lumos daemon on {IPC_PIPE_NAME}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(err) = resp.error {
+        if json {
+            let payload =
+                serde_json::to_string_pretty(&err).unwrap_or_else(|_| err.message.clone());
+            println!("{payload}");
+        } else {
+            eprintln!("Daemon RPC error ({}): {}", err.code, err.message);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let result = resp.result.unwrap_or(serde_json::Value::Null);
+    if json {
+        match serde_json::to_string_pretty(&result) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("Failed to serialize response: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if is_shutdown {
+        println!("Lumos daemon is shutting down.");
+        return ExitCode::SUCCESS;
+    }
+
+    match serde_json::from_value::<DaemonStatus>(result.clone()) {
+        Ok(status) => print_human_status(&status),
+        Err(_) => {
+            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+            println!("{text}");
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn print_human_status(status: &DaemonStatus) {
+    let pause_str = status
+        .pause_remaining_secs
+        .map_or_else(String::new, |s| format!(" | pause_remaining={}s", s));
+    let next_str = status.next_event.as_ref().map_or_else(
+        || "none".to_string(),
+        |ev| {
+            format!(
+                "{:?}@{} ({}K)",
+                ev.kind,
+                ev.at.format("%H:%M UTC"),
+                ev.target_kelvin
+            )
+        },
+    );
+    println!(
+        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={}{}",
+        status.version,
+        status.active_source,
+        status.solar_phase,
+        next_str,
+        status.extended_gamma_unlocked,
+        pause_str,
+    );
+    if status.monitors.is_empty() {
+        println!("  (no active displays reported)");
+    } else {
+        for m in &status.monitors {
+            let primary = if m.is_primary { " [primary]" } else { "" };
+            let hdr = if m.hdr_active { "HDR" } else { "SDR" };
+            let hw = m
+                .hardware_brightness
+                .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
+            println!(
+                "  - {} ({}){} | {} | {}K | sw={:.0}% | hw={} | {}",
+                m.id,
+                m.friendly_name,
+                primary,
+                hdr,
+                m.current_kelvin,
+                m.software_brightness * 100.0,
+                hw,
+                m.override_source,
+            );
         }
     }
 }
 
 fn handle_cli_monitors(json: bool) -> ExitCode {
+    lumos_win32::enable_per_monitor_dpi_awareness();
     let backend = match lumos_display::create_system_backend() {
         Ok(b) => b,
         Err(err) => {
@@ -297,6 +457,65 @@ mod tests {
             mons.command,
             Some(TopSubcommand::Cli {
                 action: CliAction::Monitors { json: true }
+            })
+        ));
+
+        let pause = CliArgs::try_parse_from(["lumos", "cli", "pause", "--minutes", "15"]).unwrap();
+        assert!(matches!(
+            pause.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Pause {
+                    minutes: Some(15),
+                    until_sunrise: false,
+                    json: false,
+                }
+            })
+        ));
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "pause",
+                "--minutes",
+                "15",
+                "--until-sunrise"
+            ])
+            .is_err()
+        );
+        assert!(CliArgs::try_parse_from(["lumos", "cli", "pause", "--minutes", "0"]).is_err());
+
+        let set_cmd = CliArgs::try_parse_from([
+            "lumos",
+            "cli",
+            "set",
+            "--monitor",
+            "DEL_1",
+            "--kelvin",
+            "3400",
+            "--hw-brightness",
+            "60",
+            "--commit-hardware",
+        ])
+        .unwrap();
+        assert!(matches!(
+            set_cmd.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Set {
+                    monitor: Some(_),
+                    kelvin: Some(3400),
+                    sw_brightness: None,
+                    hw_brightness: Some(60),
+                    commit_hardware: true,
+                    json: false,
+                }
+            })
+        ));
+
+        let prof = CliArgs::try_parse_from(["lumos", "cli", "profile", "darkroom"]).unwrap();
+        assert!(matches!(
+            prof.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Profile { .. }
             })
         ));
     }

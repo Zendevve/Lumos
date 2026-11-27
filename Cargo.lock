@@ -3934,6 +3934,7 @@ dependencies = [
  "lumos-daemon",
  "lumos-display",
  "lumos-ui",
+ "lumos-win32",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -3954,9 +3955,11 @@ dependencies = [
 name = "lumos-daemon"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "lumos-core",
  "lumos-display",
  "lumos-win32",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3990,7 +3993,10 @@ dependencies = [
  "global-hotkey",
  "lumos-core",
  "muda",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tray-icon",
  "windows 0.62.2",

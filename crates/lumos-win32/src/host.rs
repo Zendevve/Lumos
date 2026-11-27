@@ -1,0 +1,442 @@
+//! Dedicated Win32 message-pump thread uniting hidden power/display HWND,
+//! `tray-icon` + `muda`, `global-hotkey`, and `SetWinEventHook` watchers.
+
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use lumos_core::config::HotkeysConfig;
+use lumos_core::state::ForegroundContext;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::Win32Error;
+use crate::hotkey::{HotkeyAction, LumosHotkeys};
+use crate::power_events::{HiddenEventWindow, PowerWindowEvent};
+use crate::tray::{LumosTray, TrayAction, TrayStateUpdate};
+use crate::window_watch::WindowWatcher;
+
+/// Events delivered from the Win32 message-pump thread to the daemon coordinator.
+#[derive(Debug)]
+pub enum Win32Event {
+    DisplayChanged,
+    PowerSuspend,
+    PowerResume,
+    SessionLocked,
+    SessionUnlocked,
+    ForegroundChanged(ForegroundContext),
+    TrayAction(TrayAction),
+    HotkeyAction(HotkeyAction),
+    CloseRequested,
+    EndSessionRequested(Option<SyncSender<()>>),
+}
+
+/// Control commands sent from the daemon coordinator to the Win32 message-pump thread.
+#[derive(Debug, Clone)]
+pub enum Win32Control {
+    UpdateTray(TrayStateUpdate),
+    UpdateHotkeys(HotkeysConfig),
+    Shutdown,
+}
+
+/// Configuration flags controlling which Win32 integrations are enabled on the pump thread.
+#[derive(Debug, Clone)]
+pub struct Win32HostOptions {
+    pub enable_power_window: bool,
+    pub enable_tray: bool,
+    pub enable_hotkeys: bool,
+    pub enable_window_watch: bool,
+    pub initial_tray_state: TrayStateUpdate,
+    pub hotkeys: HotkeysConfig,
+}
+
+impl Default for Win32HostOptions {
+    fn default() -> Self {
+        Self {
+            enable_power_window: true,
+            enable_tray: true,
+            enable_hotkeys: true,
+            enable_window_watch: true,
+            initial_tray_state: TrayStateUpdate::default(),
+            hotkeys: HotkeysConfig::default(),
+        }
+    }
+}
+
+/// Handle to the running Win32 message-pump thread.
+pub struct Win32HostHandle {
+    controls: Arc<Mutex<Vec<Win32Control>>>,
+    wake_fn: Arc<dyn Fn() + Send + Sync>,
+    quit_fn: Arc<dyn Fn() + Send + Sync>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl Win32HostHandle {
+    /// Spawns the dedicated Win32 message-pump thread and waits until all requested Win32
+    /// hooks/windows are initialized (or returns an error if initialization failed).
+    pub fn spawn(
+        options: Win32HostOptions,
+        event_tx: UnboundedSender<Win32Event>,
+    ) -> Result<Self, Win32Error> {
+        #[cfg(windows)]
+        {
+            win::spawn_host(options, event_tx)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (options, event_tx);
+            Err(Win32Error::Platform(
+                "Win32 message-pump host is only supported on Windows".to_string(),
+            ))
+        }
+    }
+
+    /// Enqueues a control update onto the Win32 message-pump thread.
+    pub fn send_control(&self, control: Win32Control) {
+        self.controls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(control);
+        (self.wake_fn)();
+    }
+
+    /// Requests the Win32 message-pump thread to exit cleanly and joins it.
+    pub fn shutdown_and_join(&mut self) {
+        self.send_control(Win32Control::Shutdown);
+        (self.quit_fn)();
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Win32HostHandle {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+
+    use tracing::{debug, error, warn};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_QUIT,
+    };
+
+    use super::*;
+
+    pub fn spawn_host(
+        options: Win32HostOptions,
+        event_tx: UnboundedSender<Win32Event>,
+    ) -> Result<Win32HostHandle, Win32Error> {
+        let controls: Arc<Mutex<Vec<Win32Control>>> = Arc::new(Mutex::new(Vec::new()));
+        let controls_clone = Arc::clone(&controls);
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, isize), Win32Error>>(1);
+
+        let join_handle = thread::Builder::new()
+            .name("lumos-win32-pump".to_string())
+            .spawn(move || {
+                run_message_pump(options, event_tx, controls_clone, ready_tx);
+            })
+            .map_err(|e| {
+                Win32Error::Platform(format!("failed to spawn Win32 message-pump thread: {e}"))
+            })?;
+
+        let (thread_id, hwnd_raw) = ready_rx.recv().map_err(|_| {
+            Win32Error::Platform(
+                "Win32 message-pump thread exited before reporting initialization".to_string(),
+            )
+        })??;
+
+        let wake_controls = Arc::clone(&controls);
+        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = &wake_controls;
+            if hwnd_raw != 0 {
+                // SAFETY: Posting custom `WM_APP + 1` to the hidden window created on the pump thread.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            } else {
+                // SAFETY: Fallback thread message to wake `GetMessageW` when hidden window disabled.
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        thread_id,
+                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        });
+
+        let quit_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if hwnd_raw != 0 {
+                // SAFETY: Posting `WM_APP + 2` asks the pump thread's window proc to `PostQuitMessage(0)`.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 2,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            } else {
+                // SAFETY: Sends `WM_QUIT` directly to thread message queue when hidden window disabled.
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        thread_id,
+                        WM_QUIT,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        });
+
+        Ok(Win32HostHandle {
+            controls,
+            wake_fn,
+            quit_fn,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    struct PumpState {
+        tray: Option<LumosTray>,
+        hotkeys: Option<LumosHotkeys>,
+        should_quit: bool,
+    }
+
+    fn process_pending_controls(
+        controls: &Arc<Mutex<Vec<Win32Control>>>,
+        pump_state: &mut PumpState,
+    ) {
+        let items: Vec<Win32Control> = {
+            let mut guard = controls.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for ctrl in items {
+            match ctrl {
+                Win32Control::UpdateTray(update) => {
+                    if let Some(tray) = &pump_state.tray {
+                        tray.apply_state(&update);
+                    }
+                }
+                Win32Control::UpdateHotkeys(cfg) => {
+                    if let Some(hotkeys) = &mut pump_state.hotkeys {
+                        hotkeys.apply_config(&cfg);
+                    }
+                }
+                Win32Control::Shutdown => {
+                    pump_state.should_quit = true;
+                }
+            }
+        }
+    }
+
+    fn run_message_pump(
+        options: Win32HostOptions,
+        event_tx: UnboundedSender<Win32Event>,
+        controls: Arc<Mutex<Vec<Win32Control>>>,
+        ready_tx: mpsc::SyncSender<Result<(u32, isize), Win32Error>>,
+    ) {
+        // SAFETY: Safe query of current OS thread ID.
+        let thread_id = unsafe { GetCurrentThreadId() };
+
+        let tray = if options.enable_tray {
+            match LumosTray::new(&options.initial_tray_state) {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    warn!(error = %err, "Failed to initialize tray icon; continuing without tray");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let hotkeys = if options.enable_hotkeys {
+            match LumosHotkeys::new(&options.hotkeys) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    warn!(error = %err, "Failed to initialize global hotkeys; continuing without hotkeys");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let pump_state = Rc::new(RefCell::new(PumpState {
+            tray,
+            hotkeys,
+            should_quit: false,
+        }));
+
+        let _window_watcher = if options.enable_window_watch {
+            let fg_tx = event_tx.clone();
+            match WindowWatcher::install(Box::new(move |ctx| {
+                let _ = fg_tx.send(Win32Event::ForegroundChanged(ctx));
+            })) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    warn!(error = %err, "Failed to install SetWinEventHook foreground watcher");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let hidden_window = if options.enable_power_window {
+            let pw_tx = event_tx.clone();
+            let controls_for_cb = Arc::clone(&controls);
+            let pump_for_cb = Rc::clone(&pump_state);
+            match HiddenEventWindow::create(Box::new(move |ev| match ev {
+                PowerWindowEvent::DisplayChanged => {
+                    let _ = pw_tx.send(Win32Event::DisplayChanged);
+                }
+                PowerWindowEvent::PowerSuspend => {
+                    let _ = pw_tx.send(Win32Event::PowerSuspend);
+                }
+                PowerWindowEvent::PowerResume => {
+                    let _ = pw_tx.send(Win32Event::PowerResume);
+                }
+                PowerWindowEvent::SessionLocked => {
+                    let _ = pw_tx.send(Win32Event::SessionLocked);
+                }
+                PowerWindowEvent::SessionUnlocked => {
+                    let _ = pw_tx.send(Win32Event::SessionUnlocked);
+                }
+                PowerWindowEvent::CloseRequested => {
+                    let _ = pw_tx.send(Win32Event::CloseRequested);
+                }
+                PowerWindowEvent::EndSessionRequested(ack) => {
+                    let _ = pw_tx.send(Win32Event::EndSessionRequested(ack));
+                }
+                PowerWindowEvent::ControlWake => {
+                    let mut st = pump_for_cb.borrow_mut();
+                    process_pending_controls(&controls_for_cb, &mut st);
+                }
+            })) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    error!(error = %err, "Failed to create hidden Win32 event window");
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let hwnd_raw = hidden_window
+            .as_ref()
+            .map_or(0isize, |w| w.hwnd().0 as isize);
+        let _ = ready_tx.send(Ok((thread_id, hwnd_raw)));
+
+        // Drain any controls queued right after ready
+        {
+            let mut st = pump_state.borrow_mut();
+            process_pending_controls(&controls, &mut st);
+            if st.should_quit {
+                return;
+            }
+        }
+
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: `GetMessageW` blocks until the next Win32 message arrives on this thread.
+            let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if status.0 <= 0 {
+                if status.0 == -1 {
+                    warn!("GetMessageW returned -1; exiting Win32 message pump");
+                }
+                break;
+            }
+
+            // SAFETY: Standard Win32 message translation and dispatch.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let mut st = pump_state.borrow_mut();
+            process_pending_controls(&controls, &mut st);
+
+            if let Some(tray) = &st.tray {
+                for action in tray.drain_events() {
+                    let _ = event_tx.send(Win32Event::TrayAction(action));
+                }
+            }
+            if let Some(hotkeys) = &st.hotkeys {
+                for action in hotkeys.drain_events() {
+                    let _ = event_tx.send(Win32Event::HotkeyAction(action));
+                }
+            }
+
+            if st.should_quit {
+                debug!("Win32 message-pump thread received shutdown control");
+                break;
+            }
+        }
+
+        // Explicitly drop window watcher, tray, hotkeys, and hidden window before thread exit
+        drop(_window_watcher);
+        drop(hidden_window);
+        let mut st = pump_state.borrow_mut();
+        st.hotkeys = None;
+        st.tray = None;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_host_starts_hidden_window_and_watcher_and_shuts_down_cleanly() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let opts = Win32HostOptions {
+            enable_power_window: true,
+            enable_tray: true,
+            enable_hotkeys: true,
+            enable_window_watch: true,
+            hotkeys: HotkeysConfig {
+                toggle_pause: "Ctrl+Alt+Shift+F19".to_string(),
+                temp_warmer: "Ctrl+Alt+Shift+F20".to_string(),
+                temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
+                brightness_up: "Ctrl+Alt+Shift+F22".to_string(),
+                brightness_down: "Ctrl+Alt+Shift+F23".to_string(),
+            },
+            ..Win32HostOptions::default()
+        };
+        let mut host = Win32HostHandle::spawn(opts, tx).expect("spawn Win32HostHandle");
+        host.send_control(Win32Control::UpdateTray(TrayStateUpdate {
+            tooltip: "Lumos — 4100K (reading)".to_string(),
+            pause_mode: lumos_core::ipc::PauseMode::None,
+            is_manual_override: true,
+        }));
+        host.send_control(Win32Control::UpdateHotkeys(HotkeysConfig {
+            toggle_pause: "Ctrl+Alt+Shift+F18".to_string(),
+            temp_warmer: "".to_string(),
+            temp_cooler: "InvalidCombo".to_string(),
+            brightness_up: "Ctrl+Alt+Shift+F22".to_string(),
+            brightness_down: "Ctrl+Alt+Shift+F23".to_string(),
+        }));
+        host.shutdown_and_join();
+        // Should cleanly drain any initial foreground event without panicking
+        let _ = rx.try_recv();
+    }
+}

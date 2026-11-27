@@ -7,9 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use chrono::{DateTime, Utc};
+use lumos_core::color::{GammaRamp, build_gamma_ramp};
+use lumos_core::config::DdcciConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::guard::{HardwareBrightnessGuard, HardwareWriteStatus};
 
 pub mod edid;
 pub mod guard;
@@ -93,16 +99,57 @@ pub trait DisplayBackend: Send + Sync {
         percent: u8,
     ) -> Result<(), DisplayError>;
     fn reset_all(&self) -> Result<(), DisplayError>;
+
+    /// Reads back the currently active 16-bit GDI gamma ramp for `monitor`, if supported.
+    fn read_gamma_ramp(&self, monitor: &MonitorInfo) -> Result<GammaRamp, DisplayError> {
+        Err(DisplayError::Unsupported(monitor.id.0.clone()))
+    }
+
+    /// Returns the most recent gamma ramp applied by this backend for `monitor`, if tracked.
+    fn last_applied_gamma_ramp(&self, _monitor: &MonitorInfo) -> Option<GammaRamp> {
+        None
+    }
+
+    /// Applies hardware brightness enforcing the EEPROM protection policy and retries.
+    fn set_hardware_brightness_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: u8,
+        _now: DateTime<Utc>,
+        _is_interactive_commit: bool,
+        _config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        self.set_hardware_brightness(monitor, percent)
+            .map(|()| HardwareWriteStatus::Written { attempts: 1 })
+    }
+
+    /// Updates the stored DDC/CI EEPROM protection configuration.
+    fn update_ddcci_config(&self, _config: DdcciConfig) {}
+
+    /// Returns `true` if full-range extended GDI gamma (`GdiIcmGammaRange = 256`) is unlocked.
+    fn is_extended_gamma_unlocked(&self) -> bool {
+        false
+    }
 }
 
 /// Creates the native system display backend on Windows.
 pub fn create_system_backend() -> Result<Box<dyn DisplayBackend>, DisplayError> {
+    create_system_backend_with_config(DdcciConfig::default())
+}
+
+/// Creates the native system display backend on Windows using the supplied [`DdcciConfig`].
+pub fn create_system_backend_with_config(
+    ddcci_config: DdcciConfig,
+) -> Result<Box<dyn DisplayBackend>, DisplayError> {
     #[cfg(windows)]
     {
-        Ok(Box::new(WindowsDisplayBackend::new()?))
+        Ok(Box::new(WindowsDisplayBackend::with_ddcci_config(
+            ddcci_config,
+        )?))
     }
     #[cfg(not(windows))]
     {
+        let _ = ddcci_config;
         Err(DisplayError::Unsupported(
             "no native display backend implemented for this OS".to_string(),
         ))
@@ -112,24 +159,65 @@ pub fn create_system_backend() -> Result<Box<dyn DisplayBackend>, DisplayError> 
 /// Deterministic in-memory [`DisplayBackend`] for unit/integration tests and dry runs.
 #[derive(Debug, Default)]
 pub struct MockDisplayBackend {
-    monitors: Vec<MonitorInfo>,
+    monitors: Mutex<Vec<MonitorInfo>>,
     applied_commands: Mutex<BTreeMap<MonitorId, DisplayCommand>>,
+    gamma_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
+    last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     hardware_brightness: Mutex<BTreeMap<MonitorId, u8>>,
+    guard: Mutex<HardwareBrightnessGuard>,
+    extended_gamma_unlocked: AtomicBool,
+    apply_color_calls: AtomicUsize,
+    set_hardware_calls: AtomicUsize,
 }
 
 impl MockDisplayBackend {
     pub fn with_monitors(monitors: Vec<MonitorInfo>) -> Self {
         let mut hw = BTreeMap::new();
+        let mut ramps = BTreeMap::new();
         for mon in &monitors {
             if mon.supports_ddcci || mon.supports_wmi_brightness {
                 hw.insert(mon.id.clone(), 80);
             }
+            if mon.supports_gdi_gamma && !mon.hdr_active {
+                ramps.insert(mon.id.clone(), GammaRamp::neutral());
+            }
         }
         Self {
-            monitors,
+            monitors: Mutex::new(monitors),
             applied_commands: Mutex::new(BTreeMap::new()),
+            gamma_ramps: Mutex::new(ramps),
+            last_applied_ramps: Mutex::new(BTreeMap::new()),
             hardware_brightness: Mutex::new(hw),
+            guard: Mutex::new(HardwareBrightnessGuard::default()),
+            extended_gamma_unlocked: AtomicBool::new(false),
+            apply_color_calls: AtomicUsize::new(0),
+            set_hardware_calls: AtomicUsize::new(0),
         }
+    }
+
+    pub fn set_monitors(&self, monitors: Vec<MonitorInfo>) {
+        let mut guard = self.monitors.lock().expect("mock lock poisoned");
+        *guard = monitors;
+    }
+
+    pub fn set_extended_gamma_unlocked(&self, unlocked: bool) {
+        self.extended_gamma_unlocked
+            .store(unlocked, Ordering::SeqCst);
+    }
+
+    pub fn corrupt_gamma_ramp(&self, id: &MonitorId, ramp: GammaRamp) {
+        self.gamma_ramps
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), ramp);
+    }
+
+    pub fn apply_color_call_count(&self) -> usize {
+        self.apply_color_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_hardware_call_count(&self) -> usize {
+        self.set_hardware_calls.load(Ordering::SeqCst)
     }
 
     pub fn last_command(&self, id: &MonitorId) -> Option<DisplayCommand> {
@@ -143,17 +231,38 @@ impl MockDisplayBackend {
 
 impl DisplayBackend for MockDisplayBackend {
     fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>, DisplayError> {
-        Ok(self.monitors.clone())
+        Ok(self.monitors.lock().expect("mock lock poisoned").clone())
     }
 
     fn apply_color(&self, monitor: &MonitorInfo, cmd: &DisplayCommand) -> Result<(), DisplayError> {
-        if !self.monitors.iter().any(|m| m.id == monitor.id) {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        let Some(live) = monitors.iter().find(|m| m.id == monitor.id) else {
             return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        };
+        if live.hdr_active || !live.supports_gdi_gamma {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
+        drop(monitors);
+
+        self.apply_color_calls.fetch_add(1, Ordering::SeqCst);
+        let ramp = build_gamma_ramp(
+            cmd.rgb_multiplier,
+            cmd.software_brightness,
+            self.is_extended_gamma_unlocked(),
+        )
+        .ramp;
         self.applied_commands
             .lock()
             .expect("mock lock poisoned")
             .insert(monitor.id.clone(), *cmd);
+        self.gamma_ramps
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(monitor.id.clone(), ramp.clone());
+        self.last_applied_ramps
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(monitor.id.clone(), ramp);
         Ok(())
     }
 
@@ -174,25 +283,113 @@ impl DisplayBackend for MockDisplayBackend {
         monitor: &MonitorInfo,
         percent: u8,
     ) -> Result<(), DisplayError> {
-        if !self.monitors.iter().any(|m| m.id == monitor.id) {
-            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
-        }
-        if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
-            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
-        }
-        self.hardware_brightness
-            .lock()
-            .expect("mock lock poisoned")
-            .insert(monitor.id.clone(), percent.min(100));
+        let _ = self.set_hardware_brightness_with_policy(
+            monitor,
+            percent,
+            crate::guard::utc_now(),
+            true,
+            None,
+        )?;
         Ok(())
     }
 
     fn reset_all(&self) -> Result<(), DisplayError> {
-        let mut cmds = self.applied_commands.lock().expect("mock lock poisoned");
-        for mon in &self.monitors {
+        let monitors = self
+            .monitors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut cmds = self
+            .applied_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut ramps = self.gamma_ramps.lock().unwrap_or_else(|p| p.into_inner());
+        let mut last = self
+            .last_applied_ramps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for mon in &monitors {
             cmds.insert(mon.id.clone(), DisplayCommand::neutral());
+            if mon.supports_gdi_gamma && !mon.hdr_active {
+                ramps.insert(mon.id.clone(), GammaRamp::neutral());
+                last.insert(mon.id.clone(), GammaRamp::neutral());
+            }
         }
         Ok(())
+    }
+
+    fn read_gamma_ramp(&self, monitor: &MonitorInfo) -> Result<GammaRamp, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        let Some(live) = monitors.iter().find(|m| m.id == monitor.id) else {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        };
+        if live.hdr_active || !live.supports_gdi_gamma {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        drop(monitors);
+
+        Ok(self
+            .gamma_ramps
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .cloned()
+            .unwrap_or_else(GammaRamp::neutral))
+    }
+
+    fn last_applied_gamma_ramp(&self, monitor: &MonitorInfo) -> Option<GammaRamp> {
+        self.last_applied_ramps
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .cloned()
+    }
+
+    fn set_hardware_brightness_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+
+        if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self.guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+            |pct| {
+                self.set_hardware_calls.fetch_add(1, Ordering::SeqCst);
+                self.hardware_brightness
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .insert(monitor.id.clone(), pct.min(100));
+                Ok(())
+            },
+        )
+    }
+
+    fn update_ddcci_config(&self, config: DdcciConfig) {
+        self.guard
+            .lock()
+            .expect("mock lock poisoned")
+            .set_config(config);
+    }
+
+    fn is_extended_gamma_unlocked(&self) -> bool {
+        self.extended_gamma_unlocked.load(Ordering::SeqCst)
     }
 }
 

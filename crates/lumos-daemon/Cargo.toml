@@ -9,9 +9,11 @@ repository.workspace = true
 description = "Background coordinator daemon uniting scheduler, Win32 hooks, display HAL, and Named Pipe IPC."
 
 [dependencies]
+chrono.workspace = true
 lumos-core.workspace = true
 lumos-display.workspace = true
 lumos-win32.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

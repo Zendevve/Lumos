@@ -3,30 +3,629 @@
 //! Lumos background coordinator (`--daemon`).
 //!
 //! Owns the scheduler loop, Win32 event hooks, display HAL workers, and
-//! Named Pipe JSON-RPC server without creating any GPU/GPUI context.
+//! Named Pipe JSON-RPC server without creating any GPU/GPUI context or using `unsafe`.
 
-use lumos_core::config::LumosConfig;
-use lumos_core::state::StateMachine;
+pub mod coordinator;
+pub mod hardware;
+pub mod patch;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use lumos_core::config::{ConfigError, LumosConfig};
+use lumos_core::ipc::{DaemonEvent, IPC_PIPE_NAME};
+use lumos_display::{DisplayBackend, create_system_backend_with_config};
+use lumos_win32::host::{Win32HostHandle, Win32HostOptions};
+use lumos_win32::pipe::{IncomingRpc, PipeServer};
+use lumos_win32::{
+    ConsoleCtrlEvent, DAEMON_MUTEX_NAME, SingleInstanceMutex, Win32Error,
+    enable_per_monitor_dpi_awareness, install_console_ctrl_handler, local_utc_offset_seconds,
+};
 use thiserror::Error;
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tracing::{info, warn};
+
+use crate::coordinator::Coordinator;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
+    #[error("another Lumos daemon instance is already running")]
+    AlreadyRunning,
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
     #[error("daemon runtime error: {0}")]
     Runtime(String),
     #[error("Win32 integration failed: {0}")]
-    Win32(#[from] lumos_win32::Win32Error),
+    Win32(#[from] Win32Error),
     #[error("display backend failed: {0}")]
     Display(#[from] lumos_display::DisplayError),
 }
 
-/// Starts the Lumos background daemon (full event loop wired in Sprint 3).
+/// Configuration options for starting the Lumos daemon coordinator.
+#[derive(Clone)]
+pub struct DaemonOptions {
+    pub config_path: PathBuf,
+    pub pipe_name: String,
+    pub mutex_name: Option<String>,
+    pub enable_power_window: bool,
+    pub enable_tray: bool,
+    pub enable_hotkeys: bool,
+    pub enable_window_watch: bool,
+    pub enable_console_ctrl: bool,
+    pub sync_autostart: bool,
+    pub install_panic_hook: bool,
+    pub utc_offset_fn: Arc<dyn Fn() -> i32 + Send + Sync>,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            config_path: default_config_path(),
+            pipe_name: IPC_PIPE_NAME.to_string(),
+            mutex_name: Some(DAEMON_MUTEX_NAME.to_string()),
+            enable_power_window: true,
+            enable_tray: true,
+            enable_hotkeys: true,
+            enable_window_watch: true,
+            enable_console_ctrl: true,
+            sync_autostart: true,
+            install_panic_hook: true,
+            utc_offset_fn: Arc::new(local_utc_offset_seconds),
+        }
+    }
+}
+
+/// Resolves `%APPDATA%\Lumos\config.toml` (falling back to user profile or current dir).
+pub fn default_config_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return PathBuf::from(appdata).join("Lumos").join("config.toml");
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        && !profile.is_empty()
+    {
+        return PathBuf::from(profile)
+            .join("AppData")
+            .join("Roaming")
+            .join("Lumos")
+            .join("config.toml");
+    }
+    PathBuf::from("lumos-config.toml")
+}
+
+/// Starts the Lumos background daemon with default production options.
 pub fn run_daemon() -> Result<(), DaemonError> {
-    let _config = LumosConfig::default();
-    let _state = StateMachine::new();
-    let pipe = lumos_win32::ipc_pipe_name();
-    tracing::info!(
-        pipe_name = pipe,
-        "Lumos daemon initialized (Sprint 3 event loop pending)"
-    );
-    Ok(())
+    run_daemon_with_options(DaemonOptions::default())
+}
+
+/// Starts the Lumos background daemon using `options` and the native system display backend.
+pub fn run_daemon_with_options(options: DaemonOptions) -> Result<(), DaemonError> {
+    enable_per_monitor_dpi_awareness();
+    let _instance_mutex = acquire_instance_mutex(options.mutex_name.as_deref())?;
+    let config = load_and_bootstrap_config(&options)?;
+    let backend: Arc<dyn DisplayBackend> =
+        Arc::from(create_system_backend_with_config(config.ddcci.clone())?);
+    run_daemon_with_loaded(options, config, backend, _instance_mutex)
+}
+
+/// Starts the daemon using an explicit [`DisplayBackend`] (used in integration tests).
+pub fn run_daemon_with_backend(
+    options: DaemonOptions,
+    backend: Arc<dyn DisplayBackend>,
+) -> Result<(), DaemonError> {
+    let instance_mutex = acquire_instance_mutex(options.mutex_name.as_deref())?;
+    let config = load_and_bootstrap_config(&options)?;
+    backend.update_ddcci_config(config.ddcci.clone());
+    run_daemon_with_loaded(options, config, backend, instance_mutex)
+}
+
+fn acquire_instance_mutex(
+    mutex_name: Option<&str>,
+) -> Result<Option<SingleInstanceMutex>, DaemonError> {
+    let Some(name) = mutex_name else {
+        return Ok(None);
+    };
+    match SingleInstanceMutex::acquire(name) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(Win32Error::AlreadyRunning(_)) => Err(DaemonError::AlreadyRunning),
+        Err(err) => Err(DaemonError::Win32(err)),
+    }
+}
+
+fn load_and_bootstrap_config(options: &DaemonOptions) -> Result<LumosConfig, DaemonError> {
+    let existed = options.config_path.exists();
+    let config = LumosConfig::load_or_default(&options.config_path)?;
+    if !existed && let Err(err) = config.save_atomic(&options.config_path) {
+        warn!(
+            path = %options.config_path.display(),
+            error = %err,
+            "Failed persisting initial default config.toml; continuing with in-memory defaults"
+        );
+    }
+    if options.sync_autostart
+        && let Err(err) = lumos_win32::autostart::sync_autostart(config.general.autostart)
+    {
+        warn!(error = %err, "Failed synchronizing HKCU Run autostart key");
+    }
+    Ok(config)
+}
+
+fn run_daemon_with_loaded(
+    options: DaemonOptions,
+    config: LumosConfig,
+    backend: Arc<dyn DisplayBackend>,
+    _instance_mutex: Option<SingleInstanceMutex>,
+) -> Result<(), DaemonError> {
+    let _panic_guard = if options.install_panic_hook {
+        Some(PanicResetGuard::install(Arc::downgrade(&backend)))
+    } else {
+        None
+    };
+
+    let mut drop_reset_guard = ResetOnDropGuard::new(Arc::clone(&backend));
+
+    let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| DaemonError::Runtime(format!("failed creating Tokio runtime: {e}")))?;
+
+    let result = rt.block_on(async move {
+        let pipe_server = PipeServer::bind(&options.pipe_name)?;
+        let (rpc_tx, rpc_rx) = mpsc::channel::<IncomingRpc>(64);
+        let (events_tx, _) = broadcast::channel::<DaemonEvent>(64);
+        let (shutdown_watch_tx, shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let _ctrl_guard = if options.enable_console_ctrl {
+            let n = Arc::clone(&shutdown_notify);
+            let done_pair = Arc::clone(&shutdown_done);
+            match install_console_ctrl_handler(move |ev| {
+                n.notify_one();
+                if ev == ConsoleCtrlEvent::Close {
+                    // Windows terminates the process immediately once HandlerRoutine returns
+                    // for CTRL_CLOSE/LOGOFF/SHUTDOWN; wait briefly for neutral gamma restore.
+                    let (lock, cvar) = &*done_pair;
+                    if let Ok(guard) = lock.lock() {
+                        let _ = cvar.wait_timeout_while(
+                            guard,
+                            Duration::from_millis(2500),
+                            |finished| !*finished,
+                        );
+                    }
+                }
+            }) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    warn!(error = %err, "Failed installing console ctrl handler");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Declared right after `_ctrl_guard` so reverse drop order signals completion
+        // before `WinConsoleCtrlGuard::drop` calls `SetConsoleCtrlHandler(..., false)`.
+        let _signal_done_guard = SignalDoneOnDrop(Arc::clone(&shutdown_done));
+
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let needs_win32_host = options.enable_power_window
+            || options.enable_tray
+            || options.enable_hotkeys
+            || options.enable_window_watch;
+
+        let win32_host = if needs_win32_host {
+            let host_opts = Win32HostOptions {
+                enable_power_window: options.enable_power_window,
+                enable_tray: options.enable_tray,
+                enable_hotkeys: options.enable_hotkeys,
+                enable_window_watch: options.enable_window_watch,
+                hotkeys: config.hotkeys.clone(),
+                ..Win32HostOptions::default()
+            };
+            Some(Win32HostHandle::spawn(host_opts, win32_tx)?)
+        } else {
+            None
+        };
+
+        let pipe_events_tx = events_tx.clone();
+        let pipe_handle = tokio::spawn(async move {
+            if let Err(err) = pipe_server
+                .run(rpc_tx, pipe_events_tx, shutdown_watch_rx)
+                .await
+            {
+                warn!(error = %err, "Named pipe IPC server exited with error");
+            }
+        });
+
+        info!(
+            pipe_name = %options.pipe_name,
+            config_path = %options.config_path.display(),
+            "Lumos daemon started"
+        );
+
+        let coordinator = Coordinator::initialize(
+            options,
+            config,
+            Arc::clone(&backend),
+            win32_host,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+
+        coordinator.run().await;
+        let _ = pipe_handle.await;
+
+        Ok::<(), DaemonError>(())
+    });
+
+    if result.is_ok() {
+        drop_reset_guard.disarm();
+    }
+    result
+}
+
+struct SignalDoneOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SignalDoneOnDrop {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = true;
+        cvar.notify_all();
+    }
+}
+
+struct ResetOnDropGuard {
+    backend: Option<Arc<dyn DisplayBackend>>,
+}
+
+impl ResetOnDropGuard {
+    fn new(backend: Arc<dyn DisplayBackend>) -> Self {
+        Self {
+            backend: Some(backend),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.backend = None;
+    }
+}
+
+impl Drop for ResetOnDropGuard {
+    fn drop(&mut self) {
+        if let Some(backend) = self.backend.take() {
+            let _ = backend.reset_all();
+        }
+    }
+}
+
+static PANIC_RESET_BACKEND: OnceLock<Mutex<Option<Weak<dyn DisplayBackend>>>> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+
+struct PanicResetGuard;
+
+impl PanicResetGuard {
+    fn install(backend: Weak<dyn DisplayBackend>) -> Self {
+        let slot = PANIC_RESET_BACKEND.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(backend);
+
+        PANIC_HOOK_INSTALLED.get_or_init(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if let Some(slot) = PANIC_RESET_BACKEND.get()
+                    && let Ok(guard) = slot.lock()
+                    && let Some(weak) = guard.as_ref()
+                    && let Some(backend) = weak.upgrade()
+                {
+                    let _ = backend.reset_all();
+                }
+                prev(info);
+            }));
+        });
+
+        Self
+    }
+}
+
+impl Drop for PanicResetGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = PANIC_RESET_BACKEND.get()
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use lumos_core::color::{GammaRamp, build_gamma_ramp, kelvin_to_rgb};
+    use lumos_core::ipc::{
+        ApplyProfileParams, DaemonEvent, LumosCommand, PauseMode, SetOverrideParams,
+        SetPauseParams, UpdateConfigParams,
+    };
+    use lumos_display::{MockDisplayBackend, MonitorId, MonitorInfo, RectI32};
+    use lumos_win32::pipe::{PipeClient, PipeMessage, send_command_sync};
+
+    use super::*;
+
+    static TEST_DAEMON_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_tag(prefix: &str) -> (PathBuf, String, String) {
+        let seq = TEST_DAEMON_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("lumos_daemon_test_{prefix}_{pid}_{seq}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let pipe = format!(r"\\.\pipe\lumos_daemon_test_{prefix}_{pid}_{seq}");
+        let mutex = format!(r"Global\LumosDaemonTest_{prefix}_{pid}_{seq}");
+        (cfg_path, pipe, mutex)
+    }
+
+    fn sample_monitors() -> Vec<MonitorInfo> {
+        vec![MonitorInfo {
+            id: MonitorId("MOCK_MON_1".to_string()),
+            device_name: r"\\.\DISPLAY1".to_string(),
+            friendly_name: "Mock Primary".to_string(),
+            is_primary: true,
+            is_internal_panel: false,
+            hdr_active: false,
+            supports_gdi_gamma: true,
+            supports_ddcci: true,
+            supports_wmi_brightness: false,
+            bounds: RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        }]
+    }
+
+    fn test_options(cfg_path: PathBuf, pipe: String, mutex: String) -> DaemonOptions {
+        DaemonOptions {
+            config_path: cfg_path,
+            pipe_name: pipe,
+            mutex_name: Some(mutex),
+            enable_power_window: true,
+            enable_tray: false,
+            enable_hotkeys: false,
+            enable_window_watch: false,
+            enable_console_ctrl: false,
+            sync_autostart: false,
+            install_panic_hook: false,
+            utc_offset_fn: Arc::new(|| 0),
+        }
+    }
+
+    #[test]
+    fn daemon_ipc_animation_debounce_watchdog_and_clean_exit_restore() {
+        let (cfg_path, pipe, mutex) = unique_tag("e2e");
+        // Configure manual night time always active + 1s watchdog for fast deterministic check
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = lumos_core::config::ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "06:31".to_string();
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.night_kelvin = 3400;
+        cfg.general.gamma_watchdog_interval_secs = 1;
+        cfg.automation.transition_on_pause_ms = 120;
+        cfg.save_atomic(&cfg_path).expect("write test config");
+
+        let monitors = sample_monitors();
+        let mon = monitors[0].clone();
+        let backend = Arc::new(MockDisplayBackend::with_monitors(monitors));
+        let backend_thread = Arc::clone(&backend);
+        let opts = test_options(cfg_path.clone(), pipe.clone(), mutex);
+
+        let handle = std::thread::spawn(move || run_daemon_with_backend(opts, backend_thread));
+
+        // Wait until pipe server is ready
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut client = loop {
+                match PipeClient::connect(&pipe).await {
+                    Ok(c) => break c,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            };
+
+            let status_resp = client.call(LumosCommand::GetStatus).await.unwrap();
+            let status: lumos_core::ipc::DaemonStatus =
+                serde_json::from_value(status_resp.result.unwrap()).unwrap();
+            assert_eq!(status.monitors.len(), 1);
+
+            // Subscribe on separate connection to verify StateChanged broadcasts
+            let mut sub = PipeClient::connect(&pipe).await.unwrap();
+            let sub_ack = sub.call(LumosCommand::SubscribeEvents).await.unwrap();
+            assert_eq!(
+                sub_ack.result,
+                Some(serde_json::json!({ "subscribed": true }))
+            );
+
+            // Pause 15m -> smooth transition to neutral 6500K, then converges and STOPS 30 Hz timer
+            let pause_resp = client
+                .call(LumosCommand::SetPause(SetPauseParams {
+                    mode: PauseMode::Minutes(15),
+                }))
+                .await
+                .unwrap();
+            let pause_status: lumos_core::ipc::DaemonStatus =
+                serde_json::from_value(pause_resp.result.unwrap()).unwrap();
+            assert_eq!(pause_status.active_source, "manual_pause");
+            assert!(pause_status.pause_remaining_secs.unwrap_or(0) > 0);
+
+            // Receive StateChanged event
+            let msg = tokio::time::timeout(Duration::from_secs(2), sub.read_message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                msg,
+                PipeMessage::Event(DaemonEvent::StateChanged(_))
+            ));
+
+            // Wait for 120ms animation to converge, then ensure apply_color_call_count stops climbing
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            let count_after_converge = backend.apply_color_call_count();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                backend.apply_color_call_count(),
+                count_after_converge,
+                "30 Hz animation timer must stop once converged within epsilon"
+            );
+
+            // Return to auto -> resumes schedule
+            client.call(LumosCommand::ReturnToAuto).await.unwrap();
+
+            // Rapid slider drags with commit_hardware: false MUST debounce (>= 250ms) into single DDC write
+            let hw_before = backend.set_hardware_call_count();
+            for pct in [65u8, 62, 58, 55] {
+                client
+                    .call(LumosCommand::SetOverride(SetOverrideParams {
+                        monitor_id: Some(mon.id.0.clone()),
+                        kelvin: Some(3600),
+                        sw_brightness: Some(1.0),
+                        hw_brightness: Some(pct),
+                        commit_hardware: false,
+                    }))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            assert_eq!(
+                backend.set_hardware_call_count(),
+                hw_before,
+                "rapid slider drags must not issue DDC/CI writes before 250ms debounce"
+            );
+
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(backend.set_hardware_call_count(), hw_before + 1);
+            assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+            // Apply built-in profile
+            let prof_resp = client
+                .call(LumosCommand::ApplyProfile(ApplyProfileParams {
+                    name: "reading".to_string(),
+                }))
+                .await
+                .unwrap();
+            let prof_status: lumos_core::ipc::DaemonStatus =
+                serde_json::from_value(prof_resp.result.unwrap()).unwrap();
+            assert_eq!(prof_status.active_source, "profile:reading");
+            tokio::time::sleep(Duration::from_millis(480)).await;
+
+            // Watchdog test: corrupt gamma ramp to neutral and confirm 1s watchdog restores reading 4100K LUT
+            let expected_reading = build_gamma_ramp(kelvin_to_rgb(4100.0), 0.9, false).ramp;
+            backend.corrupt_gamma_ramp(&mon.id, GammaRamp::neutral());
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            let restored = backend.read_gamma_ramp(&mon).unwrap();
+            assert_eq!(restored, expected_reading);
+
+            // Update config atomically and verify persisted on disk
+            let patch_resp = client
+                .call(LumosCommand::UpdateConfig(UpdateConfigParams {
+                    patch: serde_json::json!({
+                        "schedule": { "night_kelvin": 2900 }
+                    }),
+                }))
+                .await
+                .unwrap();
+            assert!(patch_resp.error.is_none());
+            let disk_cfg = LumosConfig::load_from_path(&cfg_path).unwrap();
+            assert_eq!(disk_cfg.schedule.night_kelvin, 2900);
+        });
+
+        // Synchronous CLI shutdown must receive clean response and restore neutral 6500K gamma
+        let shut = send_command_sync(&pipe, LumosCommand::Shutdown, Duration::from_secs(2))
+            .expect("sync shutdown command");
+        assert_eq!(
+            shut.result,
+            Some(serde_json::json!({ "shutting_down": true }))
+        );
+
+        handle
+            .join()
+            .expect("daemon thread")
+            .expect("daemon clean exit");
+
+        let final_ramp = backend.read_gamma_ramp(&mon).unwrap();
+        assert_eq!(final_ramp, GammaRamp::neutral());
+
+        let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
+    }
+
+    #[test]
+    fn second_daemon_instance_fails_cleanly_on_single_instance_mutex() {
+        let (cfg_path, pipe, mutex) = unique_tag("single");
+        let _existing = SingleInstanceMutex::acquire(&mutex).expect("hold mutex");
+        let opts = test_options(cfg_path.clone(), pipe, mutex);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(sample_monitors()));
+
+        let err = run_daemon_with_backend(opts, backend).unwrap_err();
+        assert!(matches!(err, DaemonError::AlreadyRunning));
+
+        let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
+    }
+
+    #[test]
+    fn panic_hook_restores_neutral_gamma_in_isolated_process() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::panic_hook_child_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child panic test");
+        assert!(
+            output.status.success(),
+            "child panic hook test failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "child-only helper invoked by panic_hook_restores_neutral_gamma_in_isolated_process"]
+    fn panic_hook_child_helper() {
+        let monitors = sample_monitors();
+        let mon = monitors[0].clone();
+        let backend: Arc<dyn DisplayBackend> =
+            Arc::new(MockDisplayBackend::with_monitors(monitors));
+        let _guard = PanicResetGuard::install(Arc::downgrade(&backend));
+
+        backend
+            .apply_color(
+                &mon,
+                &lumos_display::DisplayCommand {
+                    rgb_multiplier: kelvin_to_rgb(3400.0),
+                    software_brightness: 0.9,
+                    hardware_brightness: None,
+                },
+            )
+            .unwrap();
+        assert_ne!(backend.read_gamma_ramp(&mon).unwrap(), GammaRamp::neutral());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic!("simulated daemon panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), GammaRamp::neutral());
+    }
 }

@@ -33,6 +33,7 @@ pub struct WindowsDisplayBackend {
     wmi_worker: WmiBacklightWorker,
     guard: Mutex<HardwareBrightnessGuard>,
     cache: Mutex<BTreeMap<MonitorId, CachedMonitorMeta>>,
+    last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
 }
 
 impl WindowsDisplayBackend {
@@ -50,6 +51,7 @@ impl WindowsDisplayBackend {
             wmi_worker,
             guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config)),
             cache: Mutex::new(BTreeMap::new()),
+            last_applied_ramps: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -177,7 +179,13 @@ impl WindowsDisplayBackend {
         }
 
         match self.gdi_worker.apply_ramp(device_name, output.ramp.clone()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.last_applied_ramps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(monitor_id.clone(), output.ramp);
+                Ok(())
+            }
             Err(err) if extended_unlocked && !output.ramp.passes_standard_gdi_bounds() => {
                 warn!(
                     monitor_id = %monitor_id.0,
@@ -186,7 +194,13 @@ impl WindowsDisplayBackend {
                     "SetDeviceGammaRamp rejected extended LUT (reboot may be pending after unlocking GdiIcmGammaRange); falling back to standard GDI bounds"
                 );
                 let fallback = build_gamma_ramp(rgb_multiplier, software_brightness, false);
-                self.gdi_worker.apply_ramp(device_name, fallback.ramp)
+                self.gdi_worker
+                    .apply_ramp(device_name, fallback.ramp.clone())?;
+                self.last_applied_ramps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(monitor_id.clone(), fallback.ramp);
+                Ok(())
             }
             Err(err) => Err(err),
         }
@@ -348,7 +362,7 @@ impl DisplayBackend for WindowsDisplayBackend {
                 warn!(error = %err, "Failed to re-enumerate during reset_all; using cached monitors");
                 self.cache
                     .lock()
-                    .expect("topology cache mutex poisoned")
+                    .unwrap_or_else(|p| p.into_inner())
                     .values()
                     .map(|m| m.info.clone())
                     .collect()
@@ -357,8 +371,10 @@ impl DisplayBackend for WindowsDisplayBackend {
 
         let mut seen_devices = HashSet::new();
         let mut device_names = Vec::new();
+        let mut reset_ids = Vec::new();
         for mon in monitors {
             if mon.supports_gdi_gamma && !mon.hdr_active {
+                reset_ids.push(mon.id);
                 let key = mon.device_name.to_ascii_uppercase();
                 if seen_devices.insert(key) {
                     device_names.push(mon.device_name);
@@ -370,7 +386,56 @@ impl DisplayBackend for WindowsDisplayBackend {
             return Ok(());
         }
 
-        self.gdi_worker.reset_many(device_names)
+        let res = self.gdi_worker.reset_many(device_names);
+        if res.is_ok() {
+            let mut ramps = self
+                .last_applied_ramps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let neutral = GammaRamp::neutral();
+            for id in reset_ids {
+                ramps.insert(id, neutral.clone());
+            }
+        }
+        res
+    }
+
+    fn read_gamma_ramp(&self, monitor: &MonitorInfo) -> Result<GammaRamp, DisplayError> {
+        WindowsDisplayBackend::read_gamma_ramp(self, monitor)
+    }
+
+    fn last_applied_gamma_ramp(&self, monitor: &MonitorInfo) -> Option<GammaRamp> {
+        self.last_applied_ramps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&monitor.id)
+            .cloned()
+    }
+
+    fn set_hardware_brightness_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        WindowsDisplayBackend::set_hardware_brightness_with_policy(
+            self,
+            monitor,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+        )
+    }
+
+    fn update_ddcci_config(&self, config: DdcciConfig) {
+        WindowsDisplayBackend::update_ddcci_config(self, config);
+    }
+
+    fn is_extended_gamma_unlocked(&self) -> bool {
+        is_extended_gamma_unlocked()
     }
 }
 
