@@ -1,0 +1,84 @@
+COPYRIGHT NOTICE AND LIMITED PERSONAL USE TERMS
+
+Project: Lumos
+Description: A Windows-first, Rust-native display color temperature,
+circadian scheduling, and DDC/CI hardware brightness utility.
+Copyright (c) 2026 Zendevve. All rights reserved.
+
+Source: https://github.com/Zendevve/Lumos
+
+1. OWNERSHIP
+
+Lumos is proprietary software owned by the copyright holder, except
+for third-party libraries, assets, trademarks, and platform or API references,
+which remain the property of their respective owners.
+
+2. PERMITTED USE
+
+You may download, view, study, fork, install, and run this software solely for
+personal, non-commercial use.
+
+Copying is permitted only as technically necessary for downloading, viewing,
+forking, installing, backing up, or running the software as distributed by the
+copyright holder.
+
+3. RESTRICTIONS
+
+Without prior written permission from the copyright holder, you may not:
+
+- Modify, edit, rename, reorganize, adapt, or create derivative works from
+  this software or any part of its source code or compiled binaries.
+- Redistribute, mirror, re-upload, publish, or host this software or modified
+  versions of it on third-party platforms.
+- Sell, rent, sublicense, monetize, bundle, or include this software in
+  software packs, distributions, services, or commercial offerings.
+- Copy, extract, reuse, port, or incorporate any part of the source code,
+  architecture, or original assets into another project.
+- Remove copyright notices, alter attribution, or claim authorship of any
+  part of this software.
+
+4. FORKS
+
+Forking is permitted only for personal viewing, study, backup, or installation.
+Forks may not be modified, redistributed, published as derivative works, or
+used as the basis for another project without prior written permission.
+
+5. THIRD-PARTY AND EMBEDDED COMPONENTS
+
+Embedded modules or libraries authored by the copyright holder, if any, are
+proprietary and may be subject to additional terms in their own notice.
+Third-party dependencies, packages, or libraries included with or referenced
+by this software remain the property of their respective owners and are
+governed by their own licenses.
+
+6. CONTRIBUTIONS
+
+Any bug reports, feature suggestions, patches, or pull requests submitted to
+this repository grant the copyright holder a perpetual, irrevocable, worldwide,
+royalty-free license to use, modify, redistribute, and relicense those
+contributions as part of Lumos without attribution or compensation,
+unless otherwise agreed in writing.
+
+7. TERMINATION
+
+All permissions granted under these terms terminate automatically if you fail
+to comply with any restriction. Upon termination, you must stop using the
+software and delete all copies in your possession.
+
+8. TRADEMARKS AND NON-AFFILIATION
+
+Lumos is an independent project and is not affiliated with, endorsed
+by, or sponsored by any third-party company, platform, or service referenced
+by the software. All third-party product names, logos, and trademarks belong
+to their respective owners.
+
+9. NO WARRANTY AND LIMITATION OF LIABILITY
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. TO THE MAXIMUM EXTENT
+PERMITTED BY LAW, THE COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.
+
+Any use outside the permissions granted above is prohibited unless explicitly
+authorized in writing by the copyright holder.

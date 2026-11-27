@@ -1,0 +1,37 @@
+# AGENTS.md — Lumos Engineering Harness
+
+## Mission
+Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadian scheduling, and DDC/CI hardware brightness utility.
+
+## Non-Negotiable Architecture Rules
+1. **Strict Process Split (Single Binary):**
+   - `lumos.exe --daemon` owns the system tray, Win32 hooks, display backends, scheduler, and Named Pipe IPC. It MUST NOT initialize GPUI or create any DirectX/GPU device.
+   - `lumos.exe --ui` is the GPUI frontend. It connects to `--daemon` over `\\.\pipe\lumos-ipc-v1`, renders the flyout/settings UI, and exits cleanly 15 seconds after hiding so idle VRAM is 0 MB.
+   - `lumos.exe cli <args>` sends JSON-RPC commands over the same Named Pipe.
+2. **Pure Core Isolation:**
+   - `crates/lumos-core` MUST have zero `windows`, `gpui`, or OS-specific dependencies.
+   - All time-dependent logic (solar math, ramp interpolation, pause timers) MUST accept an injected timestamp (`DateTime<Utc>` / `Duration`) for deterministic unit tests.
+3. **Win32 Safety & Threading:**
+   - Never call `SetDeviceGammaRamp` or `dxva2` DDC/CI APIs on the UI thread or Win32 message-pump thread (they can block 50–200 ms). Route all hardware calls to dedicated display worker tasks.
+   - Always pair `CreateDCW` with `DeleteDC` and `GetPhysicalMonitorsFromHMONITOR` with `DestroyPhysicalMonitors` using RAII drop guards.
+   - Wrap all `unsafe` Win32 FFI calls inside safe, documented wrapper modules in `lumos-display` and `lumos-win32`. Zero `unsafe` in `lumos-core` or `lumos-daemon` (`#![forbid(unsafe_code)]`).
+4. **EEPROM Protection (DDC/CI):**
+   - Never issue DDC/CI writes during smooth animation ticks.
+   - Interactive brightness slider drags MUST debounce (`>= 250ms`) or commit on pointer release (`commit_hardware: true`).
+   - Scheduled hardware brightness updates MUST enforce `delta >= 2%` and `cooldown >= 60s`.
+5. **GPUI Dependency Pinning:**
+   - Do NOT use the outdated `gpui = "0.2"` crate from crates.io.
+   - Use pinned `gpui-kit` (`=0.11.0`, or `gpui-ce`) verified against `Cargo.lock`. Consult installed crate source/examples before writing GPUI view code; do not guess deprecated APIs.
+6. **Clean Teardown:**
+   - On daemon exit (`SIGINT`, `WM_CLOSE`, `WM_ENDSESSION`, or panic hook), restore neutral `6500K` GDI gamma ramps on all managed monitors.
+
+## Build & Verification Commands
+- Format & Lint: `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
+- Pure Core Tests: `cargo test -p lumos-core`
+- Full Workspace Build (Windows): `cargo build --workspace`
+- Dry-Run Hardware Check: `cargo run -p lumos-bin -- cli monitors --json`
+
+## Implementation Discipline
+- Build vertically: Core -> Display HAL -> Daemon/IPC -> GPUI UI.
+- Keep commits/PRs atomic per sprint task.
+- When encountering a Win32 API edge case (e.g., HDR active monitor, `SetDeviceGammaRamp` returning `FALSE`), log structured diagnostics via `tracing::warn!` and degrade gracefully—never panic the daemon.

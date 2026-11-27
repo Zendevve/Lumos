@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lumos-core",
+    "crates/lumos-display",
+    "crates/lumos-win32",
+    "crates/lumos-daemon",
+    "crates/lumos-ui",
+    "crates/lumos-bin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "LicenseRef-Lumos-Proprietary"
+repository = "https://github.com/Zendevve/Lumos"
+authors = ["Lumos Contributors"]
+
+[workspace.dependencies]
+lumos-core = { path = "crates/lumos-core" }
+lumos-display = { path = "crates/lumos-display" }
+lumos-win32 = { path = "crates/lumos-win32" }
+lumos-daemon = { path = "crates/lumos-daemon" }
+lumos-ui = { path = "crates/lumos-ui" }
+
+# Pure core & serialization
+chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+thiserror = "2.0.21"
+
+# Async, logging, CLI
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net", "io-util", "macros"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+clap = { version = "4.6.10", features = ["derive"] }
+
+# Win32 & tray/hotkeys
+windows = "0.62.2"
+tray-icon = "0.27.0"
+muda = "0.22.0"
+global-hotkey = "0.10.0"
+
+# GPUI UI layer (strictly isolated to lumos-ui)
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"

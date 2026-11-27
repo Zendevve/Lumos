@@ -1,0 +1,26 @@
+[package]
+name = "lumos-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Single entrypoint binary for Lumos (--daemon, --ui, cli)."
+
+[[bin]]
+name = "lumos"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+lumos-core.workspace = true
+lumos-daemon.workspace = true
+lumos-display.workspace = true
+lumos-ui.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

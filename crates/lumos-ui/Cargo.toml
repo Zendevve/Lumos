@@ -1,0 +1,17 @@
+[package]
+name = "lumos-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "On-demand GPUI control flyout and settings dashboard powered by gpui-kit."
+
+[dependencies]
+gpui-kit.workspace = true
+lumos-core.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

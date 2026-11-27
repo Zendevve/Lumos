@@ -1,0 +1,756 @@
+//! Versioned TOML configuration schema, validation, and atomic disk persistence.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::NaiveTime;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Current configuration schema version supported by this build.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("I/O error accessing config: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to parse TOML config: {0}")]
+    TomlParse(#[from] toml::de::Error),
+    #[error("failed to serialize TOML config: {0}")]
+    TomlSerialize(#[from] toml::ser::Error),
+    #[error("unsupported config schema_version {found} (max supported: {supported})")]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LumosConfig {
+    pub schema_version: u32,
+    pub general: GeneralConfig,
+    pub schedule: ScheduleConfig,
+    pub ddcci: DdcciConfig,
+    pub automation: AutomationConfig,
+    pub app_rules: Vec<AppRule>,
+    pub monitors: BTreeMap<String, MonitorConfig>,
+    pub profiles: BTreeMap<String, ProfileConfig>,
+    pub hotkeys: HotkeysConfig,
+}
+
+impl Default for LumosConfig {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "darkroom".to_string(),
+            ProfileConfig {
+                kelvin: 1900,
+                software_brightness: 60,
+                hardware_brightness: Some(15),
+                tint_rgb: Some([1.0, 0.12, 0.05]),
+            },
+        );
+
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            general: GeneralConfig::default(),
+            schedule: ScheduleConfig::default(),
+            ddcci: DdcciConfig::default(),
+            automation: AutomationConfig::default(),
+            app_rules: Vec::new(),
+            monitors: BTreeMap::new(),
+            profiles,
+            hotkeys: HotkeysConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub autostart: bool,
+    pub start_minimized: bool,
+    pub restore_gamma_on_exit: bool,
+    pub gamma_watchdog_interval_secs: u64,
+    pub extended_gamma_acknowledged: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            autostart: true,
+            start_minimized: true,
+            restore_gamma_on_exit: true,
+            gamma_watchdog_interval_secs: 5,
+            extended_gamma_acknowledged: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleMode {
+    #[default]
+    Solar,
+    Manual,
+    Static,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    pub mode: ScheduleMode,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub manual_sunrise: String,
+    pub manual_sunset: String,
+    pub transition_minutes: u32,
+    pub day_kelvin: u32,
+    pub night_kelvin: u32,
+    pub day_brightness: u8,
+    pub night_brightness: u8,
+    pub schedule_hardware_brightness: bool,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            mode: ScheduleMode::Solar,
+            latitude: None,
+            longitude: None,
+            manual_sunrise: "06:30".to_string(),
+            manual_sunset: "18:00".to_string(),
+            transition_minutes: 45,
+            day_kelvin: 6500,
+            night_kelvin: 3400,
+            day_brightness: 80,
+            night_brightness: 35,
+            schedule_hardware_brightness: true,
+        }
+    }
+}
+
+impl ScheduleConfig {
+    pub fn parsed_manual_sunrise(&self) -> Result<NaiveTime, ConfigError> {
+        NaiveTime::parse_from_str(self.manual_sunrise.trim(), "%H:%M").map_err(|e| {
+            ConfigError::Validation(format!(
+                "invalid schedule.manual_sunrise '{}': {e}",
+                self.manual_sunrise
+            ))
+        })
+    }
+
+    pub fn parsed_manual_sunset(&self) -> Result<NaiveTime, ConfigError> {
+        NaiveTime::parse_from_str(self.manual_sunset.trim(), "%H:%M").map_err(|e| {
+            ConfigError::Validation(format!(
+                "invalid schedule.manual_sunset '{}': {e}",
+                self.manual_sunset
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DdcciConfig {
+    pub enabled: bool,
+    pub eeprom_min_delta_percent: u8,
+    pub eeprom_min_interval_secs: u64,
+    pub slider_debounce_ms: u64,
+    pub max_retries: u32,
+}
+
+impl Default for DdcciConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            eeprom_min_delta_percent: 2,
+            eeprom_min_interval_secs: 60,
+            slider_debounce_ms: 250,
+            max_retries: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationConfig {
+    pub pause_on_fullscreen: bool,
+    pub fullscreen_ignore_list: Vec<String>,
+    pub transition_on_pause_ms: u64,
+}
+
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self {
+            pause_on_fullscreen: true,
+            fullscreen_ignore_list: vec!["explorer.exe".into(), "SearchHost.exe".into()],
+            transition_on_pause_ms: 1200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppRuleAction {
+    Pause,
+    Profile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRule {
+    pub process_name: String,
+    pub action: AppRuleAction,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendOverride {
+    #[default]
+    Auto,
+    Gdi,
+    Overlay,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomTintConfig {
+    pub enabled: bool,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+impl Default for CustomTintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    pub friendly_name: String,
+    pub sync_with_master: bool,
+    pub kelvin_offset: i32,
+    pub brightness_offset: i32,
+    pub backend_override: BackendOverride,
+    pub custom_tint: CustomTintConfig,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            friendly_name: String::new(),
+            sync_with_master: true,
+            kelvin_offset: 0,
+            brightness_offset: 0,
+            backend_override: BackendOverride::Auto,
+            custom_tint: CustomTintConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    pub kelvin: u32,
+    #[serde(default = "default_software_brightness")]
+    pub software_brightness: u8,
+    #[serde(default)]
+    pub hardware_brightness: Option<u8>,
+    #[serde(default)]
+    pub tint_rgb: Option<[f32; 3]>,
+}
+
+fn default_software_brightness() -> u8 {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub toggle_pause: String,
+    pub temp_warmer: String,
+    pub temp_cooler: String,
+    pub brightness_up: String,
+    pub brightness_down: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            toggle_pause: "Ctrl+Alt+P".to_string(),
+            temp_warmer: "Ctrl+Alt+Down".to_string(),
+            temp_cooler: "Ctrl+Alt+Up".to_string(),
+            brightness_up: "Ctrl+Alt+Right".to_string(),
+            brightness_down: "Ctrl+Alt+Left".to_string(),
+        }
+    }
+}
+
+impl LumosConfig {
+    /// Parses a TOML string and validates all fields.
+    pub fn from_toml_str(contents: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(contents)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Serializes this configuration to a pretty TOML string after validating.
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Loads and validates configuration from disk.
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path)?;
+        Self::from_toml_str(&content)
+    }
+
+    /// Loads configuration if `path` exists, or returns `LumosConfig::default()` if not found.
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        match fs::read_to_string(path) {
+            Ok(content) => Self::from_toml_str(&content),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(ConfigError::Io(err)),
+        }
+    }
+
+    /// Validates, writes to a sibling temporary file, flushes with `sync_all`,
+    /// and atomically replaces `path`.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+        let serialized = self.to_toml_string()?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let tmp_path = temp_sibling_path(path);
+        let write_result = (|| -> Result<(), std::io::Error> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io(err));
+        }
+
+        Ok(())
+    }
+
+    /// Resolves a profile by name from user-defined `[profiles]` first,
+    /// falling back to built-in presets (`reading`, `darkroom`, `movie`, `neutral`).
+    pub fn resolve_profile(&self, name: &str) -> Option<ProfileConfig> {
+        if let Some(found) = self.profiles.get(name) {
+            return Some(found.clone());
+        }
+        let trimmed = name.trim();
+        if let Some((_, found)) = self
+            .profiles
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(found.clone());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        match lower.as_str() {
+            "reading" => Some(ProfileConfig {
+                kelvin: 4100,
+                software_brightness: 90,
+                hardware_brightness: Some(65),
+                tint_rgb: None,
+            }),
+            "darkroom" => Some(ProfileConfig {
+                kelvin: 1900,
+                software_brightness: 60,
+                hardware_brightness: Some(15),
+                tint_rgb: Some([1.0, 0.12, 0.05]),
+            }),
+            "movie" => Some(ProfileConfig {
+                kelvin: 5600,
+                software_brightness: 100,
+                hardware_brightness: Some(80),
+                tint_rgb: None,
+            }),
+            "neutral" | "color_accurate_neutral" => Some(ProfileConfig {
+                kelvin: 6500,
+                software_brightness: 100,
+                hardware_brightness: None,
+                tint_rgb: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Validates invariants across all config sections.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.schema_version == 0 || self.schema_version > CURRENT_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+
+        validate_kelvin("schedule.day_kelvin", self.schedule.day_kelvin)?;
+        validate_kelvin("schedule.night_kelvin", self.schedule.night_kelvin)?;
+
+        if self.schedule.day_brightness > 100 || self.schedule.night_brightness > 100 {
+            return Err(ConfigError::Validation(
+                "schedule brightness values must be between 0 and 100".to_string(),
+            ));
+        }
+
+        if self.schedule.transition_minutes > 180 {
+            return Err(ConfigError::Validation(format!(
+                "schedule.transition_minutes ({}) must be <= 180",
+                self.schedule.transition_minutes
+            )));
+        }
+
+        if let Some(lat) = self.schedule.latitude
+            && (!lat.is_finite() || !(-90.0..=90.0).contains(&lat))
+        {
+            return Err(ConfigError::Validation(format!(
+                "schedule.latitude ({lat}) must be finite and within [-90, 90]"
+            )));
+        }
+
+        if let Some(lon) = self.schedule.longitude
+            && (!lon.is_finite() || !(-180.0..=180.0).contains(&lon))
+        {
+            return Err(ConfigError::Validation(format!(
+                "schedule.longitude ({lon}) must be finite and within [-180, 180]"
+            )));
+        }
+
+        if self.schedule.mode == ScheduleMode::Solar
+            && (self.schedule.latitude.is_some() ^ self.schedule.longitude.is_some())
+        {
+            return Err(ConfigError::Validation(
+                "schedule.latitude and schedule.longitude must both be set in solar mode"
+                    .to_string(),
+            ));
+        }
+
+        self.schedule.parsed_manual_sunrise()?;
+        self.schedule.parsed_manual_sunset()?;
+
+        if self.ddcci.eeprom_min_delta_percent > 100 {
+            return Err(ConfigError::Validation(
+                "ddcci.eeprom_min_delta_percent must be <= 100".to_string(),
+            ));
+        }
+
+        for rule in &self.app_rules {
+            if rule.process_name.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "app_rules.process_name cannot be empty".to_string(),
+                ));
+            }
+            if rule.action == AppRuleAction::Profile {
+                let profile = rule.profile_name.as_deref().unwrap_or("").trim();
+                if profile.is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "app rule for '{}' with action 'profile' requires non-empty profile_name",
+                        rule.process_name
+                    )));
+                }
+            }
+        }
+
+        for (id, mon) in &self.monitors {
+            if id.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "monitor key in [monitors] cannot be empty".to_string(),
+                ));
+            }
+            validate_rgb_array(
+                &format!("monitors.{id}.custom_tint"),
+                [mon.custom_tint.r, mon.custom_tint.g, mon.custom_tint.b],
+            )?;
+        }
+
+        for (name, profile) in &self.profiles {
+            validate_kelvin(&format!("profiles.{name}.kelvin"), profile.kelvin)?;
+            if !(10..=100).contains(&profile.software_brightness) {
+                return Err(ConfigError::Validation(format!(
+                    "profiles.{name}.software_brightness ({}) must be in 10..=100",
+                    profile.software_brightness
+                )));
+            }
+            if let Some(hw) = profile.hardware_brightness
+                && hw > 100
+            {
+                return Err(ConfigError::Validation(format!(
+                    "profiles.{name}.hardware_brightness ({hw}) must be <= 100"
+                )));
+            }
+            if let Some(rgb) = profile.tint_rgb {
+                validate_rgb_array(&format!("profiles.{name}.tint_rgb"), rgb)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_kelvin(field: &str, kelvin: u32) -> Result<(), ConfigError> {
+    if !(1000..=10_000).contains(&kelvin) {
+        return Err(ConfigError::Validation(format!(
+            "{field} ({kelvin}K) must be within 1000..=10000"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rgb_array(field: &str, rgb: [f32; 3]) -> Result<(), ConfigError> {
+    for (idx, val) in rgb.iter().enumerate() {
+        if !val.is_finite() || !(0.0..=1.0).contains(val) {
+            return Err(ConfigError::Validation(format!(
+                "{field}[{idx}] ({val}) must be finite and within [0.0, 1.0]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_sibling_path(target: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_name = format!("{file_name}.tmp.{pid}.{seq}");
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("lumos_config_test_{tag}_{pid}_{nanos}_{seq}"));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn parses_spec_example_toml_verbatim() {
+        let spec_toml = r#"
+schema_version = 1
+
+[general]
+autostart = true
+start_minimized = true
+restore_gamma_on_exit = true
+gamma_watchdog_interval_secs = 5
+extended_gamma_acknowledged = false
+
+[schedule]
+mode = "solar"
+latitude = 14.2783
+longitude = 121.4150
+manual_sunrise = "06:30"
+manual_sunset = "18:00"
+transition_minutes = 45
+day_kelvin = 6500
+night_kelvin = 3200
+day_brightness = 80
+night_brightness = 35
+schedule_hardware_brightness = true
+
+[ddcci]
+enabled = true
+eeprom_min_delta_percent = 2
+eeprom_min_interval_secs = 60
+slider_debounce_ms = 250
+max_retries = 3
+
+[automation]
+pause_on_fullscreen = true
+fullscreen_ignore_list = ["explorer.exe", "SearchHost.exe"]
+transition_on_pause_ms = 1200
+
+[[app_rules]]
+process_name = "Photoshop.exe"
+action = "pause"
+
+[[app_rules]]
+process_name = "Code.exe"
+action = "profile"
+profile_name = "focus_warm"
+
+[monitors."DEL_41A2_SN12345"]
+friendly_name = "Dell U2723QE"
+sync_with_master = true
+kelvin_offset = 200
+brightness_offset = 0
+backend_override = "auto"
+custom_tint = { enabled = false, r = 1.0, g = 0.95, b = 0.85 }
+
+[profiles.darkroom]
+kelvin = 1900
+software_brightness = 60
+hardware_brightness = 15
+tint_rgb = [1.0, 0.12, 0.05]
+
+[hotkeys]
+toggle_pause = "Ctrl+Alt+P"
+temp_warmer = "Ctrl+Alt+Down"
+temp_cooler = "Ctrl+Alt+Up"
+brightness_up = "Ctrl+Alt+Right"
+brightness_down = "Ctrl+Alt+Left"
+"#;
+
+        let cfg = LumosConfig::from_toml_str(spec_toml).expect("SPEC TOML must parse");
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.schedule.mode, ScheduleMode::Solar);
+        assert!((cfg.schedule.latitude.unwrap() - 14.2783).abs() < 1e-12);
+        assert_eq!(cfg.app_rules.len(), 2);
+        assert_eq!(cfg.monitors["DEL_41A2_SN12345"].kelvin_offset, 200);
+        assert_eq!(cfg.profiles["darkroom"].kelvin, 1900);
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_version_and_bad_values() {
+        let future = "schema_version = 99\n";
+        let err = LumosConfig::from_toml_str(future).unwrap_err();
+        assert!(matches!(err, ConfigError::UnsupportedSchemaVersion { .. }));
+
+        let bad_time = r#"
+schema_version = 1
+[schedule]
+manual_sunrise = "25:99"
+"#;
+        let bad_time_res = LumosConfig::from_toml_str(bad_time);
+        assert!(matches!(bad_time_res, Err(ConfigError::Validation(_))));
+
+        let bad_lat = r#"
+schema_version = 1
+[schedule]
+latitude = 95.0
+"#;
+        let bad_lat_res = LumosConfig::from_toml_str(bad_lat);
+        assert!(matches!(bad_lat_res, Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn atomic_save_and_load_round_trip_leaves_no_temp_files() {
+        let dir = unique_test_dir("atomic");
+        let path = dir.join("nested").join("config.toml");
+
+        let mut cfg = LumosConfig {
+            schedule: ScheduleConfig {
+                latitude: Some(35.6762),
+                longitude: Some(139.6503),
+                ..ScheduleConfig::default()
+            },
+            ..LumosConfig::default()
+        };
+        cfg.save_atomic(&path).expect("first save");
+
+        // Overwrite existing file cleanly
+        cfg.schedule.night_kelvin = 2700;
+        cfg.save_atomic(&path).expect("overwrite save");
+
+        let loaded = LumosConfig::load_from_path(&path).expect("reload");
+        assert_eq!(loaded, cfg);
+
+        let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_or_default_returns_default_only_when_missing() {
+        let dir = unique_test_dir("missing");
+        let missing = dir.join("does_not_exist.toml");
+        let loaded = LumosConfig::load_or_default(&missing).expect("missing returns default");
+        assert_eq!(loaded, LumosConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_atomic_saves_use_unique_temp_paths() {
+        let p1 = temp_sibling_path(Path::new("config.toml"));
+        let p2 = temp_sibling_path(Path::new("config.toml"));
+        assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn rejects_partial_coordinates_in_solar_mode() {
+        let lat_only = r#"
+schema_version = 1
+[schedule]
+mode = "solar"
+latitude = 14.2783
+"#;
+        let lat_only_res = LumosConfig::from_toml_str(lat_only);
+        assert!(matches!(lat_only_res, Err(ConfigError::Validation(_))));
+
+        let lon_only = r#"
+schema_version = 1
+[schedule]
+mode = "solar"
+longitude = 121.4150
+"#;
+        let lon_only_res = LumosConfig::from_toml_str(lon_only);
+        assert!(matches!(lon_only_res, Err(ConfigError::Validation(_))));
+
+        let default_no_coords = r#"
+schema_version = 1
+[schedule]
+mode = "solar"
+"#;
+        assert!(LumosConfig::from_toml_str(default_no_coords).is_ok());
+
+        let manual_partial = r#"
+schema_version = 1
+[schedule]
+mode = "manual"
+latitude = 14.2783
+"#;
+        assert!(LumosConfig::from_toml_str(manual_partial).is_ok());
+    }
+}

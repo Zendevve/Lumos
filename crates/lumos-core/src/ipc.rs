@@ -1,0 +1,346 @@
+//! Shared JSON-RPC 2.0 IPC protocol types for `--daemon`, `--ui`, and `cli`.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::schedule::{NextSolarEvent, SolarPhase};
+
+/// Windows Named Pipe endpoint shared between daemon, UI, and CLI.
+pub const IPC_PIPE_NAME: &str = r"\\.\pipe\lumos-ipc-v1";
+
+pub const JSONRPC_VERSION: &str = "2.0";
+
+pub const RPC_PARSE_ERROR: i32 = -32700;
+pub const RPC_INVALID_REQUEST: i32 = -32600;
+pub const RPC_METHOD_NOT_FOUND: i32 = -32601;
+pub const RPC_INVALID_PARAMS: i32 = -32602;
+pub const RPC_INTERNAL_ERROR: i32 = -32603;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RpcId {
+    Number(i64),
+    Str(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<RpcId>,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: Option<RpcId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl JsonRpcResponse {
+    pub fn success(id: Option<RpcId>, result: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn failure(id: Option<RpcId>, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
+}
+
+/// Pause modes matching SPEC 5.6: `"none" | "indefinite" | "until_sunrise" | { "minutes": u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseMode {
+    None,
+    Indefinite,
+    UntilSunrise,
+    Minutes(u32),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PauseKeyword {
+    None,
+    Indefinite,
+    UntilSunrise,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseMinutes {
+    minutes: u32,
+}
+
+impl Serialize for PauseMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::None => PauseKeyword::None.serialize(serializer),
+            Self::Indefinite => PauseKeyword::Indefinite.serialize(serializer),
+            Self::UntilSunrise => PauseKeyword::UntilSunrise.serialize(serializer),
+            Self::Minutes(minutes) => PauseMinutes { minutes: *minutes }.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PauseMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Ok(keyword) = serde_json::from_value::<PauseKeyword>(value.clone()) {
+            return Ok(match keyword {
+                PauseKeyword::None => Self::None,
+                PauseKeyword::Indefinite => Self::Indefinite,
+                PauseKeyword::UntilSunrise => Self::UntilSunrise,
+            });
+        }
+        if let Ok(mins) = serde_json::from_value::<PauseMinutes>(value) {
+            return Ok(Self::Minutes(mins.minutes));
+        }
+        Err(serde::de::Error::custom(
+            "expected \"none\", \"indefinite\", \"until_sunrise\", or {\"minutes\": <u32>}",
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetOverrideParams {
+    #[serde(default)]
+    pub monitor_id: Option<String>,
+    #[serde(default)]
+    pub kelvin: Option<u32>,
+    #[serde(default)]
+    pub sw_brightness: Option<f32>,
+    #[serde(default)]
+    pub hw_brightness: Option<u8>,
+    #[serde(default)]
+    pub commit_hardware: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPauseParams {
+    pub mode: PauseMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyProfileParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateConfigParams {
+    pub patch: serde_json::Value,
+}
+
+/// Strongly typed Lumos IPC commands mapped to JSON-RPC method names.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LumosCommand {
+    GetStatus,
+    SetOverride(SetOverrideParams),
+    SetPause(SetPauseParams),
+    ApplyProfile(ApplyProfileParams),
+    ReturnToAuto,
+    UpdateConfig(UpdateConfigParams),
+    SubscribeEvents,
+    Shutdown,
+}
+
+impl LumosCommand {
+    pub fn into_request(self, id: Option<RpcId>) -> Result<JsonRpcRequest, serde_json::Error> {
+        let (method, params) = match self {
+            Self::GetStatus => ("get_status", serde_json::json!({})),
+            Self::SetOverride(p) => ("set_override", serde_json::to_value(p)?),
+            Self::SetPause(p) => ("set_pause", serde_json::to_value(p)?),
+            Self::ApplyProfile(p) => ("apply_profile", serde_json::to_value(p)?),
+            Self::ReturnToAuto => ("return_to_auto", serde_json::json!({})),
+            Self::UpdateConfig(p) => ("update_config", serde_json::to_value(p)?),
+            Self::SubscribeEvents => ("subscribe_events", serde_json::json!({})),
+            Self::Shutdown => ("shutdown", serde_json::json!({})),
+        };
+        Ok(JsonRpcRequest {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id,
+            method: method.to_string(),
+            params,
+        })
+    }
+
+    pub fn from_request(req: &JsonRpcRequest) -> Result<Self, RpcError> {
+        if req.jsonrpc != JSONRPC_VERSION {
+            return Err(RpcError {
+                code: RPC_INVALID_REQUEST,
+                message: format!("unsupported jsonrpc version '{}'", req.jsonrpc),
+                data: None,
+            });
+        }
+
+        let parse_params = |val: &serde_json::Value| -> serde_json::Value {
+            if val.is_null() {
+                serde_json::json!({})
+            } else {
+                val.clone()
+            }
+        };
+
+        match req.method.as_str() {
+            "get_status" => Ok(Self::GetStatus),
+            "set_override" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetOverride)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_pause" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetPause)
+                .map_err(|e| invalid_params(e.to_string())),
+            "apply_profile" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::ApplyProfile)
+                .map_err(|e| invalid_params(e.to_string())),
+            "return_to_auto" => Ok(Self::ReturnToAuto),
+            "update_config" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::UpdateConfig)
+                .map_err(|e| invalid_params(e.to_string())),
+            "subscribe_events" => Ok(Self::SubscribeEvents),
+            "shutdown" => Ok(Self::Shutdown),
+            other => Err(RpcError {
+                code: RPC_METHOD_NOT_FOUND,
+                message: format!("unknown method '{other}'"),
+                data: None,
+            }),
+        }
+    }
+}
+
+fn invalid_params(msg: String) -> RpcError {
+    RpcError {
+        code: RPC_INVALID_PARAMS,
+        message: msg,
+        data: None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorStatus {
+    pub id: String,
+    pub friendly_name: String,
+    pub is_primary: bool,
+    pub hdr_active: bool,
+    pub supports_ddcci: bool,
+    pub supports_wmi_brightness: bool,
+    pub current_kelvin: u32,
+    pub software_brightness: f32,
+    pub hardware_brightness: Option<u8>,
+    pub override_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub version: String,
+    pub active_source: String,
+    pub solar_phase: SolarPhase,
+    pub next_event: Option<NextSolarEvent>,
+    pub pause_remaining_secs: Option<u64>,
+    pub extended_gamma_unlocked: bool,
+    pub monitors: Vec<MonitorStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    StateChanged(DaemonStatus),
+    TopologyChanged {
+        monitors: Vec<MonitorStatus>,
+    },
+    HdrModeChanged {
+        monitor_id: String,
+        hdr_active: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_mode_matches_spec_json_format() {
+        let to_json = |mode: &PauseMode| serde_json::to_string(mode).unwrap();
+        assert_eq!(to_json(&PauseMode::None), r#""none""#);
+        assert_eq!(to_json(&PauseMode::Indefinite), r#""indefinite""#);
+        assert_eq!(to_json(&PauseMode::UntilSunrise), r#""until_sunrise""#);
+        assert_eq!(to_json(&PauseMode::Minutes(45)), r#"{"minutes":45}"#);
+
+        let from_json = |s: &str| serde_json::from_str::<PauseMode>(s).unwrap();
+        assert_eq!(from_json(r#""until_sunrise""#), PauseMode::UntilSunrise);
+        assert_eq!(from_json(r#"{"minutes":15}"#), PauseMode::Minutes(15));
+        assert!(serde_json::from_str::<PauseMode>(r#"{"minutes":15,"extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn rpc_commands_round_trip() {
+        let cmd = LumosCommand::SetOverride(SetOverrideParams {
+            monitor_id: Some("DEL_41A2".to_string()),
+            kelvin: Some(3400),
+            sw_brightness: Some(0.85),
+            hw_brightness: Some(60),
+            commit_hardware: true,
+        });
+        let req = cmd.clone().into_request(Some(RpcId::Number(42))).unwrap();
+        let json = serde_json::to_string(&req).unwrap();
+        let decoded_req: JsonRpcRequest = serde_json::from_str(&json).unwrap();
+        let parsed_cmd = LumosCommand::from_request(&decoded_req).unwrap();
+        assert_eq!(parsed_cmd, cmd);
+    }
+
+    #[test]
+    fn unknown_method_and_bad_version_return_proper_rpc_errors() {
+        let bad_ver = JsonRpcRequest {
+            jsonrpc: "1.0".to_string(),
+            id: Some(RpcId::Number(1)),
+            method: "get_status".to_string(),
+            params: serde_json::Value::Null,
+        };
+        let err = LumosCommand::from_request(&bad_ver).unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_REQUEST);
+
+        let unknown = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RpcId::Str("abc".to_string())),
+            method: "nonexistent".to_string(),
+            params: serde_json::Value::Null,
+        };
+        let err = LumosCommand::from_request(&unknown).unwrap_err();
+        assert_eq!(err.code, RPC_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn daemon_event_serializes_tagged() {
+        let evt = DaemonEvent::HdrModeChanged {
+            monitor_id: "LG_123".to_string(),
+            hdr_active: true,
+        };
+        let json = serde_json::to_string(&evt).unwrap();
+        let decoded: DaemonEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, evt);
+    }
+}

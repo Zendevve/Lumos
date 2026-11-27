@@ -1,0 +1,120 @@
+# Lumos — Technical Specification
+
+## 1. Configuration Schema (`%APPDATA%\Lumos\config.toml`)
+
+Atomic write strategy: serialize pretty TOML to a sibling temp file, call `sync_all()`, and atomically rename over `config.toml`.
+
+```toml
+schema_version = 1
+
+[general]
+autostart = true
+start_minimized = true
+restore_gamma_on_exit = true
+gamma_watchdog_interval_secs = 5
+extended_gamma_acknowledged = false
+
+[schedule]
+mode = "solar"                     # "solar" | "manual" | "static"
+latitude = 14.2783
+longitude = 121.4150
+manual_sunrise = "06:30"
+manual_sunset = "18:00"
+transition_minutes = 45
+day_kelvin = 6500
+night_kelvin = 3200
+day_brightness = 80
+night_brightness = 35
+schedule_hardware_brightness = true
+
+[ddcci]
+enabled = true
+eeprom_min_delta_percent = 2
+eeprom_min_interval_secs = 60
+slider_debounce_ms = 250
+max_retries = 3
+
+[automation]
+pause_on_fullscreen = true
+fullscreen_ignore_list = ["explorer.exe", "SearchHost.exe"]
+transition_on_pause_ms = 1200
+
+[[app_rules]]
+process_name = "Photoshop.exe"
+action = "pause"
+
+[[app_rules]]
+process_name = "Code.exe"
+action = "profile"
+profile_name = "focus_warm"
+
+[monitors."DEL_41A2_SN12345"]
+friendly_name = "Dell U2723QE"
+sync_with_master = true
+kelvin_offset = 200
+brightness_offset = 0
+backend_override = "auto"          # "auto" | "gdi" | "overlay" | "disabled"
+custom_tint = { enabled = false, r = 1.0, g = 0.95, b = 0.85 }
+
+[profiles.darkroom]
+kelvin = 1900
+software_brightness = 60
+hardware_brightness = 15
+tint_rgb = [1.0, 0.12, 0.05]
+
+[hotkeys]
+toggle_pause = "Ctrl+Alt+P"
+temp_warmer = "Ctrl+Alt+Down"
+temp_cooler = "Ctrl+Alt+Up"
+brightness_up = "Ctrl+Alt+Right"
+brightness_down = "Ctrl+Alt+Left"
+```
+
+## 2. State Machine & Override Priority Stack
+
+At each evaluation tick, each monitor's `TargetDisplayState` is resolved strictly top-down:
+
+1. **System Exit / Shutdown Override:** Neutral (`6500K`, `[1.0, 1.0, 1.0]`, `1.0` software brightness, hardware untouched, immediate `0 ms`).
+2. **Manual Pause Override:** Active while user pause (`Indefinite`, `Until(ts)`, `UntilSunrise`) is non-expired -> Neutral (`6500K`, `1.0` software brightness).
+3. **Foreground App Rule / Fullscreen Override:** Active if foreground process matches `app_rules` (`Pause` or `Profile`) or `pause_on_fullscreen` triggers outside `fullscreen_ignore_list`.
+4. **Manual Profile / Interactive Override:** Active when a profile is selected or interactive slider values are adjusted (persists until next solar transition or `return_to_auto`).
+5. **Scheduled Curve Baseline:** Continuous cosine-eased evaluation from `schedule.rs` + per-monitor calibration offsets (`kelvin_offset`, `brightness_offset`, `custom_tint`, or independent override when `sync_with_master = false`).
+
+### Smooth Interpolation & DDC/CI Guard
+
+- GDI LUT transitions interpolate via half-cosine easing over `transition_on_pause_ms` at 30 Hz and stop completely once `current` matches `target` within epsilon `0.001`.
+- DDC/CI writes NEVER tick at animation frequency: scheduled writes require `delta >= eeprom_min_delta_percent` and `elapsed >= eeprom_min_interval_secs`; interactive drags debounce `>= 250 ms` or require `commit_hardware: true`.
+
+## 3. Color Science (`1000K..=10000K`)
+
+- `1667K <= T <= 4000K` and `4000K < T <= 25000K`: Kim et al. (2002) CIE 1931 Planckian locus `(x, y)` polynomials converted from CIE `XYZ` to linear sRGB, white-point calibrated to `6500K` so `kelvin_to_rgb(6500.0) == [1.0, 1.0, 1.0]`, and sRGB gamma-companded for display-domain 16-bit LUT application.
+- `1000K <= T < 1667K`: Smooth red-shift taper preserving monotonic warmth down to candlelight/darkroom levels.
+- **16-bit LUT (`[u16; 256]` per channel):**
+  `val_c[i] = clamp(round((i / 255.0) * mul_c * sw_brightness * 65535.0), 0, 65535)` with monotonic non-decreasing enforcement and Windows GDI readability floor (`>= 0.502` effective channel scale unless `GdiIcmGammaRange = 256` is unlocked).
+
+## 4. Solar Ephemeris Math
+
+- Offline NOAA Solar Calculation (Jean Meeus simplified equations) with iterative refinement (< 1 s convergence).
+- Standard sunrise/sunset zenith `90.833°` (elevation `-0.833°` with atmospheric refraction); civil twilight zenith `96.0°`.
+- Handles polar day, polar night, exact poles (`±90°`), and UTC/local date boundary crossings cleanly.
+
+## 5. Display Backend Trait
+
+Defined in `crates/lumos-display/src/lib.rs`:
+- `enumerate_monitors(&self) -> Result<Vec<MonitorInfo>, DisplayError>`
+- `apply_color(&self, monitor: &MonitorInfo, cmd: &DisplayCommand) -> Result<(), DisplayError>`
+- `read_hardware_brightness(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError>`
+- `set_hardware_brightness(&self, monitor: &MonitorInfo, percent: u8) -> Result<(), DisplayError>`
+- `reset_all(&self) -> Result<(), DisplayError>`
+
+## 6. Named Pipe IPC (`\\.\pipe\lumos-ipc-v1`)
+
+Newline-delimited JSON-RPC 2.0 requests:
+- `get_status`
+- `set_override { monitor_id, kelvin, sw_brightness, hw_brightness, commit_hardware }`
+- `set_pause { mode: "none" | "indefinite" | "until_sunrise" | { "minutes": u32 } }`
+- `apply_profile { name }`
+- `return_to_auto`
+- `update_config { patch }`
+- `subscribe_events` (`StateChanged`, `TopologyChanged`, `HdrModeChanged`)
+- `shutdown`

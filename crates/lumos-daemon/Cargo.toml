@@ -1,0 +1,20 @@
+[package]
+name = "lumos-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Background coordinator daemon uniting scheduler, Win32 hooks, display HAL, and Named Pipe IPC."
+
+[dependencies]
+lumos-core.workspace = true
+lumos-display.workspace = true
+lumos-win32.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

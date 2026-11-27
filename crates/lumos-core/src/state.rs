@@ -1,0 +1,1045 @@
+//! Deterministic override priority state machine, smooth LUT interpolator,
+//! and EEPROM-safe DDC/CI write guard.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::color::{MAX_KELVIN, MIN_KELVIN, NEUTRAL_KELVIN, kelvin_to_rgb};
+use crate::config::{AppRuleAction, BackendOverride, DdcciConfig, LumosConfig, MonitorConfig};
+use crate::ipc::PauseMode;
+use crate::schedule::{ScheduleEvaluation, evaluate_schedule, smooth_cosine};
+
+const CONVERGENCE_EPSILON: f32 = 0.001;
+
+/// Desired color/brightness state for a single display at a point in time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TargetDisplayState {
+    pub kelvin: f64,
+    pub rgb_multiplier: [f32; 3],
+    pub sw_brightness: f32,
+    pub hw_brightness: Option<u8>,
+}
+
+impl TargetDisplayState {
+    pub fn neutral() -> Self {
+        Self {
+            kelvin: NEUTRAL_KELVIN,
+            rgb_multiplier: [1.0, 1.0, 1.0],
+            sw_brightness: 1.0,
+            hw_brightness: None,
+        }
+    }
+
+    pub fn from_kelvin(kelvin: f64, sw_brightness: f32, hw_brightness: Option<u8>) -> Self {
+        let clamped_k = if kelvin.is_finite() {
+            kelvin.clamp(MIN_KELVIN, MAX_KELVIN)
+        } else {
+            NEUTRAL_KELVIN
+        };
+        let sw = if sw_brightness.is_finite() {
+            sw_brightness.clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            kelvin: clamped_k,
+            rgb_multiplier: kelvin_to_rgb(clamped_k),
+            sw_brightness: sw,
+            hw_brightness: hw_brightness.map(|b| b.min(100)),
+        }
+    }
+
+    pub fn approx_eq(&self, other: &Self, epsilon: f32) -> bool {
+        (self.rgb_multiplier[0] - other.rgb_multiplier[0]).abs() <= epsilon
+            && (self.rgb_multiplier[1] - other.rgb_multiplier[1]).abs() <= epsilon
+            && (self.rgb_multiplier[2] - other.rgb_multiplier[2]).abs() <= epsilon
+            && (self.sw_brightness - other.sw_brightness).abs() <= epsilon
+            && self.hw_brightness == other.hw_brightness
+    }
+}
+
+/// Active priority tier governing display output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideSource {
+    SystemExit,
+    ManualPause,
+    AppRule {
+        process_name: String,
+        profile_name: Option<String>,
+    },
+    FullscreenPause {
+        process_name: String,
+    },
+    ManualProfile {
+        name: String,
+    },
+    ManualInteractive,
+    MonitorIndependent,
+    MonitorDisabled,
+    Scheduled,
+}
+
+impl OverrideSource {
+    pub fn label(&self) -> String {
+        match self {
+            Self::SystemExit => "system_exit".to_string(),
+            Self::ManualPause => "manual_pause".to_string(),
+            Self::AppRule {
+                process_name,
+                profile_name: Some(p),
+            } => format!("app_rule:{process_name}->{p}"),
+            Self::AppRule {
+                process_name,
+                profile_name: None,
+            } => format!("app_pause:{process_name}"),
+            Self::FullscreenPause { process_name } => format!("fullscreen_pause:{process_name}"),
+            Self::ManualProfile { name } => format!("profile:{name}"),
+            Self::ManualInteractive => "manual_override".to_string(),
+            Self::MonitorIndependent => "monitor_independent".to_string(),
+            Self::MonitorDisabled => "disabled".to_string(),
+            Self::Scheduled => "scheduled".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseState {
+    pub mode: PauseMode,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ManualOverride {
+    pub kelvin: Option<u32>,
+    pub sw_brightness: Option<f32>,
+    pub hw_brightness: Option<u8>,
+    /// If set, this interactive override auto-clears once `now >= clear_at`.
+    pub clear_at_next_transition: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForegroundContext {
+    pub process_name: Option<String>,
+    pub is_fullscreen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedMonitorState {
+    pub source: OverrideSource,
+    pub target: TargetDisplayState,
+    pub transition_ms: u64,
+}
+
+/// Central deterministic override state machine (Priority:
+/// SystemExit > ManualPause > AppRule/Fullscreen > ManualProfile/Override > Schedule).
+#[derive(Debug, Clone)]
+pub struct StateMachine {
+    pub exiting: bool,
+    pub pause: Option<PauseState>,
+    pub active_profile: Option<String>,
+    pub master_override: Option<ManualOverride>,
+    pub monitor_overrides: BTreeMap<String, ManualOverride>,
+    pub foreground: ForegroundContext,
+}
+
+impl Default for StateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StateMachine {
+    pub fn new() -> Self {
+        Self {
+            exiting: false,
+            pause: None,
+            active_profile: None,
+            master_override: None,
+            monitor_overrides: BTreeMap::new(),
+            foreground: ForegroundContext::default(),
+        }
+    }
+
+    pub fn request_exit(&mut self) {
+        self.exiting = true;
+    }
+
+    pub fn set_pause(
+        &mut self,
+        mode: PauseMode,
+        now: DateTime<Utc>,
+        schedule_eval: &ScheduleEvaluation,
+    ) {
+        self.pause = match mode {
+            PauseMode::None => None,
+            PauseMode::Indefinite => Some(PauseState {
+                mode,
+                expires_at: None,
+            }),
+            PauseMode::Minutes(mins) => Some(PauseState {
+                mode,
+                expires_at: Some(now + Duration::minutes(i64::from(mins))),
+            }),
+            PauseMode::UntilSunrise => Some(PauseState {
+                mode,
+                expires_at: schedule_eval.next_sunrise,
+            }),
+        };
+    }
+
+    pub fn apply_profile(&mut self, profile_name: impl Into<String>) {
+        self.active_profile = Some(profile_name.into());
+        self.master_override = None;
+    }
+
+    pub fn set_override(
+        &mut self,
+        monitor_id: Option<&str>,
+        kelvin: Option<u32>,
+        sw_brightness: Option<f32>,
+        hw_brightness: Option<u8>,
+        next_transition_at: Option<DateTime<Utc>>,
+    ) {
+        match monitor_id {
+            Some(id) => {
+                let prev = self.monitor_overrides.get(id);
+                let entry = ManualOverride {
+                    kelvin: kelvin.or_else(|| prev.and_then(|p| p.kelvin)),
+                    sw_brightness: sw_brightness.or_else(|| prev.and_then(|p| p.sw_brightness)),
+                    hw_brightness: hw_brightness.or_else(|| prev.and_then(|p| p.hw_brightness)),
+                    clear_at_next_transition: next_transition_at,
+                };
+                self.monitor_overrides.insert(id.to_string(), entry);
+            }
+            None => {
+                self.active_profile = None;
+                let prev = self.master_override.as_ref();
+                self.master_override = Some(ManualOverride {
+                    kelvin: kelvin.or_else(|| prev.and_then(|p| p.kelvin)),
+                    sw_brightness: sw_brightness.or_else(|| prev.and_then(|p| p.sw_brightness)),
+                    hw_brightness: hw_brightness.or_else(|| prev.and_then(|p| p.hw_brightness)),
+                    clear_at_next_transition: next_transition_at,
+                });
+            }
+        }
+    }
+
+    pub fn return_to_auto(&mut self) {
+        self.pause = None;
+        self.active_profile = None;
+        self.master_override = None;
+        self.monitor_overrides.clear();
+    }
+
+    /// Expires any time-bounded pauses or boundary-scoped manual overrides.
+    pub fn expire_timers(&mut self, now: DateTime<Utc>) {
+        if let Some(pause) = &self.pause
+            && let Some(exp) = pause.expires_at
+            && now >= exp
+        {
+            self.pause = None;
+        }
+
+        if let Some(ov) = &self.master_override
+            && let Some(clear_at) = ov.clear_at_next_transition
+            && now >= clear_at
+        {
+            self.master_override = None;
+        }
+
+        self.monitor_overrides.retain(|_, ov| {
+            ov.clear_at_next_transition
+                .is_none_or(|clear_at| now < clear_at)
+        });
+    }
+
+    /// Resolves the master/global state plus per-monitor state for `monitor_id`.
+    pub fn resolve_monitor(
+        &mut self,
+        monitor_id: &str,
+        config: &LumosConfig,
+        now: DateTime<Utc>,
+        utc_offset_seconds: i32,
+    ) -> (ScheduleEvaluation, ResolvedMonitorState) {
+        self.expire_timers(now);
+        let schedule_eval = evaluate_schedule(&config.schedule, now, utc_offset_seconds);
+        let mon_cfg = config.monitors.get(monitor_id);
+
+        if let Some(cfg) = mon_cfg
+            && cfg.backend_override == BackendOverride::Disabled
+        {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::MonitorDisabled,
+                    target: TargetDisplayState::neutral(),
+                    transition_ms: 0,
+                },
+            );
+        }
+
+        // Tier 1: System Exit
+        if self.exiting {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::SystemExit,
+                    target: TargetDisplayState::neutral(),
+                    transition_ms: 0,
+                },
+            );
+        }
+
+        // Tier 2: Manual Pause
+        if self.pause.is_some() {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::ManualPause,
+                    target: TargetDisplayState::neutral(),
+                    transition_ms: config.automation.transition_on_pause_ms,
+                },
+            );
+        }
+
+        // Tier 3: Foreground App Rules & Fullscreen Detection
+        if let Some(proc_raw) = &self.foreground.process_name {
+            let proc_exe = extract_exe_name(proc_raw);
+            let rules = &config.app_rules;
+            if let Some(rule) = rules
+                .iter()
+                .find(|r| extract_exe_name(&r.process_name).eq_ignore_ascii_case(proc_exe))
+            {
+                match rule.action {
+                    AppRuleAction::Pause => {
+                        return (
+                            schedule_eval,
+                            ResolvedMonitorState {
+                                source: OverrideSource::AppRule {
+                                    process_name: proc_exe.to_string(),
+                                    profile_name: None,
+                                },
+                                target: TargetDisplayState::neutral(),
+                                transition_ms: config.automation.transition_on_pause_ms,
+                            },
+                        );
+                    }
+                    AppRuleAction::Profile => {
+                        if let Some(profile_name) = &rule.profile_name
+                            && let Some(target) = resolve_profile_target(config, profile_name)
+                        {
+                            return (
+                                schedule_eval,
+                                ResolvedMonitorState {
+                                    source: OverrideSource::AppRule {
+                                        process_name: proc_exe.to_string(),
+                                        profile_name: Some(profile_name.clone()),
+                                    },
+                                    target: apply_monitor_tint(target, mon_cfg),
+                                    transition_ms: config.automation.transition_on_pause_ms,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            let ignore_list = &config.automation.fullscreen_ignore_list;
+            if self.foreground.is_fullscreen
+                && config.automation.pause_on_fullscreen
+                && !ignore_list
+                    .iter()
+                    .any(|ign| extract_exe_name(ign).eq_ignore_ascii_case(proc_exe))
+            {
+                return (
+                    schedule_eval,
+                    ResolvedMonitorState {
+                        source: OverrideSource::FullscreenPause {
+                            process_name: proc_exe.to_string(),
+                        },
+                        target: TargetDisplayState::neutral(),
+                        transition_ms: config.automation.transition_on_pause_ms,
+                    },
+                );
+            }
+        }
+
+        // Baseline schedule target (used as fallback fields for partial overrides)
+        let baseline_hw = if config.schedule.schedule_hardware_brightness {
+            Some(schedule_eval.brightness.round().clamp(0.0, 100.0) as u8)
+        } else {
+            None
+        };
+
+        // Tier 4a: Per-monitor independent override when `sync_with_master == false`
+        // or no master profile/interactive override is active.
+        let sync_with_master = mon_cfg.is_none_or(|m| m.sync_with_master);
+        if let Some(mon_ov) = self.monitor_overrides.get(monitor_id)
+            && (!sync_with_master
+                || (self.master_override.is_none() && self.active_profile.is_none()))
+        {
+            let kelvin = match mon_ov.kelvin {
+                Some(k) => f64::from(k),
+                None => {
+                    let offset = f64::from(mon_cfg.map(|m| m.kelvin_offset).unwrap_or(0));
+                    (schedule_eval.kelvin + offset).clamp(MIN_KELVIN, MAX_KELVIN)
+                }
+            };
+            let sw = mon_ov.sw_brightness.unwrap_or(1.0);
+            let hw = match mon_ov.hw_brightness {
+                Some(h) => Some(h.min(100)),
+                None => baseline_hw.map(|b| {
+                    let offset = mon_cfg.map(|m| m.brightness_offset).unwrap_or(0);
+                    apply_brightness_offset(b, offset)
+                }),
+            };
+            let base = TargetDisplayState::from_kelvin(kelvin, sw, hw);
+            let target = apply_monitor_tint(base, mon_cfg);
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::MonitorIndependent,
+                    target,
+                    transition_ms: 250,
+                },
+            );
+        }
+
+        // Tier 4b: Master manual profile
+        if let Some(profile_name) = &self.active_profile
+            && let Some(target) = resolve_profile_target(config, profile_name)
+        {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::ManualProfile {
+                        name: profile_name.clone(),
+                    },
+                    target: apply_monitor_tint(target, mon_cfg),
+                    transition_ms: 400,
+                },
+            );
+        }
+
+        // Tier 4c: Master interactive override (skipped when `sync_with_master == false`)
+        if let Some(master_ov) = &self.master_override
+            && sync_with_master
+        {
+            let base_k = master_ov.kelvin.map_or(schedule_eval.kelvin, f64::from);
+            let base_sw = master_ov.sw_brightness.unwrap_or(1.0);
+            let base_hw = master_ov.hw_brightness.or(baseline_hw);
+            let target = apply_monitor_offsets(base_k, base_sw, base_hw, mon_cfg);
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::ManualInteractive,
+                    target,
+                    transition_ms: 150,
+                },
+            );
+        }
+
+        // Tier 5: Scheduled baseline + per-monitor calibration offsets
+        let target = apply_monitor_offsets(schedule_eval.kelvin, 1.0, baseline_hw, mon_cfg);
+        (
+            schedule_eval,
+            ResolvedMonitorState {
+                source: OverrideSource::Scheduled,
+                target,
+                transition_ms: 0,
+            },
+        )
+    }
+}
+
+fn resolve_profile_target(config: &LumosConfig, name: &str) -> Option<TargetDisplayState> {
+    let prof = config.resolve_profile(name)?;
+    let sw = (f32::from(prof.software_brightness) / 100.0).clamp(0.1, 1.0);
+    let mut state =
+        TargetDisplayState::from_kelvin(f64::from(prof.kelvin), sw, prof.hardware_brightness);
+    if let Some(rgb) = prof.tint_rgb {
+        state.rgb_multiplier = [
+            sanitize_channel(rgb[0]),
+            sanitize_channel(rgb[1]),
+            sanitize_channel(rgb[2]),
+        ];
+    }
+    Some(state)
+}
+
+fn apply_brightness_offset(base: u8, offset: i32) -> u8 {
+    i32::from(base).saturating_add(offset).clamp(0, 100) as u8
+}
+
+fn sanitize_channel(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn apply_monitor_offsets(
+    master_kelvin: f64,
+    master_sw_brightness: f32,
+    master_hw_brightness: Option<u8>,
+    mon_cfg: Option<&MonitorConfig>,
+) -> TargetDisplayState {
+    let Some(cfg) = mon_cfg else {
+        return TargetDisplayState::from_kelvin(
+            master_kelvin,
+            master_sw_brightness,
+            master_hw_brightness,
+        );
+    };
+
+    let k = (master_kelvin + f64::from(cfg.kelvin_offset)).clamp(MIN_KELVIN, MAX_KELVIN);
+    let hw = master_hw_brightness.map(|b| apply_brightness_offset(b, cfg.brightness_offset));
+    let state = TargetDisplayState::from_kelvin(k, master_sw_brightness, hw);
+    apply_monitor_tint(state, Some(cfg))
+}
+
+fn apply_monitor_tint(
+    mut state: TargetDisplayState,
+    mon_cfg: Option<&MonitorConfig>,
+) -> TargetDisplayState {
+    if let Some(cfg) = mon_cfg
+        && cfg.custom_tint.enabled
+    {
+        state.rgb_multiplier = [
+            sanitize_channel(state.rgb_multiplier[0] * sanitize_channel(cfg.custom_tint.r)),
+            sanitize_channel(state.rgb_multiplier[1] * sanitize_channel(cfg.custom_tint.g)),
+            sanitize_channel(state.rgb_multiplier[2] * sanitize_channel(cfg.custom_tint.b)),
+        ];
+    }
+    state
+}
+
+fn extract_exe_name(path_or_name: &str) -> &str {
+    path_or_name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path_or_name)
+        .trim()
+}
+
+/// Smooth half-cosine transition engine per display.
+/// Animates software color/brightness smoothly and snaps when within `0.001` epsilon.
+#[derive(Debug, Clone)]
+pub struct DisplayTransitionState {
+    current: TargetDisplayState,
+    from: TargetDisplayState,
+    target: TargetDisplayState,
+    elapsed: Duration,
+    duration: Duration,
+}
+
+impl DisplayTransitionState {
+    pub fn new(initial: TargetDisplayState) -> Self {
+        Self {
+            current: initial,
+            from: initial,
+            target: initial,
+            elapsed: Duration::zero(),
+            duration: Duration::zero(),
+        }
+    }
+
+    pub fn current(&self) -> TargetDisplayState {
+        self.current
+    }
+
+    pub fn target(&self) -> TargetDisplayState {
+        self.target
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.current.approx_eq(&self.target, CONVERGENCE_EPSILON)
+    }
+
+    pub fn set_target(&mut self, new_target: TargetDisplayState, duration: Duration) {
+        if duration <= Duration::zero() {
+            self.current = new_target;
+            self.from = new_target;
+            self.target = new_target;
+            self.elapsed = Duration::zero();
+            self.duration = Duration::zero();
+            return;
+        }
+        if new_target.approx_eq(&self.target, 0.0005) {
+            return;
+        }
+
+        self.from = self.current;
+        self.target = new_target;
+        self.current.hw_brightness = new_target.hw_brightness;
+        self.elapsed = Duration::zero();
+        self.duration = duration;
+    }
+
+    /// Advances interpolation by `dt` and returns `true` if further animation frames are needed.
+    pub fn step(&mut self, dt: Duration) -> bool {
+        if !self.is_animating() {
+            self.current = self.target;
+            return false;
+        }
+
+        let dt = if dt < Duration::zero() {
+            Duration::zero()
+        } else {
+            dt
+        };
+
+        self.elapsed = (self.elapsed + dt).min(self.duration);
+        let total_ns = self.duration.num_nanoseconds().unwrap_or(0);
+        if total_ns <= 0 || self.elapsed >= self.duration {
+            self.current = self.target;
+            return false;
+        }
+
+        let elapsed_ns = self.elapsed.num_nanoseconds().unwrap_or(0);
+        let u = (elapsed_ns as f64 / total_ns as f64).clamp(0.0, 1.0);
+        let eased = smooth_cosine(u);
+        let eased_f32 = eased as f32;
+
+        let a = self.from;
+        let b = self.target;
+        self.current = TargetDisplayState {
+            kelvin: a.kelvin + (b.kelvin - a.kelvin) * eased,
+            rgb_multiplier: [
+                lerp_f32(a.rgb_multiplier[0], b.rgb_multiplier[0], eased_f32),
+                lerp_f32(a.rgb_multiplier[1], b.rgb_multiplier[1], eased_f32),
+                lerp_f32(a.rgb_multiplier[2], b.rgb_multiplier[2], eased_f32),
+            ],
+            sw_brightness: lerp_f32(a.sw_brightness, b.sw_brightness, eased_f32),
+            hw_brightness: b.hw_brightness,
+        };
+
+        if self.current.approx_eq(&self.target, CONVERGENCE_EPSILON) {
+            self.current = self.target;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Per-monitor EEPROM protection state enforcing minimum brightness delta and cooldown
+/// between scheduled DDC/CI hardware writes.
+#[derive(Debug, Clone, Default)]
+pub struct EepromGuardState {
+    last_written_percent: Option<u8>,
+    last_written_at: Option<DateTime<Utc>>,
+}
+
+impl EepromGuardState {
+    pub fn should_write(
+        &self,
+        target_percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        cfg: &DdcciConfig,
+    ) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        let target = target_percent.min(100);
+        if self.last_written_percent == Some(target) {
+            return false;
+        }
+        if is_interactive_commit {
+            return true;
+        }
+
+        if let Some(prev) = self.last_written_percent
+            && prev.abs_diff(target) < cfg.eeprom_min_delta_percent
+        {
+            return false;
+        }
+
+        if let Some(prev_at) = self.last_written_at {
+            let elapsed = if now >= prev_at {
+                now - prev_at
+            } else {
+                prev_at - now
+            };
+            let elapsed_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
+            if elapsed_secs < cfg.eeprom_min_interval_secs {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    pub fn record_write(&mut self, percent: u8, now: DateTime<Utc>) {
+        self.last_written_percent = Some(percent.min(100));
+        self.last_written_at = Some(now);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_written_percent = None;
+        self.last_written_at = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use crate::config::{AppRule, CustomTintConfig, ScheduleConfig, ScheduleMode};
+
+    use super::*;
+
+    fn test_config() -> LumosConfig {
+        let mut cfg = LumosConfig {
+            schedule: ScheduleConfig {
+                mode: ScheduleMode::Manual,
+                manual_sunrise: "06:30".to_string(),
+                manual_sunset: "18:00".to_string(),
+                day_kelvin: 6500,
+                night_kelvin: 3200,
+                day_brightness: 80,
+                night_brightness: 35,
+                ..ScheduleConfig::default()
+            },
+            ..LumosConfig::default()
+        };
+
+        cfg.app_rules.push(AppRule {
+            process_name: "Photoshop.exe".to_string(),
+            action: AppRuleAction::Pause,
+            profile_name: None,
+        });
+        cfg.app_rules.push(AppRule {
+            process_name: "Obsidian.exe".to_string(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("darkroom".to_string()),
+        });
+
+        cfg.monitors.insert(
+            "MON_2".to_string(),
+            MonitorConfig {
+                friendly_name: "Secondary".to_string(),
+                sync_with_master: true,
+                kelvin_offset: -300,
+                brightness_offset: 10,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig::default(),
+            },
+        );
+        cfg
+    }
+
+    #[test]
+    fn priority_stack_respects_strict_precedence() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        // 5. Scheduled baseline (with monitor calibration offset)
+        let (_, r_sched) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_sched.source, OverrideSource::Scheduled);
+        assert!((r_sched.target.kelvin - 2900.0).abs() < 1e-3);
+        assert_eq!(r_sched.target.hw_brightness, Some(45));
+
+        // 4. Manual profile overrides schedule
+        sm.apply_profile("darkroom");
+        let (_, r_prof) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(
+            r_prof.source,
+            OverrideSource::ManualProfile {
+                name: "darkroom".to_string(),
+            }
+        );
+        assert_eq!(r_prof.target.hw_brightness, Some(15));
+
+        // 3a. App rule profile overrides manual profile
+        sm.foreground = ForegroundContext {
+            process_name: Some(r"C:\Apps\Obsidian.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r_app) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert!(matches!(r_app.source, OverrideSource::AppRule { .. }));
+
+        // 3b. App rule pause overrides manual profile -> Neutral
+        sm.foreground = ForegroundContext {
+            process_name: Some("photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r_app_pause) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_app_pause.target, TargetDisplayState::neutral());
+
+        // 3c. Fullscreen pause when app not in ignore list
+        sm.foreground = ForegroundContext {
+            process_name: Some("EldenRing.exe".to_string()),
+            is_fullscreen: true,
+        };
+        let (_, r_fs) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert!(matches!(
+            r_fs.source,
+            OverrideSource::FullscreenPause { .. }
+        ));
+        assert_eq!(r_fs.target, TargetDisplayState::neutral());
+
+        // Ignored fullscreen shell window does NOT pause
+        sm.foreground = ForegroundContext {
+            process_name: Some("explorer.exe".to_string()),
+            is_fullscreen: true,
+        };
+        let (_, r_ignored) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(
+            r_ignored.source,
+            OverrideSource::ManualProfile {
+                name: "darkroom".to_string(),
+            }
+        );
+
+        // 2. Manual pause beats foreground profile/rule
+        sm.foreground = ForegroundContext {
+            process_name: Some("Obsidian.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (eval, _) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(30), night, &eval);
+        let (_, r_pause) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_pause.source, OverrideSource::ManualPause);
+        assert_eq!(r_pause.target, TargetDisplayState::neutral());
+
+        // 1. System exit beats everything immediately (0ms transition)
+        sm.request_exit();
+        let (_, r_exit) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_exit.source, OverrideSource::SystemExit);
+        assert_eq!(r_exit.transition_ms, 0);
+    }
+
+    #[test]
+    fn timed_pause_and_boundary_override_expire_deterministically() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(15), night, &eval);
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(10), 0)
+                .1
+                .source,
+            OverrideSource::ManualPause
+        );
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(15), 0)
+                .1
+                .source,
+            OverrideSource::Scheduled
+        );
+    }
+
+    #[test]
+    fn smooth_interpolator_converges_and_retargets_without_snapping() {
+        let warm = TargetDisplayState::from_kelvin(3200.0, 0.8, Some(40));
+        let neutral = TargetDisplayState::neutral();
+        let mut anim = DisplayTransitionState::new(warm);
+        assert!(!anim.is_animating());
+
+        anim.set_target(neutral, Duration::milliseconds(1000));
+        assert!(anim.is_animating());
+
+        // Step halfway (500ms) -> midway between warm and neutral
+        assert!(anim.step(Duration::milliseconds(500)));
+        let mid_blue = anim.current().rgb_multiplier[2];
+        assert!(mid_blue > warm.rgb_multiplier[2] && mid_blue < 1.0);
+
+        // Mid-transition retarget back to warm should start smoothly from `mid_blue`, not jump
+        anim.set_target(warm, Duration::milliseconds(1000));
+        assert!((anim.current().rgb_multiplier[2] - mid_blue).abs() < 1e-5);
+
+        assert!(anim.step(Duration::milliseconds(500)));
+        assert!(!anim.step(Duration::milliseconds(500)));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.current(), warm);
+    }
+
+    #[test]
+    fn eeprom_guard_protects_against_small_deltas_and_rapid_scheduled_writes() {
+        let cfg = DdcciConfig::default(); // delta >= 2%, cooldown >= 60s
+        let mut guard = EepromGuardState::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+
+        // First scheduled write allowed
+        assert!(guard.should_write(80, t0, false, &cfg));
+        guard.record_write(80, t0);
+
+        // Identical value rejected even interactively
+        assert!(!guard.should_write(80, t0 + Duration::seconds(120), true, &cfg));
+
+        // Scheduled 1% delta rejected even after cooldown
+        assert!(!guard.should_write(79, t0 + Duration::seconds(120), false, &cfg));
+
+        // Scheduled 5% delta rejected before 60s cooldown
+        assert!(!guard.should_write(75, t0 + Duration::seconds(30), false, &cfg));
+
+        // Scheduled 5% delta allowed after 60s cooldown
+        assert!(guard.should_write(75, t0 + Duration::seconds(60), false, &cfg));
+        guard.record_write(75, t0 + Duration::seconds(60));
+
+        // Interactive commit bypasses delta/cooldown if value changed
+        assert!(guard.should_write(74, t0 + Duration::seconds(61), true, &cfg));
+    }
+
+    #[test]
+    fn independent_monitor_keeps_override_while_synced_monitor_follows_profile() {
+        let mut cfg = test_config();
+        cfg.monitors.insert(
+            "MON_INDEP".to_string(),
+            MonitorConfig {
+                friendly_name: "Color Grading OLED".to_string(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        sm.set_override(Some("MON_INDEP"), Some(5000), Some(0.9), Some(70), None);
+        sm.set_override(Some("MON_2"), Some(4000), Some(0.8), Some(50), None);
+        sm.apply_profile("darkroom");
+
+        let (_, indep) = sm.resolve_monitor("MON_INDEP", &cfg, night, 0);
+        assert_eq!(indep.source, OverrideSource::MonitorIndependent);
+        assert!((indep.target.kelvin - 5000.0).abs() < 1e-6);
+
+        let (_, synced) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(
+            synced.source,
+            OverrideSource::ManualProfile {
+                name: "darkroom".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn until_sunrise_pause_set_during_daytime_expires_at_next_sunrise() {
+        let cfg = test_config();
+        let afternoon = Utc.with_ymd_and_hms(2026, 6, 15, 14, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, afternoon, 0);
+        sm.set_pause(PauseMode::UntilSunrise, afternoon, &eval);
+
+        // Must stay paused past sunset (18:00) and overnight
+        let evening = Utc.with_ymd_and_hms(2026, 6, 15, 22, 0, 0).unwrap();
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, evening, 0).1.source,
+            OverrideSource::ManualPause
+        );
+
+        // Must expire at next morning's sunrise (06:30)
+        let sunrise = Utc.with_ymd_and_hms(2026, 6, 16, 6, 30, 0).unwrap();
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, sunrise, 0).1.source,
+            OverrideSource::Scheduled
+        );
+    }
+
+    #[test]
+    fn partial_overrides_compose_without_erasing_prior_slider_axis() {
+        let mut cfg = test_config();
+        cfg.monitors.insert(
+            "MON_INDEP".to_string(),
+            MonitorConfig {
+                friendly_name: "Independent".to_string(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        // Drag master kelvin, then drag master hw_brightness separately
+        sm.set_override(None, Some(4100), None, None, None);
+        sm.set_override(None, None, None, Some(55), None);
+
+        let (_, synced) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(synced.source, OverrideSource::ManualInteractive);
+        assert!((synced.target.kelvin - 4100.0).abs() < 1e-6);
+        assert_eq!(synced.target.hw_brightness, Some(55));
+
+        // Unsynced monitor without its own override must ignore master interactive drag
+        let (_, indep) = sm.resolve_monitor("MON_INDEP", &cfg, night, 0);
+        assert_eq!(indep.source, OverrideSource::Scheduled);
+        assert!((indep.target.kelvin - 3200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zero_duration_transition_snaps_even_when_target_already_matches() {
+        let warm = TargetDisplayState::from_kelvin(3200.0, 0.8, Some(40));
+        let neutral = TargetDisplayState::neutral();
+        let mut anim = DisplayTransitionState::new(warm);
+
+        anim.set_target(neutral, Duration::milliseconds(1200));
+        assert!(anim.step(Duration::milliseconds(200)));
+        assert!(anim.is_animating());
+
+        // Immediate SystemExit to the same `neutral` target must snap right away
+        anim.set_target(neutral, Duration::zero());
+        assert!(!anim.is_animating());
+        assert_eq!(anim.current(), neutral);
+    }
+
+    #[test]
+    fn monitor_offset_saturation_and_eeprom_clock_rewind_are_safe() {
+        let mut cfg = test_config();
+        cfg.monitors.insert(
+            "MON_EXTREME".to_string(),
+            MonitorConfig {
+                friendly_name: "Extreme".to_string(),
+                brightness_offset: i32::MAX,
+                ..MonitorConfig::default()
+            },
+        );
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (_, resolved) = sm.resolve_monitor("MON_EXTREME", &cfg, night, 0);
+        assert_eq!(resolved.target.hw_brightness, Some(100));
+
+        let ddc_cfg = DdcciConfig::default();
+        let mut guard = EepromGuardState::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+        guard.record_write(80, t0);
+        // NTP backward step of 1 hour should not freeze scheduled DDC writes for an hour
+        assert!(guard.should_write(60, t0 - Duration::hours(1), false, &ddc_cfg));
+
+        let extreme_ddc_cfg = DdcciConfig {
+            eeprom_min_interval_secs: u64::MAX,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(60, t0 + Duration::seconds(10), false, &extreme_ddc_cfg));
+
+        let mut nan_cfg = test_config();
+        nan_cfg.monitors.insert(
+            "MON_NAN".to_string(),
+            MonitorConfig {
+                friendly_name: "NaN Tint".to_string(),
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: f32::NAN,
+                    g: 0.9,
+                    b: f32::INFINITY,
+                },
+                ..MonitorConfig::default()
+            },
+        );
+        let (_, nan_resolved) = sm.resolve_monitor("MON_NAN", &nan_cfg, night, 0);
+        for ch in nan_resolved.target.rgb_multiplier {
+            assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+        }
+    }
+}
