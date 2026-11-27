@@ -66,10 +66,30 @@ impl WindowsDisplayBackend {
                 monitor.id.0
             )));
         }
-        self.gdi_worker.read_ramp(&monitor.device_name)
+        let device_name = self.cached_device_for(monitor)?;
+        match self.gdi_worker.read_ramp(&device_name) {
+            Ok(ramp) => Ok(ramp),
+            Err(err) => {
+                if let Some(fresh) = self.refresh_topology_entry(&monitor.id) {
+                    if fresh.hdr_active || !fresh.supports_gdi_gamma {
+                        return Err(DisplayError::Unsupported(format!(
+                            "{} (HDR or GDI gamma unsupported)",
+                            monitor.id.0
+                        )));
+                    }
+                    if !fresh.device_name.eq_ignore_ascii_case(&device_name) {
+                        return self.gdi_worker.read_ramp(&fresh.device_name);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Applies hardware brightness through the EEPROM guard and retry controller.
+    ///
+    /// When `config_override` is provided, it applies only to this invocation without
+    /// mutating the backend's stored [`DdcciConfig`].
     pub fn set_hardware_brightness_with_policy(
         &self,
         monitor: &MonitorInfo,
@@ -83,27 +103,93 @@ impl WindowsDisplayBackend {
         }
 
         let meta = self.resolve_meta(monitor)?;
-
-        let mut guard = self.guard.lock().expect("hardware guard mutex poisoned");
-        if let Some(cfg) = config_override {
-            guard.set_config(cfg.clone());
+        if !meta.info.supports_ddcci && !meta.info.supports_wmi_brightness {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
 
-        guard.write_guarded(&monitor.id, percent, now, is_interactive_commit, |pct| {
-            if monitor.supports_wmi_brightness {
-                if let Some(instance_name) = &meta.wmi_instance_name {
+        let mut guard = self.guard.lock().expect("hardware guard mutex poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+            |pct| {
+                if meta.info.supports_wmi_brightness
+                    && let Some(instance_name) = &meta.wmi_instance_name
+                {
                     return self.wmi_worker.set_brightness(instance_name, pct);
                 }
+                if meta.info.supports_ddcci {
+                    return self.ddc_worker.set_brightness(
+                        &meta.info.device_name,
+                        meta.target_index_on_gdi,
+                        pct,
+                    );
+                }
+                Err(DisplayError::Unsupported(monitor.id.0.clone()))
+            },
+        )
+    }
+
+    fn cached_device_for(&self, monitor: &MonitorInfo) -> Result<String, DisplayError> {
+        let cache = self.cache.lock().expect("topology cache mutex poisoned");
+        if let Some(meta) = cache.get(&monitor.id) {
+            if meta.info.hdr_active || !meta.info.supports_gdi_gamma {
+                return Err(DisplayError::Unsupported(format!(
+                    "{} (HDR or GDI gamma unsupported)",
+                    monitor.id.0
+                )));
             }
-            if monitor.supports_ddcci {
-                return self.ddc_worker.set_brightness(
-                    &meta.info.device_name,
-                    meta.target_index_on_gdi,
-                    pct,
+            return Ok(meta.info.device_name.clone());
+        }
+        Ok(monitor.device_name.clone())
+    }
+
+    fn refresh_topology_entry(&self, id: &MonitorId) -> Option<MonitorInfo> {
+        let topology = enumerate_display_topology().ok()?;
+        let found = topology.into_iter().find(|e| &e.info.id == id)?.info;
+        let mut cache = self.cache.lock().expect("topology cache mutex poisoned");
+        if let Some(existing) = cache.get_mut(id) {
+            existing.info.device_name = found.device_name.clone();
+            existing.info.hdr_active = found.hdr_active;
+            existing.info.supports_gdi_gamma = found.supports_gdi_gamma;
+            existing.info.bounds = found.bounds;
+            existing.info.is_primary = found.is_primary;
+        }
+        Some(found)
+    }
+
+    fn apply_ramp_with_gdi_fallback(
+        &self,
+        device_name: &str,
+        monitor_id: &MonitorId,
+        rgb_multiplier: [f32; 3],
+        software_brightness: f32,
+        extended_unlocked: bool,
+    ) -> Result<(), DisplayError> {
+        let output = build_gamma_ramp(rgb_multiplier, software_brightness, extended_unlocked);
+        if output.clamped_by_gdi_limit {
+            debug!(
+                monitor_id = %monitor_id.0,
+                "Gamma ramp clamped by Windows GDI readability bounds (GdiIcmGammaRange not unlocked)"
+            );
+        }
+
+        match self.gdi_worker.apply_ramp(device_name, output.ramp.clone()) {
+            Ok(()) => Ok(()),
+            Err(err) if extended_unlocked && !output.ramp.passes_standard_gdi_bounds() => {
+                warn!(
+                    monitor_id = %monitor_id.0,
+                    device = %device_name,
+                    error = %err,
+                    "SetDeviceGammaRamp rejected extended LUT (reboot may be pending after unlocking GdiIcmGammaRange); falling back to standard GDI bounds"
                 );
+                let fallback = build_gamma_ramp(rgb_multiplier, software_brightness, false);
+                self.gdi_worker.apply_ramp(device_name, fallback.ramp)
             }
-            Err(DisplayError::Unsupported(monitor.id.0.clone()))
-        })
+            Err(err) => Err(err),
+        }
     }
 
     fn resolve_meta(&self, monitor: &MonitorInfo) -> Result<CachedMonitorMeta, DisplayError> {
@@ -185,21 +271,42 @@ impl DisplayBackend for WindowsDisplayBackend {
             )));
         }
 
+        let device_name = self.cached_device_for(monitor)?;
         let extended_unlocked = is_extended_gamma_unlocked();
-        let output = build_gamma_ramp(
+
+        match self.apply_ramp_with_gdi_fallback(
+            &device_name,
+            &monitor.id,
             cmd.rgb_multiplier,
             cmd.software_brightness,
             extended_unlocked,
-        );
-        if output.clamped_by_gdi_limit {
-            debug!(
-                monitor_id = %monitor.id.0,
-                "Gamma ramp clamped by Windows GDI readability bounds (GdiIcmGammaRange not unlocked)"
-            );
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let Some(fresh) = self.refresh_topology_entry(&monitor.id) {
+                    if fresh.hdr_active || !fresh.supports_gdi_gamma {
+                        warn!(
+                            monitor_id = %monitor.id.0,
+                            "Monitor switched to HDR/unsupported during apply_color"
+                        );
+                        return Err(DisplayError::Unsupported(format!(
+                            "{} (HDR or GDI gamma unsupported)",
+                            monitor.id.0
+                        )));
+                    }
+                    if !fresh.device_name.eq_ignore_ascii_case(&device_name) {
+                        return self.apply_ramp_with_gdi_fallback(
+                            &fresh.device_name,
+                            &monitor.id,
+                            cmd.rgb_multiplier,
+                            cmd.software_brightness,
+                            extended_unlocked,
+                        );
+                    }
+                }
+                Err(err)
+            }
         }
-
-        self.gdi_worker
-            .apply_ramp(&monitor.device_name, output.ramp)
     }
 
     fn read_hardware_brightness(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
@@ -208,12 +315,12 @@ impl DisplayBackend for WindowsDisplayBackend {
         }
 
         let meta = self.resolve_meta(monitor)?;
-        if monitor.supports_wmi_brightness {
-            if let Some(instance_name) = &meta.wmi_instance_name {
-                return self.wmi_worker.read_brightness(instance_name);
-            }
+        if meta.info.supports_wmi_brightness
+            && let Some(instance_name) = &meta.wmi_instance_name
+        {
+            return self.wmi_worker.read_brightness(instance_name);
         }
-        if monitor.supports_ddcci {
+        if meta.info.supports_ddcci {
             return self
                 .ddc_worker
                 .read_brightness(&meta.info.device_name, meta.target_index_on_gdi);
@@ -233,8 +340,10 @@ impl DisplayBackend for WindowsDisplayBackend {
     }
 
     fn reset_all(&self) -> Result<(), DisplayError> {
-        let monitors = match self.enumerate_monitors() {
-            Ok(list) => list,
+        // Fast path: query topology directly without blocking on synchronous WMI/DDC/CI probes
+        // so exit teardown (SIGINT / WM_ENDSESSION) restores GDI ramps immediately.
+        let monitors: Vec<MonitorInfo> = match enumerate_display_topology() {
+            Ok(entries) => entries.into_iter().map(|e| e.info).collect(),
             Err(err) => {
                 warn!(error = %err, "Failed to re-enumerate during reset_all; using cached monitors");
                 self.cache
@@ -268,6 +377,7 @@ impl DisplayBackend for WindowsDisplayBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumos_core::color::kelvin_to_rgb;
 
     #[test]
     fn windows_backend_enumerates_monitors_and_reads_supported_hardware_safely() {
@@ -275,13 +385,160 @@ mod tests {
         let monitors = backend.enumerate_monitors().expect("enumerate_monitors");
         for mon in &monitors {
             if mon.supports_gdi_gamma && !mon.hdr_active {
-                let _ = backend.read_gamma_ramp(mon);
+                let ramp = backend
+                    .read_gamma_ramp(mon)
+                    .expect("read_gamma_ramp on active SDR monitor");
+                assert!(ramp.is_monotonic());
             }
             if mon.supports_ddcci || mon.supports_wmi_brightness {
                 let pct = backend
                     .read_hardware_brightness(mon)
                     .expect("read brightness on supported monitor");
                 assert!(pct <= 100);
+
+                // Verify policy disabled skips hardware writes cleanly without touching hardware
+                // and without mutating the backend's stored DdcciConfig.
+                let disabled_cfg = DdcciConfig {
+                    enabled: false,
+                    ..DdcciConfig::default()
+                };
+                let status = backend
+                    .set_hardware_brightness_with_policy(
+                        mon,
+                        50,
+                        utc_now(),
+                        true,
+                        Some(&disabled_cfg),
+                    )
+                    .expect("disabled ddcci config returns SkippedByGuard");
+                assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+                assert!(backend.guard.lock().expect("guard lock").config().enabled);
+            }
+        }
+
+        let hdr_mon = MonitorInfo {
+            id: MonitorId("TEST_HDR".to_string()),
+            device_name: r"\\.\NONEXISTENT_HDR".to_string(),
+            friendly_name: "HDR Test".to_string(),
+            is_primary: false,
+            is_internal_panel: false,
+            hdr_active: true,
+            supports_gdi_gamma: false,
+            supports_ddcci: false,
+            supports_wmi_brightness: false,
+            bounds: crate::RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        };
+        assert!(matches!(
+            backend.apply_color(&hdr_mon, &DisplayCommand::neutral()),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.read_gamma_ramp(&hdr_mon),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.set_hardware_brightness(&hdr_mon, 50),
+            Err(DisplayError::Unsupported(_))
+        ));
+
+        let missing_sdr = MonitorInfo {
+            id: MonitorId("MISSING_SDR".to_string()),
+            device_name: r"\\.\NONEXISTENT_SDR".to_string(),
+            friendly_name: "Missing SDR".to_string(),
+            is_primary: false,
+            is_internal_panel: false,
+            hdr_active: false,
+            supports_gdi_gamma: true,
+            supports_ddcci: false,
+            supports_wmi_brightness: false,
+            bounds: crate::RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        };
+        assert!(
+            backend
+                .apply_color(&missing_sdr, &DisplayCommand::neutral())
+                .is_err()
+        );
+        assert!(backend.read_gamma_ramp(&missing_sdr).is_err());
+    }
+
+    #[test]
+    #[ignore = "mutates live display gamma/brightness briefly before restoring original values"]
+    fn live_hardware_roundtrip_restores_original_state() {
+        struct RampRestore<'a>(&'a WindowsDisplayBackend, Vec<(String, GammaRamp)>);
+        impl Drop for RampRestore<'_> {
+            fn drop(&mut self) {
+                for (dev, ramp) in &self.1 {
+                    let _ = self.0.gdi_worker.apply_ramp(dev, ramp.clone());
+                }
+            }
+        }
+
+        let backend = WindowsDisplayBackend::new().expect("create WindowsDisplayBackend");
+        let monitors = backend.enumerate_monitors().expect("enumerate_monitors");
+        assert!(!monitors.is_empty(), "need at least one active display");
+
+        let mut originals = Vec::new();
+        for mon in &monitors {
+            if mon.supports_gdi_gamma && !mon.hdr_active {
+                let orig = backend.read_gamma_ramp(mon).expect("read original ramp");
+                originals.push((mon.device_name.clone(), orig));
+            }
+        }
+        let _restore_guard = RampRestore(&backend, originals);
+
+        for mon in &monitors {
+            if mon.supports_gdi_gamma && !mon.hdr_active {
+                let rgb_3400 = kelvin_to_rgb(3400.0);
+                let expected = build_gamma_ramp(rgb_3400, 1.0, is_extended_gamma_unlocked()).ramp;
+                backend
+                    .apply_color(
+                        mon,
+                        &DisplayCommand {
+                            rgb_multiplier: rgb_3400,
+                            software_brightness: 1.0,
+                            hardware_brightness: None,
+                        },
+                    )
+                    .expect("apply 3400K GDI gamma");
+                let readback = backend.read_gamma_ramp(mon).expect("read back 3400K ramp");
+                assert_eq!(readback, expected);
+            }
+
+            if mon.supports_ddcci || mon.supports_wmi_brightness {
+                let orig_hw = backend
+                    .read_hardware_brightness(mon)
+                    .expect("read original hardware brightness");
+                let probe_pct = if orig_hw >= 95 {
+                    orig_hw - 2
+                } else {
+                    orig_hw + 2
+                };
+                let res_set = backend.set_hardware_brightness(mon, probe_pct);
+                let res_restore = backend.set_hardware_brightness(mon, orig_hw);
+                res_set.expect("write hardware brightness");
+                res_restore.expect("restore original hardware brightness");
+                let after = backend
+                    .read_hardware_brightness(mon)
+                    .expect("read restored hardware brightness");
+                assert_eq!(after, orig_hw);
+            }
+        }
+
+        backend.reset_all().expect("reset_all neutral gamma");
+        for mon in &monitors {
+            if mon.supports_gdi_gamma && !mon.hdr_active {
+                let after_reset = backend.read_gamma_ramp(mon).expect("read ramp after reset");
+                assert_eq!(after_reset, GammaRamp::neutral());
             }
         }
     }

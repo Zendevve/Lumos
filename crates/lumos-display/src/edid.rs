@@ -164,7 +164,7 @@ fn decode_pnp_id(be_word: u16) -> Option<String> {
     if !(1..=26).contains(&c1) || !(1..=26).contains(&c2) || !(1..=26).contains(&c3) {
         return None;
     }
-    Some(String::from_utf8(vec![b'A' + c1 - 1, b'A' + c2 - 1, b'A' + c3 - 1]).ok()?)
+    String::from_utf8(vec![b'A' + c1 - 1, b'A' + c2 - 1, b'A' + c3 - 1]).ok()
 }
 
 fn sanitize_token(raw: &str) -> String {

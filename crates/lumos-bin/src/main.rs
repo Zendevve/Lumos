@@ -29,7 +29,7 @@ struct CliArgs {
     unlock_gamma: bool,
 
     /// Internal flag set when re-invoked elevated by `--unlock-gamma`.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, requires = "unlock_gamma")]
     unlock_gamma_elevated: bool,
 
     #[command(subcommand)]
@@ -273,5 +273,52 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
             }
         }
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_args_parse_modes_and_subcommands() {
+        let ui = CliArgs::try_parse_from(["lumos", "--ui"]).unwrap();
+        assert!(ui.ui);
+        assert!(!ui.daemon);
+
+        let unlock =
+            CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
+                .unwrap();
+        assert!(unlock.unlock_gamma);
+        assert!(unlock.unlock_gamma_elevated);
+
+        let mons = CliArgs::try_parse_from(["lumos", "cli", "monitors", "--json"]).unwrap();
+        assert!(matches!(
+            mons.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Monitors { json: true }
+            })
+        ));
+    }
+
+    #[test]
+    fn mode_count_detects_mutually_exclusive_flags() {
+        let count_modes = |args: &CliArgs| {
+            usize::from(args.daemon)
+                + usize::from(args.ui)
+                + usize::from(args.unlock_gamma)
+                + usize::from(args.command.is_some())
+        };
+        let both = CliArgs::try_parse_from(["lumos", "--ui", "--daemon"]).unwrap();
+        assert_eq!(count_modes(&both), 2);
+
+        let elevated =
+            CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
+                .unwrap();
+        assert_eq!(count_modes(&elevated), 1);
+
+        // Passing the internal elevated flag without --unlock-gamma must fail parsing
+        // instead of falling through to daemon startup.
+        assert!(CliArgs::try_parse_from(["lumos", "--unlock-gamma-elevated"]).is_err());
     }
 }

@@ -18,7 +18,7 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
-    VARIANT, VT_ARRAY, VT_BSTR, VT_I4, VT_UI1, VT_UI2, VT_UI4, VariantClear,
+    VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_UI1, VT_UI2, VT_UI4, VariantClear,
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemContext, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
@@ -74,13 +74,8 @@ impl Drop for ComGuard {
     }
 }
 
+#[derive(Default)]
 struct VariantGuard(VARIANT);
-
-impl Default for VariantGuard {
-    fn default() -> Self {
-        Self(VARIANT::default())
-    }
-}
 
 impl Drop for VariantGuard {
     fn drop(&mut self) {
@@ -346,6 +341,9 @@ fn query_brightness_devices(
             break;
         };
 
+        if read_bool_prop(&obj, w!("Active")) == Some(false) {
+            continue;
+        }
         let Some(instance_name) = read_bstr_prop(&obj, w!("InstanceName")) else {
             continue;
         };
@@ -369,11 +367,16 @@ fn set_wmi_brightness(
     percent: u8,
 ) -> Result<(), DisplayError> {
     let devices = query_brightness_devices(services)?;
-    let target_level = devices
+    if devices.is_empty() {
+        return Err(DisplayError::Unsupported(
+            "no active WmiMonitorBrightness instances available".to_string(),
+        ));
+    }
+    let device = devices
         .iter()
         .find(|d| d.instance_name.eq_ignore_ascii_case(instance_name))
-        .map(|d| snap_wmi_level(percent, &d.levels))
-        .unwrap_or_else(|| percent.min(100));
+        .ok_or_else(|| DisplayError::MonitorNotFound(instance_name.to_string()))?;
+    let target_level = snap_wmi_level(percent, &device.levels);
 
     let class_path = BSTR::from("WmiMonitorBrightnessMethods");
     let mut class_obj: Option<IWbemClassObject> = None;
@@ -463,6 +466,19 @@ fn set_wmi_brightness(
     Ok(())
 }
 
+fn read_bool_prop(obj: &IWbemClassObject, name: PCWSTR) -> Option<bool> {
+    let mut guard = VariantGuard::default();
+    // SAFETY: `obj` is valid; `guard` ensures `VariantClear` on exit.
+    unsafe {
+        obj.Get(name, 0, &mut guard.0, None, None).ok()?;
+        let inner = &*guard.0.Anonymous.Anonymous;
+        if inner.vt != VT_BOOL {
+            return None;
+        }
+        Some(inner.Anonymous.boolVal.as_bool())
+    }
+}
+
 fn read_bstr_prop(obj: &IWbemClassObject, name: PCWSTR) -> Option<String> {
     let mut guard = VariantGuard::default();
     // SAFETY: `obj` is valid; `guard` ensures `VariantClear` on exit.
@@ -509,8 +525,15 @@ fn read_u8_array_prop(obj: &IWbemClassObject, name: PCWSTR) -> Option<Vec<u8>> {
         if ubound < lbound {
             return Some(Vec::new());
         }
-        let len = usize::try_from(ubound - lbound + 1).ok()?;
+        let count = ubound.checked_sub(lbound)?.checked_add(1)?;
+        let len = usize::try_from(count).ok()?;
+        if len == 0 {
+            return Some(Vec::new());
+        }
         let access = SafeArrayAccessGuard::lock(psa).ok()?;
+        if access.data.is_null() {
+            return None;
+        }
         let slice = std::slice::from_raw_parts(access.data, len);
         Some(slice.to_vec())
     }
@@ -564,5 +587,13 @@ mod tests {
             assert!(!dev.instance_name.is_empty());
             assert!(dev.current_brightness <= 100);
         }
+
+        let err = worker
+            .set_brightness(r"DISPLAY\NONEXISTENT_999\0_0", 50)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DisplayError::Unsupported(_) | DisplayError::MonitorNotFound(_)
+        ));
     }
 }

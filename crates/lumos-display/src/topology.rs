@@ -146,7 +146,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
             .collect();
         let mut infos: Vec<MonitorInfo> = fallback.iter().map(|e| e.info.clone()).collect();
         disambiguate_monitor_ids(&mut infos);
-        for (entry, info) in fallback.iter_mut().zip(infos.into_iter()) {
+        for (entry, info) in fallback.iter_mut().zip(infos) {
             entry.info = info;
         }
         return Ok(fallback);
@@ -270,7 +270,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
 
     let mut infos: Vec<MonitorInfo> = entries.iter().map(|e| e.info.clone()).collect();
     disambiguate_monitor_ids(&mut infos);
-    for (entry, info) in entries.iter_mut().zip(infos.into_iter()) {
+    for (entry, info) in entries.iter_mut().zip(infos) {
         entry.info = info;
     }
 

@@ -54,12 +54,22 @@ impl PhysicalMonitorsGuard {
     }
 
     fn handle_at(&self, preferred_index: usize) -> Option<HANDLE> {
-        self.0
-            .get(preferred_index)
-            .or_else(|| self.0.first())
-            .map(|pm| pm.hPhysicalMonitor)
-            .filter(|h| !h.is_invalid() && !h.0.is_null())
+        select_physical_monitor_handle(&self.0, preferred_index)
     }
+}
+
+fn select_physical_monitor_handle(
+    monitors: &[PHYSICAL_MONITOR],
+    preferred_index: usize,
+) -> Option<HANDLE> {
+    // Note: `dxva2` physical monitor handles are 0-based indices (`HANDLE(0)` is valid!),
+    // so only reject `INVALID_HANDLE_VALUE` (`-1`), and never alias out-of-bounds indices
+    // onto index 0 (which would control the wrong monitor in Clone mode).
+    let invalid_handle = (-1isize) as *mut core::ffi::c_void;
+    monitors
+        .get(preferred_index)
+        .map(|pm| pm.hPhysicalMonitor)
+        .filter(|h| h.0 != invalid_handle)
 }
 
 impl Drop for PhysicalMonitorsGuard {
@@ -234,6 +244,9 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
 }
 
 fn resolve_hmonitor(device_name: &str) -> Result<HMONITOR, DisplayError> {
+    if device_name.trim().is_empty() {
+        return Err(DisplayError::MonitorNotFound(device_name.to_string()));
+    }
     enumerate_hmonitors()
         .into_iter()
         .find(|m| m.device_name.eq_ignore_ascii_case(device_name))
@@ -340,5 +353,36 @@ mod tests {
             }
         }
         assert!(!worker.probe_support(r"\\.\NONEXISTENT_DISPLAY_999", 0));
+        assert!(!worker.probe_support("", 0));
+    }
+
+    #[test]
+    fn select_physical_monitor_handle_allows_zero_rejects_invalid_and_never_aliases_out_of_bounds()
+    {
+        let pm0 = PHYSICAL_MONITOR {
+            hPhysicalMonitor: HANDLE(std::ptr::null_mut()),
+            szPhysicalMonitorDescription: [0; 128],
+        };
+        let pm_bad = PHYSICAL_MONITOR {
+            hPhysicalMonitor: HANDLE((-1isize) as *mut core::ffi::c_void),
+            szPhysicalMonitorDescription: [0; 128],
+        };
+        let pm1 = PHYSICAL_MONITOR {
+            hPhysicalMonitor: HANDLE(std::ptr::without_provenance_mut(1)),
+            szPhysicalMonitorDescription: [0; 128],
+        };
+
+        let list = [pm0, pm_bad, pm1];
+        assert_eq!(
+            select_physical_monitor_handle(&list, 0),
+            Some(HANDLE(std::ptr::null_mut()))
+        );
+        assert_eq!(select_physical_monitor_handle(&list, 1), None);
+        assert_eq!(
+            select_physical_monitor_handle(&list, 2),
+            Some(HANDLE(std::ptr::without_provenance_mut(1)))
+        );
+        // Out-of-bounds clone target index must return None rather than aliasing index 0.
+        assert_eq!(select_physical_monitor_handle(&list, 3), None);
     }
 }

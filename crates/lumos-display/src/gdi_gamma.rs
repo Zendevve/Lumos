@@ -11,7 +11,7 @@ use tracing::warn;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, HDC};
 use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 use crate::DisplayError;
 use crate::topology::to_wide_null;
@@ -51,11 +51,17 @@ struct DeviceContextGuard(HDC);
 
 impl DeviceContextGuard {
     fn create_for_display(device_name: &str) -> Result<Self, DisplayError> {
+        if device_name.trim().is_empty() {
+            return Err(DisplayError::MonitorNotFound(
+                "empty display device name".to_string(),
+            ));
+        }
         let device_w = to_wide_null(device_name);
-        // SAFETY: `w!("DISPLAY")` and `device_w` are null-terminated UTF-16 strings.
+        // SAFETY: Passing `NULL` driver and `device_w` binds strictly to that specific
+        // display device (failing cleanly with NULL for stale/nonexistent devices).
         let hdc = unsafe {
             CreateDCW(
-                w!("DISPLAY"),
+                PCWSTR::null(),
                 PCWSTR(device_w.as_ptr()),
                 PCWSTR::null(),
                 None,
@@ -87,7 +93,7 @@ impl Drop for DeviceContextGuard {
 enum GdiWorkerMsg {
     ApplyRamp {
         device_name: String,
-        ramp: GammaRamp,
+        ramp: Box<GammaRamp>,
         reply: SyncSender<Result<(), DisplayError>>,
     },
     ReadRamp {
@@ -131,7 +137,7 @@ impl GdiGammaWorker {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.send(GdiWorkerMsg::ApplyRamp {
             device_name: device_name.to_string(),
-            ramp,
+            ramp: Box::new(ramp),
             reply: reply_tx,
         })
         .map_err(|_| DisplayError::BackendFailure("GDI worker channel disconnected".to_string()))?;
@@ -292,11 +298,17 @@ mod tests {
         let monitors = enumerate_display_topology().expect("enumerate topology");
         for entry in monitors {
             if entry.info.supports_gdi_gamma {
-                // Read-only readback; driver may return current ramp or FALSE on virtual adapters.
-                let _ = worker.read_ramp(&entry.info.device_name);
+                // Read-only readback; driver returns current ramp or FALSE on virtual adapters.
+                if let Ok(ramp) = worker.read_ramp(&entry.info.device_name) {
+                    assert!(ramp.is_monotonic());
+                    assert_eq!(ramp.red.len(), 256);
+                    assert_eq!(ramp.green.len(), 256);
+                    assert_eq!(ramp.blue.len(), 256);
+                }
             }
         }
-        let invalid = worker.read_ramp(r"\\.\NONEXISTENT_DISPLAY_999");
-        assert!(invalid.is_err());
+        assert!(worker.read_ramp(r"\\.\NONEXISTENT_DISPLAY_999").is_err());
+        assert!(worker.read_ramp("").is_err());
+        assert!(worker.apply_ramp("", GammaRamp::neutral()).is_err());
     }
 }

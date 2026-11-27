@@ -59,26 +59,51 @@ impl HardwareBrightnessGuard {
     }
 
     /// Executes `write_fn` only if [`EepromGuardState::should_write`] permits the update,
-    /// retrying up to `config.max_retries` times on failure and recording the write only on success.
+    /// retrying up to `cfg.max_retries` times on failure and recording the write only on success.
     pub fn write_guarded<F>(
         &mut self,
         monitor_id: &MonitorId,
         target_percent: u8,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
+        write_fn: F,
+    ) -> Result<HardwareWriteStatus, DisplayError>
+    where
+        F: FnMut(u8) -> Result<(), DisplayError>,
+    {
+        self.write_guarded_with_config(
+            monitor_id,
+            target_percent,
+            now,
+            is_interactive_commit,
+            None,
+            write_fn,
+        )
+    }
+
+    /// Same as [`Self::write_guarded`], using `config_override` for this call without
+    /// mutating the guard's stored [`DdcciConfig`].
+    pub fn write_guarded_with_config<F>(
+        &mut self,
+        monitor_id: &MonitorId,
+        target_percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
         mut write_fn: F,
     ) -> Result<HardwareWriteStatus, DisplayError>
     where
         F: FnMut(u8) -> Result<(), DisplayError>,
     {
+        let cfg = config_override.unwrap_or(&self.config);
         let clamped = target_percent.min(100);
         let guard = self.per_monitor.entry(monitor_id.clone()).or_default();
 
-        if !guard.should_write(clamped, now, is_interactive_commit, &self.config) {
+        if !guard.should_write(clamped, now, is_interactive_commit, cfg) {
             return Ok(HardwareWriteStatus::SkippedByGuard);
         }
 
-        let max_attempts = self.config.max_retries.saturating_add(1);
+        let max_attempts = cfg.max_retries.saturating_add(1);
         let mut last_err = None;
 
         for attempt in 1..=max_attempts {
@@ -255,5 +280,33 @@ mod tests {
         assert_eq!(snap_wmi_level(17, &levels), 10);
         assert_eq!(snap_wmi_level(150, &levels), 100);
         assert_eq!(snap_wmi_level(42, &[]), 42);
+    }
+
+    #[test]
+    fn write_guarded_with_config_does_not_mutate_stored_config() {
+        let base_cfg = DdcciConfig::default();
+        let disabled_cfg = DdcciConfig {
+            enabled: false,
+            ..DdcciConfig::default()
+        };
+        let mut guard = HardwareBrightnessGuard::new(base_cfg.clone());
+        let mon = MonitorId("MON_OVR".to_string());
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+
+        let status = guard
+            .write_guarded_with_config(&mon, 50, t0, true, Some(&disabled_cfg), |_| Ok(()))
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(guard.config(), &base_cfg);
+
+        let mut writes = Vec::new();
+        let status2 = guard
+            .write_guarded_with_config(&mon, 50, t0, true, None, |v| {
+                writes.push(v);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(status2, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(writes, vec![50]);
     }
 }
