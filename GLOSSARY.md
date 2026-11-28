@@ -1,0 +1,93 @@
+# Lumos
+
+A Windows display comfort and hardware control utility unifying circadian color temperature scheduling, per-monitor color and brightness calibration, and EEPROM-safe panel backlight control.
+
+## Language
+
+### Displays & Topology
+
+**Monitor**:
+An active physical display output with a persistent Monitor ID and hardware capabilities (Gamma Ramp, Hardware Brightness, and HDR state).
+_Avoid_: Screen, output, display device
+
+**Monitor ID**:
+A stable hardware identifier derived from a monitor's EDID metadata or device path that anchors per-monitor settings across reboots and hotplugs.
+_Avoid_: Device name, HMONITOR, connector ID
+
+**Master**:
+The shared circadian and interactive target state applied uniformly to all synced monitors before per-monitor calibration offsets.
+_Avoid_: Global target, primary state, link-all state
+
+**Sync with Master**:
+The per-monitor setting indicating whether a monitor tracks the shared Master target or holds independent overrides.
+_Avoid_: Linked, mirrored, global sync
+
+**Calibration Offset**:
+A signed per-monitor color temperature or brightness delta layered on top of the Master baseline to match mismatched panels.
+_Avoid_: Trim, bias, correction
+
+### Color & Brightness
+
+**Color Temperature**:
+Correlated color temperature along the Planckian locus expressed in Kelvin (`1000K–10000K`, neutral `6500K`).
+_Avoid_: Warmth, blue-light filter, color shift
+
+**Custom Tint**:
+An explicit per-channel RGB gain multiplier (`0.0–1.0`) that scales a monitor's output or replaces a Preset Profile's Kelvin-derived color multiplier.
+_Avoid_: Color filter, hue, ICC tint
+
+**Software Brightness**:
+Framebuffer luminance scaling (`10%–100%`) baked into the Gamma Ramp without altering physical panel backlight power.
+_Avoid_: Gamma dimming, digital brightness, contrast dimming
+
+**Hardware Brightness**:
+Physical panel backlight luminance (`0%–100%`) controlled on the display hardware itself via DDC/CI or laptop backlight interfaces.
+_Avoid_: Backlight level, physical brightness, monitor dimming
+
+**Gamma Ramp**:
+A 256-entry 16-bit per-channel lookup table (`R/G/B`) applied to an SDR display output.
+_Avoid_: LUT profile, color table, ICC ramp
+
+**Extended Gamma Range**:
+Windows' unlocked 256-step gamma mode permitting effective channel scales below the standard Windows readability floor (`0.502`).
+_Avoid_: Uncapped gamma, full gamma, deep warm unlock
+
+### Scheduling & Overrides
+
+**Schedule Mode**:
+The baseline circadian policy (`Solar`, `Manual`, or `Static`) governing target Color Temperature and brightness across the day.
+_Avoid_: Curve type, timer mode
+
+**Solar Phase**:
+The current segment of the circadian cycle—Day, Sunset Transition, Night, Sunrise Transition, Polar Day, Polar Night, or Static—determined by the active Schedule Mode.
+_Avoid_: Time of day, sun state
+
+**Override Source**:
+The winning priority tier in the deterministic override stack currently governing a monitor's target state.
+_Avoid_: Active mode, state source
+
+**Pause**:
+A temporary or indefinite suspension of color shifting and software dimming that holds displays at neutral `6500K` / `100%` without modifying saved schedule settings.
+_Avoid_: Disable, snooze, bypass
+
+**Preset Profile**:
+A named bundle of Color Temperature, Software Brightness, optional Hardware Brightness, and optional Custom Tint.
+_Avoid_: Theme, scene, color preset
+
+**App Rule**:
+A rule matching a foreground application executable name to either pause color shifting or activate a Preset Profile while focused.
+_Avoid_: Whitelist, blacklist, exclusion
+
+**Return to Auto**:
+The action clearing active user Pauses, Preset Profiles, and manual overrides so monitors resume the scheduled baseline or foreground App Rules.
+_Avoid_: Reset, unpause, clear state
+
+### Hardware Protection & Hygiene
+
+**EEPROM Guard**:
+The write-gating policy for Hardware Brightness writes—protecting monitor non-volatile memory (especially external DDC/CI EEPROM) from wear—by debouncing interactive drags and enforcing minimum delta and cooldown thresholds on scheduled updates.
+_Avoid_: Rate limiter, throttle, DDC cache
+
+**Gamma Watchdog**:
+The periodic verification pass that detects external overwrites of an SDR monitor's Gamma Ramp and restores the active Lumos ramp.
+_Avoid_: Gamma poll, LUT healer, drift checker
