@@ -11,9 +11,11 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::Win32Error;
 use crate::hotkey::{HotkeyAction, LumosHotkeys};
-use crate::power_events::{HiddenEventWindow, PowerWindowEvent};
+use crate::power_events::{HiddenEventWindow, PowerWindowEvent, TrayRetryHandle};
 use crate::tray::{LumosTray, TrayAction, TrayStateUpdate};
 use crate::window_watch::WindowWatcher;
+
+const TRAY_TOOLTIP_RETRY_DELAY_MS: u32 = 300;
 
 /// Events delivered from the Win32 message-pump thread to the daemon coordinator.
 #[derive(Debug)]
@@ -215,6 +217,7 @@ mod win {
     struct PumpState {
         tray: Option<LumosTray>,
         hotkeys: Option<LumosHotkeys>,
+        retry_handle: Option<TrayRetryHandle>,
         should_quit: bool,
     }
 
@@ -231,6 +234,11 @@ mod win {
                 Win32Control::UpdateTray(update) => {
                     if let Some(tray) = &pump_state.tray {
                         tray.apply_state(&update);
+                        if tray.needs_tooltip_retry()
+                            && let Some(handle) = &pump_state.retry_handle
+                        {
+                            handle.schedule_tray_retry(TRAY_TOOLTIP_RETRY_DELAY_MS);
+                        }
                     }
                 }
                 Win32Control::UpdateHotkeys(cfg) => {
@@ -253,6 +261,75 @@ mod win {
     ) {
         // SAFETY: Safe query of current OS thread ID.
         let thread_id = unsafe { GetCurrentThreadId() };
+
+        let pump_state = Rc::new(RefCell::new(PumpState {
+            tray: None,
+            hotkeys: None,
+            retry_handle: None,
+            should_quit: false,
+        }));
+
+        // Create the hidden event window BEFORE creating `LumosTray` so `TaskbarCreated`
+        // notifications cannot race between `LumosTray::new`'s taskbar probe and listener setup.
+        let hidden_window = if options.enable_power_window {
+            let pw_tx = event_tx.clone();
+            let controls_for_cb = Arc::clone(&controls);
+            let pump_for_cb = Rc::clone(&pump_state);
+            match HiddenEventWindow::create(Box::new(move |ev| match ev {
+                PowerWindowEvent::DisplayChanged => {
+                    let _ = pw_tx.send(Win32Event::DisplayChanged);
+                }
+                PowerWindowEvent::PowerSuspend => {
+                    let _ = pw_tx.send(Win32Event::PowerSuspend);
+                }
+                PowerWindowEvent::PowerResume => {
+                    let _ = pw_tx.send(Win32Event::PowerResume);
+                }
+                PowerWindowEvent::SessionLocked => {
+                    let _ = pw_tx.send(Win32Event::SessionLocked);
+                }
+                PowerWindowEvent::SessionUnlocked => {
+                    let _ = pw_tx.send(Win32Event::SessionUnlocked);
+                }
+                PowerWindowEvent::TaskbarCreated => {
+                    let st = pump_for_cb.borrow();
+                    if let Some(tray) = &st.tray
+                        && tray.on_taskbar_created()
+                        && let Some(handle) = &st.retry_handle
+                    {
+                        handle.schedule_tray_retry(TRAY_TOOLTIP_RETRY_DELAY_MS);
+                    }
+                }
+                PowerWindowEvent::TrayRetryTimer => {
+                    let st = pump_for_cb.borrow();
+                    if let Some(tray) = &st.tray
+                        && tray.flush_pending_tooltip()
+                        && let Some(handle) = &st.retry_handle
+                    {
+                        handle.schedule_tray_retry(TRAY_TOOLTIP_RETRY_DELAY_MS);
+                    }
+                }
+                PowerWindowEvent::CloseRequested => {
+                    let _ = pw_tx.send(Win32Event::CloseRequested);
+                }
+                PowerWindowEvent::EndSessionRequested(ack) => {
+                    let _ = pw_tx.send(Win32Event::EndSessionRequested(ack));
+                }
+                PowerWindowEvent::ControlWake => {
+                    let mut st = pump_for_cb.borrow_mut();
+                    process_pending_controls(&controls_for_cb, &mut st);
+                }
+            })) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    error!(error = %err, "Failed to create hidden Win32 event window");
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         let tray = if options.enable_tray {
             match LumosTray::new(&options.initial_tray_state) {
@@ -278,11 +355,12 @@ mod win {
             None
         };
 
-        let pump_state = Rc::new(RefCell::new(PumpState {
-            tray,
-            hotkeys,
-            should_quit: false,
-        }));
+        {
+            let mut st = pump_state.borrow_mut();
+            st.tray = tray;
+            st.hotkeys = hotkeys;
+            st.retry_handle = hidden_window.as_ref().map(HiddenEventWindow::retry_handle);
+        }
 
         let _window_watcher = if options.enable_window_watch {
             let fg_tx = event_tx.clone();
@@ -299,96 +377,54 @@ mod win {
             None
         };
 
-        let hidden_window = if options.enable_power_window {
-            let pw_tx = event_tx.clone();
-            let controls_for_cb = Arc::clone(&controls);
-            let pump_for_cb = Rc::clone(&pump_state);
-            match HiddenEventWindow::create(Box::new(move |ev| match ev {
-                PowerWindowEvent::DisplayChanged => {
-                    let _ = pw_tx.send(Win32Event::DisplayChanged);
-                }
-                PowerWindowEvent::PowerSuspend => {
-                    let _ = pw_tx.send(Win32Event::PowerSuspend);
-                }
-                PowerWindowEvent::PowerResume => {
-                    let _ = pw_tx.send(Win32Event::PowerResume);
-                }
-                PowerWindowEvent::SessionLocked => {
-                    let _ = pw_tx.send(Win32Event::SessionLocked);
-                }
-                PowerWindowEvent::SessionUnlocked => {
-                    let _ = pw_tx.send(Win32Event::SessionUnlocked);
-                }
-                PowerWindowEvent::CloseRequested => {
-                    let _ = pw_tx.send(Win32Event::CloseRequested);
-                }
-                PowerWindowEvent::EndSessionRequested(ack) => {
-                    let _ = pw_tx.send(Win32Event::EndSessionRequested(ack));
-                }
-                PowerWindowEvent::ControlWake => {
-                    let mut st = pump_for_cb.borrow_mut();
-                    process_pending_controls(&controls_for_cb, &mut st);
-                }
-            })) {
-                Ok(w) => Some(w),
-                Err(err) => {
-                    error!(error = %err, "Failed to create hidden Win32 event window");
-                    let _ = ready_tx.send(Err(err));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
         let hwnd_raw = hidden_window
             .as_ref()
             .map_or(0isize, |w| w.hwnd().0 as isize);
         let _ = ready_tx.send(Ok((thread_id, hwnd_raw)));
 
         // Drain any controls queued right after ready
-        {
+        let early_quit = {
             let mut st = pump_state.borrow_mut();
             process_pending_controls(&controls, &mut st);
-            if st.should_quit {
-                return;
-            }
-        }
+            st.should_quit
+        };
 
-        let mut msg = MSG::default();
-        loop {
-            // SAFETY: `GetMessageW` blocks until the next Win32 message arrives on this thread.
-            let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if status.0 <= 0 {
-                if status.0 == -1 {
-                    warn!("GetMessageW returned -1; exiting Win32 message pump");
+        if !early_quit {
+            let mut msg = MSG::default();
+            loop {
+                // SAFETY: `GetMessageW` blocks until the next Win32 message arrives on this thread.
+                let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                if status.0 <= 0 {
+                    if status.0 == -1 {
+                        warn!("GetMessageW returned -1; exiting Win32 message pump");
+                    }
+                    break;
                 }
-                break;
-            }
 
-            // SAFETY: Standard Win32 message translation and dispatch.
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            let mut st = pump_state.borrow_mut();
-            process_pending_controls(&controls, &mut st);
-
-            if let Some(tray) = &st.tray {
-                for action in tray.drain_events() {
-                    let _ = event_tx.send(Win32Event::TrayAction(action));
+                // SAFETY: Standard Win32 message translation and dispatch.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
-            }
-            if let Some(hotkeys) = &st.hotkeys {
-                for action in hotkeys.drain_events() {
-                    let _ = event_tx.send(Win32Event::HotkeyAction(action));
-                }
-            }
 
-            if st.should_quit {
-                debug!("Win32 message-pump thread received shutdown control");
-                break;
+                let mut st = pump_state.borrow_mut();
+                process_pending_controls(&controls, &mut st);
+
+                if let Some(tray) = &st.tray {
+                    for action in tray.drain_events() {
+                        let _ = event_tx.send(Win32Event::TrayAction(action));
+                    }
+                }
+                if let Some(hotkeys) = &st.hotkeys {
+                    for action in hotkeys.drain_events() {
+                        let _ = event_tx.send(Win32Event::HotkeyAction(action));
+                    }
+                }
+
+                if st.should_quit {
+                    debug!("Win32 message-pump thread received shutdown control");
+                    break;
+                }
             }
         }
 

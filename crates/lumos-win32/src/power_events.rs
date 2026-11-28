@@ -10,16 +10,37 @@ pub enum PowerWindowEvent {
     PowerResume,
     SessionLocked,
     SessionUnlocked,
+    TaskbarCreated,
+    TrayRetryTimer,
     CloseRequested,
     EndSessionRequested(Option<SyncSender<()>>),
     ControlWake,
 }
 
 #[cfg(windows)]
-pub use win::HiddenEventWindow;
+pub(crate) fn taskbar_created_message_id() -> u32 {
+    win::taskbar_created_message_id()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn taskbar_created_message_id() -> u32 {
+    0
+}
+
+#[cfg(windows)]
+pub use win::{HiddenEventWindow, TrayRetryHandle};
 
 #[cfg(not(windows))]
 pub struct HiddenEventWindow;
+
+#[cfg(not(windows))]
+#[derive(Clone, Default)]
+pub struct TrayRetryHandle;
+
+#[cfg(not(windows))]
+impl TrayRetryHandle {
+    pub fn schedule_tray_retry(&self, _delay_ms: u32) {}
+}
 
 #[cfg(not(windows))]
 impl HiddenEventWindow {
@@ -29,16 +50,21 @@ impl HiddenEventWindow {
         ))
     }
 
+    pub fn retry_handle(&self) -> TrayRetryHandle {
+        TrayRetryHandle
+    }
+
     pub fn post_control_wake(&self) {}
     pub fn post_quit(&self) {}
 }
 
 #[cfg(windows)]
 mod win {
+    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::OnceLock;
-    use std::sync::mpsc;
+    use std::rc::Rc;
+    use std::sync::{LazyLock, OnceLock, mpsc};
     use std::time::Duration;
 
     use tracing::{debug, warn};
@@ -50,12 +76,14 @@ mod win {
         NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HMENU,
-        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW,
-        PostQuitMessage, RegisterClassW, SetWindowLongPtrW, WM_APP, WM_CLOSE, WM_DESTROY,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+        GetWindowLongPtrW, HMENU, KillTimer, MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC,
+        PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, WM_APP, WM_CLOSE, WM_DESTROY,
         WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-        WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-        WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
     };
     use windows::core::PCWSTR;
 
@@ -64,10 +92,21 @@ mod win {
 
     pub const WM_APP_CONTROL_WAKE: u32 = WM_APP + 1;
     pub const WM_APP_QUIT: u32 = WM_APP + 2;
+    const WM_APP_TASKBAR_CREATED: u32 = WM_APP + 3;
+    const TRAY_RETRY_TIMER_ID: usize = 1;
     const WINDOW_CLASS_NAME: &str = "LumosHiddenPowerEventWindow";
     const ENDSESSION_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 
     static CLASS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    static WM_TASKBAR_CREATED: LazyLock<u32> = LazyLock::new(|| {
+        let msg_w = to_wide_null("TaskbarCreated");
+        // SAFETY: `msg_w` is NUL-terminated UTF-16 string.
+        unsafe { RegisterWindowMessageW(PCWSTR(msg_w.as_ptr())) }
+    });
+
+    pub(crate) fn taskbar_created_message_id() -> u32 {
+        *WM_TASKBAR_CREATED
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -81,10 +120,32 @@ mod win {
         wts_registered: bool,
     }
 
+    /// Thread-bound handle allowing the message pump to schedule one-shot tray tooltip retries
+    /// on the hidden event window without holding an `HWND` past [`HiddenEventWindow`] drop.
+    #[derive(Clone, Default)]
+    pub struct TrayRetryHandle {
+        hwnd: Rc<Cell<Option<HWND>>>,
+    }
+
+    impl TrayRetryHandle {
+        pub fn schedule_tray_retry(&self, delay_ms: u32) {
+            if let Some(hwnd) = self.hwnd.get()
+                && !hwnd.is_invalid()
+                && !hwnd.0.is_null()
+            {
+                // SAFETY: `hwnd` is owned by this thread's live `HiddenEventWindow`.
+                let _ =
+                    unsafe { SetTimer(Some(hwnd), TRAY_RETRY_TIMER_ID, delay_ms.max(50), None) };
+            }
+        }
+    }
+
     /// Hidden top-level (`WS_OVERLAPPED`, zero-size, never shown) Win32 window receiving
-    /// `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE`, `WM_CLOSE`, and `WM_ENDSESSION`.
+    /// `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE`, `TaskbarCreated`,
+    /// `WM_CLOSE`, and `WM_ENDSESSION`.
     pub struct HiddenEventWindow {
         hwnd: HWND,
+        shared_hwnd: Rc<Cell<Option<HWND>>>,
     }
 
     impl HiddenEventWindow {
@@ -124,6 +185,13 @@ mod win {
                 ));
             }
 
+            let taskbar_msg = *WM_TASKBAR_CREATED;
+            if taskbar_msg != 0 {
+                // SAFETY: Allow `TaskbarCreated` through UIPI so elevated or restarted shell broadcasts arrive.
+                let _ =
+                    unsafe { ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, None) };
+            }
+
             // SAFETY: Registers this top-level HWND for `WM_WTSSESSION_CHANGE` notifications.
             let wts_registered = match unsafe {
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)
@@ -147,11 +215,20 @@ mod win {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data as isize);
             }
 
-            Ok(Self { hwnd })
+            Ok(Self {
+                hwnd,
+                shared_hwnd: Rc::new(Cell::new(Some(hwnd))),
+            })
         }
 
         pub fn hwnd(&self) -> HWND {
             self.hwnd
+        }
+
+        pub fn retry_handle(&self) -> TrayRetryHandle {
+            TrayRetryHandle {
+                hwnd: Rc::clone(&self.shared_hwnd),
+            }
         }
 
         pub fn post_control_wake(&self) {
@@ -173,9 +250,11 @@ mod win {
 
     impl Drop for HiddenEventWindow {
         fn drop(&mut self) {
+            self.shared_hwnd.set(None);
             if !self.hwnd.is_invalid() && !self.hwnd.0.is_null() {
                 // SAFETY: `self.hwnd` was created on this thread and owned exclusively by `Self`.
                 unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TRAY_RETRY_TIMER_ID);
                     let _ = DestroyWindow(self.hwnd);
                 }
                 self.hwnd = HWND::default();
@@ -272,6 +351,20 @@ mod win {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
+            WM_APP_TASKBAR_CREATED => {
+                // SAFETY: `ptr` is valid on this thread.
+                unsafe { emit_event(ptr, PowerWindowEvent::TaskbarCreated) };
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TRAY_RETRY_TIMER_ID => {
+                // SAFETY: `hwnd` is valid; kill one-shot retry timer before invoking callback.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+                }
+                // SAFETY: `ptr` is valid on this thread.
+                unsafe { emit_event(ptr, PowerWindowEvent::TrayRetryTimer) };
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 // SAFETY: `ptr` is valid on this thread.
                 unsafe { emit_event(ptr, PowerWindowEvent::CloseRequested) };
@@ -307,9 +400,104 @@ mod win {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             _ => {
+                let taskbar_msg = *WM_TASKBAR_CREATED;
+                if taskbar_msg != 0 && msg == taskbar_msg {
+                    // Defer via `PostMessageW` so `tray-icon` handles `TaskbarCreated` first.
+                    // SAFETY: `hwnd` is valid on this thread.
+                    let _ = unsafe {
+                        PostMessageW(Some(hwnd), WM_APP_TASKBAR_CREATED, WPARAM(0), LPARAM(0))
+                    };
+                }
                 // SAFETY: Default window processing for unhandled messages.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::RefCell;
+
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+        };
+
+        use super::*;
+
+        #[test]
+        fn hidden_window_dispatches_taskbar_created_and_tray_retry_timer() {
+            let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+            let events_cb = Rc::clone(&events);
+
+            let win = HiddenEventWindow::create(Box::new(move |ev| {
+                let mut log = events_cb.borrow_mut();
+                match ev {
+                    PowerWindowEvent::TaskbarCreated => log.push("taskbar"),
+                    PowerWindowEvent::TrayRetryTimer => log.push("timer"),
+                    _ => {}
+                }
+                if log.contains(&"taskbar") && log.contains(&"timer") {
+                    // SAFETY: Terminates the test's local `GetMessageW` loop once both events arrive.
+                    unsafe { PostQuitMessage(0) };
+                }
+            }))
+            .expect("create HiddenEventWindow");
+
+            let retry = win.retry_handle();
+            retry.schedule_tray_retry(50);
+
+            let taskbar_msg = if *WM_TASKBAR_CREATED != 0 {
+                *WM_TASKBAR_CREATED
+            } else {
+                WM_APP_TASKBAR_CREATED
+            };
+            // SAFETY: Posting registered `TaskbarCreated` message to our test window.
+            unsafe {
+                let _ = PostMessageW(Some(win.hwnd()), taskbar_msg, WPARAM(0), LPARAM(0));
+            }
+
+            // Safety timeout guard so the test can never hang if a Win32 timer is delayed.
+            const FALLBACK_TIMER_ID: usize = 99;
+            // SAFETY: Temporary 2 s safety timer on test window.
+            unsafe {
+                let _ = SetTimer(Some(win.hwnd()), FALLBACK_TIMER_ID, 2000, None);
+            }
+
+            let mut msg = MSG::default();
+            loop {
+                // SAFETY: Standard Win32 message pump for the current test thread.
+                let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                if status.0 <= 0 {
+                    break;
+                }
+                if msg.message == WM_TIMER && msg.wParam.0 == FALLBACK_TIMER_ID {
+                    // SAFETY: Kills safety timer and exits loop.
+                    unsafe {
+                        let _ = KillTimer(Some(win.hwnd()), FALLBACK_TIMER_ID);
+                        PostQuitMessage(0);
+                    }
+                    break;
+                }
+                // SAFETY: Standard Win32 message translation and dispatch.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            let seen = events.borrow().clone();
+            assert!(
+                seen.contains(&"taskbar"),
+                "expected TaskbarCreated event, got {seen:?}"
+            );
+            assert!(
+                seen.contains(&"timer"),
+                "expected TrayRetryTimer event, got {seen:?}"
+            );
+
+            drop(win);
+            // Calling retry handle after HiddenEventWindow drop must be a safe no-op.
+            retry.schedule_tray_retry(50);
         }
     }
 }

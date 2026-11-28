@@ -1,6 +1,6 @@
 //! System tray icon (`tray-icon` + `muda`) with quick pause/auto menu and `--ui` launcher.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,161 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::Win32Error;
 
 const OPEN_UI_DEBOUNCE: Duration = Duration::from_millis(500);
+const MAX_TRAY_TOOLTIP_CHARS: usize = 120;
+const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 120;
+const MAX_TRAY_TOOLTIP_RETRY_ATTEMPTS: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TooltipAction {
+    Skip,
+    Apply {
+        tooltip: String,
+        reregister_tray: bool,
+    },
+    DeferNoTaskbar(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureAction {
+    DebugAndRetry,
+    WarnOnceAndStop,
+    DebugStop,
+}
+
+/// Tracks applied vs. deferred tooltip text so headless sessions, Explorer restarts,
+/// and startup taskbar races do not emit spurious `Unspecified error` warnings.
+#[derive(Debug, Default)]
+struct TooltipSyncState {
+    last_applied: Option<String>,
+    pending: Option<String>,
+    consecutive_failures: u32,
+    retry_exhausted_warned: bool,
+    reregister_attempted: bool,
+}
+
+impl TooltipSyncState {
+    fn new(initial_tooltip: String, taskbar_present: bool) -> Self {
+        if taskbar_present {
+            Self {
+                last_applied: Some(initial_tooltip),
+                pending: None,
+                consecutive_failures: 0,
+                retry_exhausted_warned: false,
+                reregister_attempted: false,
+            }
+        } else {
+            Self {
+                last_applied: None,
+                pending: Some(initial_tooltip),
+                consecutive_failures: 0,
+                retry_exhausted_warned: false,
+                reregister_attempted: false,
+            }
+        }
+    }
+
+    fn prepare_update(&mut self, next_tooltip: String, taskbar_present: bool) -> TooltipAction {
+        if self.pending.is_none() && self.last_applied.as_deref() == Some(next_tooltip.as_str()) {
+            return TooltipAction::Skip;
+        }
+        if !self.retry_exhausted_warned && self.pending.as_deref() != Some(next_tooltip.as_str()) {
+            self.consecutive_failures = 0;
+        }
+        self.pending = Some(next_tooltip.clone());
+        if !taskbar_present {
+            self.consecutive_failures = 0;
+            self.retry_exhausted_warned = false;
+            self.reregister_attempted = false;
+            return TooltipAction::DeferNoTaskbar(next_tooltip);
+        }
+        TooltipAction::Apply {
+            tooltip: next_tooltip,
+            reregister_tray: false,
+        }
+    }
+
+    fn prepare_retry(&mut self, taskbar_present: bool) -> TooltipAction {
+        let Some(tooltip) = self.pending.clone() else {
+            return TooltipAction::Skip;
+        };
+        if !taskbar_present {
+            self.consecutive_failures = 0;
+            self.retry_exhausted_warned = false;
+            self.reregister_attempted = false;
+            return TooltipAction::DeferNoTaskbar(tooltip);
+        }
+        if self.retry_exhausted_warned
+            || self.consecutive_failures >= MAX_TRAY_TOOLTIP_RETRY_ATTEMPTS
+        {
+            return TooltipAction::Skip;
+        }
+        let reregister_tray = !self.reregister_attempted && self.consecutive_failures > 0;
+        if reregister_tray {
+            self.reregister_attempted = true;
+        }
+        TooltipAction::Apply {
+            tooltip,
+            reregister_tray,
+        }
+    }
+
+    fn on_taskbar_created(&mut self, taskbar_present: bool) -> TooltipAction {
+        self.consecutive_failures = 0;
+        self.retry_exhausted_warned = false;
+        self.reregister_attempted = false;
+        self.prepare_retry(taskbar_present)
+    }
+
+    fn on_success(&mut self, applied: String) {
+        self.last_applied = Some(applied);
+        self.pending = None;
+        self.consecutive_failures = 0;
+        self.retry_exhausted_warned = false;
+        self.reregister_attempted = false;
+    }
+
+    fn on_failure(&mut self) -> FailureAction {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.retry_exhausted_warned {
+            return FailureAction::DebugStop;
+        }
+        if self.consecutive_failures < MAX_TRAY_TOOLTIP_RETRY_ATTEMPTS {
+            FailureAction::DebugAndRetry
+        } else {
+            self.retry_exhausted_warned = true;
+            FailureAction::WarnOnceAndStop
+        }
+    }
+
+    fn needs_retry_timer(&self) -> bool {
+        self.pending.is_some()
+            && !self.retry_exhausted_warned
+            && self.consecutive_failures > 0
+            && self.consecutive_failures < MAX_TRAY_TOOLTIP_RETRY_ATTEMPTS
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+fn is_taskbar_present() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use windows::core::w;
+
+        // SAFETY: Read-only lookup checking whether Explorer's primary taskbar exists.
+        match unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
+            Ok(hwnd) => !hwnd.is_invalid() && !hwnd.0.is_null(),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
 
 /// User action triggered from the system tray icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +199,17 @@ impl Default for TrayStateUpdate {
 
 /// Clamps tooltip text to fit safely within Windows `NOTIFYICONDATAW.szTip` (128 UTF-16 units).
 pub fn format_tray_tooltip(text: &str) -> String {
-    text.chars().take(120).collect()
+    let mut out = String::new();
+    let mut utf16_units = 0usize;
+    for ch in text.chars().take(MAX_TRAY_TOOLTIP_CHARS) {
+        let len16 = ch.len_utf16();
+        if utf16_units + len16 > MAX_TRAY_TOOLTIP_UTF16_UNITS {
+            break;
+        }
+        out.push(ch);
+        utf16_units += len16;
+    }
+    out
 }
 
 /// Generates a crisp 32x32 RGBA warm-amber sun glyph for the system tray icon.
@@ -130,6 +295,7 @@ pub struct LumosTray {
     return_to_auto: MenuItem,
     exit_id: MenuId,
     last_open_ui: Cell<Option<Instant>>,
+    tooltip_sync: RefCell<TooltipSyncState>,
 }
 
 impl LumosTray {
@@ -171,6 +337,8 @@ impl LumosTray {
         let open_id = open_item.id().clone();
         let exit_id = exit_item.id().clone();
         let icon = create_default_tray_icon()?;
+        let initial_tooltip = format_tray_tooltip(&initial.tooltip);
+        let taskbar_present = is_taskbar_present();
 
         // Do not attach `.with_guid(...)` with `tray-icon 0.27.0`: its Windows `set_tooltip`
         // implementation omits `NIF_GUID` on `NIM_MODIFY`, causing `Shell_NotifyIconW` to fail
@@ -180,7 +348,7 @@ impl LumosTray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
-            .with_tooltip(format_tray_tooltip(&initial.tooltip))
+            .with_tooltip(&initial_tooltip)
             .with_icon(icon)
             .build()
             .map_err(|e| Win32Error::Platform(format!("failed to create tray icon: {e}")))?;
@@ -195,8 +363,9 @@ impl LumosTray {
             return_to_auto,
             exit_id,
             last_open_ui: Cell::new(None),
+            tooltip_sync: RefCell::new(TooltipSyncState::new(initial_tooltip, taskbar_present)),
         };
-        this.apply_state(initial);
+        this.apply_menu_state(initial);
         Ok(this)
     }
 
@@ -211,13 +380,7 @@ impl LumosTray {
         actions.push(TrayAction::OpenUi);
     }
 
-    /// Synchronizes tooltip, checkmarks, and enabled states with the daemon state machine.
-    pub fn apply_state(&self, update: &TrayStateUpdate) {
-        let tooltip = format_tray_tooltip(&update.tooltip);
-        if let Err(err) = self.tray.set_tooltip(Some(tooltip)) {
-            tracing::warn!(error = %err, "Failed to update tray tooltip");
-        }
-
+    fn apply_menu_state(&self, update: &TrayStateUpdate) {
         let is_paused = update.pause_mode != PauseMode::None;
         self.pause_15m
             .set_checked(update.pause_mode == PauseMode::Minutes(15));
@@ -233,6 +396,123 @@ impl LumosTray {
         });
         self.return_to_auto
             .set_enabled(is_paused || update.is_manual_override);
+    }
+
+    fn request_tray_reregister(&self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+            let taskbar_msg = crate::power_events::taskbar_created_message_id();
+            if taskbar_msg != 0 {
+                let raw_hwnd = self.tray.window_handle();
+                if !raw_hwnd.is_null() {
+                    // SAFETY: `raw_hwnd` is the tray icon's live Win32 window owned on this thread;
+                    // sending `TaskbarCreated` asks `tray-icon` to re-run `register_tray_icon`
+                    // (`NIM_ADD`) if initial registration failed silently while `Shell_TrayWnd` existed.
+                    unsafe {
+                        let _ = SendMessageW(
+                            HWND(raw_hwnd.cast()),
+                            taskbar_msg,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(0)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_tooltip_action(&self, action: TooltipAction) -> bool {
+        match action {
+            TooltipAction::Skip => false,
+            TooltipAction::DeferNoTaskbar(tooltip) => {
+                tracing::debug!(
+                    tooltip = %tooltip,
+                    "Deferring tray tooltip update until Windows taskbar is available"
+                );
+                false
+            }
+            TooltipAction::Apply {
+                tooltip,
+                reregister_tray,
+            } => {
+                if reregister_tray {
+                    self.request_tray_reregister();
+                }
+                match self.tray.set_tooltip(Some(&tooltip)) {
+                    Ok(()) => {
+                        self.tooltip_sync.borrow_mut().on_success(tooltip);
+                        false
+                    }
+                    Err(err) => {
+                        let failure = self.tooltip_sync.borrow_mut().on_failure();
+                        match failure {
+                            FailureAction::DebugAndRetry => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "Tray tooltip update failed transiently; scheduling retry"
+                                );
+                                true
+                            }
+                            FailureAction::WarnOnceAndStop => {
+                                tracing::warn!(error = %err, "Failed to update tray tooltip");
+                                false
+                            }
+                            FailureAction::DebugStop => {
+                                tracing::debug!(error = %err, "Tray tooltip update still failing");
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronizes tooltip, checkmarks, and enabled states with the daemon state machine.
+    pub fn apply_state(&self, update: &TrayStateUpdate) {
+        self.apply_menu_state(update);
+        let tooltip = format_tray_tooltip(&update.tooltip);
+        let taskbar_present = is_taskbar_present();
+        let action = self
+            .tooltip_sync
+            .borrow_mut()
+            .prepare_update(tooltip, taskbar_present);
+        let _ = self.execute_tooltip_action(action);
+    }
+
+    /// Returns `true` when a deferred tooltip update should be retried via a pump timer.
+    pub fn needs_tooltip_retry(&self) -> bool {
+        self.tooltip_sync.borrow().needs_retry_timer()
+    }
+
+    /// Returns `true` when a tooltip update is waiting on taskbar readiness or retry.
+    pub fn has_pending_tooltip(&self) -> bool {
+        self.tooltip_sync.borrow().has_pending()
+    }
+
+    /// Flushes any pending tooltip update after Windows broadcasts `TaskbarCreated`.
+    /// Returns `true` if a short retry timer should be scheduled.
+    pub fn on_taskbar_created(&self) -> bool {
+        let taskbar_present = is_taskbar_present();
+        let action = self
+            .tooltip_sync
+            .borrow_mut()
+            .on_taskbar_created(taskbar_present);
+        self.execute_tooltip_action(action)
+    }
+
+    /// Retries any pending tooltip update when the pump retry timer fires.
+    /// Returns `true` if another retry timer should be scheduled.
+    pub fn flush_pending_tooltip(&self) -> bool {
+        let taskbar_present = is_taskbar_present();
+        let action = self
+            .tooltip_sync
+            .borrow_mut()
+            .prepare_retry(taskbar_present);
+        self.execute_tooltip_action(action)
     }
 
     /// Drains pending `TrayIconEvent` and `MenuEvent` channels into [`TrayAction`] items.
@@ -296,25 +576,181 @@ mod tests {
         let long = "Lumos ".repeat(40);
         let clipped = format_tray_tooltip(&long);
         assert_eq!(clipped.chars().count(), 120);
+        assert!(clipped.encode_utf16().count() <= MAX_TRAY_TOOLTIP_UTF16_UNITS);
+
+        let astral = "🌞".repeat(80);
+        let clipped_astral = format_tray_tooltip(&astral);
+        assert_eq!(clipped_astral.chars().count(), 60);
+        assert_eq!(
+            clipped_astral.encode_utf16().count(),
+            MAX_TRAY_TOOLTIP_UTF16_UNITS
+        );
+    }
+
+    #[test]
+    fn tooltip_sync_state_defers_without_taskbar_and_retries_transient_failures() {
+        // 1. Initial tooltip when taskbar is already present skips redundant NIM_MODIFY.
+        let mut present = TooltipSyncState::new("Lumos — Starting...".to_string(), true);
+        assert!(!present.has_pending());
+        assert_eq!(
+            present.prepare_update("Lumos — Starting...".to_string(), true),
+            TooltipAction::Skip
+        );
+
+        // 2. Real change applies immediately; duplicate follow-up skips.
+        assert_eq!(
+            present.prepare_update("Lumos — 3400K (scheduled)".to_string(), true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 3400K (scheduled)".to_string(),
+                reregister_tray: false,
+            }
+        );
+        present.on_success("Lumos — 3400K (scheduled)".to_string());
+        assert!(!present.has_pending());
+        assert_eq!(
+            present.prepare_update("Lumos — 3400K (scheduled)".to_string(), true),
+            TooltipAction::Skip
+        );
+
+        // 3. Headless / pre-Explorer startup defers without calling set_tooltip, then flushes on TaskbarCreated.
+        let mut deferred = TooltipSyncState::new("Lumos — Starting...".to_string(), false);
+        assert!(deferred.has_pending());
+        assert_eq!(
+            deferred.prepare_update("Lumos — 6500K (scheduled)".to_string(), false),
+            TooltipAction::DeferNoTaskbar("Lumos — 6500K (scheduled)".to_string())
+        );
+        assert_eq!(
+            deferred.on_taskbar_created(true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 6500K (scheduled)".to_string(),
+                reregister_tray: false,
+            }
+        );
+        deferred.on_success("Lumos — 6500K (scheduled)".to_string());
+        assert!(!deferred.has_pending());
+
+        // 4. Transient failure retries up to threshold (requesting tray re-registration once on retry #1)
+        //    and warns only once even if subsequent dynamic Kelvin updates arrive while still failing.
+        let mut transient = TooltipSyncState::new("Lumos — Starting...".to_string(), true);
+        assert_eq!(
+            transient.prepare_update("Lumos — 4100K (reading)".to_string(), true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 4100K (reading)".to_string(),
+                reregister_tray: false,
+            }
+        );
+        assert_eq!(transient.on_failure(), FailureAction::DebugAndRetry);
+        assert!(transient.needs_retry_timer());
+        assert_eq!(
+            transient.prepare_retry(true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 4100K (reading)".to_string(),
+                reregister_tray: true,
+            }
+        );
+        assert_eq!(transient.on_failure(), FailureAction::DebugAndRetry);
+        assert!(transient.needs_retry_timer());
+        assert_eq!(
+            transient.prepare_retry(true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 4100K (reading)".to_string(),
+                reregister_tray: false,
+            }
+        );
+        assert_eq!(transient.on_failure(), FailureAction::WarnOnceAndStop);
+        assert!(!transient.needs_retry_timer());
+        assert_eq!(transient.prepare_retry(true), TooltipAction::Skip);
+
+        // Subsequent changing tooltip after exhaustion tries once without starting a retry loop or re-warning.
+        assert_eq!(
+            transient.prepare_update("Lumos — 4050K (scheduled)".to_string(), true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 4050K (scheduled)".to_string(),
+                reregister_tray: false,
+            }
+        );
+        assert_eq!(transient.on_failure(), FailureAction::DebugStop);
+        assert!(!transient.needs_retry_timer());
+
+        // TaskbarCreated resets failure budget and flushes pending tooltip cleanly.
+        assert_eq!(
+            transient.on_taskbar_created(true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 4050K (scheduled)".to_string(),
+                reregister_tray: false,
+            }
+        );
+        transient.on_success("Lumos — 4050K (scheduled)".to_string());
+        assert!(!transient.has_pending());
+        assert_eq!(
+            transient.prepare_update("Lumos — 4000K (scheduled)".to_string(), true),
+            TooltipAction::Apply {
+                tooltip: "Lumos — 4000K (scheduled)".to_string(),
+                reregister_tray: false,
+            }
+        );
+        transient.on_success("Lumos — 4000K (scheduled)".to_string());
+        assert!(!transient.has_pending());
     }
 
     #[cfg(windows)]
     #[test]
     fn tray_lifecycle_and_open_ui_debounce_work_safely() {
-        let tray = LumosTray::new(&TrayStateUpdate::default()).expect("create tray");
-        tray.apply_state(&TrayStateUpdate {
-            tooltip: "Lumos — 3400K (scheduled)".to_string(),
-            pause_mode: PauseMode::Minutes(15),
-            is_manual_override: false,
+        use std::sync::{Arc, Mutex};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        struct WarnCollector(Arc<Mutex<Vec<String>>>);
+
+        impl Subscriber for WarnCollector {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= Level::WARN
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                if *event.metadata().level() <= Level::WARN {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(event.metadata().name().to_string());
+                }
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCollector(Arc::clone(&warnings));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let tray = LumosTray::new(&TrayStateUpdate::default()).expect("create tray");
+            tray.apply_state(&TrayStateUpdate {
+                tooltip: "Lumos — 3400K (scheduled)".to_string(),
+                pause_mode: PauseMode::Minutes(15),
+                is_manual_override: false,
+            });
+
+            assert_eq!(tray.has_pending_tooltip(), !is_taskbar_present());
+            tray.request_tray_reregister();
+
+            let mut actions = Vec::new();
+            tray.record_open_ui(&mut actions);
+            tray.record_open_ui(&mut actions);
+            assert_eq!(
+                actions,
+                vec![TrayAction::OpenUi],
+                "rapid double-click must debounce OpenUi to a single launch"
+            );
         });
 
-        let mut actions = Vec::new();
-        tray.record_open_ui(&mut actions);
-        tray.record_open_ui(&mut actions);
-        assert_eq!(
-            actions,
-            vec![TrayAction::OpenUi],
-            "rapid double-click must debounce OpenUi to a single launch"
+        assert!(
+            warnings.lock().unwrap().is_empty(),
+            "startup tray creation and state sync must not emit warning logs: {:?}",
+            *warnings.lock().unwrap()
         );
     }
 }
