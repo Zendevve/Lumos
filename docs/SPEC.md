@@ -53,7 +53,7 @@ friendly_name = "Dell U2723QE"
 sync_with_master = true
 kelvin_offset = 200
 brightness_offset = 0
-backend_override = "auto"          # "auto" | "gdi" | "overlay" | "disabled"
+backend_override = "auto"          # "auto" | "gdi" | "mhc2" | "disabled" ("overlay" accepted as alias)
 custom_tint = { enabled = false, r = 1.0, g = 0.95, b = 0.85 }
 
 [profiles.darkroom]
@@ -111,6 +111,7 @@ Defined in `crates/lumos-display/src/lib.rs`:
 
 Newline-delimited JSON-RPC 2.0 requests:
 - `get_status`
+- `get_config`
 - `set_override { monitor_id, kelvin, sw_brightness, hw_brightness, commit_hardware }`
 - `set_pause { mode: "none" | "indefinite" | "until_sunrise" | { "minutes": u32 } }`
 - `apply_profile { name }`

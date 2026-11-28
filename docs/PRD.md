@@ -10,7 +10,7 @@
 2. **Per-Monitor + Hardware First:** Independent temperature, tint, and hardware brightness (DDC/CI for external panels, WMI for laptop panels) per display, with optional "Sync All" mode.
 3. **EEPROM-Safe Hardware Dimming:** Rate-limited, delta-thresholded DDC/CI writes so scheduled solar dimming never burns out monitor NVRAM/EEPROM.
 4. **Zero Idle GPU Tax:** Despite using GPUI for a 120 FPS control surface, the UI window is created on demand and destroyed when dismissed to the system tray—keeping background GPU/VRAM usage at 0% so fullscreen games never contend with it.
-5. **Modern Display Pipeline:** Cleanly abstracts display output behind a trait so Windows SDR (GDI Gamma), Hardware (DDC/CI + WMI), and HDR/ACM fallback paths (DirectComposition overlay / MHC2 ICC profiles) coexist cleanly.
+5. **Modern Display Pipeline:** Cleanly abstracts display output behind a trait so Windows SDR (GDI Gamma), Hardware (DDC/CI + WMI), and HDR/ACM paths (Windows 11 WCS MHC2 ICC profiles) coexist cleanly.
 
 ### Naming & Licensing Notes
 
@@ -49,9 +49,9 @@
 
 - **FR-12 Custom Color Tint & Preset Modes:** Arbitrary RGB tint filters + built-in presets (*Reading*, *Darkroom*, *Movie*, *Color-Accurate Neutral*).
 - **FR-13 Per-App Profiles:** Bind `.exe` names to custom Kelvin/brightness/tint states.
-- **FR-14 HDR / ACM Support:** Detect HDR via `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` and switch seamlessly to DirectComposition/DWM tint overlay or MHC2 ICC profile backend.
-- **FR-15 Full GPUI Dashboard:** Expanded settings window with 24-hour solar curve graph, per-monitor calibration strip, app rule manager, and hotkey binder.
-- **FR-16 CLI & Automation (`lumos cli`):** Full CLI parity over Named Pipe JSON-RPC.
+- **FR-14 HDR / ACM Support:** Detect HDR vs. ACM via `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` (`advancedColorEnabled` / `wideColorEnforced`) and switch seamlessly to a Windows 11 WCS `MHC2` ICC profile backend (`200K × 10%` bank installed via `--setup-hdr` plus on-demand custom tint install), snapshotting and restoring each monitor's default profile on pause/exit/mode-switch.
+- **FR-15 Full GPUI Dashboard:** Separate resizable `Dashboard` window (`880×580` default, `--ui --dashboard`) staying open across focus loss with left-sidebar tabs (`Schedule`, `Displays`, `Profiles & Apps`, `Hotkeys & System`), interactive 24-hour solar curve graph, per-monitor calibration strip (`±2000K`, `±50%`, `Custom Tint`, `Color Backend`), full preset/app-rule editor, and modifier-guarded hotkey binder with live conflict status.
+- **FR-16 CLI & Automation (`lumos cli`):** Full CLI parity over Named Pipe JSON-RPC (`config <get|patch>`, `profiles <list|show|set|delete>`, `profile <name>`, `rule`, `monitor`, `hotkey`, and streaming `events [--json]`).
 
 ### P2 — Ecosystem & Polish
 

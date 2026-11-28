@@ -37,7 +37,7 @@ An explicit per-channel RGB gain multiplier (`0.0–1.0`) that scales a monitor'
 _Avoid_: Color filter, hue, ICC tint
 
 **Software Brightness**:
-Framebuffer luminance scaling (`10%–100%`) baked into the Gamma Ramp without altering physical panel backlight power.
+Framebuffer luminance scaling (`10%–100%`) baked into the **Gamma Ramp** or **MHC2 Profile** without altering physical panel backlight power.
 _Avoid_: Gamma dimming, digital brightness, contrast dimming
 
 **Hardware Brightness**:
@@ -51,6 +51,18 @@ _Avoid_: LUT profile, color table, ICC ramp
 **Extended Gamma Range**:
 Windows' unlocked 256-step gamma mode permitting effective channel scales below the standard Windows readability floor (`0.502`).
 _Avoid_: Uncapped gamma, full gamma, deep warm unlock
+
+**Auto Color Management (ACM)**:
+Windows 11 OS-managed color mode for SDR **Monitor**s that routes desktop color management through the system compositor and bypasses legacy **Gamma Ramp**s alongside HDR.
+_Avoid_: OS color filter, wide gamut mode
+
+**Color Backend**:
+The active color transformation mechanism selected per **Monitor** (`Auto`, GDI **Gamma Ramp**, **MHC2 Profile**, or Disabled).
+_Avoid_: Output driver, render mode, overlay backend
+
+**MHC2 Profile**:
+A Windows ICC color profile carrying hardware matrix and 1D lookup calibration data used to adjust **Color Temperature**, **Custom Tint**, and **Software Brightness** on **Monitor**s running in HDR or **Auto Color Management (ACM)** mode.
+_Avoid_: DirectComposition tint, HDR shader, ICC LUT
 
 ### Scheduling & Overrides
 
@@ -91,3 +103,17 @@ _Avoid_: Rate limiter, throttle, DDC cache
 **Gamma Watchdog**:
 The periodic verification pass that detects external overwrites of an SDR monitor's Gamma Ramp and restores the active Lumos ramp.
 _Avoid_: Gamma poll, LUT healer, drift checker
+
+### User Interface & Controls
+
+**Flyout**:
+The compact system tray popover used for quick status inspection, **Override Source** toggles, and **Preset Profile** selection.
+_Avoid_: Popup, quick menu, tray widget
+
+**Dashboard**:
+The persistent desktop window hosting schedule visualization, per-**Monitor** **Calibration Offset**s, **Preset Profile** and **App Rule** management, and **Hotkey Binding** configuration.
+_Avoid_: Main window, settings drawer, full panel
+
+**Hotkey Binding**:
+A configurable global keyboard shortcut mapping a modifier-plus-key combination to a Lumos control action.
+_Avoid_: Keybind, macro, keyboard hook
