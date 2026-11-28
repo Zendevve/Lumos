@@ -102,9 +102,16 @@ pub fn launch_ui_process() -> Result<(), Win32Error> {
     })?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--ui")
+        .env("LUMOS_NO_ATTACH_CONSOLE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW.0);
+    }
     let child = cmd
         .spawn()
         .map_err(|e| Win32Error::Platform(format!("failed to spawn lumos --ui: {e}")))?;

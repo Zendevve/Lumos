@@ -1,6 +1,9 @@
 //! Single entrypoint binary (`lumos.exe`) dispatching between `--daemon`,
 //! `--ui`, `--unlock-gamma`, and `cli` commands.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -104,7 +107,35 @@ enum CliAction {
     },
 }
 
+fn should_attach_parent_console_for<I, S>(args: I, no_attach_env: Option<&std::ffi::OsStr>) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    if no_attach_env != Some(std::ffi::OsStr::new("1")) {
+        return true;
+    }
+    let mut is_ui = false;
+    let mut has_info_flag = false;
+    for arg in args {
+        let a = arg.as_ref();
+        if a == "--ui" {
+            is_ui = true;
+        } else if a == "--help" || a == "-h" || a == "--version" || a == "-V" {
+            has_info_flag = true;
+        }
+    }
+    !(is_ui && !has_info_flag)
+}
+
 fn main() -> ExitCode {
+    if should_attach_parent_console_for(
+        std::env::args_os(),
+        std::env::var_os("LUMOS_NO_ATTACH_CONSOLE").as_deref(),
+    ) {
+        let _ = lumos_win32::attach_parent_console();
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -542,5 +573,28 @@ mod tests {
         // Passing the internal elevated flag without --unlock-gamma must fail parsing
         // instead of falling through to daemon startup.
         assert!(CliArgs::try_parse_from(["lumos", "--unlock-gamma-elevated"]).is_err());
+    }
+
+    #[test]
+    fn tray_ui_detach_marker_suppresses_console_attach_only_for_ui_mode() {
+        use std::ffi::OsStr;
+
+        assert!(should_attach_parent_console_for(["lumos", "--ui"], None));
+        assert!(!should_attach_parent_console_for(
+            ["lumos", "--ui"],
+            Some(OsStr::new("1"))
+        ));
+        assert!(should_attach_parent_console_for(
+            ["lumos", "--ui", "--help"],
+            Some(OsStr::new("1"))
+        ));
+        assert!(should_attach_parent_console_for(
+            ["lumos", "--daemon"],
+            Some(OsStr::new("1"))
+        ));
+        assert!(should_attach_parent_console_for(
+            ["lumos", "cli", "status"],
+            Some(OsStr::new("1"))
+        ));
     }
 }
