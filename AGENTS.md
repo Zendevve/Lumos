@@ -35,3 +35,17 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - Build vertically: Core -> Display HAL -> Daemon/IPC -> GPUI UI.
 - Keep commits/PRs atomic per sprint task.
 - When encountering a Win32 API edge case (e.g., HDR active monitor, `SetDeviceGammaRamp` returning `FALSE`), log structured diagnostics via `tracing::warn!` and degrade gracefully—never panic the daemon.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in GitHub Issues on `Zendevve/Lumos` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five canonical triage roles map to labels of the same name (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one root `GLOSSARY.md` plus `docs/adr/`. See `docs/agents/domain.md`.
