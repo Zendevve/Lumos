@@ -5,9 +5,10 @@
 //! worker-threaded GDI gamma + readback, `dxva2` DDC/CI, WMI backlight, and
 //! `GdiIcmGammaRange` registry helper).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use lumos_core::color::{GammaRamp, build_gamma_ramp};
@@ -89,6 +90,26 @@ impl DisplayCommand {
     }
 }
 
+/// Windows Color System association mode for an `MHC2 Profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mhc2ColorMode {
+    /// `CPST_EXTENDED_DISPLAY_COLOR_MODE` (`associateasadvancedcolor = true`) for HDR / ACM.
+    Extended,
+    /// `CPST_STANDARD_DISPLAY_COLOR_MODE` (`associateasadvancedcolor = false`) for explicit SDR `Mhc2`.
+    Standard,
+}
+
+impl Mhc2ColorMode {
+    #[must_use]
+    pub fn from_monitor(monitor: &MonitorInfo) -> Self {
+        if monitor.hdr_active || monitor.acm_active {
+            Self::Extended
+        } else {
+            Self::Standard
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum DisplayError {
     #[error("monitor not found: {0}")]
@@ -151,6 +172,27 @@ pub trait DisplayBackend: Send + Sync {
     fn refresh_hdr_profiles_installed(&self) -> bool {
         self.are_hdr_profiles_installed()
     }
+
+    /// Returns `true` when the named `MHC2` `.icm` profile is installed in Windows Color System.
+    fn is_mhc2_profile_installed(&self, _profile_name: &str) -> bool {
+        false
+    }
+
+    /// Associates and activates an installed Lumos `MHC2` profile for `monitor` in current-user
+    /// WCS scope, snapshotting any prior default profile once before overwriting.
+    fn apply_mhc2_profile(
+        &self,
+        monitor: &MonitorInfo,
+        _profile_name: &str,
+    ) -> Result<(), DisplayError> {
+        Err(DisplayError::Unsupported(monitor.id.0.clone()))
+    }
+
+    /// Disassociates any active Lumos `MHC2` profile on `monitor` and restores the snapshotted
+    /// prior default WCS color profile.
+    fn restore_mhc2_profile(&self, _monitor: &MonitorInfo) -> Result<(), DisplayError> {
+        Ok(())
+    }
 }
 
 /// Creates the native system display backend on Windows.
@@ -177,6 +219,26 @@ pub fn create_system_backend_with_config(
     }
 }
 
+/// Recorded `MHC2` association/restoration action in [`MockDisplayBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockMhc2Action {
+    Applied {
+        profile_name: String,
+        mode: Mhc2ColorMode,
+    },
+    Restored {
+        restored_default: Option<String>,
+    },
+}
+
+/// Timestamped `MHC2` operation recorded by [`MockDisplayBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockMhc2Event {
+    pub monitor_id: MonitorId,
+    pub action: MockMhc2Action,
+    pub at: Instant,
+}
+
 /// Deterministic in-memory [`DisplayBackend`] for unit/integration tests and dry runs.
 #[derive(Debug, Default)]
 pub struct MockDisplayBackend {
@@ -188,7 +250,14 @@ pub struct MockDisplayBackend {
     guard: Mutex<HardwareBrightnessGuard>,
     extended_gamma_unlocked: AtomicBool,
     hdr_profiles_installed: AtomicBool,
+    installed_custom_profiles: Mutex<BTreeSet<String>>,
+    initial_wcs_defaults: Mutex<BTreeMap<MonitorId, Option<String>>>,
+    active_wcs_profiles: Mutex<BTreeMap<MonitorId, Option<String>>>,
+    wcs_snapshots: Mutex<BTreeMap<MonitorId, (Mhc2ColorMode, Option<String>)>>,
+    mhc2_events: Mutex<Vec<MockMhc2Event>>,
     apply_color_calls: AtomicUsize,
+    apply_mhc2_calls: AtomicUsize,
+    restore_mhc2_calls: AtomicUsize,
     set_hardware_calls: AtomicUsize,
 }
 
@@ -213,7 +282,14 @@ impl MockDisplayBackend {
             guard: Mutex::new(HardwareBrightnessGuard::default()),
             extended_gamma_unlocked: AtomicBool::new(false),
             hdr_profiles_installed: AtomicBool::new(false),
+            installed_custom_profiles: Mutex::new(BTreeSet::new()),
+            initial_wcs_defaults: Mutex::new(BTreeMap::new()),
+            active_wcs_profiles: Mutex::new(BTreeMap::new()),
+            wcs_snapshots: Mutex::new(BTreeMap::new()),
+            mhc2_events: Mutex::new(Vec::new()),
             apply_color_calls: AtomicUsize::new(0),
+            apply_mhc2_calls: AtomicUsize::new(0),
+            restore_mhc2_calls: AtomicUsize::new(0),
             set_hardware_calls: AtomicUsize::new(0),
         }
     }
@@ -231,6 +307,53 @@ impl MockDisplayBackend {
     pub fn set_hdr_profiles_installed(&self, installed: bool) {
         self.hdr_profiles_installed
             .store(installed, Ordering::SeqCst);
+    }
+
+    pub fn install_mock_custom_profile(&self, profile_name: impl Into<String>) {
+        self.installed_custom_profiles
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(profile_name.into());
+    }
+
+    pub fn set_initial_wcs_default(&self, id: &MonitorId, profile: Option<String>) {
+        self.initial_wcs_defaults
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), profile.clone());
+        self.active_wcs_profiles
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), profile);
+    }
+
+    pub fn active_wcs_profile(&self, id: &MonitorId) -> Option<String> {
+        self.active_wcs_profiles
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .cloned()
+            .flatten()
+    }
+
+    pub fn snapshotted_wcs_default(&self, id: &MonitorId) -> Option<Option<String>> {
+        self.wcs_snapshots
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .map(|(_, orig)| orig.clone())
+    }
+
+    pub fn apply_mhc2_call_count(&self) -> usize {
+        self.apply_mhc2_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn restore_mhc2_call_count(&self) -> usize {
+        self.restore_mhc2_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn mhc2_events(&self) -> Vec<MockMhc2Event> {
+        self.mhc2_events.lock().expect("mock lock poisoned").clone()
     }
 
     pub fn corrupt_gamma_ramp(&self, id: &MonitorId, ramp: GammaRamp) {
@@ -343,6 +466,32 @@ impl DisplayBackend for MockDisplayBackend {
                 last.insert(mon.id.clone(), GammaRamp::neutral());
             }
         }
+        drop(cmds);
+        drop(ramps);
+        drop(last);
+
+        let snapshots: Vec<(MonitorId, (Mhc2ColorMode, Option<String>))> = {
+            let mut snap = self.wcs_snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *snap).into_iter().collect()
+        };
+        if !snapshots.is_empty() {
+            let mut active = self
+                .active_wcs_profiles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut events = self.mhc2_events.lock().unwrap_or_else(|p| p.into_inner());
+            for (id, (_mode, orig)) in snapshots {
+                active.insert(id.clone(), orig.clone());
+                self.restore_mhc2_calls.fetch_add(1, Ordering::SeqCst);
+                events.push(MockMhc2Event {
+                    monitor_id: id,
+                    action: MockMhc2Action::Restored {
+                        restored_default: orig,
+                    },
+                    at: Instant::now(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -423,6 +572,104 @@ impl DisplayBackend for MockDisplayBackend {
     fn are_hdr_profiles_installed(&self) -> bool {
         self.hdr_profiles_installed.load(Ordering::SeqCst)
     }
+
+    fn is_mhc2_profile_installed(&self, profile_name: &str) -> bool {
+        if self.are_hdr_profiles_installed() && mhc2::is_bank_mhc2_filename(profile_name) {
+            return true;
+        }
+        self.installed_custom_profiles
+            .lock()
+            .expect("mock lock poisoned")
+            .contains(profile_name)
+    }
+
+    fn apply_mhc2_profile(
+        &self,
+        monitor: &MonitorInfo,
+        profile_name: &str,
+    ) -> Result<(), DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+
+        if !self.is_mhc2_profile_installed(profile_name) {
+            return Err(DisplayError::BackendFailure(format!(
+                "MHC2 profile not installed: {profile_name}"
+            )));
+        }
+
+        let mode = Mhc2ColorMode::from_monitor(monitor);
+        let mut snapshots = self.wcs_snapshots.lock().expect("mock lock poisoned");
+        let mut active = self.active_wcs_profiles.lock().expect("mock lock poisoned");
+        let mut events = self.mhc2_events.lock().expect("mock lock poisoned");
+
+        if let Some((prev_mode, orig)) = snapshots.get(&monitor.id).cloned()
+            && prev_mode != mode
+        {
+            active.insert(monitor.id.clone(), orig.clone());
+            self.restore_mhc2_calls.fetch_add(1, Ordering::SeqCst);
+            events.push(MockMhc2Event {
+                monitor_id: monitor.id.clone(),
+                action: MockMhc2Action::Restored {
+                    restored_default: orig,
+                },
+                at: Instant::now(),
+            });
+            snapshots.remove(&monitor.id);
+        }
+
+        if !snapshots.contains_key(&monitor.id) {
+            let orig = active
+                .get(&monitor.id)
+                .cloned()
+                .flatten()
+                .or_else(|| {
+                    self.initial_wcs_defaults
+                        .lock()
+                        .expect("mock lock poisoned")
+                        .get(&monitor.id)
+                        .cloned()
+                        .flatten()
+                })
+                .filter(|name| !mhc2::is_lumos_mhc2_filename(name));
+            snapshots.insert(monitor.id.clone(), (mode, orig));
+        }
+
+        active.insert(monitor.id.clone(), Some(profile_name.to_string()));
+        self.apply_mhc2_calls.fetch_add(1, Ordering::SeqCst);
+        events.push(MockMhc2Event {
+            monitor_id: monitor.id.clone(),
+            action: MockMhc2Action::Applied {
+                profile_name: profile_name.to_string(),
+                mode,
+            },
+            at: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn restore_mhc2_profile(&self, monitor: &MonitorInfo) -> Result<(), DisplayError> {
+        let mut snapshots = self.wcs_snapshots.lock().expect("mock lock poisoned");
+        let Some((_mode, orig)) = snapshots.remove(&monitor.id) else {
+            return Ok(());
+        };
+        let mut active = self.active_wcs_profiles.lock().expect("mock lock poisoned");
+        active.insert(monitor.id.clone(), orig.clone());
+        self.restore_mhc2_calls.fetch_add(1, Ordering::SeqCst);
+        self.mhc2_events
+            .lock()
+            .expect("mock lock poisoned")
+            .push(MockMhc2Event {
+                monitor_id: monitor.id.clone(),
+                action: MockMhc2Action::Restored {
+                    restored_default: orig,
+                },
+                at: Instant::now(),
+            });
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -476,5 +723,108 @@ mod tests {
         };
         let missing_err = backend.set_hardware_brightness(&unknown, 50);
         assert!(matches!(missing_err, Err(DisplayError::MonitorNotFound(_))));
+    }
+
+    #[test]
+    fn mock_backend_snapshots_applies_and_restores_mhc2_profiles_and_tracks_custom_profiles() {
+        let mut hdr_mon = sample_monitor();
+        hdr_mon.id = MonitorId("HDR_MON".to_string());
+        hdr_mon.hdr_active = true;
+        hdr_mon.supports_gdi_gamma = false;
+
+        let mut sdr_mon = sample_monitor();
+        sdr_mon.id = MonitorId("SDR_MON".to_string());
+        sdr_mon.is_primary = false;
+
+        let backend = MockDisplayBackend::with_monitors(vec![hdr_mon.clone(), sdr_mon.clone()]);
+        backend.set_initial_wcs_default(&hdr_mon.id, Some("Dell_HDR_Calibrated.icm".to_string()));
+        backend.set_initial_wcs_default(&sdr_mon.id, None);
+
+        assert!(!backend.is_mhc2_profile_installed("Lumos_MHC2_3400K_80pct.icm"));
+        assert!(
+            backend
+                .apply_mhc2_profile(&hdr_mon, "Lumos_MHC2_3400K_80pct.icm")
+                .is_err()
+        );
+
+        backend.set_hdr_profiles_installed(true);
+        assert!(backend.is_mhc2_profile_installed("Lumos_MHC2_3400K_80pct.icm"));
+
+        let custom_name = "Lumos_MHC2_Custom_1000_0120_0050_060pct.icm";
+        assert!(!backend.is_mhc2_profile_installed(custom_name));
+        backend.install_mock_custom_profile(custom_name);
+        assert!(backend.is_mhc2_profile_installed(custom_name));
+
+        // First apply snapshots original default before setting Lumos profile.
+        backend
+            .apply_mhc2_profile(&hdr_mon, "Lumos_MHC2_3400K_80pct.icm")
+            .unwrap();
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Lumos_MHC2_3400K_80pct.icm")
+        );
+        assert_eq!(
+            backend.snapshotted_wcs_default(&hdr_mon.id),
+            Some(Some("Dell_HDR_Calibrated.icm".to_string()))
+        );
+
+        // Second apply preserves original snapshot instead of overwriting with 3400K.
+        backend.apply_mhc2_profile(&hdr_mon, custom_name).unwrap();
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some(custom_name)
+        );
+        assert_eq!(
+            backend.snapshotted_wcs_default(&hdr_mon.id),
+            Some(Some("Dell_HDR_Calibrated.icm".to_string()))
+        );
+
+        // Explicit SDR Mhc2 uses Standard color mode.
+        backend
+            .apply_mhc2_profile(&sdr_mon, "Lumos_MHC2_3200K_90pct.icm")
+            .unwrap();
+        assert_eq!(backend.apply_mhc2_call_count(), 3);
+
+        // Explicit restore returns HDR monitor to snapshotted default.
+        backend.restore_mhc2_profile(&hdr_mon).unwrap();
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Dell_HDR_Calibrated.icm")
+        );
+        assert_eq!(backend.snapshotted_wcs_default(&hdr_mon.id), None);
+
+        // reset_all restores remaining active SDR Mhc2 monitor back to None.
+        backend.reset_all().unwrap();
+        assert_eq!(backend.active_wcs_profile(&sdr_mon.id), None);
+        assert_eq!(backend.restore_mhc2_call_count(), 2);
+
+        let events = backend.mhc2_events();
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            &events[0].action,
+            MockMhc2Action::Applied {
+                profile_name,
+                mode: Mhc2ColorMode::Extended
+            } if profile_name == "Lumos_MHC2_3400K_80pct.icm"
+        ));
+        assert!(matches!(
+            &events[2].action,
+            MockMhc2Action::Applied {
+                profile_name,
+                mode: Mhc2ColorMode::Standard
+            } if profile_name == "Lumos_MHC2_3200K_90pct.icm"
+        ));
+        assert!(matches!(
+            &events[3].action,
+            MockMhc2Action::Restored {
+                restored_default: Some(orig)
+            } if orig == "Dell_HDR_Calibrated.icm"
+        ));
+        assert!(matches!(
+            &events[4].action,
+            MockMhc2Action::Restored {
+                restored_default: None
+            }
+        ));
     }
 }

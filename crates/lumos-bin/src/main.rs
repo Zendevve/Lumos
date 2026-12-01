@@ -12,7 +12,10 @@ use lumos_core::ipc::{
     ApplyProfileParams, DaemonStatus, IPC_PIPE_NAME, LumosCommand, MonitorColorMode, PauseMode,
     SetOverrideParams, SetPauseParams,
 };
-use lumos_display::mhc2::{HdrSetupOutcome, setup_hdr_profiles};
+use lumos_display::mhc2::{
+    CustomMhc2InstallOutcome, CustomMhc2Key, HdrSetupOutcome, install_custom_mhc2_key,
+    setup_hdr_profiles,
+};
 use lumos_display::registry::{
     GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
 };
@@ -52,6 +55,14 @@ struct CliArgs {
     /// Internal flag set when re-invoked elevated by `--setup-hdr`.
     #[arg(long, hide = true, requires = "setup_hdr")]
     setup_hdr_elevated: bool,
+
+    /// Install a single custom non-bank MHC2 ICC profile (`r_milli,g_milli,b_milli,brightness_pct`).
+    #[arg(long, hide = true, value_name = "R,G,B,PCT")]
+    install_custom_mhc2: Option<String>,
+
+    /// Internal flag set when re-invoked elevated by `--install-custom-mhc2`.
+    #[arg(long, hide = true, requires = "install_custom_mhc2")]
+    install_custom_mhc2_elevated: bool,
 
     #[command(subcommand)]
     command: Option<TopSubcommand>,
@@ -159,6 +170,7 @@ fn main() -> ExitCode {
         + usize::from(args.ui)
         + usize::from(args.unlock_gamma)
         + usize::from(args.setup_hdr)
+        + usize::from(args.install_custom_mhc2.is_some())
         + usize::from(args.command.is_some());
     if mode_count > 1 {
         eprintln!(
@@ -181,6 +193,10 @@ fn main() -> ExitCode {
 
     if args.setup_hdr {
         return handle_setup_hdr(args.uninstall, args.setup_hdr_elevated);
+    }
+
+    if let Some(spec) = args.install_custom_mhc2 {
+        return handle_install_custom_mhc2(&spec, args.install_custom_mhc2_elevated);
     }
 
     if let Some(TopSubcommand::Cli { action }) = args.command {
@@ -249,6 +265,35 @@ fn handle_setup_hdr(uninstall: bool, elevated_attempt: bool) -> ExitCode {
         }
         Err(err) => {
             eprintln!("Failed to configure Lumos MHC2 HDR color profiles: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handle_install_custom_mhc2(spec: &str, elevated_attempt: bool) -> ExitCode {
+    let key = match CustomMhc2Key::parse_cli_spec(spec) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("Invalid custom MHC2 profile specification: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match install_custom_mhc2_key(key, elevated_attempt) {
+        Ok(CustomMhc2InstallOutcome::AlreadyInstalled) => {
+            println!(
+                "Custom Lumos MHC2 profile {} is already installed.",
+                key.filename()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(
+            CustomMhc2InstallOutcome::InstalledDirect | CustomMhc2InstallOutcome::InstalledElevated,
+        ) => {
+            println!("Installed custom Lumos MHC2 profile {}.", key.filename());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Failed to install custom Lumos MHC2 profile: {err}");
             ExitCode::FAILURE
         }
     }
@@ -394,11 +439,12 @@ fn print_human_status(status: &DaemonStatus) {
                 .hardware_brightness
                 .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
             println!(
-                "  - {} ({}){} | {} | {}K | sw={:.0}% | hw={} | {}",
+                "  - {} ({}){} | {} | backend={} | {}K | sw={:.0}% | hw={} | {}",
                 m.id,
                 m.friendly_name,
                 primary,
                 hdr,
+                m.active_backend.as_str(),
                 m.current_kelvin,
                 m.software_brightness * 100.0,
                 hw,
@@ -616,6 +662,20 @@ mod tests {
         assert!(setup_hdr.setup_hdr_elevated);
         assert!(CliArgs::try_parse_from(["lumos", "--uninstall"]).is_err());
         assert!(CliArgs::try_parse_from(["lumos", "--setup-hdr-elevated"]).is_err());
+
+        let custom_mhc2 = CliArgs::try_parse_from([
+            "lumos",
+            "--install-custom-mhc2",
+            "1000,120,50,60",
+            "--install-custom-mhc2-elevated",
+        ])
+        .unwrap();
+        assert_eq!(
+            custom_mhc2.install_custom_mhc2.as_deref(),
+            Some("1000,120,50,60")
+        );
+        assert!(custom_mhc2.install_custom_mhc2_elevated);
+        assert!(CliArgs::try_parse_from(["lumos", "--install-custom-mhc2-elevated"]).is_err());
 
         assert_eq!(MonitorColorMode::from_flags(false, false).label(), "SDR");
         assert_eq!(MonitorColorMode::from_flags(false, true).label(), "ACM");

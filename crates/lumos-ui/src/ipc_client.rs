@@ -583,6 +583,7 @@ mod tests {
                                     software_brightness: 1.0,
                                     hardware_brightness: Some(80),
                                     override_source: OverrideSource::Scheduled.label(),
+                                    active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -749,6 +750,7 @@ mod tests {
                                     software_brightness: 1.0,
                                     hardware_brightness: None,
                                     override_source: OverrideSource::ManualInteractive.label(),
+                                    active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())

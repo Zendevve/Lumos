@@ -29,7 +29,7 @@ use gpui_kit::gpui::{
 };
 use lumos_core::config::{AppRuleAction, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{
-    ApplyProfileParams, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
+    ApplyProfileParams, ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
     SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::schedule::SolarPhase;
@@ -54,9 +54,9 @@ use crate::logic::{
     build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
     format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
-    parse_coordinates, remove_app_rule, resolve_brightness_for_target,
+    parse_coordinates, remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
     resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
-    target_skips_gdi_gamma, upsert_app_rule,
+    upsert_app_rule,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -1440,6 +1440,12 @@ impl LumosFlyoutView {
                             })
                             .when_some(color_mode.badge().zip(accent), |this, (badge, color)| {
                                 this.child(cap_badge(badge, color))
+                            })
+                            .when(mon.active_backend == ColorBackendKind::Mhc2, |this| {
+                                this.child(cap_badge("MHC2", theme::accent_cool()))
+                            })
+                            .when(mon.active_backend == ColorBackendKind::Disabled, |this| {
+                                this.child(cap_badge("OFF", theme::text_muted()))
                             }),
                     )
                     .on_click(cx.listener(move |this, _ev, window, cx| {
@@ -1593,12 +1599,18 @@ impl LumosFlyoutView {
     fn render_sliders_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let kelvin_color = theme::kelvin_indicator_color(self.preview_kelvin);
         let online = self.status.is_some();
-        let selected_skips_gdi_gamma = self
-            .status
-            .as_ref()
-            .is_some_and(|s| target_skips_gdi_gamma(s, &self.target));
+        let color_temp_ctrl = self.status.as_ref().map_or_else(
+            || crate::logic::ColorTempControlState {
+                enabled: false,
+                backend_label: "None",
+                show_gdi_clamp_warning: false,
+                hint: None,
+            },
+            |s| resolve_color_temp_control(s, self.config.as_ref(), &self.target),
+        );
 
         let clamped_warning = !self.gamma_status.is_unlocked()
+            && color_temp_ctrl.show_gdi_clamp_warning
             && self
                 .status
                 .as_ref()
@@ -1647,6 +1659,18 @@ impl LumosFlyoutView {
                                             .font_medium()
                                             .text_color(theme::text_primary())
                                             .child("Color Temperature"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(color_temp_ctrl.backend_label),
                                     ),
                             )
                             .child(
@@ -1660,7 +1684,7 @@ impl LumosFlyoutView {
                     .child(
                         Slider::new(&self.kelvin_slider)
                             .horizontal()
-                            .disabled(!online || selected_skips_gdi_gamma)
+                            .disabled(!online || !color_temp_ctrl.enabled)
                             .bg(kelvin_color)
                             .text_color(theme::text_primary()),
                     )
@@ -1675,14 +1699,15 @@ impl LumosFlyoutView {
                             .child("6500K")
                             .child("10000K Cool"),
                     )
-                    .when(selected_skips_gdi_gamma, |this| {
+                    .when_some(color_temp_ctrl.hint, |this, hint| {
                         this.child(
-                            div().text_xs().text_color(theme::status_alert()).child(
-                                "HDR/ACM active: Windows skips GDI color temperature ramps.",
-                            ),
+                            div()
+                                .text_xs()
+                                .text_color(theme::status_alert())
+                                .child(hint),
                         )
                     })
-                    .when(clamped_warning && !selected_skips_gdi_gamma, |this| {
+                    .when(clamped_warning, |this| {
                         this.child(
                             div()
                                 .flex()

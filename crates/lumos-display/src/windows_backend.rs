@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use lumos_core::color::{GammaRamp, build_gamma_ramp};
 use lumos_core::config::DdcciConfig;
 use tracing::{debug, warn};
+use windows::Win32::Foundation::LUID;
 
 use crate::ddcci::DdcCiWorker;
 use crate::gdi_gamma::GdiGammaWorker;
@@ -17,13 +18,24 @@ use crate::guard::{HardwareBrightnessGuard, HardwareWriteStatus, utc_now};
 use crate::registry::is_extended_gamma_unlocked;
 use crate::topology::enumerate_display_topology;
 use crate::wmi::{WmiBacklightWorker, matches_wmi_instance};
-use crate::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
+use crate::{DisplayBackend, DisplayCommand, DisplayError, Mhc2ColorMode, MonitorId, MonitorInfo};
 
 #[derive(Debug, Clone)]
 struct CachedMonitorMeta {
     info: MonitorInfo,
     target_index_on_gdi: usize,
     wmi_instance_name: Option<String>,
+    adapter_id: Option<LUID>,
+    source_id: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveWcsProfileState {
+    adapter_id: LUID,
+    source_id: u32,
+    mode: Mhc2ColorMode,
+    original_default: Option<String>,
+    active_lumos_profile: String,
 }
 
 /// Production Windows display hardware backend routing all GDI, DDC/CI, and WMI
@@ -35,6 +47,8 @@ pub struct WindowsDisplayBackend {
     guard: Mutex<HardwareBrightnessGuard>,
     cache: Mutex<BTreeMap<MonitorId, CachedMonitorMeta>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
+    wcs_snapshots: Mutex<BTreeMap<MonitorId, ActiveWcsProfileState>>,
+    wcs_op_lock: Mutex<()>,
     hdr_profiles_installed: AtomicBool,
 }
 
@@ -55,6 +69,8 @@ impl WindowsDisplayBackend {
             guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config)),
             cache: Mutex::new(BTreeMap::new()),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
+            wcs_snapshots: Mutex::new(BTreeMap::new()),
+            wcs_op_lock: Mutex::new(()),
             hdr_profiles_installed: AtomicBool::new(hdr_installed),
         })
     }
@@ -154,7 +170,8 @@ impl WindowsDisplayBackend {
 
     fn refresh_topology_entry(&self, id: &MonitorId) -> Option<MonitorInfo> {
         let topology = enumerate_display_topology().ok()?;
-        let found = topology.into_iter().find(|e| &e.info.id == id)?.info;
+        let found_entry = topology.into_iter().find(|e| &e.info.id == id)?;
+        let found = found_entry.info;
         let mut cache = self.cache.lock().expect("topology cache mutex poisoned");
         if let Some(existing) = cache.get_mut(id) {
             existing.info.device_name = found.device_name.clone();
@@ -163,8 +180,41 @@ impl WindowsDisplayBackend {
             existing.info.supports_gdi_gamma = found.supports_gdi_gamma;
             existing.info.bounds = found.bounds;
             existing.info.is_primary = found.is_primary;
+            existing.adapter_id = found_entry.adapter_id;
+            existing.source_id = found_entry.source_id;
         }
         Some(found)
+    }
+
+    fn restore_all_wcs_profiles(&self) -> Result<(), DisplayError> {
+        let _op_guard = self.wcs_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshots: BTreeMap<MonitorId, ActiveWcsProfileState> = {
+            let mut guard = self.wcs_snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut first_err = None;
+        for (id, st) in snapshots {
+            if let Err(err) = crate::mhc2::restore_display_profile_association(
+                st.adapter_id,
+                st.source_id,
+                st.mode,
+                Some(&st.active_lumos_profile),
+                st.original_default.as_deref(),
+            ) {
+                warn!(
+                    monitor_id = %id.0,
+                    error = %err,
+                    "Failed restoring WCS display color profile during teardown"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn apply_ramp_with_gdi_fallback(
@@ -267,6 +317,8 @@ impl DisplayBackend for WindowsDisplayBackend {
                     info: entry.info,
                     target_index_on_gdi: entry.target_index_on_gdi,
                     wmi_instance_name: wmi_match,
+                    adapter_id: entry.adapter_id,
+                    source_id: entry.source_id,
                 },
             );
         }
@@ -391,22 +443,24 @@ impl DisplayBackend for WindowsDisplayBackend {
             }
         }
 
-        if device_names.is_empty() {
-            return Ok(());
-        }
-
-        let res = self.gdi_worker.reset_many(device_names);
-        if res.is_ok() {
-            let mut ramps = self
-                .last_applied_ramps
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let neutral = GammaRamp::neutral();
-            for id in reset_ids {
-                ramps.insert(id, neutral.clone());
+        let gdi_res = if device_names.is_empty() {
+            Ok(())
+        } else {
+            let res = self.gdi_worker.reset_many(device_names);
+            if res.is_ok() {
+                let mut ramps = self
+                    .last_applied_ramps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let neutral = GammaRamp::neutral();
+                for id in reset_ids {
+                    ramps.insert(id, neutral.clone());
+                }
             }
-        }
-        res
+            res
+        };
+        let wcs_res = self.restore_all_wcs_profiles();
+        gdi_res.and(wcs_res)
     }
 
     fn read_gamma_ramp(&self, monitor: &MonitorInfo) -> Result<GammaRamp, DisplayError> {
@@ -456,6 +510,107 @@ impl DisplayBackend for WindowsDisplayBackend {
         self.hdr_profiles_installed
             .store(installed, Ordering::SeqCst);
         installed
+    }
+
+    fn is_mhc2_profile_installed(&self, profile_name: &str) -> bool {
+        crate::mhc2::is_mhc2_profile_installed(profile_name)
+    }
+
+    fn apply_mhc2_profile(
+        &self,
+        monitor: &MonitorInfo,
+        profile_name: &str,
+    ) -> Result<(), DisplayError> {
+        let meta = self.resolve_meta(monitor)?;
+        let (Some(adapter_id), Some(source_id)) = (meta.adapter_id, meta.source_id) else {
+            return Err(DisplayError::Unsupported(format!(
+                "{} missing DisplayConfig sourceInfo IDs for WCS association",
+                monitor.id.0
+            )));
+        };
+        let mode = Mhc2ColorMode::from_monitor(monitor);
+
+        let _op_guard = self.wcs_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let existing = {
+            self.wcs_snapshots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&monitor.id)
+                .cloned()
+        };
+
+        let mut prev_lumos_profile = None;
+        let mut need_snapshot = true;
+        if let Some(prev) = existing {
+            if prev.mode != mode || prev.adapter_id != adapter_id || prev.source_id != source_id {
+                crate::mhc2::restore_display_profile_association(
+                    prev.adapter_id,
+                    prev.source_id,
+                    prev.mode,
+                    Some(&prev.active_lumos_profile),
+                    prev.original_default.as_deref(),
+                )?;
+                self.wcs_snapshots
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&monitor.id);
+            } else {
+                need_snapshot = false;
+                prev_lumos_profile = Some(prev.active_lumos_profile);
+            }
+        }
+
+        let original_default = if need_snapshot {
+            crate::mhc2::query_display_default_profile(adapter_id, source_id, mode)?
+        } else {
+            self.wcs_snapshots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&monitor.id)
+                .and_then(|s| s.original_default.clone())
+        };
+
+        crate::mhc2::apply_display_profile_association(
+            adapter_id,
+            source_id,
+            mode,
+            profile_name,
+            prev_lumos_profile.as_deref(),
+        )?;
+
+        self.wcs_snapshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                monitor.id.clone(),
+                ActiveWcsProfileState {
+                    adapter_id,
+                    source_id,
+                    mode,
+                    original_default,
+                    active_lumos_profile: profile_name.to_string(),
+                },
+            );
+        Ok(())
+    }
+
+    fn restore_mhc2_profile(&self, monitor: &MonitorInfo) -> Result<(), DisplayError> {
+        let _op_guard = self.wcs_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let existing = self
+            .wcs_snapshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&monitor.id);
+        let Some(st) = existing else {
+            return Ok(());
+        };
+        crate::mhc2::restore_display_profile_association(
+            st.adapter_id,
+            st.source_id,
+            st.mode,
+            Some(&st.active_lumos_profile),
+            st.original_default.as_deref(),
+        )
     }
 }
 
@@ -628,5 +783,134 @@ mod tests {
                 assert_eq!(after_reset, GammaRamp::neutral());
             }
         }
+    }
+
+    #[test]
+    fn windows_backend_queries_wcs_defaults_safely_without_mutating_displays() {
+        let backend = WindowsDisplayBackend::new().expect("create WindowsDisplayBackend");
+        let monitors = backend.enumerate_monitors().expect("enumerate_monitors");
+        for mon in &monitors {
+            let meta = backend.resolve_meta(mon).expect("resolve_meta");
+            if let (Some(adapter_id), Some(source_id)) = (meta.adapter_id, meta.source_id) {
+                let mode = Mhc2ColorMode::from_monitor(mon);
+                let _default =
+                    crate::mhc2::query_display_default_profile(adapter_id, source_id, mode)
+                        .expect("query_display_default_profile should succeed or return None");
+                let _list = crate::mhc2::query_display_associated_profiles(adapter_id, source_id)
+                    .expect("query_display_associated_profiles should succeed cleanly");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "mutates live Windows WCS display color profile association briefly before restoring original state"]
+    fn live_wcs_mhc2_association_roundtrip_restores_original_state() {
+        struct WcsRestoreGuard<'a> {
+            backend: &'a WindowsDisplayBackend,
+            mon: MonitorInfo,
+            adapter_id: LUID,
+            source_id: u32,
+            mode: Mhc2ColorMode,
+            original_default: Option<String>,
+        }
+        impl Drop for WcsRestoreGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.backend.restore_mhc2_profile(&self.mon);
+                let _ = crate::mhc2::restore_display_profile_association(
+                    self.adapter_id,
+                    self.source_id,
+                    self.mode,
+                    None,
+                    self.original_default.as_deref(),
+                );
+            }
+        }
+
+        let backend = WindowsDisplayBackend::new().expect("create WindowsDisplayBackend");
+        assert!(
+            backend.are_hdr_profiles_installed(),
+            "Run `lumos --setup-hdr` before running live WCS MHC2 association roundtrip test"
+        );
+        let monitors = backend.enumerate_monitors().expect("enumerate_monitors");
+        let mon = monitors
+            .iter()
+            .find(|m| {
+                backend
+                    .resolve_meta(m)
+                    .ok()
+                    .is_some_and(|meta| meta.adapter_id.is_some() && meta.source_id.is_some())
+            })
+            .expect("need at least one DisplayConfig monitor")
+            .clone();
+        let meta = backend.resolve_meta(&mon).expect("resolve_meta");
+        let adapter_id = meta.adapter_id.unwrap();
+        let source_id = meta.source_id.unwrap();
+        let mode = Mhc2ColorMode::from_monitor(&mon);
+
+        let orig_default = crate::mhc2::query_display_default_profile(adapter_id, source_id, mode)
+            .expect("query original WCS default");
+        let _guard = WcsRestoreGuard {
+            backend: &backend,
+            mon: mon.clone(),
+            adapter_id,
+            source_id,
+            mode,
+            original_default: orig_default.clone(),
+        };
+
+        let prof_a = crate::mhc2::QuantizedMhc2Key::from_state(3400.0, 0.8).filename();
+        let prof_b = crate::mhc2::QuantizedMhc2Key::from_state(4200.0, 0.9).filename();
+
+        backend
+            .apply_mhc2_profile(&mon, &prof_a)
+            .expect("apply prof_a via WCS");
+        let list_a = crate::mhc2::query_display_associated_profiles(adapter_id, source_id)
+            .expect("query list after prof_a");
+        assert!(
+            list_a.iter().any(|p| p.eq_ignore_ascii_case(&prof_a)),
+            "expected {prof_a} in WCS display list: {list_a:?}"
+        );
+
+        backend
+            .apply_mhc2_profile(&mon, &prof_b)
+            .expect("apply prof_b via WCS");
+        let list_b = crate::mhc2::query_display_associated_profiles(adapter_id, source_id)
+            .expect("query list after prof_b");
+        assert!(list_b.iter().any(|p| p.eq_ignore_ascii_case(&prof_b)));
+        assert!(
+            !list_b.iter().any(|p| p.eq_ignore_ascii_case(&prof_a)),
+            "previous Lumos profile {prof_a} should be disassociated on switch"
+        );
+
+        backend
+            .restore_mhc2_profile(&mon)
+            .expect("restore original WCS default");
+        let after_restore_list =
+            crate::mhc2::query_display_associated_profiles(adapter_id, source_id)
+                .expect("query list after restore");
+        assert!(
+            !after_restore_list
+                .iter()
+                .any(|p| crate::mhc2::is_lumos_mhc2_filename(p)),
+            "all Lumos MHC2 profiles must be removed on restore: {after_restore_list:?}"
+        );
+        let after_restore_default =
+            crate::mhc2::query_display_default_profile(adapter_id, source_id, mode)
+                .expect("query default after restore");
+        assert_eq!(after_restore_default, orig_default);
+
+        backend
+            .apply_mhc2_profile(&mon, &prof_a)
+            .expect("re-apply prof_a for reset_all check");
+        backend.reset_all().expect("reset_all restores WCS profile");
+        let after_reset_list =
+            crate::mhc2::query_display_associated_profiles(adapter_id, source_id)
+                .expect("query list after reset_all");
+        assert!(
+            !after_reset_list
+                .iter()
+                .any(|p| crate::mhc2::is_lumos_mhc2_filename(p)),
+            "reset_all must disassociate Lumos MHC2 profiles: {after_reset_list:?}"
+        );
     }
 }

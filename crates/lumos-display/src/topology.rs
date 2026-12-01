@@ -16,7 +16,7 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, RECT, WIN32_ERROR,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, LUID, RECT, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
@@ -49,6 +49,8 @@ pub struct DiscoveredTopologyEntry {
     pub info: MonitorInfo,
     pub device_path: String,
     pub target_index_on_gdi: usize,
+    pub adapter_id: Option<LUID>,
+    pub source_id: Option<u32>,
 }
 
 struct RegKeyGuard(HKEY);
@@ -142,6 +144,8 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
                     },
                     device_path: String::new(),
                     target_index_on_gdi: 0,
+                    adapter_id: None,
+                    source_id: None,
                 }
             })
             .collect();
@@ -267,6 +271,8 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
             },
             device_path,
             target_index_on_gdi,
+            adapter_id: Some(path.sourceInfo.adapterId),
+            source_id: Some(path.sourceInfo.id),
         });
     }
 
@@ -593,6 +599,12 @@ mod tests {
         for entry in &entries {
             assert!(!entry.info.id.0.is_empty());
             assert!(!entry.info.device_name.is_empty());
+            if !entry.device_path.is_empty() {
+                assert!(
+                    entry.adapter_id.is_some() && entry.source_id.is_some(),
+                    "QueryDisplayConfig entry must retain sourceInfo adapter_id and source_id"
+                );
+            }
             assert!(
                 seen.insert(entry.info.id.clone()),
                 "duplicate MonitorId {:?}",
