@@ -34,9 +34,21 @@ struct PendingWatchdogCheck {
     reply: oneshot::Sender<Vec<WatchdogFinding>>,
 }
 
+#[derive(Debug, Clone)]
+enum PendingMhc2Op {
+    Apply {
+        monitor: MonitorInfo,
+        profile_name: String,
+    },
+    Restore {
+        monitor: MonitorInfo,
+    },
+}
+
 #[derive(Debug, Default)]
 struct PendingColorState {
     color_updates: BTreeMap<MonitorId, (MonitorInfo, DisplayCommand)>,
+    mhc2_updates: BTreeMap<MonitorId, PendingMhc2Op>,
     watchdog_checks: Vec<PendingWatchdogCheck>,
     shutdown: bool,
 }
@@ -93,25 +105,41 @@ impl HardwareRunner {
         let color_wake = Arc::clone(&color_notify);
         let color_handle = tokio::spawn(async move {
             loop {
-                let (colors, watchdogs, should_stop) = {
+                let (colors, mhc2s, watchdogs, should_stop) = {
                     let mut st = color_state.lock().unwrap_or_else(|p| p.into_inner());
                     let colors = std::mem::take(&mut st.color_updates);
+                    let mhc2s = std::mem::take(&mut st.mhc2_updates);
                     let watchdogs = std::mem::take(&mut st.watchdog_checks);
-                    (colors, watchdogs, st.shutdown)
+                    (colors, mhc2s, watchdogs, st.shutdown)
                 };
 
                 if should_stop {
                     break;
                 }
 
-                if colors.is_empty() && watchdogs.is_empty() {
+                if colors.is_empty() && mhc2s.is_empty() && watchdogs.is_empty() {
                     color_wake.notified().await;
                     continue;
                 }
 
-                if !colors.is_empty() {
+                if !colors.is_empty() || !mhc2s.is_empty() {
                     let b = Arc::clone(&color_backend);
                     let _ = tokio::task::spawn_blocking(move || {
+                        let mut applies = Vec::new();
+                        for (id, op) in mhc2s {
+                            match op {
+                                PendingMhc2Op::Restore { monitor } => {
+                                    if let Err(err) = b.restore_mhc2_profile(&monitor) {
+                                        warn!(monitor_id = %id.0, error = %err, "Failed restoring WCS MHC2 display profile");
+                                    }
+                                }
+                                PendingMhc2Op::Apply {
+                                    monitor,
+                                    profile_name,
+                                } => applies.push((id, monitor, profile_name)),
+                            }
+                        }
+
                         for (id, (mon, cmd)) in colors {
                             match b.apply_color(&mon, &cmd) {
                                 Ok(()) => {}
@@ -120,6 +148,18 @@ impl HardwareRunner {
                                 }
                                 Err(err) => {
                                     warn!(monitor_id = %id.0, error = %err, "Failed applying GDI color ramp");
+                                }
+                            }
+                        }
+
+                        for (id, mon, profile_name) in applies {
+                            match b.apply_mhc2_profile(&mon, &profile_name) {
+                                Ok(()) => {}
+                                Err(DisplayError::Unsupported(_)) => {
+                                    debug!(monitor_id = %id.0, profile = %profile_name, "Skipped apply_mhc2_profile on unsupported monitor");
+                                }
+                                Err(err) => {
+                                    warn!(monitor_id = %id.0, profile = %profile_name, error = %err, "Failed applying WCS MHC2 display profile");
                                 }
                             }
                         }
@@ -231,6 +271,33 @@ impl HardwareRunner {
         self.color_notify.notify_one();
     }
 
+    /// Enqueues a quantized or custom `MHC2` WCS profile association for `monitor.id`.
+    pub fn queue_mhc2_apply(&self, monitor: MonitorInfo, profile_name: String) {
+        let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.mhc2_updates.insert(
+            monitor.id.clone(),
+            PendingMhc2Op::Apply {
+                monitor,
+                profile_name,
+            },
+        );
+        self.color_notify.notify_one();
+    }
+
+    /// Enqueues restoring the snapshotted prior default WCS profile for `monitor.id`.
+    pub fn queue_mhc2_restore(&self, monitor: MonitorInfo) {
+        let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.mhc2_updates
+            .insert(monitor.id.clone(), PendingMhc2Op::Restore { monitor });
+        self.color_notify.notify_one();
+    }
+
     /// Enqueues a DDC/CI or WMI brightness write, coalescing pending updates for `monitor.id`
     /// without downgrading an already-queued interactive commit to scheduled.
     pub fn queue_hardware_brightness(
@@ -331,6 +398,7 @@ impl HardwareRunner {
             let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
             st.shutdown = true;
             st.color_updates.clear();
+            st.mhc2_updates.clear();
             st.watchdog_checks.clear();
         }
         self.color_notify.notify_one();

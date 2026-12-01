@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp};
+use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, kelvin_to_rgb};
 use lumos_core::config::{BackendOverride, LumosConfig};
 use lumos_core::ipc::{
-    ApplyProfileParams, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus, PauseMode,
-    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
+    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus,
+    PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
     UpdateConfigParams,
 };
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
@@ -17,6 +17,7 @@ use lumos_core::state::{
     DisplayTransitionState, OverrideSource, ResolvedMonitorState, StateMachine, TargetDisplayState,
 };
 use lumos_display::guard::{HardwareWriteStatus, utc_now};
+use lumos_display::mhc2::{CustomMhc2Key, QuantizedMhc2Key};
 use lumos_display::{DisplayBackend, DisplayCommand, MonitorId, MonitorInfo};
 use lumos_win32::host::{Win32Control, Win32Event, Win32HostHandle};
 use lumos_win32::hotkey::HotkeyAction;
@@ -34,8 +35,31 @@ use crate::patch::apply_config_patch;
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 const SCHEDULE_EVAL_INTERVAL: Duration = Duration::from_secs(10);
 const MIN_SLIDER_DEBOUNCE_MS: u64 = 250;
+const MIN_MHC2_UPDATE_INTERVAL_MS: u64 = 250;
+const MIN_MHC2_UPDATE_INTERVAL: Duration = Duration::from_millis(MIN_MHC2_UPDATE_INTERVAL_MS);
 const HOTKEY_KELVIN_STEP: i32 = 200;
 const HOTKEY_BRIGHTNESS_STEP: i16 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mhc2Target {
+    Bank(QuantizedMhc2Key),
+    Custom(CustomMhc2Key),
+}
+
+impl Mhc2Target {
+    fn filename(self) -> String {
+        match self {
+            Self::Bank(k) => k.filename(),
+            Self::Custom(k) => k.filename(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingMhc2Update {
+    target: Mhc2Target,
+    deadline: Instant,
+}
 
 #[derive(Debug, Clone)]
 struct PendingHwCommit {
@@ -66,6 +90,11 @@ struct MonitorRuntime {
     last_scheduled_hw_attempt_at: Option<DateTime<Utc>>,
     pending_hw_commit: Option<PendingHwCommit>,
     gdi_active: bool,
+    last_mhc2_target: Option<Mhc2Target>,
+    last_mhc2_applied_at: Option<Instant>,
+    pending_mhc2: Option<PendingMhc2Update>,
+    mhc2_active: bool,
+    active_backend: ColorBackendKind,
 }
 
 impl MonitorRuntime {
@@ -81,6 +110,11 @@ impl MonitorRuntime {
             last_scheduled_hw_attempt_at: None,
             pending_hw_commit: None,
             gdi_active: false,
+            last_mhc2_target: None,
+            last_mhc2_applied_at: None,
+            pending_mhc2: None,
+            mhc2_active: false,
+            active_backend: ColorBackendKind::None,
         }
     }
 }
@@ -102,6 +136,7 @@ pub(crate) struct Coordinator {
     shutdown_notify: Arc<Notify>,
     last_broadcast_status: Option<DaemonStatus>,
     last_tray_state: Option<TrayStateUpdate>,
+    last_hdr_profiles_installed: bool,
     last_anim_tick: Instant,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
@@ -160,6 +195,7 @@ impl Coordinator {
             shutdown_notify,
             last_broadcast_status: None,
             last_tray_state: None,
+            last_hdr_profiles_installed: false,
             last_anim_tick: Instant::now(),
             exiting: false,
             pending_endsession_ack: None,
@@ -185,6 +221,7 @@ impl Coordinator {
         while !self.exiting {
             let any_animating = self.monitors.iter().any(|m| m.transition.is_animating());
             let next_hw_deadline = self.next_hw_debounce_deadline();
+            let next_mhc2_deadline = self.next_mhc2_deadline();
             let watchdog_enabled = self.config.general.gamma_watchdog_interval_secs > 0;
 
             tokio::select! {
@@ -193,6 +230,9 @@ impl Coordinator {
                 }
                 _ = sleep_until_opt(next_hw_deadline), if next_hw_deadline.is_some() => {
                     self.flush_mature_hw_debounces();
+                }
+                _ = sleep_until_opt(next_mhc2_deadline), if next_mhc2_deadline.is_some() => {
+                    self.flush_mature_mhc2_updates();
                 }
                 _ = schedule_interval.tick() => {
                     self.reconcile_monitors(false, false);
@@ -230,6 +270,7 @@ impl Coordinator {
         self.state_machine.request_exit();
         for mon in &mut self.monitors {
             mon.pending_hw_commit = None;
+            mon.pending_mhc2 = None;
         }
     }
 
@@ -238,6 +279,14 @@ impl Coordinator {
         // Yield once so any just-enqueued `shutdown` RPC response flushes on its pipe task
         // before dropping the broadcast channel / runtime.
         tokio::task::yield_now().await;
+
+        if !self.config.general.restore_gamma_on_exit {
+            for mon in &self.monitors {
+                if mon.mhc2_active {
+                    self.hw_runner.queue_mhc2_restore(mon.info.clone());
+                }
+            }
+        }
 
         self.hw_runner
             .shutdown_and_restore(self.config.general.restore_gamma_on_exit)
@@ -266,6 +315,49 @@ impl Coordinator {
             .iter()
             .filter_map(|m| m.pending_hw_commit.as_ref().map(|p| p.deadline))
             .min()
+    }
+
+    fn next_mhc2_deadline(&self) -> Option<Instant> {
+        self.monitors
+            .iter()
+            .filter_map(|m| m.pending_mhc2.as_ref().map(|p| p.deadline))
+            .min()
+    }
+
+    fn flush_mature_mhc2_updates(&mut self) {
+        let now_inst = Instant::now();
+        for mon in &mut self.monitors {
+            let Some(pending) = &mon.pending_mhc2 else {
+                continue;
+            };
+            if now_inst < pending.deadline {
+                continue;
+            }
+            let target = pending.target;
+            mon.pending_mhc2 = None;
+
+            let backend_override = self
+                .config
+                .monitors
+                .get(&mon.info.id.0)
+                .map_or(BackendOverride::Auto, |c| c.backend_override);
+            if !should_apply_mhc2(&mon.info, backend_override)
+                || is_neutral_pause_or_exit(&mon.resolved.source)
+                || mon.resolved.source == OverrideSource::MonitorDisabled
+            {
+                continue;
+            }
+            if mon.mhc2_active && mon.last_mhc2_target == Some(target) {
+                continue;
+            }
+
+            self.hw_runner
+                .queue_mhc2_apply(mon.info.clone(), target.filename());
+            mon.last_mhc2_target = Some(target);
+            mon.last_mhc2_applied_at = Some(now_inst);
+            mon.mhc2_active = true;
+            mon.active_backend = ColorBackendKind::Mhc2;
+        }
     }
 
     fn on_animation_tick(&mut self) {
@@ -383,6 +475,8 @@ impl Coordinator {
             .max(MIN_SLIDER_DEBOUNCE_MS);
         let debounce_deadline = now_inst + Duration::from_millis(debounce_ms);
         let ddcci_cfg = self.config.ddcci.clone();
+        let hdr_installed = self.hw_runner.backend().are_hdr_profiles_installed();
+        self.last_hdr_profiles_installed = hdr_installed;
         let mut any_started_anim = false;
 
         for idx in 0..self.monitors.len() {
@@ -407,30 +501,58 @@ impl Coordinator {
 
             let use_gdi = should_apply_gdi(&self.monitors[idx].info, backend_override)
                 && resolved.source != OverrideSource::MonitorDisabled;
+            let use_mhc2 = should_apply_mhc2(&self.monitors[idx].info, backend_override)
+                && resolved.source != OverrideSource::MonitorDisabled;
 
-            if !use_gdi {
-                if self.monitors[idx].gdi_active && !self.monitors[idx].info.skips_gdi_gamma() {
+            if !use_gdi
+                && self.monitors[idx].gdi_active
+                && !self.monitors[idx].info.skips_gdi_gamma()
+            {
+                self.hw_runner
+                    .queue_color(self.monitors[idx].info.clone(), DisplayCommand::neutral());
+                self.monitors[idx].gdi_active = false;
+            }
+            if !use_mhc2 {
+                self.monitors[idx].pending_mhc2 = None;
+                if self.monitors[idx].mhc2_active {
                     self.hw_runner
-                        .queue_color(self.monitors[idx].info.clone(), DisplayCommand::neutral());
-                    self.monitors[idx].gdi_active = false;
-                }
-                if resolved.source == OverrideSource::MonitorDisabled {
-                    self.monitors[idx]
-                        .transition
-                        .set_target(TargetDisplayState::neutral(), chrono::Duration::zero());
-                    self.monitors[idx].pending_hw_commit = None;
-                    continue;
+                        .queue_mhc2_restore(self.monitors[idx].info.clone());
+                    self.monitors[idx].mhc2_active = false;
+                    self.monitors[idx].last_mhc2_target = None;
                 }
             }
 
-            if target_changed {
-                let dur = chrono::Duration::milliseconds(resolved.transition_ms as i64);
+            if resolved.source == OverrideSource::MonitorDisabled {
                 self.monitors[idx]
                     .transition
-                    .set_target(resolved.target, dur);
-                if self.monitors[idx].transition.is_animating() {
-                    any_started_anim = true;
-                } else if use_gdi {
+                    .set_target(TargetDisplayState::neutral(), chrono::Duration::zero());
+                self.monitors[idx].pending_hw_commit = None;
+                self.monitors[idx].pending_mhc2 = None;
+                self.monitors[idx].active_backend = ColorBackendKind::Disabled;
+                continue;
+            }
+
+            if use_gdi {
+                if target_changed {
+                    let dur = chrono::Duration::milliseconds(resolved.transition_ms as i64);
+                    self.monitors[idx]
+                        .transition
+                        .set_target(resolved.target, dur);
+                    if self.monitors[idx].transition.is_animating() {
+                        any_started_anim = true;
+                    } else {
+                        let cur = self.monitors[idx].transition.current();
+                        self.hw_runner.queue_color(
+                            self.monitors[idx].info.clone(),
+                            DisplayCommand {
+                                rgb_multiplier: cur.rgb_multiplier,
+                                software_brightness: cur.sw_brightness,
+                                hardware_brightness: None,
+                            },
+                        );
+                        self.monitors[idx].gdi_active = true;
+                    }
+                } else if force_reapply_color && !self.monitors[idx].transition.is_animating() {
                     let cur = self.monitors[idx].transition.current();
                     self.hw_runner.queue_color(
                         self.monitors[idx].info.clone(),
@@ -442,20 +564,80 @@ impl Coordinator {
                     );
                     self.monitors[idx].gdi_active = true;
                 }
-            } else if force_reapply_color
-                && !self.monitors[idx].transition.is_animating()
-                && use_gdi
-            {
-                let cur = self.monitors[idx].transition.current();
-                self.hw_runner.queue_color(
-                    self.monitors[idx].info.clone(),
-                    DisplayCommand {
-                        rgb_multiplier: cur.rgb_multiplier,
-                        software_brightness: cur.sw_brightness,
-                        hardware_brightness: None,
-                    },
-                );
-                self.monitors[idx].gdi_active = true;
+                self.monitors[idx].active_backend = ColorBackendKind::Gdi;
+            } else {
+                // Non-GDI monitors (MHC2 or skipped HDR/ACM) stay off the 30 Hz animation loop.
+                if target_changed || self.monitors[idx].transition.is_animating() {
+                    self.monitors[idx]
+                        .transition
+                        .set_target(resolved.target, chrono::Duration::zero());
+                }
+
+                if use_mhc2 {
+                    if is_neutral_pause_or_exit(&resolved.source) {
+                        self.monitors[idx].pending_mhc2 = None;
+                        if self.monitors[idx].mhc2_active {
+                            self.hw_runner
+                                .queue_mhc2_restore(self.monitors[idx].info.clone());
+                            self.monitors[idx].mhc2_active = false;
+                            self.monitors[idx].last_mhc2_target = None;
+                        }
+                        self.monitors[idx].active_backend = if hdr_installed {
+                            ColorBackendKind::Mhc2
+                        } else {
+                            skipped_backend_for(&self.monitors[idx].info)
+                        };
+                    } else if let Some(target_key) = resolve_mhc2_target(
+                        &resolved.target,
+                        hdr_installed,
+                        &**self.hw_runner.backend(),
+                    ) {
+                        self.monitors[idx].active_backend = ColorBackendKind::Mhc2;
+                        let already_current = self.monitors[idx].mhc2_active
+                            && self.monitors[idx].last_mhc2_target == Some(target_key);
+                        if already_current {
+                            self.monitors[idx].pending_mhc2 = None;
+                        } else {
+                            let can_apply_now =
+                                self.monitors[idx].last_mhc2_applied_at.is_none_or(|prev| {
+                                    now_inst.saturating_duration_since(prev)
+                                        >= MIN_MHC2_UPDATE_INTERVAL
+                                });
+                            if can_apply_now {
+                                self.monitors[idx].pending_mhc2 = None;
+                                self.hw_runner.queue_mhc2_apply(
+                                    self.monitors[idx].info.clone(),
+                                    target_key.filename(),
+                                );
+                                self.monitors[idx].last_mhc2_target = Some(target_key);
+                                self.monitors[idx].last_mhc2_applied_at = Some(now_inst);
+                                self.monitors[idx].mhc2_active = true;
+                            } else {
+                                let deadline = self.monitors[idx]
+                                    .last_mhc2_applied_at
+                                    .expect("checked above")
+                                    + MIN_MHC2_UPDATE_INTERVAL;
+                                self.monitors[idx].pending_mhc2 = Some(PendingMhc2Update {
+                                    target: target_key,
+                                    deadline,
+                                });
+                            }
+                        }
+                    } else {
+                        self.monitors[idx].pending_mhc2 = None;
+                        if self.monitors[idx].mhc2_active {
+                            self.hw_runner
+                                .queue_mhc2_restore(self.monitors[idx].info.clone());
+                            self.monitors[idx].mhc2_active = false;
+                            self.monitors[idx].last_mhc2_target = None;
+                        }
+                        self.monitors[idx].active_backend =
+                            skipped_backend_for(&self.monitors[idx].info);
+                    }
+                } else {
+                    self.monitors[idx].active_backend =
+                        skipped_backend_for(&self.monitors[idx].info);
+                }
             }
 
             // Priority-respecting interactive hardware commit/debounce: only applies when
@@ -680,6 +862,15 @@ impl Coordinator {
                     hdr_changes.push((info.id.0.clone(), info.hdr_active));
                     topology_changed = true;
                 }
+                if (existing.info.hdr_active != info.hdr_active
+                    || existing.info.acm_active != info.acm_active)
+                    && existing.mhc2_active
+                {
+                    self.hw_runner.queue_mhc2_restore(existing.info.clone());
+                    existing.mhc2_active = false;
+                    existing.last_mhc2_target = None;
+                    existing.pending_mhc2 = None;
+                }
                 if existing.info != info {
                     topology_changed = true;
                 }
@@ -696,6 +887,11 @@ impl Coordinator {
         }
         if !old_by_id.is_empty() {
             topology_changed = true;
+            for (_removed_id, removed) in old_by_id {
+                if removed.mhc2_active {
+                    self.hw_runner.queue_mhc2_restore(removed.info);
+                }
+            }
         }
 
         self.monitors = updated;
@@ -771,6 +967,9 @@ impl Coordinator {
             }
             Win32Event::PowerResume => {
                 info!("Power resume detected; refreshing topology and restoring active LUTs");
+                for mon in &mut self.monitors {
+                    mon.last_mhc2_target = None;
+                }
                 self.refresh_topology().await;
             }
             Win32Event::SessionLocked => {
@@ -778,6 +977,9 @@ impl Coordinator {
             }
             Win32Event::SessionUnlocked => {
                 info!("Session unlocked; restoring active display LUTs");
+                for mon in &mut self.monitors {
+                    mon.last_mhc2_target = None;
+                }
                 self.refresh_topology().await;
             }
             Win32Event::ForegroundChanged(ctx) => {
@@ -1007,9 +1209,14 @@ impl Coordinator {
         let res = match rpc.command {
             LumosCommand::GetStatus => {
                 let backend = Arc::clone(self.hw_runner.backend());
-                let _ =
+                let now_installed =
                     tokio::task::spawn_blocking(move || backend.refresh_hdr_profiles_installed())
-                        .await;
+                        .await
+                        .unwrap_or(self.last_hdr_profiles_installed);
+                if self.last_hdr_profiles_installed != now_installed {
+                    self.reconcile_monitors(false, false);
+                    self.sync_tray_and_events();
+                }
                 serde_json::to_value(self.build_status()).map_err(internal_err)
             }
             LumosCommand::GetConfig => serde_json::to_value(&self.config).map_err(internal_err),
@@ -1192,6 +1399,7 @@ impl Coordinator {
                     software_brightness: cur.sw_brightness,
                     hardware_brightness: m.last_hw_brightness.or(m.resolved.target.hw_brightness),
                     override_source: m.resolved.source.label(),
+                    active_backend: m.active_backend,
                 }
             })
             .collect()
@@ -1296,6 +1504,62 @@ fn should_apply_gdi(mon: &MonitorInfo, override_mode: BackendOverride) -> bool {
         return false;
     }
     matches!(override_mode, BackendOverride::Auto | BackendOverride::Gdi)
+}
+
+fn should_apply_mhc2(mon: &MonitorInfo, override_mode: BackendOverride) -> bool {
+    match override_mode {
+        BackendOverride::Disabled | BackendOverride::Gdi => false,
+        BackendOverride::Mhc2 => true,
+        BackendOverride::Auto => mon.hdr_active || mon.acm_active,
+    }
+}
+
+fn is_neutral_pause_or_exit(source: &OverrideSource) -> bool {
+    matches!(
+        source,
+        OverrideSource::SystemExit
+            | OverrideSource::ManualPause
+            | OverrideSource::FullscreenPause { .. }
+            | OverrideSource::AppRule {
+                profile_name: None,
+                ..
+            }
+    )
+}
+
+fn skipped_backend_for(info: &MonitorInfo) -> ColorBackendKind {
+    if info.hdr_active {
+        ColorBackendKind::SkippedHdr
+    } else if info.acm_active {
+        ColorBackendKind::SkippedAcm
+    } else {
+        ColorBackendKind::None
+    }
+}
+
+fn resolve_mhc2_target(
+    target: &TargetDisplayState,
+    hdr_profiles_installed: bool,
+    backend: &dyn DisplayBackend,
+) -> Option<Mhc2Target> {
+    let expected_rgb = kelvin_to_rgb(target.kelvin);
+    let max_diff = (0..3)
+        .map(|i| (target.rgb_multiplier[i] - expected_rgb[i]).abs())
+        .fold(0.0f32, f32::max);
+    if max_diff > 0.002 {
+        let custom = CustomMhc2Key::from_state(target.rgb_multiplier, target.sw_brightness);
+        if backend.is_mhc2_profile_installed(&custom.filename()) {
+            return Some(Mhc2Target::Custom(custom));
+        }
+    }
+    if hdr_profiles_installed {
+        Some(Mhc2Target::Bank(QuantizedMhc2Key::from_state(
+            target.kelvin,
+            target.sw_brightness,
+        )))
+    } else {
+        None
+    }
 }
 
 fn make_watchdog_interval(secs: u64) -> Interval {
@@ -1917,6 +2181,434 @@ mod tests {
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hdr_and_acm_monitors_route_through_quantized_mhc2_with_250ms_pacing_and_restore_defaults()
+     {
+        use lumos_core::ipc::ColorBackendKind;
+        use lumos_display::{Mhc2ColorMode, MockMhc2Action};
+
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "06:31".to_string();
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.night_kelvin = 3400;
+        cfg.schedule.schedule_hardware_brightness = false;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mut hdr_mon = test_mon(true, true);
+        hdr_mon.id = MonitorId("HDR_MON".to_string());
+
+        let mut acm_mon = test_mon(false, false);
+        acm_mon.id = MonitorId("ACM_MON".to_string());
+        acm_mon.is_primary = false;
+        acm_mon.acm_active = true;
+        acm_mon.supports_gdi_gamma = false;
+
+        let mut sdr_mon = test_mon(false, false);
+        sdr_mon.id = MonitorId("SDR_MON".to_string());
+        sdr_mon.is_primary = false;
+
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            hdr_mon.clone(),
+            acm_mon.clone(),
+            sdr_mon.clone(),
+        ]));
+        backend.set_initial_wcs_default(&hdr_mon.id, Some("Dell_HDR_Calibrated.icm".to_string()));
+        backend.set_initial_wcs_default(&acm_mon.id, None);
+        backend.set_initial_wcs_default(&sdr_mon.id, None);
+
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(32);
+        let (events_tx, _) = broadcast::channel(32);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_mhc2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 1. Before MHC2 bank install: HDR & ACM skip gracefully without UAC or WCS writes; SDR uses GDI.
+        assert_eq!(backend.apply_mhc2_call_count(), 0);
+        let gdi_calls_before = backend.apply_color_call_count();
+        assert_eq!(gdi_calls_before, 1);
+        let st0: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            st0.monitors
+                .iter()
+                .find(|m| m.id == "HDR_MON")
+                .unwrap()
+                .active_backend,
+            ColorBackendKind::SkippedHdr
+        );
+        assert_eq!(
+            st0.monitors
+                .iter()
+                .find(|m| m.id == "ACM_MON")
+                .unwrap()
+                .active_backend,
+            ColorBackendKind::SkippedAcm
+        );
+        assert_eq!(
+            st0.monitors
+                .iter()
+                .find(|m| m.id == "SDR_MON")
+                .unwrap()
+                .active_backend,
+            ColorBackendKind::Gdi
+        );
+
+        // 2. Installing bank unlocks HDR & ACM immediately on GetStatus -> quantized 3400K_100pct applied.
+        backend.set_hdr_profiles_installed(true);
+        let st1: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(st1.hdr_profiles_installed);
+        assert_eq!(
+            st1.monitors
+                .iter()
+                .find(|m| m.id == "HDR_MON")
+                .unwrap()
+                .active_backend,
+            ColorBackendKind::Mhc2
+        );
+        assert_eq!(
+            st1.monitors
+                .iter()
+                .find(|m| m.id == "ACM_MON")
+                .unwrap()
+                .active_backend,
+            ColorBackendKind::Mhc2
+        );
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Lumos_MHC2_3400K_100pct.icm")
+        );
+        assert_eq!(
+            backend.active_wcs_profile(&acm_mon.id).as_deref(),
+            Some("Lumos_MHC2_3400K_100pct.icm")
+        );
+        assert_eq!(
+            backend.snapshotted_wcs_default(&hdr_mon.id),
+            Some(Some("Dell_HDR_Calibrated.icm".to_string()))
+        );
+        assert_eq!(backend.apply_color_call_count(), gdi_calls_before);
+
+        // Ensure >= 250ms passes before rapid drag burst, then verify >= 250ms pacing across drags.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let events_before_drag = backend.mhc2_events().len();
+        for (k, sw) in [(4400, 0.90f32), (3800, 0.80), (2800, 0.70)] {
+            call_rpc(
+                &rpc_tx,
+                LumosCommand::SetOverride(SetOverrideParams {
+                    monitor_id: Some("HDR_MON".to_string()),
+                    kelvin: Some(k),
+                    sw_brightness: Some(sw),
+                    hw_brightness: None,
+                    commit_hardware: false,
+                }),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Only the leading edge (4400K_90pct) should have run within the <250ms window.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mid_events = &backend.mhc2_events()[events_before_drag..];
+        assert_eq!(
+            mid_events.len(),
+            1,
+            "rapid drags <250ms must pace WCS writes: {mid_events:?}"
+        );
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Lumos_MHC2_4400K_90pct.icm")
+        );
+
+        // After >= 250ms window expires, trailing target (2800K_70pct) converges cleanly without intermediate 3800K.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let post_events = &backend.mhc2_events()[events_before_drag..];
+        assert_eq!(post_events.len(), 2);
+        assert!(
+            post_events[1].at.duration_since(post_events[0].at) >= Duration::from_millis(240),
+            "consecutive WCS applies must respect >= 250ms pacing"
+        );
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Lumos_MHC2_2800K_70pct.icm")
+        );
+
+        // Hardware DDC/CI brightness path on HDR monitor still works independently.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some("HDR_MON".to_string()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: Some(52),
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.read_hardware_brightness(&hdr_mon).unwrap(), 52);
+
+        // 3. Pause restores original default WCS profiles on HDR & ACM monitors.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Dell_HDR_Calibrated.icm")
+        );
+        assert_eq!(backend.active_wcs_profile(&acm_mon.id), None);
+
+        // ReturnToAuto re-applies after cooldown.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Lumos_MHC2_3400K_100pct.icm")
+        );
+
+        // 4. BackendOverride::Disabled restores WCS profile cleanly and reports Disabled.
+        let disabled_st_val = call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "monitors": {
+                        "ACM_MON": { "backend_override": "disabled" }
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.active_wcs_profile(&acm_mon.id), None);
+        let disabled_st: DaemonStatus =
+            serde_json::from_value(disabled_st_val["status"].clone()).unwrap();
+        assert_eq!(
+            disabled_st
+                .monitors
+                .iter()
+                .find(|m| m.id == "ACM_MON")
+                .unwrap()
+                .active_backend,
+            ColorBackendKind::Disabled
+        );
+
+        // 5. Switch HDR_MON back to SDR via DisplayChanged -> restores Dell_HDR_Calibrated.icm and applies GDI!
+        let mut hdr_now_sdr = test_mon(false, true);
+        hdr_now_sdr.id = MonitorId("HDR_MON".to_string());
+        backend.set_monitors(vec![hdr_now_sdr.clone(), acm_mon.clone(), sdr_mon.clone()]);
+        win32_tx.send(Win32Event::DisplayChanged).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Dell_HDR_Calibrated.icm")
+        );
+        let warm_3400 = build_gamma_ramp(kelvin_to_rgb(3400.0), 1.0, false).ramp;
+        assert_eq!(backend.read_gamma_ramp(&hdr_now_sdr).unwrap(), warm_3400);
+
+        // 6. Explicit BackendOverride::Mhc2 on SDR monitor uses Standard WCS mode, and hotplug removal restores it.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "monitors": {
+                        "SDR_MON": { "backend_override": "mhc2" }
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            backend.read_gamma_ramp(&sdr_mon).unwrap(),
+            GammaRamp::neutral()
+        );
+        assert_eq!(
+            backend.active_wcs_profile(&sdr_mon.id).as_deref(),
+            Some("Lumos_MHC2_3400K_100pct.icm")
+        );
+        assert!(matches!(
+            backend.mhc2_events().last().unwrap().action,
+            MockMhc2Action::Applied {
+                mode: Mhc2ColorMode::Standard,
+                ..
+            }
+        ));
+
+        // Hotplug removal of SDR_MON must restore its WCS association cleanly.
+        backend.set_monitors(vec![hdr_now_sdr, acm_mon]);
+        win32_tx.send(Win32Event::DisplayChanged).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(backend.active_wcs_profile(&sdr_mon.id), None);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custom_non_bank_hdr_tint_activates_when_preinstalled_and_falls_back_without_uac() {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mut hdr_mon = test_mon(true, false);
+        hdr_mon.id = MonitorId("HDR_CUSTOM".to_string());
+
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![hdr_mon.clone()]));
+        backend.set_hdr_profiles_installed(true);
+        backend.set_initial_wcs_default(&hdr_mon.id, Some("Orig_HDR.icm".to_string()));
+
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_custom_mhc2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        tokio::time::sleep(Duration::from_millis(270)).await;
+
+        // Applying darkroom (tint_rgb = [1.0, 0.12, 0.05], sw=60%) when custom profile is not installed
+        // falls back cleanly to quantized bank 2000K_60pct (nearest 200K step to 1900K) without UAC prompts.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "darkroom".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Lumos_MHC2_2000K_60pct.icm")
+        );
+
+        // Once custom profile is pre-installed, refreshing status / re-applying activates custom .icm.
+        let custom_name =
+            lumos_display::mhc2::CustomMhc2Key::from_state([1.0, 0.12, 0.05], 0.60).filename();
+        backend.install_mock_custom_profile(&custom_name);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "darkroom".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some(custom_name.as_str())
+        );
+
+        // Monitor CustomTintConfig on HDR also routes to pre-installed custom .icm.
+        let tint_rgb = [1.0f32, 0.85, 0.70];
+        let tint_name = lumos_display::mhc2::CustomMhc2Key::from_state(tint_rgb, 1.0).filename();
+        backend.install_mock_custom_profile(&tint_name);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "schedule": { "mode": "static", "day_kelvin": 6500, "day_brightness": 100 },
+                    "monitors": {
+                        "HDR_CUSTOM": {
+                            "custom_tint": { "enabled": true, "r": 1.0, "g": 0.85, "b": 0.70 }
+                        }
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some(tint_name.as_str())
+        );
+
+        // Daemon exit via Shutdown restores original WCS default via reset_all().
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Orig_HDR.icm")
+        );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
