@@ -36,6 +36,10 @@ struct CliArgs {
     #[arg(long)]
     ui: bool,
 
+    /// Open the persistent Dashboard window inside the `--ui` process (requires `--ui`).
+    #[arg(long, requires = "ui")]
+    dashboard: bool,
+
     /// Run elevated GdiIcmGammaRange registry unlock helper.
     #[arg(long)]
     unlock_gamma: bool,
@@ -180,7 +184,12 @@ fn main() -> ExitCode {
     }
 
     if args.ui {
-        if let Err(err) = lumos_ui::run_ui() {
+        let target = if args.dashboard {
+            lumos_ui::UiLaunchTarget::Dashboard
+        } else {
+            lumos_ui::UiLaunchTarget::Flyout
+        };
+        if let Err(err) = lumos_ui::run_ui_with_target(target) {
             tracing::error!("Lumos UI failed: {err}");
             std::process::exit(1);
         }
@@ -583,7 +592,13 @@ mod tests {
     fn cli_args_parse_modes_and_subcommands() {
         let ui = CliArgs::try_parse_from(["lumos", "--ui"]).unwrap();
         assert!(ui.ui);
+        assert!(!ui.dashboard);
         assert!(!ui.daemon);
+
+        let dash = CliArgs::try_parse_from(["lumos", "--ui", "--dashboard"]).unwrap();
+        assert!(dash.ui);
+        assert!(dash.dashboard);
+        assert!(CliArgs::try_parse_from(["lumos", "--dashboard"]).is_err());
 
         let unlock =
             CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
@@ -702,6 +717,12 @@ mod tests {
         let both = CliArgs::try_parse_from(["lumos", "--ui", "--daemon"]).unwrap();
         assert_eq!(count_modes(&both), 2);
 
+        let ui_dash = CliArgs::try_parse_from(["lumos", "--ui", "--dashboard"]).unwrap();
+        assert_eq!(count_modes(&ui_dash), 1);
+        let dash_conflict =
+            CliArgs::try_parse_from(["lumos", "--daemon", "--ui", "--dashboard"]).unwrap();
+        assert_eq!(count_modes(&dash_conflict), 2);
+
         let elevated =
             CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
                 .unwrap();
@@ -719,6 +740,18 @@ mod tests {
         assert!(should_attach_parent_console_for(["lumos", "--ui"], None));
         assert!(!should_attach_parent_console_for(
             ["lumos", "--ui"],
+            Some(OsStr::new("1"))
+        ));
+        assert!(!should_attach_parent_console_for(
+            ["lumos", "--ui", "--dashboard"],
+            Some(OsStr::new("1"))
+        ));
+        assert!(should_attach_parent_console_for(
+            ["lumos", "--ui", "--dashboard"],
+            None
+        ));
+        assert!(should_attach_parent_console_for(
+            ["lumos", "--ui", "--dashboard", "--help"],
             Some(OsStr::new("1"))
         ));
         assert!(should_attach_parent_console_for(

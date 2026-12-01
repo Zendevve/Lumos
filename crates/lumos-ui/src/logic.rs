@@ -12,6 +12,7 @@ use lumos_core::ipc::{
 };
 use lumos_core::schedule::{NextSolarEvent, SolarEventKind, SolarPhase};
 use lumos_core::state::OverrideSource;
+use lumos_win32::ui_instance::UiWakeTarget;
 use serde_json::{Value, json};
 
 pub const MIN_KELVIN: u16 = 1000;
@@ -1276,6 +1277,97 @@ pub fn build_monitor_sync_patch(
     })
 }
 
+/// Pure state machine gating `--ui` process 15 s idle teardown across both Flyout and Dashboard windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiLifecycleState {
+    flyout_visible: bool,
+    dashboard_open: bool,
+    idle_generation: u64,
+    tearing_down: bool,
+}
+
+impl UiLifecycleState {
+    #[must_use]
+    pub fn new_for_target(target: UiWakeTarget) -> Self {
+        Self {
+            flyout_visible: target == UiWakeTarget::Flyout,
+            dashboard_open: target == UiWakeTarget::Dashboard,
+            idle_generation: 0,
+            tearing_down: false,
+        }
+    }
+
+    #[must_use]
+    pub fn flyout_visible(&self) -> bool {
+        self.flyout_visible
+    }
+
+    #[must_use]
+    pub fn dashboard_open(&self) -> bool {
+        self.dashboard_open
+    }
+
+    #[must_use]
+    pub fn any_window_active(&self) -> bool {
+        self.flyout_visible || self.dashboard_open
+    }
+
+    #[must_use]
+    pub fn tearing_down(&self) -> bool {
+        self.tearing_down
+    }
+
+    pub fn on_flyout_shown(&mut self) {
+        if self.tearing_down {
+            return;
+        }
+        self.flyout_visible = true;
+        self.idle_generation = self.idle_generation.wrapping_add(1);
+    }
+
+    pub fn on_dashboard_opened(&mut self) {
+        if self.tearing_down {
+            return;
+        }
+        self.dashboard_open = true;
+        self.idle_generation = self.idle_generation.wrapping_add(1);
+    }
+
+    fn finish_window_close(&mut self, was_active: bool) -> Option<u64> {
+        if self.tearing_down || !was_active || self.any_window_active() {
+            return None;
+        }
+        self.idle_generation = self.idle_generation.wrapping_add(1);
+        Some(self.idle_generation)
+    }
+
+    pub fn on_flyout_hidden_or_closed(&mut self) -> Option<u64> {
+        let was_active = std::mem::replace(&mut self.flyout_visible, false);
+        self.finish_window_close(was_active)
+    }
+
+    pub fn on_dashboard_closed(&mut self) -> Option<u64> {
+        let was_active = std::mem::replace(&mut self.dashboard_open, false);
+        self.finish_window_close(was_active)
+    }
+
+    #[must_use]
+    pub fn should_complete_idle_teardown(&self, generation: u64) -> bool {
+        !self.tearing_down && !self.any_window_active() && self.idle_generation == generation
+    }
+
+    pub fn abort_teardown_for_wake(&mut self, target: UiWakeTarget) {
+        match target {
+            UiWakeTarget::Flyout => self.on_flyout_shown(),
+            UiWakeTarget::Dashboard => self.on_dashboard_opened(),
+        }
+    }
+
+    pub fn begin_teardown(&mut self) {
+        self.tearing_down = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1704,6 +1796,63 @@ mod tests {
         let mut installed = mixed;
         installed.hdr_profiles_installed = true;
         assert!(!should_show_hdr_setup_banner(&installed));
+    }
+
+    #[test]
+    fn multi_window_lifecycle_gates_teardown_until_all_windows_close_or_hide() {
+        use lumos_win32::ui_instance::UiWakeTarget;
+
+        // 1. Start on Flyout, open Dashboard, hide Flyout -> Dashboard keeps process alive.
+        let mut state = UiLifecycleState::new_for_target(UiWakeTarget::Flyout);
+        assert!(state.flyout_visible());
+        assert!(!state.dashboard_open());
+        assert!(state.any_window_active());
+
+        state.on_dashboard_opened();
+        assert!(state.dashboard_open());
+        assert_eq!(state.on_flyout_hidden_or_closed(), None);
+        assert!(state.any_window_active());
+
+        // Closing Dashboard now leaves no active UI window and arms teardown generation.
+        let gen1 = state
+            .on_dashboard_closed()
+            .expect("closing last window arms teardown");
+        assert!(!state.any_window_active());
+        assert!(state.should_complete_idle_teardown(gen1));
+
+        // Waking Flyout cancels pending teardown generation.
+        state.on_flyout_shown();
+        assert!(!state.should_complete_idle_teardown(gen1));
+        assert!(state.flyout_visible());
+
+        // 2. Start on Dashboard directly, open Flyout, close Dashboard -> Flyout stays alive.
+        let mut dash = UiLifecycleState::new_for_target(UiWakeTarget::Dashboard);
+        assert!(!dash.flyout_visible());
+        assert!(dash.dashboard_open());
+        dash.on_flyout_shown();
+        assert_eq!(dash.on_dashboard_closed(), None);
+        assert!(dash.flyout_visible());
+
+        let gen2 = dash
+            .on_flyout_hidden_or_closed()
+            .expect("hiding final flyout arms teardown");
+        assert!(dash.should_complete_idle_teardown(gen2));
+        // Duplicate hide does not invalidate or re-arm an active teardown generation.
+        assert_eq!(dash.on_flyout_hidden_or_closed(), None);
+        assert!(dash.should_complete_idle_teardown(gen2));
+
+        // Pending wake aborts teardown for Dashboard and opens it cleanly.
+        dash.abort_teardown_for_wake(UiWakeTarget::Dashboard);
+        assert!(!dash.should_complete_idle_teardown(gen2));
+        assert!(dash.dashboard_open());
+
+        let gen3 = dash
+            .on_dashboard_closed()
+            .expect("closing dashboard arms teardown again");
+        assert!(dash.should_complete_idle_teardown(gen3));
+        dash.begin_teardown();
+        assert!(!dash.should_complete_idle_teardown(gen3));
+        assert_eq!(dash.on_flyout_hidden_or_closed(), None);
     }
 
     #[test]

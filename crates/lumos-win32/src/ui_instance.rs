@@ -9,10 +9,34 @@ pub const UI_MUTEX_NAME: &str = r"Local\LumosUiInstanceMutex";
 /// Named Win32 auto-reset event signaled when the tray or CLI launches `--ui` while an existing
 /// hidden `--ui` process is still alive inside its 15-second idle grace window.
 pub const UI_SHOW_EVENT_NAME: &str = r"Local\LumosUiShowEvent";
+/// Named Win32 auto-reset event signaled when the tray or CLI launches `--ui --dashboard` while
+/// an existing `--ui` process is already running.
+pub const UI_SHOW_DASHBOARD_EVENT_NAME: &str = r"Local\LumosUiShowDashboardEvent";
+
+/// Target UI window requested by an `--ui` launch or wake signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiWakeTarget {
+    Flyout,
+    Dashboard,
+}
+
+/// Pending wake signals recorded across the dual Flyout / Dashboard wake events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingUiWakes {
+    pub flyout: bool,
+    pub dashboard: bool,
+}
+
+impl PendingUiWakes {
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.flyout || self.dashboard
+    }
+}
 
 /// Result of attempting to become the primary `--ui` process.
 pub enum UiStartupRole {
-    /// This process acquired the UI mutex and should host the GPUI flyout.
+    /// This process acquired the UI mutex and should host the GPUI flyout/dashboard.
     Primary(UiInstanceGuard),
     /// An existing `--ui` process was already running and has been signaled to re-show.
     SignaledExisting,
@@ -21,13 +45,30 @@ pub enum UiStartupRole {
 /// Signals an existing `--ui` instance to wake and show its flyout window, returning `true`
 /// if the wake event existed and was signaled.
 pub fn try_signal_existing_ui() -> bool {
-    try_signal_existing_ui_named(UI_SHOW_EVENT_NAME)
+    try_signal_existing_ui_for(UiWakeTarget::Flyout)
+}
+
+/// Signals an existing `--ui` instance to open and focus its Dashboard window, returning `true`
+/// if the wake event existed and was signaled.
+pub fn try_signal_existing_dashboard() -> bool {
+    try_signal_existing_ui_for(UiWakeTarget::Dashboard)
+}
+
+/// Signals an existing `--ui` instance to wake the requested [`UiWakeTarget`].
+pub fn try_signal_existing_ui_for(target: UiWakeTarget) -> bool {
+    try_signal_existing_ui_named_for(
+        UI_MUTEX_NAME,
+        UI_SHOW_EVENT_NAME,
+        UI_SHOW_DASHBOARD_EVENT_NAME,
+        target,
+    )
 }
 
 pub fn try_signal_existing_ui_named(event_name: &str) -> bool {
     #[cfg(windows)]
     {
-        win::try_signal_existing_event(event_name)
+        let gate_name = format!("{event_name}_Gate");
+        win::try_signal_existing_event(event_name, &gate_name)
     }
     #[cfg(not(windows))]
     {
@@ -36,29 +77,78 @@ pub fn try_signal_existing_ui_named(event_name: &str) -> bool {
     }
 }
 
-/// Acquires single-instance UI ownership or wakes an existing hidden `--ui` process.
+pub fn try_signal_existing_ui_named_for(
+    _mutex_name: &str,
+    flyout_event_name: &str,
+    dashboard_event_name: &str,
+    target: UiWakeTarget,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let gate_name = format!("{flyout_event_name}_Gate");
+        let event_name = match target {
+            UiWakeTarget::Flyout => flyout_event_name,
+            UiWakeTarget::Dashboard => dashboard_event_name,
+        };
+        win::try_signal_existing_event(event_name, &gate_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (flyout_event_name, dashboard_event_name, target);
+        false
+    }
+}
+
+/// Acquires single-instance UI ownership or wakes an existing hidden `--ui` process (Flyout).
 pub fn acquire_ui_instance_or_signal() -> Result<UiStartupRole, Win32Error> {
-    acquire_ui_instance_or_signal_named(UI_MUTEX_NAME, UI_SHOW_EVENT_NAME)
+    acquire_ui_instance_or_signal_for(UiWakeTarget::Flyout)
+}
+
+/// Acquires single-instance UI ownership or wakes an existing `--ui` process for `target`.
+pub fn acquire_ui_instance_or_signal_for(
+    target: UiWakeTarget,
+) -> Result<UiStartupRole, Win32Error> {
+    acquire_ui_instance_or_signal_named_for(
+        UI_MUTEX_NAME,
+        UI_SHOW_EVENT_NAME,
+        UI_SHOW_DASHBOARD_EVENT_NAME,
+        target,
+    )
 }
 
 pub fn acquire_ui_instance_or_signal_named(
     mutex_name: &str,
     event_name: &str,
 ) -> Result<UiStartupRole, Win32Error> {
+    let dashboard_event_name = format!("{event_name}_Dashboard");
+    acquire_ui_instance_or_signal_named_for(
+        mutex_name,
+        event_name,
+        &dashboard_event_name,
+        UiWakeTarget::Flyout,
+    )
+}
+
+pub fn acquire_ui_instance_or_signal_named_for(
+    mutex_name: &str,
+    flyout_event_name: &str,
+    dashboard_event_name: &str,
+    target: UiWakeTarget,
+) -> Result<UiStartupRole, Win32Error> {
     #[cfg(windows)]
     {
-        win::acquire_or_signal(mutex_name, event_name)
+        win::acquire_or_signal(mutex_name, flyout_event_name, dashboard_event_name, target)
     }
     #[cfg(not(windows))]
     {
-        let _ = (mutex_name, event_name);
+        let _ = (mutex_name, flyout_event_name, dashboard_event_name, target);
         Ok(UiStartupRole::Primary(UiInstanceGuard {
             _mutex: SingleInstanceMutex::acquire(mutex_name)?,
         }))
     }
 }
 
-/// RAII guard holding the UI instance mutex and wake event until GPUI teardown begins.
+/// RAII guard holding the UI instance mutex and wake events until GPUI teardown begins.
 pub struct UiInstanceGuard {
     _mutex: SingleInstanceMutex,
     #[cfg(windows)]
@@ -66,25 +156,34 @@ pub struct UiInstanceGuard {
     #[cfg(windows)]
     listener: Option<JoinHandle<()>>,
     #[cfg(windows)]
-    on_show_cb: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    on_wake_cb: Option<std::sync::Arc<dyn Fn(UiWakeTarget) + Send + Sync>>,
 }
 
 impl UiInstanceGuard {
     /// Spawns a background Win32 waiter thread invoking `on_show` whenever another launch
-    /// signals the UI wake event.
+    /// signals the Flyout or Dashboard wake event.
     pub fn spawn_show_listener(
         &mut self,
         on_show: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), Win32Error> {
+        self.spawn_wake_listener(move |_| on_show())
+    }
+
+    /// Spawns a background Win32 waiter thread invoking `on_wake(target)` whenever another
+    /// launch signals either the Flyout or Dashboard wake event.
+    pub fn spawn_wake_listener(
+        &mut self,
+        on_wake: impl Fn(UiWakeTarget) + Send + Sync + 'static,
+    ) -> Result<(), Win32Error> {
         #[cfg(windows)]
         {
-            let cb = std::sync::Arc::new(on_show);
-            self.on_show_cb = Some(cb.clone());
+            let cb = std::sync::Arc::new(on_wake);
+            self.on_wake_cb = Some(cb.clone());
             self.start_listener_with(cb)
         }
         #[cfg(not(windows))]
         {
-            let _ = on_show;
+            let _ = on_wake;
             Ok(())
         }
     }
@@ -92,7 +191,7 @@ impl UiInstanceGuard {
     #[cfg(windows)]
     fn start_listener_with(
         &mut self,
-        on_show: std::sync::Arc<dyn Fn() + Send + Sync>,
+        on_wake: std::sync::Arc<dyn Fn(UiWakeTarget) + Send + Sync>,
     ) -> Result<(), Win32Error> {
         if let Some(handles) = &self.inner {
             handles.reset_stop();
@@ -100,7 +199,7 @@ impl UiInstanceGuard {
             let jh = std::thread::Builder::new()
                 .name("lumos-ui-wake".to_string())
                 .spawn(move || {
-                    win::run_show_wait_loop(cloned, move || on_show());
+                    win::run_show_wait_loop(cloned, move |target| on_wake(target));
                 })
                 .map_err(|e| {
                     Win32Error::Platform(format!("failed to spawn UI wake listener: {e}"))
@@ -110,28 +209,41 @@ impl UiInstanceGuard {
         Ok(())
     }
 
-    /// Non-blocking poll checking whether a show signal arrived just before idle teardown.
+    /// Non-blocking poll checking whether any show signal arrived just before idle teardown.
     pub fn take_pending_show(&self) -> bool {
+        self.take_pending_wakes().any()
+    }
+
+    /// Non-blocking poll returning pending Flyout and/or Dashboard wake signals.
+    pub fn take_pending_wakes(&self) -> PendingUiWakes {
         #[cfg(windows)]
         {
-            self.inner
-                .as_ref()
-                .is_some_and(win::UiEventHandles::take_pending_show)
+            self.inner.as_ref().map_or(
+                PendingUiWakes::default(),
+                win::UiEventHandles::take_pending_wakes,
+            )
         }
         #[cfg(not(windows))]
         {
-            false
+            PendingUiWakes::default()
         }
     }
 
-    /// Atomically checks for a pending wake signal and, if none arrived, closes the wake event
+    /// Atomically checks for any pending wake signal and, if none arrived, closes both wake events
     /// so no concurrent tray launch can signal this exiting instance before `release_for_shutdown`.
     /// Returns `true` if a wake signal was pending and teardown MUST abort to re-show.
     pub fn abort_shutdown_if_pending_show(&mut self) -> bool {
+        self.abort_shutdown_if_pending_wake().any()
+    }
+
+    /// Atomically checks for pending Flyout/Dashboard wake signals under the shared wake gate,
+    /// restarting the wake listener if either signal was pending, or closing both wake events
+    /// cleanly if no signal arrived.
+    pub fn abort_shutdown_if_pending_wake(&mut self) -> PendingUiWakes {
         #[cfg(windows)]
         {
             let Some(gate_name) = self.inner.as_ref().map(|h| h.gate_mutex_name.clone()) else {
-                return false;
+                return PendingUiWakes::default();
             };
             let _gate = win::WakeGateLock::acquire(&gate_name);
             if let Some(handles) = &self.inner {
@@ -140,22 +252,22 @@ impl UiInstanceGuard {
             if let Some(jh) = self.listener.take() {
                 let _ = jh.join();
             }
-            if self
-                .inner
-                .as_ref()
-                .is_some_and(win::UiEventHandles::take_pending_show)
-            {
-                if let Some(cb) = self.on_show_cb.clone() {
+            let pending = self.inner.as_ref().map_or(
+                PendingUiWakes::default(),
+                win::UiEventHandles::take_pending_wakes,
+            );
+            if pending.any() {
+                if let Some(cb) = self.on_wake_cb.clone() {
                     let _ = self.start_listener_with(cb);
                 }
-                return true;
+                return pending;
             }
             self.inner = None;
-            false
+            PendingUiWakes::default()
         }
         #[cfg(not(windows))]
         {
-            false
+            PendingUiWakes::default()
         }
     }
 
@@ -206,7 +318,7 @@ mod win {
     };
     use windows::core::PCWSTR;
 
-    use super::{UiInstanceGuard, UiStartupRole};
+    use super::{PendingUiWakes, UiInstanceGuard, UiStartupRole, UiWakeTarget};
     use crate::{SingleInstanceMutex, Win32Error};
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -268,35 +380,48 @@ mod win {
     #[derive(Clone)]
     pub(super) struct UiEventHandles {
         pub(super) gate_mutex_name: String,
-        show_event: Arc<OwnedHandle>,
+        flyout_event: Arc<OwnedHandle>,
+        dashboard_event: Arc<OwnedHandle>,
         stop_event: Arc<OwnedHandle>,
-        pending_wake: Arc<AtomicBool>,
+        pending_flyout_wake: Arc<AtomicBool>,
+        pending_dashboard_wake: Arc<AtomicBool>,
     }
 
     impl UiEventHandles {
-        fn create(event_name: &str) -> Result<Self, Win32Error> {
-            let name_w = to_wide_null(event_name);
+        fn create(flyout_event_name: &str, dashboard_event_name: &str) -> Result<Self, Win32Error> {
+            let flyout_w = to_wide_null(flyout_event_name);
             // SAFETY: Valid null-terminated name; auto-reset initial=false event.
-            let show_handle = unsafe { CreateEventW(None, false, false, PCWSTR(name_w.as_ptr())) }
+            let flyout_handle =
+                unsafe { CreateEventW(None, false, false, PCWSTR(flyout_w.as_ptr())) }.map_err(
+                    |e| {
+                        Win32Error::Platform(format!(
+                            "CreateEventW('{flyout_event_name}') failed: {e}"
+                        ))
+                    },
+                )?;
+            let flyout_guard = Arc::new(OwnedHandle(flyout_handle));
+
+            let dash_w = to_wide_null(dashboard_event_name);
+            // SAFETY: Valid null-terminated name; auto-reset initial=false event.
+            let dash_handle = unsafe { CreateEventW(None, false, false, PCWSTR(dash_w.as_ptr())) }
                 .map_err(|e| {
-                    Win32Error::Platform(format!("CreateEventW('{event_name}') failed: {e}"))
+                    Win32Error::Platform(format!(
+                        "CreateEventW('{dashboard_event_name}') failed: {e}"
+                    ))
                 })?;
+            let dash_guard = Arc::new(OwnedHandle(dash_handle));
 
             // SAFETY: Unnamed manual-reset stop event.
-            let stop_handle =
-                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|e| {
-                    // SAFETY: Clean up `show_handle` before returning error.
-                    unsafe {
-                        let _ = CloseHandle(show_handle);
-                    }
-                    Win32Error::Platform(format!("CreateEventW(stop) failed: {e}"))
-                })?;
+            let stop_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .map_err(|e| Win32Error::Platform(format!("CreateEventW(stop) failed: {e}")))?;
 
             Ok(Self {
-                gate_mutex_name: format!("{event_name}_Gate"),
-                show_event: Arc::new(OwnedHandle(show_handle)),
+                gate_mutex_name: format!("{flyout_event_name}_Gate"),
+                flyout_event: flyout_guard,
+                dashboard_event: dash_guard,
                 stop_event: Arc::new(OwnedHandle(stop_handle)),
-                pending_wake: Arc::new(AtomicBool::new(false)),
+                pending_flyout_wake: Arc::new(AtomicBool::new(false)),
+                pending_dashboard_wake: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -314,17 +439,23 @@ mod win {
             }
         }
 
-        pub fn take_pending_show(&self) -> bool {
-            let flag = self.pending_wake.swap(false, Ordering::SeqCst);
-            // SAFETY: Zero-timeout poll on valid auto-reset event.
-            let kernel = unsafe { WaitForSingleObject(self.show_event.0, 0) == WAIT_OBJECT_0 };
-            flag || kernel
+        pub fn take_pending_wakes(&self) -> PendingUiWakes {
+            let flyout_flag = self.pending_flyout_wake.swap(false, Ordering::SeqCst);
+            let dash_flag = self.pending_dashboard_wake.swap(false, Ordering::SeqCst);
+            // SAFETY: Zero-timeout polls on valid auto-reset events.
+            let flyout_kernel =
+                unsafe { WaitForSingleObject(self.flyout_event.0, 0) == WAIT_OBJECT_0 };
+            let dash_kernel =
+                unsafe { WaitForSingleObject(self.dashboard_event.0, 0) == WAIT_OBJECT_0 };
+            PendingUiWakes {
+                flyout: flyout_flag || flyout_kernel,
+                dashboard: dash_flag || dash_kernel,
+            }
         }
     }
 
-    pub fn try_signal_existing_event(event_name: &str) -> bool {
-        let gate_name = format!("{event_name}_Gate");
-        let _gate = WakeGateLock::acquire(&gate_name);
+    pub fn try_signal_existing_event(event_name: &str, gate_name: &str) -> bool {
+        let _gate = WakeGateLock::acquire(gate_name);
         let name_w = to_wide_null(event_name);
         // SAFETY: `name_w` is null-terminated; closes handle immediately via `OwnedHandle`.
         let Ok(handle) =
@@ -339,21 +470,28 @@ mod win {
 
     pub fn acquire_or_signal(
         mutex_name: &str,
-        event_name: &str,
+        flyout_event_name: &str,
+        dashboard_event_name: &str,
+        target: UiWakeTarget,
     ) -> Result<UiStartupRole, Win32Error> {
+        let gate_name = format!("{flyout_event_name}_Gate");
+        let target_event = match target {
+            UiWakeTarget::Flyout => flyout_event_name,
+            UiWakeTarget::Dashboard => dashboard_event_name,
+        };
         for attempt in 0..40 {
             match SingleInstanceMutex::acquire(mutex_name) {
                 Ok(mutex) => {
-                    let handles = UiEventHandles::create(event_name)?;
+                    let handles = UiEventHandles::create(flyout_event_name, dashboard_event_name)?;
                     return Ok(UiStartupRole::Primary(UiInstanceGuard {
                         _mutex: mutex,
                         inner: Some(handles),
                         listener: None,
-                        on_show_cb: None,
+                        on_wake_cb: None,
                     }));
                 }
                 Err(Win32Error::AlreadyRunning(_)) => {
-                    if try_signal_existing_event(event_name) {
+                    if try_signal_existing_event(target_event, &gate_name) {
                         return Ok(UiStartupRole::SignaledExisting);
                     }
                     // Primary may be finishing DirectX/window teardown before releasing `_mutex`; retry briefly.
@@ -368,16 +506,23 @@ mod win {
         Err(Win32Error::AlreadyRunning(mutex_name.to_string()))
     }
 
-    pub(super) fn run_show_wait_loop(handles: UiEventHandles, on_show: impl Fn()) {
-        let wait_handles = [handles.show_event.0, handles.stop_event.0];
+    pub(super) fn run_show_wait_loop(handles: UiEventHandles, on_wake: impl Fn(UiWakeTarget)) {
+        let wait_handles = [
+            handles.flyout_event.0,
+            handles.dashboard_event.0,
+            handles.stop_event.0,
+        ];
         loop {
-            // SAFETY: Both handles remain valid via `Arc<OwnedHandle>` inside `handles`.
+            // SAFETY: All three handles remain valid via `Arc<OwnedHandle>` inside `handles`.
             let res = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
-            if res == WAIT_OBJECT_0 {
-                handles.pending_wake.store(true, Ordering::SeqCst);
-                on_show();
+            if res.0 == WAIT_OBJECT_0.0 {
+                handles.pending_flyout_wake.store(true, Ordering::SeqCst);
+                on_wake(UiWakeTarget::Flyout);
+            } else if res.0 == WAIT_OBJECT_0.0 + 1 {
+                handles.pending_dashboard_wake.store(true, Ordering::SeqCst);
+                on_wake(UiWakeTarget::Dashboard);
             } else {
-                // `WAIT_OBJECT_0 + 1` (stop_event) or error -> exit thread cleanly.
+                // `WAIT_OBJECT_0 + 2` (stop_event) or error -> exit thread cleanly.
                 break;
             }
         }
@@ -444,5 +589,104 @@ mod tests {
             panic!("should reacquire primary after release");
         };
         reacquired.release_for_shutdown();
+    }
+
+    #[test]
+    fn dual_wake_events_route_flyout_and_dashboard_independently_under_shared_gate() {
+        use std::sync::Mutex;
+
+        let pid = std::process::id();
+        let mutex_name = format!(r"Local\LumosUiDualTestMutex_{pid}");
+        let flyout_event = format!(r"Local\LumosUiDualTestFlyout_{pid}");
+        let dash_event = format!(r"Local\LumosUiDualTestDash_{pid}");
+
+        let UiStartupRole::Primary(mut primary) = acquire_ui_instance_or_signal_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            UiWakeTarget::Flyout,
+        )
+        .expect("primary acquire") else {
+            panic!("first caller must be primary");
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        primary
+            .spawn_wake_listener(move |target| {
+                seen_cb.lock().unwrap().push(target);
+            })
+            .expect("spawn dual wake listener");
+
+        let dash_caller = acquire_ui_instance_or_signal_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            UiWakeTarget::Dashboard,
+        )
+        .expect("dashboard caller signals existing");
+        assert!(matches!(dash_caller, UiStartupRole::SignaledExisting));
+
+        let flyout_caller = acquire_ui_instance_or_signal_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            UiWakeTarget::Flyout,
+        )
+        .expect("flyout caller signals existing");
+        assert!(matches!(flyout_caller, UiStartupRole::SignaledExisting));
+
+        for _ in 0..40 {
+            if seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let observed = seen.lock().unwrap().clone();
+        assert_eq!(observed.len(), 2);
+        assert!(observed.contains(&UiWakeTarget::Dashboard));
+        assert!(observed.contains(&UiWakeTarget::Flyout));
+        assert_eq!(
+            primary.take_pending_wakes(),
+            PendingUiWakes {
+                flyout: true,
+                dashboard: true
+            }
+        );
+
+        // Signaling dashboard right before shutdown aborts teardown with dashboard flag set.
+        assert!(try_signal_existing_ui_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            UiWakeTarget::Dashboard
+        ));
+        assert_eq!(
+            primary.abort_shutdown_if_pending_wake(),
+            PendingUiWakes {
+                flyout: false,
+                dashboard: true
+            }
+        );
+
+        // Without another signal, abort closes both events cleanly under the shared gate.
+        assert_eq!(
+            primary.abort_shutdown_if_pending_wake(),
+            PendingUiWakes::default()
+        );
+        assert!(!try_signal_existing_ui_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            UiWakeTarget::Flyout
+        ));
+        assert!(!try_signal_existing_ui_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            UiWakeTarget::Dashboard
+        ));
+
+        primary.release_for_shutdown();
     }
 }

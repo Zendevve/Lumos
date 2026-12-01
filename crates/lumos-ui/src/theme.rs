@@ -117,6 +117,9 @@ pub fn apply_lumos_theme(cx: &mut App) {
         theme.border = border_hairline();
         theme.input = border_strong();
         theme.ring = accent_cool();
+        theme.title_bar = bg_card();
+        theme.title_bar_border = border_hairline();
+        theme.window_border = border_hairline();
         theme.radius = px(8.0);
         theme.radius_lg = px(10.0);
 
