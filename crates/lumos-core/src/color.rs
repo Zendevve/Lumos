@@ -273,6 +273,17 @@ fn linear_to_srgb_compand(linear: f64) -> f64 {
     }
 }
 
+/// Converts an sRGB-companded channel value (`0.0..=1.0`) back to linear light intensity.
+#[must_use]
+pub fn srgb_to_linear(srgb: f64) -> f64 {
+    let c = srgb.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +418,19 @@ mod tests {
             "blue": vec![0u16; 256],
         });
         assert!(serde_json::from_value::<GammaRamp>(long_json).is_err());
+    }
+
+    #[test]
+    fn srgb_to_linear_inverts_linear_to_srgb_compand() {
+        for lin in [0.0, 0.001, 0.02, 0.25, 0.5, 0.85, 1.0] {
+            let srgb = linear_to_srgb_compand(lin);
+            let round_trip = srgb_to_linear(srgb);
+            assert!(
+                (round_trip - lin).abs() < 1e-6,
+                "lin={lin}, srgb={srgb}, round_trip={round_trip}"
+            );
+        }
+        assert_eq!(srgb_to_linear(-0.5), 0.0);
+        assert_eq!(srgb_to_linear(1.5), 1.0);
     }
 }

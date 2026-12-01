@@ -77,9 +77,20 @@ fn cli_help_monitors_and_invalid_modes_work_with_piped_stdio() {
         assert!(parsed.get("extended_gamma_unlocked").is_some());
         assert!(
             parsed
-                .get("monitors")
-                .is_some_and(serde_json::Value::is_array)
+                .get("hdr_profiles_installed")
+                .is_some_and(serde_json::Value::is_boolean)
         );
+        let arr = parsed
+            .get("monitors")
+            .and_then(serde_json::Value::as_array)
+            .expect("monitors JSON array");
+        for mon in arr {
+            assert!(
+                mon.get("acm_active")
+                    .is_some_and(serde_json::Value::is_boolean),
+                "each monitor entry must expose acm_active boolean: {mon}"
+            );
+        }
     }
 
     let conflict = Command::new(bin_path)

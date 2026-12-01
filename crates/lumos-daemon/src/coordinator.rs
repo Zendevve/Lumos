@@ -409,10 +409,7 @@ impl Coordinator {
                 && resolved.source != OverrideSource::MonitorDisabled;
 
             if !use_gdi {
-                if self.monitors[idx].gdi_active
-                    && self.monitors[idx].info.supports_gdi_gamma
-                    && !self.monitors[idx].info.hdr_active
-                {
+                if self.monitors[idx].gdi_active && !self.monitors[idx].info.skips_gdi_gamma() {
                     self.hw_runner
                         .queue_color(self.monitors[idx].info.clone(), DisplayCommand::neutral());
                     self.monitors[idx].gdi_active = false;
@@ -1009,6 +1006,10 @@ impl Coordinator {
     async fn handle_rpc(&mut self, rpc: IncomingRpc) {
         let res = match rpc.command {
             LumosCommand::GetStatus => {
+                let backend = Arc::clone(self.hw_runner.backend());
+                let _ =
+                    tokio::task::spawn_blocking(move || backend.refresh_hdr_profiles_installed())
+                        .await;
                 serde_json::to_value(self.build_status()).map_err(internal_err)
             }
             LumosCommand::GetConfig => serde_json::to_value(&self.config).map_err(internal_err),
@@ -1184,6 +1185,7 @@ impl Coordinator {
                     friendly_name: m.info.friendly_name.clone(),
                     is_primary: m.info.is_primary,
                     hdr_active: m.info.hdr_active,
+                    acm_active: m.info.acm_active,
                     supports_ddcci: m.info.supports_ddcci,
                     supports_wmi_brightness: m.info.supports_wmi_brightness,
                     current_kelvin: cur.kelvin.round().clamp(MIN_KELVIN, MAX_KELVIN) as u32,
@@ -1228,6 +1230,7 @@ impl Coordinator {
             next_event: self.last_schedule_eval.next_event.clone(),
             pause_remaining_secs,
             extended_gamma_unlocked: self.hw_runner.backend().is_extended_gamma_unlocked(),
+            hdr_profiles_installed: self.hw_runner.backend().are_hdr_profiles_installed(),
             monitors,
         }
     }
@@ -1289,7 +1292,7 @@ impl Coordinator {
 }
 
 fn should_apply_gdi(mon: &MonitorInfo, override_mode: BackendOverride) -> bool {
-    if mon.hdr_active || !mon.supports_gdi_gamma {
+    if mon.skips_gdi_gamma() {
         return false;
     }
     matches!(override_mode, BackendOverride::Auto | BackendOverride::Gdi)
@@ -1343,6 +1346,7 @@ mod tests {
             is_primary: true,
             is_internal_panel: false,
             hdr_active: hdr,
+            acm_active: false,
             supports_gdi_gamma: !hdr,
             supports_ddcci: ddcci,
             supports_wmi_brightness: false,
@@ -1839,5 +1843,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(
             std::env::temp_dir().join(format!("lumos_coord_test_2_{}", std::process::id())),
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_exposes_acm_active_and_hdr_profiles_installed_without_gdi() {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mut acm_mon = test_mon(false, false);
+        acm_mon.id = MonitorId("ACM_MON".to_string());
+        acm_mon.acm_active = true;
+        acm_mon.supports_gdi_gamma = false;
+
+        let mut hdr_mon = test_mon(true, false);
+        hdr_mon.id = MonitorId("HDR_MON".to_string());
+        hdr_mon.is_primary = false;
+
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![acm_mon, hdr_mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_acm_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(
+            backend.apply_color_call_count(),
+            0,
+            "ACM and HDR monitors must skip GDI gamma calls cleanly"
+        );
+
+        let initial_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let initial: DaemonStatus = serde_json::from_value(initial_json).unwrap();
+        assert!(!initial.hdr_profiles_installed);
+        let acm_status = initial
+            .monitors
+            .iter()
+            .find(|m| m.id == "ACM_MON")
+            .expect("ACM_MON status");
+        assert!(acm_status.acm_active);
+        assert!(!acm_status.hdr_active);
+
+        backend.set_hdr_profiles_installed(true);
+        let updated_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let updated: DaemonStatus = serde_json::from_value(updated_json).unwrap();
+        assert!(updated.hdr_profiles_installed);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

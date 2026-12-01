@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
@@ -134,6 +134,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
                         is_primary: g.is_primary,
                         is_internal_panel: false,
                         hdr_active: false,
+                        acm_active: false,
                         supports_gdi_gamma: true,
                         supports_ddcci: false,
                         supports_wmi_brightness: false,
@@ -218,7 +219,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
             ),
         };
 
-        let hdr_active = query_advanced_color_enabled(path);
+        let advanced = query_advanced_color_state(path);
         let is_internal_panel = is_internal_output_technology(output_tech);
         let parsed_edid = read_edid_from_registry(&device_path)
             .as_deref()
@@ -257,8 +258,9 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
                 friendly_name,
                 is_primary,
                 is_internal_panel,
-                hdr_active,
-                supports_gdi_gamma: !hdr_active,
+                hdr_active: advanced.hdr_active,
+                acm_active: advanced.acm_active,
+                supports_gdi_gamma: !advanced.hdr_active && !advanced.acm_active,
                 supports_ddcci: false,
                 supports_wmi_brightness: false,
                 bounds,
@@ -380,7 +382,88 @@ fn query_target_device_name(
     Some(req)
 }
 
-fn query_advanced_color_enabled(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+/// Parsed DisplayConfig advanced color state distinguishing HDR from Windows 11 ACM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdvancedColorState {
+    pub hdr_active: bool,
+    pub acm_active: bool,
+}
+
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+
+#[repr(C)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: u32,
+    bits_per_color_channel: u32,
+    active_color_mode: u32,
+}
+
+/// Decodes `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` flags + `activeColorMode` (Windows 11 24H2+).
+///
+/// `activeColorMode`: `0` = SDR, `1` = WCG/ACM, `2` = HDR.
+#[must_use]
+pub fn parse_advanced_color_info_v2(flags: u32, active_color_mode: u32) -> AdvancedColorState {
+    let advanced_enabled = (flags & 0x2) != 0;
+    if !advanced_enabled {
+        return AdvancedColorState::default();
+    }
+    match active_color_mode {
+        2 => AdvancedColorState {
+            hdr_active: true,
+            acm_active: false,
+        },
+        1 => AdvancedColorState {
+            hdr_active: false,
+            acm_active: true,
+        },
+        _ => AdvancedColorState::default(),
+    }
+}
+
+/// Decodes legacy `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` bitflags (pre-24H2 fallback).
+///
+/// Bit 1 (`0x2`) = `advancedColorEnabled`; bit 2 (`0x4`) = `wideColorEnforced` (ACM).
+#[must_use]
+pub fn parse_advanced_color_info_v1(raw_flags: u32) -> AdvancedColorState {
+    if (raw_flags & 0x2) == 0 {
+        return AdvancedColorState::default();
+    }
+    if (raw_flags & 0x4) != 0 {
+        AdvancedColorState {
+            hdr_active: false,
+            acm_active: true,
+        }
+    } else {
+        AdvancedColorState {
+            hdr_active: true,
+            acm_active: false,
+        }
+    }
+}
+
+fn query_advanced_color_state(path: &DISPLAYCONFIG_PATH_INFO) -> AdvancedColorState {
+    let mut req2 = DisplayConfigGetAdvancedColorInfo2 {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
+            size: std::mem::size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        value: 0,
+        color_encoding: 0,
+        bits_per_color_channel: 0,
+        active_color_mode: 0,
+    };
+
+    // SAFETY: `req2.header` is initialized with exact `_2` struct size and type `15`.
+    let status2 = unsafe { DisplayConfigGetDeviceInfo(&mut req2.header) };
+    if WIN32_ERROR(status2 as u32) == ERROR_SUCCESS {
+        return parse_advanced_color_info_v2(req2.value, req2.active_color_mode);
+    }
+
     let mut req = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -398,13 +481,12 @@ fn query_advanced_color_enabled(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
             target_id = path.targetInfo.id,
             status, "DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO unavailable; assuming SDR"
         );
-        return false;
+        return AdvancedColorState::default();
     }
 
-    // Bit 1 (`0x2`) = `advancedColorEnabled` (HDR or Windows 11 ACM).
     // SAFETY: Reading the `u32` view of the bitfield union initialized by `DisplayConfigGetDeviceInfo`.
     let raw_flags = unsafe { req.Anonymous.value };
-    (raw_flags & 0x2) != 0
+    parse_advanced_color_info_v1(raw_flags)
 }
 
 fn is_internal_output_technology(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
@@ -536,5 +618,52 @@ mod tests {
         assert!(!is_internal_output_technology(
             windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
         ));
+    }
+
+    #[test]
+    fn advanced_color_parsers_distinguish_sdr_acm_and_hdr() {
+        assert_eq!(
+            parse_advanced_color_info_v2(0x1, 0),
+            AdvancedColorState {
+                hdr_active: false,
+                acm_active: false,
+            }
+        );
+        assert_eq!(
+            parse_advanced_color_info_v2(0x3, 1),
+            AdvancedColorState {
+                hdr_active: false,
+                acm_active: true,
+            }
+        );
+        assert_eq!(
+            parse_advanced_color_info_v2(0x3, 2),
+            AdvancedColorState {
+                hdr_active: true,
+                acm_active: false,
+            }
+        );
+
+        assert_eq!(
+            parse_advanced_color_info_v1(0x1),
+            AdvancedColorState {
+                hdr_active: false,
+                acm_active: false,
+            }
+        );
+        assert_eq!(
+            parse_advanced_color_info_v1(0x2),
+            AdvancedColorState {
+                hdr_active: true,
+                acm_active: false,
+            }
+        );
+        assert_eq!(
+            parse_advanced_color_info_v1(0x6),
+            AdvancedColorState {
+                hdr_active: false,
+                acm_active: true,
+            }
+        );
     }
 }

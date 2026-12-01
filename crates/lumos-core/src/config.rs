@@ -214,7 +214,8 @@ pub enum BackendOverride {
     #[default]
     Auto,
     Gdi,
-    Overlay,
+    #[serde(alias = "overlay")]
+    Mhc2,
     Disabled,
 }
 
@@ -781,5 +782,34 @@ latitude = 14.2783
         );
         let custom_warm = cfg.resolve_profile("warm").expect("user warm override");
         assert_eq!(custom_warm.kelvin, 2800);
+    }
+
+    #[test]
+    fn color_backend_mhc2_serializes_canonically_and_accepts_overlay_alias() {
+        let canonical = r#"
+schema_version = 1
+[monitors."MON_1"]
+friendly_name = "HDR Panel"
+backend_override = "mhc2"
+"#;
+        let parsed = LumosConfig::from_toml_str(canonical).expect("parse mhc2 backend");
+        assert_eq!(
+            parsed.monitors["MON_1"].backend_override,
+            BackendOverride::Mhc2
+        );
+        let serialized = parsed.to_toml_string().expect("serialize config");
+        assert!(serialized.contains(r#"backend_override = "mhc2""#));
+
+        let legacy_alias = r#"
+schema_version = 1
+[monitors."MON_1"]
+friendly_name = "HDR Panel"
+backend_override = "overlay"
+"#;
+        let legacy_parsed = LumosConfig::from_toml_str(legacy_alias).expect("parse overlay alias");
+        assert_eq!(
+            legacy_parsed.monitors["MON_1"].backend_override,
+            BackendOverride::Mhc2
+        );
     }
 }

@@ -243,18 +243,71 @@ fn invalid_params(msg: String) -> RpcError {
     }
 }
 
+/// Active Windows display color management pipeline mode for a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorColorMode {
+    Sdr,
+    Acm,
+    Hdr,
+}
+
+impl MonitorColorMode {
+    #[must_use]
+    pub fn from_flags(hdr_active: bool, acm_active: bool) -> Self {
+        if hdr_active {
+            Self::Hdr
+        } else if acm_active {
+            Self::Acm
+        } else {
+            Self::Sdr
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Acm => "ACM",
+            Self::Hdr => "HDR",
+        }
+    }
+
+    #[must_use]
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Sdr => None,
+            Self::Acm => Some("ACM"),
+            Self::Hdr => Some("HDR"),
+        }
+    }
+
+    #[must_use]
+    pub fn is_advanced(self) -> bool {
+        !matches!(self, Self::Sdr)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorStatus {
     pub id: String,
     pub friendly_name: String,
     pub is_primary: bool,
     pub hdr_active: bool,
+    #[serde(default)]
+    pub acm_active: bool,
     pub supports_ddcci: bool,
     pub supports_wmi_brightness: bool,
     pub current_kelvin: u32,
     pub software_brightness: f32,
     pub hardware_brightness: Option<u8>,
     pub override_source: String,
+}
+
+impl MonitorStatus {
+    #[must_use]
+    pub fn color_mode(&self) -> MonitorColorMode {
+        MonitorColorMode::from_flags(self.hdr_active, self.acm_active)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -265,6 +318,8 @@ pub struct DaemonStatus {
     pub next_event: Option<NextSolarEvent>,
     pub pause_remaining_secs: Option<u64>,
     pub extended_gamma_unlocked: bool,
+    #[serde(default)]
+    pub hdr_profiles_installed: bool,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -354,5 +409,44 @@ mod tests {
         let json = serde_json::to_string(&evt).unwrap();
         let decoded: DaemonEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, evt);
+    }
+
+    #[test]
+    fn status_types_default_acm_active_and_hdr_profiles_installed_from_v1_json() {
+        let v1_json = serde_json::json!({
+            "version": "0.1.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "monitors": [{
+                "id": "MON_1",
+                "friendly_name": "Test Display",
+                "is_primary": true,
+                "hdr_active": false,
+                "supports_ddcci": false,
+                "supports_wmi_brightness": false,
+                "current_kelvin": 6500,
+                "software_brightness": 1.0,
+                "hardware_brightness": null,
+                "override_source": "scheduled"
+            }]
+        });
+        let status: DaemonStatus = serde_json::from_value(v1_json).expect("decode v1 status");
+        assert!(!status.hdr_profiles_installed);
+        assert!(!status.monitors[0].acm_active);
+
+        let updated = DaemonStatus {
+            hdr_profiles_installed: true,
+            monitors: vec![MonitorStatus {
+                acm_active: true,
+                ..status.monitors[0].clone()
+            }],
+            ..status
+        };
+        let encoded = serde_json::to_value(&updated).expect("encode updated status");
+        assert_eq!(encoded["hdr_profiles_installed"], true);
+        assert_eq!(encoded["monitors"][0]["acm_active"], true);
     }
 }

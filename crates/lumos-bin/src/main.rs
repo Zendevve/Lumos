@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use lumos_core::ipc::{
-    ApplyProfileParams, DaemonStatus, IPC_PIPE_NAME, LumosCommand, PauseMode, SetOverrideParams,
-    SetPauseParams,
+    ApplyProfileParams, DaemonStatus, IPC_PIPE_NAME, LumosCommand, MonitorColorMode, PauseMode,
+    SetOverrideParams, SetPauseParams,
 };
+use lumos_display::mhc2::{HdrSetupOutcome, setup_hdr_profiles};
 use lumos_display::registry::{
     GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
 };
@@ -39,6 +40,18 @@ struct CliArgs {
     /// Internal flag set when re-invoked elevated by `--unlock-gamma`.
     #[arg(long, hide = true, requires = "unlock_gamma")]
     unlock_gamma_elevated: bool,
+
+    /// Install quantized MHC2 ICC color profiles for HDR and ACM displays.
+    #[arg(long)]
+    setup_hdr: bool,
+
+    /// Uninstall Lumos MHC2 ICC color profiles (requires `--setup-hdr`).
+    #[arg(long, requires = "setup_hdr")]
+    uninstall: bool,
+
+    /// Internal flag set when re-invoked elevated by `--setup-hdr`.
+    #[arg(long, hide = true, requires = "setup_hdr")]
+    setup_hdr_elevated: bool,
 
     #[command(subcommand)]
     command: Option<TopSubcommand>,
@@ -145,9 +158,12 @@ fn main() -> ExitCode {
     let mode_count = usize::from(args.daemon)
         + usize::from(args.ui)
         + usize::from(args.unlock_gamma)
+        + usize::from(args.setup_hdr)
         + usize::from(args.command.is_some());
     if mode_count > 1 {
-        eprintln!("Error: --daemon, --ui, --unlock-gamma, and `cli` are mutually exclusive.");
+        eprintln!(
+            "Error: --daemon, --ui, --unlock-gamma, --setup-hdr, and `cli` are mutually exclusive."
+        );
         return ExitCode::from(2);
     }
 
@@ -161,6 +177,10 @@ fn main() -> ExitCode {
 
     if args.unlock_gamma {
         return handle_unlock_gamma(args.unlock_gamma_elevated);
+    }
+
+    if args.setup_hdr {
+        return handle_setup_hdr(args.uninstall, args.setup_hdr_elevated);
     }
 
     if let Some(TopSubcommand::Cli { action }) = args.command {
@@ -202,6 +222,33 @@ fn handle_unlock_gamma(elevated_attempt: bool) -> ExitCode {
         }
         Err(err) => {
             eprintln!("Failed to unlock extended GDI gamma range: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handle_setup_hdr(uninstall: bool, elevated_attempt: bool) -> ExitCode {
+    match setup_hdr_profiles(uninstall, elevated_attempt) {
+        Ok(HdrSetupOutcome::AlreadyInstalled { count }) => {
+            println!("Lumos MHC2 HDR color profiles ({count} profiles) are already installed.");
+            ExitCode::SUCCESS
+        }
+        Ok(HdrSetupOutcome::InstalledDirect { count })
+        | Ok(HdrSetupOutcome::InstalledElevated { count }) => {
+            println!("Installed {count} Lumos MHC2 HDR color profiles.");
+            ExitCode::SUCCESS
+        }
+        Ok(HdrSetupOutcome::AlreadyUninstalled) => {
+            println!("No Lumos MHC2 HDR color profiles are installed.");
+            ExitCode::SUCCESS
+        }
+        Ok(HdrSetupOutcome::UninstalledDirect { removed })
+        | Ok(HdrSetupOutcome::UninstalledElevated { removed }) => {
+            println!("Removed {removed} Lumos MHC2 HDR color profiles.");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Failed to configure Lumos MHC2 HDR color profiles: {err}");
             ExitCode::FAILURE
         }
     }
@@ -328,12 +375,13 @@ fn print_human_status(status: &DaemonStatus) {
         },
     );
     println!(
-        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={}{}",
+        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={} | hdr_profiles={}{}",
         status.version,
         status.active_source,
         status.solar_phase,
         next_str,
         status.extended_gamma_unlocked,
+        status.hdr_profiles_installed,
         pause_str,
     );
     if status.monitors.is_empty() {
@@ -341,7 +389,7 @@ fn print_human_status(status: &DaemonStatus) {
     } else {
         for m in &status.monitors {
             let primary = if m.is_primary { " [primary]" } else { "" };
-            let hdr = if m.hdr_active { "HDR" } else { "SDR" };
+            let hdr = m.color_mode().label();
             let hw = m
                 .hardware_brightness
                 .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
@@ -379,6 +427,7 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
     };
 
     let gamma_status = read_gdi_icm_gamma_range_status();
+    let hdr_installed = backend.are_hdr_profiles_installed();
     let entries: Vec<_> = monitors
         .into_iter()
         .map(|mon| {
@@ -402,6 +451,7 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
                     "is_primary": mon.is_primary,
                     "is_internal_panel": mon.is_internal_panel,
                     "hdr_active": mon.hdr_active,
+                    "acm_active": mon.acm_active,
                     "supports_gdi_gamma": mon.supports_gdi_gamma,
                     "supports_ddcci": mon.supports_ddcci,
                     "supports_wmi_brightness": mon.supports_wmi_brightness,
@@ -412,6 +462,7 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
             .collect();
         let payload = serde_json::json!({
             "extended_gamma_unlocked": gamma_status.is_unlocked(),
+            "hdr_profiles_installed": hdr_installed,
             "gdi_icm_gamma_range": gamma_status,
             "monitors": json_monitors,
         });
@@ -436,6 +487,14 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
             } => "locked (default)".to_string(),
         };
         println!("GdiIcmGammaRange: {gamma_label}");
+        println!(
+            "HDR MHC2 Bank: {}",
+            if hdr_installed {
+                "installed"
+            } else {
+                "not_installed"
+            }
+        );
         if entries.is_empty() {
             println!("No active monitors detected.");
         } else {
@@ -446,7 +505,7 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
                 } else {
                     "external"
                 };
-                let hdr_tag = if mon.hdr_active { "HDR" } else { "SDR" };
+                let hdr_tag = MonitorColorMode::from_flags(mon.hdr_active, mon.acm_active).label();
                 let hw_str = hw.map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
                 println!(
                     "- {} ({}){} | {} | {} | gdi={} ddcci={} wmi={} | hw_brightness={} | {}x{}+{}+{}",
@@ -545,6 +604,23 @@ mod tests {
             })
         ));
 
+        let setup_hdr = CliArgs::try_parse_from([
+            "lumos",
+            "--setup-hdr",
+            "--uninstall",
+            "--setup-hdr-elevated",
+        ])
+        .unwrap();
+        assert!(setup_hdr.setup_hdr);
+        assert!(setup_hdr.uninstall);
+        assert!(setup_hdr.setup_hdr_elevated);
+        assert!(CliArgs::try_parse_from(["lumos", "--uninstall"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumos", "--setup-hdr-elevated"]).is_err());
+
+        assert_eq!(MonitorColorMode::from_flags(false, false).label(), "SDR");
+        assert_eq!(MonitorColorMode::from_flags(false, true).label(), "ACM");
+        assert_eq!(MonitorColorMode::from_flags(true, false).label(), "HDR");
+
         let prof = CliArgs::try_parse_from(["lumos", "cli", "profile", "darkroom"]).unwrap();
         assert!(matches!(
             prof.command,
@@ -560,6 +636,7 @@ mod tests {
             usize::from(args.daemon)
                 + usize::from(args.ui)
                 + usize::from(args.unlock_gamma)
+                + usize::from(args.setup_hdr)
                 + usize::from(args.command.is_some())
         };
         let both = CliArgs::try_parse_from(["lumos", "--ui", "--daemon"]).unwrap();

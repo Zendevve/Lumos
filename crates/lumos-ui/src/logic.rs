@@ -7,7 +7,7 @@ use lumos_core::config::{
     AppRule, AppRuleAction, BackendOverride, CustomTintConfig, LumosConfig, MonitorConfig,
     ScheduleMode,
 };
-use lumos_core::ipc::{DaemonStatus, MonitorStatus, SetOverrideParams};
+use lumos_core::ipc::{DaemonStatus, MonitorColorMode, MonitorStatus, SetOverrideParams};
 use lumos_core::schedule::{NextSolarEvent, SolarEventKind, SolarPhase};
 use lumos_core::state::OverrideSource;
 use serde_json::{Value, json};
@@ -204,7 +204,9 @@ pub fn resolve_brightness_for_target(
                     hint: unlinked_hint,
                 }
             } else {
-                let any_hdr = pool.iter().any(|m| m.hdr_active);
+                let any_hdr_or_acm = pool.iter().any(|m| m.color_mode().is_advanced());
+                let all_hdr_or_acm =
+                    !pool.is_empty() && pool.iter().all(|m| m.color_mode().is_advanced());
                 let primary_sw = pool
                     .iter()
                     .copied()
@@ -214,9 +216,9 @@ pub fn resolve_brightness_for_target(
                 BrightnessControlState {
                     method: BrightnessMethod::Software,
                     value: primary_sw,
-                    enabled: !pool.is_empty() && !pool.iter().all(|m| m.hdr_active),
-                    hint: if any_hdr {
-                        Some("HDR active on display; GDI brightness skipped")
+                    enabled: !all_hdr_or_acm && !pool.is_empty(),
+                    hint: if any_hdr_or_acm {
+                        Some("HDR/ACM active on display; GDI brightness skipped")
                     } else {
                         unlinked_hint
                     },
@@ -227,15 +229,16 @@ pub fn resolve_brightness_for_target(
 }
 
 fn resolve_monitor_brightness(monitor: &MonitorStatus) -> BrightnessControlState {
+    let mode = monitor.color_mode();
     if monitor.supports_ddcci {
         BrightnessControlState {
             method: BrightnessMethod::DdcCi,
             value: monitor.hardware_brightness.unwrap_or(100).min(100),
             enabled: true,
-            hint: if monitor.hdr_active {
-                Some("HDR active: hardware DDC/CI backlight only")
-            } else {
-                None
+            hint: match mode {
+                MonitorColorMode::Hdr => Some("HDR active: hardware DDC/CI backlight only"),
+                MonitorColorMode::Acm => Some("ACM active: hardware DDC/CI backlight only"),
+                MonitorColorMode::Sdr => None,
             },
         }
     } else if monitor.supports_wmi_brightness {
@@ -245,12 +248,12 @@ fn resolve_monitor_brightness(monitor: &MonitorStatus) -> BrightnessControlState
             enabled: true,
             hint: None,
         }
-    } else if monitor.hdr_active {
+    } else if mode.is_advanced() {
         BrightnessControlState {
             method: BrightnessMethod::Software,
             value: sw_fraction_to_percent(monitor.software_brightness),
             enabled: false,
-            hint: Some("HDR active without DDC/CI; software dimming disabled"),
+            hint: Some("HDR/ACM active without DDC/CI; software dimming disabled"),
         }
     } else {
         BrightnessControlState {
@@ -260,6 +263,28 @@ fn resolve_monitor_brightness(monitor: &MonitorStatus) -> BrightnessControlState
             hint: None,
         }
     }
+}
+
+/// Returns `true` when Windows skips GDI gamma ramps on the selected monitor(s).
+#[must_use]
+pub fn target_skips_gdi_gamma(status: &DaemonStatus, target: &TargetSelection) -> bool {
+    match target {
+        TargetSelection::Monitor(id) => status
+            .monitors
+            .iter()
+            .find(|m| &m.id == id)
+            .is_some_and(|m| m.color_mode().is_advanced()),
+        TargetSelection::All => {
+            !status.monitors.is_empty()
+                && status.monitors.iter().all(|m| m.color_mode().is_advanced())
+        }
+    }
+}
+
+/// Returns `true` when any active HDR or ACM display lacks installed `MHC2` ICC profiles.
+#[must_use]
+pub fn should_show_hdr_setup_banner(status: &DaemonStatus) -> bool {
+    !status.hdr_profiles_installed && status.monitors.iter().any(|m| m.color_mode().is_advanced())
 }
 
 /// Visual tone for the header status pill.
@@ -1020,6 +1045,7 @@ mod tests {
             friendly_name: format!("Display {id}"),
             is_primary: primary,
             hdr_active: hdr,
+            acm_active: false,
             supports_ddcci: ddc,
             supports_wmi_brightness: wmi,
             current_kelvin: 4100,
@@ -1041,6 +1067,7 @@ mod tests {
             }),
             pause_remaining_secs: None,
             extended_gamma_unlocked: false,
+            hdr_profiles_installed: false,
             monitors,
         }
     }
@@ -1394,5 +1421,45 @@ mod tests {
         assert_eq!(paused[0].action, AppRuleAction::Pause);
         assert_eq!(paused[0].profile_name, None);
         assert_eq!(format_rule_action_label(&paused[0]), "Pause");
+    }
+
+    #[test]
+    fn hdr_setup_banner_and_color_mode_distinguish_sdr_acm_and_hdr() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let sdr = sample_monitor("m_sdr", true, true, false, false);
+        let mut acm = sample_monitor("m_acm", false, false, false, false);
+        acm.acm_active = true;
+        let hdr = sample_monitor("m_hdr", false, false, false, true);
+
+        assert_eq!(sdr.color_mode(), MonitorColorMode::Sdr);
+        assert_eq!(sdr.color_mode().badge(), None);
+        assert_eq!(acm.color_mode(), MonitorColorMode::Acm);
+        assert_eq!(acm.color_mode().badge(), Some("ACM"));
+        assert_eq!(hdr.color_mode(), MonitorColorMode::Hdr);
+        assert_eq!(hdr.color_mode().badge(), Some("HDR"));
+
+        let sdr_only = sample_status(vec![sdr.clone()], now);
+        assert!(!should_show_hdr_setup_banner(&sdr_only));
+        assert!(!target_skips_gdi_gamma(&sdr_only, &TargetSelection::All));
+
+        // Mixed SDR + ACM/HDR displays still require one-time MHC2 setup regardless of active tab.
+        let mixed = sample_status(vec![sdr.clone(), acm.clone()], now);
+        assert!(should_show_hdr_setup_banner(&mixed));
+        assert!(!target_skips_gdi_gamma(
+            &mixed,
+            &TargetSelection::Monitor("m_sdr".into())
+        ));
+        assert!(target_skips_gdi_gamma(
+            &mixed,
+            &TargetSelection::Monitor("m_acm".into())
+        ));
+        assert!(
+            !resolve_brightness_for_target(&mixed, None, &TargetSelection::Monitor("m_acm".into()))
+                .enabled
+        );
+
+        let mut installed = mixed;
+        installed.hdr_profiles_installed = true;
+        assert!(!should_show_hdr_setup_banner(&installed));
     }
 }

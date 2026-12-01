@@ -570,11 +570,13 @@ mod tests {
                                 next_event: None,
                                 pause_remaining_secs: None,
                                 extended_gamma_unlocked: true,
+                                hdr_profiles_installed: false,
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
                                     friendly_name: "Test Display".to_owned(),
                                     is_primary: true,
                                     hdr_active: false,
+                                    acm_active: false,
                                     supports_ddcci: true,
                                     supports_wmi_brightness: false,
                                     current_kelvin: 6500,
@@ -712,6 +714,7 @@ mod tests {
                                 next_event: None,
                                 pause_remaining_secs: None,
                                 extended_gamma_unlocked: false,
+                                hdr_profiles_installed: false,
                                 monitors: vec![],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -733,11 +736,13 @@ mod tests {
                                 next_event: None,
                                 pause_remaining_secs: None,
                                 extended_gamma_unlocked: false,
+                                hdr_profiles_installed: false,
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),
                                     friendly_name: "Disp".to_owned(),
                                     is_primary: true,
                                     hdr_active: false,
+                                    acm_active: false,
                                     supports_ddcci: false,
                                     supports_wmi_brightness: false,
                                     current_kelvin: p.kelvin.unwrap_or(6500),

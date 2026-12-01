@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Utc};
 use lumos_core::color::{GammaRamp, build_gamma_ramp};
@@ -34,6 +35,7 @@ pub struct WindowsDisplayBackend {
     guard: Mutex<HardwareBrightnessGuard>,
     cache: Mutex<BTreeMap<MonitorId, CachedMonitorMeta>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
+    hdr_profiles_installed: AtomicBool,
 }
 
 impl WindowsDisplayBackend {
@@ -45,6 +47,7 @@ impl WindowsDisplayBackend {
         let gdi_worker = GdiGammaWorker::spawn()?;
         let ddc_worker = DdcCiWorker::spawn()?;
         let wmi_worker = WmiBacklightWorker::spawn()?;
+        let hdr_installed = crate::mhc2::are_hdr_profiles_installed();
         Ok(Self {
             gdi_worker,
             ddc_worker,
@@ -52,6 +55,7 @@ impl WindowsDisplayBackend {
             guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config)),
             cache: Mutex::new(BTreeMap::new()),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
+            hdr_profiles_installed: AtomicBool::new(hdr_installed),
         })
     }
 
@@ -62,9 +66,9 @@ impl WindowsDisplayBackend {
 
     /// Reads back the active 16-bit GDI gamma LUT for `monitor` on the GDI worker thread.
     pub fn read_gamma_ramp(&self, monitor: &MonitorInfo) -> Result<GammaRamp, DisplayError> {
-        if monitor.hdr_active || !monitor.supports_gdi_gamma {
+        if monitor.skips_gdi_gamma() {
             return Err(DisplayError::Unsupported(format!(
-                "{} (GDI gamma unavailable)",
+                "{} (HDR, ACM, or GDI gamma unavailable)",
                 monitor.id.0
             )));
         }
@@ -73,9 +77,9 @@ impl WindowsDisplayBackend {
             Ok(ramp) => Ok(ramp),
             Err(err) => {
                 if let Some(fresh) = self.refresh_topology_entry(&monitor.id) {
-                    if fresh.hdr_active || !fresh.supports_gdi_gamma {
+                    if fresh.skips_gdi_gamma() {
                         return Err(DisplayError::Unsupported(format!(
-                            "{} (HDR or GDI gamma unsupported)",
+                            "{} (HDR, ACM, or GDI gamma unsupported)",
                             monitor.id.0
                         )));
                     }
@@ -137,9 +141,9 @@ impl WindowsDisplayBackend {
     fn cached_device_for(&self, monitor: &MonitorInfo) -> Result<String, DisplayError> {
         let cache = self.cache.lock().expect("topology cache mutex poisoned");
         if let Some(meta) = cache.get(&monitor.id) {
-            if meta.info.hdr_active || !meta.info.supports_gdi_gamma {
+            if meta.info.skips_gdi_gamma() {
                 return Err(DisplayError::Unsupported(format!(
-                    "{} (HDR or GDI gamma unsupported)",
+                    "{} (HDR, ACM, or GDI gamma unsupported)",
                     monitor.id.0
                 )));
             }
@@ -155,6 +159,7 @@ impl WindowsDisplayBackend {
         if let Some(existing) = cache.get_mut(id) {
             existing.info.device_name = found.device_name.clone();
             existing.info.hdr_active = found.hdr_active;
+            existing.info.acm_active = found.acm_active;
             existing.info.supports_gdi_gamma = found.supports_gdi_gamma;
             existing.info.bounds = found.bounds;
             existing.info.is_primary = found.is_primary;
@@ -267,20 +272,22 @@ impl DisplayBackend for WindowsDisplayBackend {
         }
 
         *self.cache.lock().expect("topology cache mutex poisoned") = new_cache;
+        let _ = self.refresh_hdr_profiles_installed();
         Ok(monitors)
     }
 
     fn apply_color(&self, monitor: &MonitorInfo, cmd: &DisplayCommand) -> Result<(), DisplayError> {
         // Software color updates MUST NOT trigger DDC/CI hardware writes during animation ticks.
-        if monitor.hdr_active || !monitor.supports_gdi_gamma {
+        if monitor.skips_gdi_gamma() {
             warn!(
                 monitor_id = %monitor.id.0,
                 hdr_active = monitor.hdr_active,
+                acm_active = monitor.acm_active,
                 supports_gdi_gamma = monitor.supports_gdi_gamma,
-                "Skipping GDI gamma ramp on HDR/unsupported display"
+                "Skipping GDI gamma ramp on HDR/ACM/unsupported display"
             );
             return Err(DisplayError::Unsupported(format!(
-                "{} (HDR or GDI gamma unsupported)",
+                "{} (HDR, ACM, or GDI gamma unsupported)",
                 monitor.id.0
             )));
         }
@@ -298,13 +305,15 @@ impl DisplayBackend for WindowsDisplayBackend {
             Ok(()) => Ok(()),
             Err(err) => {
                 if let Some(fresh) = self.refresh_topology_entry(&monitor.id) {
-                    if fresh.hdr_active || !fresh.supports_gdi_gamma {
+                    if fresh.skips_gdi_gamma() {
                         warn!(
                             monitor_id = %monitor.id.0,
-                            "Monitor switched to HDR/unsupported during apply_color"
+                            hdr_active = fresh.hdr_active,
+                            acm_active = fresh.acm_active,
+                            "Monitor switched to HDR/ACM/unsupported during apply_color"
                         );
                         return Err(DisplayError::Unsupported(format!(
-                            "{} (HDR or GDI gamma unsupported)",
+                            "{} (HDR, ACM, or GDI gamma unsupported)",
                             monitor.id.0
                         )));
                     }
@@ -373,7 +382,7 @@ impl DisplayBackend for WindowsDisplayBackend {
         let mut device_names = Vec::new();
         let mut reset_ids = Vec::new();
         for mon in monitors {
-            if mon.supports_gdi_gamma && !mon.hdr_active {
+            if !mon.skips_gdi_gamma() {
                 reset_ids.push(mon.id);
                 let key = mon.device_name.to_ascii_uppercase();
                 if seen_devices.insert(key) {
@@ -437,6 +446,17 @@ impl DisplayBackend for WindowsDisplayBackend {
     fn is_extended_gamma_unlocked(&self) -> bool {
         is_extended_gamma_unlocked()
     }
+
+    fn are_hdr_profiles_installed(&self) -> bool {
+        self.hdr_profiles_installed.load(Ordering::Relaxed)
+    }
+
+    fn refresh_hdr_profiles_installed(&self) -> bool {
+        let installed = crate::mhc2::are_hdr_profiles_installed();
+        self.hdr_profiles_installed
+            .store(installed, Ordering::SeqCst);
+        installed
+    }
 }
 
 #[cfg(test)]
@@ -449,7 +469,7 @@ mod tests {
         let backend = WindowsDisplayBackend::new().expect("create WindowsDisplayBackend");
         let monitors = backend.enumerate_monitors().expect("enumerate_monitors");
         for mon in &monitors {
-            if mon.supports_gdi_gamma && !mon.hdr_active {
+            if !mon.skips_gdi_gamma() {
                 let ramp = backend
                     .read_gamma_ramp(mon)
                     .expect("read_gamma_ramp on active SDR monitor");
@@ -488,6 +508,7 @@ mod tests {
             is_primary: false,
             is_internal_panel: false,
             hdr_active: true,
+            acm_active: false,
             supports_gdi_gamma: false,
             supports_ddcci: false,
             supports_wmi_brightness: false,
@@ -518,6 +539,7 @@ mod tests {
             is_primary: false,
             is_internal_panel: false,
             hdr_active: false,
+            acm_active: false,
             supports_gdi_gamma: true,
             supports_ddcci: false,
             supports_wmi_brightness: false,
@@ -554,7 +576,7 @@ mod tests {
 
         let mut originals = Vec::new();
         for mon in &monitors {
-            if mon.supports_gdi_gamma && !mon.hdr_active {
+            if !mon.skips_gdi_gamma() {
                 let orig = backend.read_gamma_ramp(mon).expect("read original ramp");
                 originals.push((mon.device_name.clone(), orig));
             }
@@ -562,7 +584,7 @@ mod tests {
         let _restore_guard = RampRestore(&backend, originals);
 
         for mon in &monitors {
-            if mon.supports_gdi_gamma && !mon.hdr_active {
+            if !mon.skips_gdi_gamma() {
                 let rgb_3400 = kelvin_to_rgb(3400.0);
                 let expected = build_gamma_ramp(rgb_3400, 1.0, is_extended_gamma_unlocked()).ramp;
                 backend
@@ -601,7 +623,7 @@ mod tests {
 
         backend.reset_all().expect("reset_all neutral gamma");
         for mon in &monitors {
-            if mon.supports_gdi_gamma && !mon.hdr_active {
+            if !mon.skips_gdi_gamma() {
                 let after_reset = backend.read_gamma_ramp(mon).expect("read ramp after reset");
                 assert_eq!(after_reset, GammaRamp::neutral());
             }

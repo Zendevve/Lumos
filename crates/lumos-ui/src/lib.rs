@@ -29,10 +29,11 @@ use gpui_kit::gpui::{
 };
 use lumos_core::config::{AppRuleAction, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{
-    ApplyProfileParams, DaemonStatus, MonitorStatus, PauseMode, SetOverrideParams, SetPauseParams,
-    UpdateConfigParams,
+    ApplyProfileParams, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
+    SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::schedule::SolarPhase;
+use lumos_display::mhc2::{HdrSetupOutcome, setup_hdr_profiles};
 use lumos_display::registry::{
     GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
 };
@@ -54,7 +55,8 @@ use crate::logic::{
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
     format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
     parse_coordinates, remove_app_rule, resolve_brightness_for_target,
-    resolve_kelvin_for_target_with_config, resolve_override_dispatch, upsert_app_rule,
+    resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
+    target_skips_gdi_gamma, upsert_app_rule,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -272,6 +274,7 @@ struct LumosFlyoutView {
     gamma_status: GammaRangeStatus,
     uac_in_progress: bool,
     gamma_notice: Option<String>,
+    hdr_setup_notice: Option<String>,
     settings_feedback: Option<(String, bool)>,
 
     // Visibility & 15s idle teardown lifecycle
@@ -502,6 +505,7 @@ impl LumosFlyoutView {
             gamma_status,
             uac_in_progress: false,
             gamma_notice: None,
+            hdr_setup_notice: None,
             settings_feedback: None,
             visible: true,
             ever_activated: false,
@@ -575,6 +579,9 @@ impl LumosFlyoutView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if status.hdr_profiles_installed && !self.uac_in_progress {
+            self.hdr_setup_notice = None;
+        }
         self.status = Some(status);
         self.reconcile_and_sync_sliders(window, cx);
         cx.notify();
@@ -1109,20 +1116,31 @@ impl LumosFlyoutView {
         cx.notify();
     }
 
-    fn on_unlock_gamma(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.uac_in_progress {
-            return;
+    fn prepare_uac_reactivation(&mut self) -> Option<(FlyoutPlacement, FocusHandle)> {
+        if self.visible && !self.tearing_down {
+            self.ever_activated = false;
+            self.last_shown_at = Instant::now();
+            Some((self.placement, self.focus_handle.clone()))
+        } else {
+            None
         }
-        self.uac_in_progress = true;
-        self.gamma_notice = Some("Waiting for Administrator UAC authorization...".to_owned());
-        cx.notify();
+    }
 
-        let (tx, rx) = futures::channel::oneshot::channel::<Result<UnlockOutcome, String>>();
+    fn spawn_uac_action<T: Send + 'static>(
+        &mut self,
+        thread_name: &'static str,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        on_finish: impl FnOnce(
+            &mut Self,
+            Result<Result<T, String>, futures::channel::oneshot::Canceled>,
+        ) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = futures::channel::oneshot::channel::<Result<T, String>>();
         std::thread::Builder::new()
-            .name("lumos-uac-unlock".to_owned())
+            .name(thread_name.to_owned())
             .spawn(move || {
-                let res = unlock_extended_gamma_range(false).map_err(|e| e.to_string());
-                let _ = tx.send(res);
+                let _ = tx.send(work());
             })
             .ok();
 
@@ -1134,58 +1152,100 @@ impl LumosFlyoutView {
                 let mut re_activate: Option<(FlyoutPlacement, FocusHandle)> = None;
                 let _ = this.update(cx, |this, cx| {
                     this.uac_in_progress = false;
-                    this.gamma_status = read_gdi_icm_gamma_range_status();
-                    match outcome {
-                        Ok(Ok(
-                            UnlockOutcome::UnlockedDirect { reboot_required }
-                            | UnlockOutcome::UnlockedElevated { reboot_required },
-                        )) => {
-                            this.gamma_notice = Some(if reboot_required {
-                                "Registry unlocked! Please sign out or reboot Windows to activate < 2700K ramps."
-                                    .to_owned()
-                            } else {
-                                "Extended gamma range unlocked and ready.".to_owned()
-                            });
-                            this.send_ipc(UiCommand::RefreshAll);
-                        }
-                        Ok(Ok(UnlockOutcome::AlreadyUnlocked)) => {
-                            this.gamma_notice = Some(
-                                "GdiIcmGammaRange is already unlocked (reboot required only if changed this session)."
-                                    .to_owned(),
-                            );
-                            this.send_ipc(UiCommand::RefreshAll);
-                        }
-                        Ok(Err(err)) => {
-                            this.gamma_notice = Some(format!("Unlock canceled or failed: {err}"));
-                        }
-                        Err(_) => {
-                            this.gamma_notice =
-                                Some("Unlock helper channel closed unexpectedly.".to_owned());
-                        }
-                    }
-                    if this.visible && !this.tearing_down {
-                        this.ever_activated = false;
-                        this.last_shown_at = Instant::now();
-                        re_activate = Some((this.placement, this.focus_handle.clone()));
-                    }
+                    on_finish(this, outcome);
+                    re_activate = this.prepare_uac_reactivation();
                     cx.notify();
                 });
 
-                if let Some((placement, focus)) = re_activate {
-                    window.activate_window();
-                    window.focus(&focus, cx);
-                    if let Some(hwnd) = hwnd {
-                        cx.foreground_executor()
-                            .spawn(async move {
-                                apply_flyout_hwnd_bounds(hwnd, &placement);
-                                let _ = show_and_activate_flyout_hwnd(hwnd, &placement);
-                            })
-                            .detach();
-                    }
-                }
+                complete_uac_reactivation(re_activate, hwnd, window, cx);
             });
         })
         .detach();
+    }
+
+    fn on_unlock_gamma(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.uac_in_progress {
+            return;
+        }
+        self.uac_in_progress = true;
+        self.gamma_notice = Some("Waiting for Administrator UAC authorization...".to_owned());
+        cx.notify();
+
+        self.spawn_uac_action(
+            "lumos-uac-unlock",
+            || unlock_extended_gamma_range(false).map_err(|e| e.to_string()),
+            |this, outcome| {
+                this.gamma_status = read_gdi_icm_gamma_range_status();
+                match outcome {
+                    Ok(Ok(
+                        UnlockOutcome::UnlockedDirect { reboot_required }
+                        | UnlockOutcome::UnlockedElevated { reboot_required },
+                    )) => {
+                        this.gamma_notice = Some(if reboot_required {
+                            "Registry unlocked! Please sign out or reboot Windows to activate < 2700K ramps."
+                                .to_owned()
+                        } else {
+                            "Extended gamma range unlocked and ready.".to_owned()
+                        });
+                        this.send_ipc(UiCommand::RefreshAll);
+                    }
+                    Ok(Ok(UnlockOutcome::AlreadyUnlocked)) => {
+                        this.gamma_notice = Some(
+                            "GdiIcmGammaRange is already unlocked (reboot required only if changed this session)."
+                                .to_owned(),
+                        );
+                        this.send_ipc(UiCommand::RefreshAll);
+                    }
+                    Ok(Err(err)) => {
+                        this.gamma_notice = Some(format!("Unlock canceled or failed: {err}"));
+                    }
+                    Err(_) => {
+                        this.gamma_notice =
+                            Some("Unlock helper channel closed unexpectedly.".to_owned());
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn on_setup_hdr(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.uac_in_progress {
+            return;
+        }
+        self.uac_in_progress = true;
+        self.hdr_setup_notice = Some("Waiting for Administrator UAC authorization...".to_owned());
+        cx.notify();
+
+        self.spawn_uac_action(
+            "lumos-uac-setup-hdr",
+            || setup_hdr_profiles(false, false).map_err(|e| e.to_string()),
+            |this, outcome| match outcome {
+                Ok(Ok(
+                    HdrSetupOutcome::InstalledDirect { .. }
+                    | HdrSetupOutcome::InstalledElevated { .. }
+                    | HdrSetupOutcome::AlreadyInstalled { .. },
+                )) => {
+                    this.hdr_setup_notice = None;
+                    this.send_ipc(UiCommand::RefreshAll);
+                }
+                Ok(Ok(
+                    HdrSetupOutcome::AlreadyUninstalled
+                    | HdrSetupOutcome::UninstalledDirect { .. }
+                    | HdrSetupOutcome::UninstalledElevated { .. },
+                )) => {
+                    this.hdr_setup_notice = None;
+                }
+                Ok(Err(err)) => {
+                    this.hdr_setup_notice = Some(format!("HDR setup canceled or failed: {err}"));
+                }
+                Err(_) => {
+                    this.hdr_setup_notice =
+                        Some("HDR setup helper channel closed unexpectedly.".to_owned());
+                }
+            },
+            cx,
+        );
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1357,11 +1417,8 @@ impl LumosFlyoutView {
                     matches!(&self.target, TargetSelection::Monitor(id) if id == &mon.id);
                 let mon_id = mon.id.clone();
                 let short_name = truncate_display_name(&mon.friendly_name, idx + 1);
-                let accent = if mon.hdr_active {
-                    Some(theme::status_alert())
-                } else {
-                    None
-                };
+                let color_mode = mon.color_mode();
+                let accent = color_mode_accent(color_mode);
                 let (mon_style, mon_border) = pill_button_variant(selected, accent, cx);
                 Button::new(("mon-pill", idx))
                     .compact()
@@ -1381,8 +1438,8 @@ impl LumosFlyoutView {
                             .when(!mon.supports_ddcci && mon.supports_wmi_brightness, |this| {
                                 this.child(cap_badge("WMI", theme::accent_cool()))
                             })
-                            .when(mon.hdr_active, |this| {
-                                this.child(cap_badge("HDR", theme::status_alert()))
+                            .when_some(color_mode.badge().zip(accent), |this, (badge, color)| {
+                                this.child(cap_badge(badge, color))
                             }),
                     )
                     .on_click(cx.listener(move |this, _ev, window, cx| {
@@ -1475,21 +1532,71 @@ impl LumosFlyoutView {
             })
     }
 
+    fn render_hdr_setup_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let message = self
+            .hdr_setup_notice
+            .as_deref()
+            .unwrap_or("HDR/ACM active: install MHC2 color profiles.")
+            .to_owned();
+        let (btn_style, btn_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
+
+        div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(12.0))
+                            .text_color(theme::accent_warm()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .truncate()
+                            .child(SharedString::from(message)),
+                    ),
+            )
+            .child(
+                Button::new("hdr-setup-btn")
+                    .compact()
+                    .xsmall()
+                    .custom(btn_style)
+                    .border_1()
+                    .border_color(btn_border)
+                    .label(if self.uac_in_progress {
+                        "Authorizing..."
+                    } else {
+                        "Setup HDR"
+                    })
+                    .disabled(self.uac_in_progress)
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.on_setup_hdr(window, cx);
+                    })),
+            )
+    }
+
     fn render_sliders_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let kelvin_color = theme::kelvin_indicator_color(self.preview_kelvin);
         let online = self.status.is_some();
-
-        let selected_hdr_only = match &self.target {
-            TargetSelection::Monitor(id) => self
-                .status
-                .as_ref()
-                .and_then(|s| s.monitors.iter().find(|m| &m.id == id))
-                .is_some_and(|m| m.hdr_active),
-            TargetSelection::All => self
-                .status
-                .as_ref()
-                .is_some_and(|s| !s.monitors.is_empty() && s.monitors.iter().all(|m| m.hdr_active)),
-        };
+        let selected_skips_gdi_gamma = self
+            .status
+            .as_ref()
+            .is_some_and(|s| target_skips_gdi_gamma(s, &self.target));
 
         let clamped_warning = !self.gamma_status.is_unlocked()
             && self
@@ -1553,7 +1660,7 @@ impl LumosFlyoutView {
                     .child(
                         Slider::new(&self.kelvin_slider)
                             .horizontal()
-                            .disabled(!online || selected_hdr_only)
+                            .disabled(!online || selected_skips_gdi_gamma)
                             .bg(kelvin_color)
                             .text_color(theme::text_primary()),
                     )
@@ -1568,15 +1675,14 @@ impl LumosFlyoutView {
                             .child("6500K")
                             .child("10000K Cool"),
                     )
-                    .when(selected_hdr_only, |this| {
+                    .when(selected_skips_gdi_gamma, |this| {
                         this.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::status_alert())
-                                .child("HDR active: Windows skips GDI color temperature ramps."),
+                            div().text_xs().text_color(theme::status_alert()).child(
+                                "HDR/ACM active: Windows skips GDI color temperature ramps.",
+                            ),
                         )
                     })
-                    .when(clamped_warning && !selected_hdr_only, |this| {
+                    .when(clamped_warning && !selected_skips_gdi_gamma, |this| {
                         this.child(
                             div()
                                 .flex()
@@ -1870,6 +1976,10 @@ impl Render for LumosFlyoutView {
                 this.child(render_settings_drawer(props, window, cx, callbacks))
             })
             .when(!self.settings_open, |this| {
+                let needs_hdr_setup = self
+                    .status
+                    .as_ref()
+                    .is_some_and(should_show_hdr_setup_banner);
                 this.child(
                     div()
                         .flex_1()
@@ -1885,12 +1995,43 @@ impl Render for LumosFlyoutView {
                                 .flex_col()
                                 .gap(px(6.0))
                                 .child(self.render_monitor_switcher(cx))
+                                .when(needs_hdr_setup, |this| {
+                                    this.child(self.render_hdr_setup_banner(cx))
+                                })
                                 .child(self.render_sliders_section(cx))
                                 .child(self.render_presets_row(cx)),
                         )
                         .child(self.render_footer(cx)),
                 )
             })
+    }
+}
+
+fn color_mode_accent(mode: MonitorColorMode) -> Option<Hsla> {
+    match mode {
+        MonitorColorMode::Hdr => Some(theme::status_alert()),
+        MonitorColorMode::Acm => Some(theme::accent_warm()),
+        MonitorColorMode::Sdr => None,
+    }
+}
+
+fn complete_uac_reactivation(
+    re_activate: Option<(FlyoutPlacement, FocusHandle)>,
+    hwnd: Option<isize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some((placement, focus)) = re_activate {
+        window.activate_window();
+        window.focus(&focus, cx);
+        if let Some(hwnd) = hwnd {
+            cx.foreground_executor()
+                .spawn(async move {
+                    apply_flyout_hwnd_bounds(hwnd, &placement);
+                    let _ = show_and_activate_flyout_hwnd(hwnd, &placement);
+                })
+                .detach();
+        }
     }
 }
 

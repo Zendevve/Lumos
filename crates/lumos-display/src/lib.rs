@@ -19,6 +19,7 @@ use crate::guard::{HardwareBrightnessGuard, HardwareWriteStatus};
 
 pub mod edid;
 pub mod guard;
+pub mod mhc2;
 pub mod registry;
 
 #[cfg(windows)]
@@ -55,10 +56,20 @@ pub struct MonitorInfo {
     pub is_primary: bool,
     pub is_internal_panel: bool,
     pub hdr_active: bool,
+    #[serde(default)]
+    pub acm_active: bool,
     pub supports_gdi_gamma: bool,
     pub supports_ddcci: bool,
     pub supports_wmi_brightness: bool,
     pub bounds: RectI32,
+}
+
+impl MonitorInfo {
+    /// Returns `true` when GDI gamma ramps must be skipped (HDR, ACM, or unsupported).
+    #[must_use]
+    pub fn skips_gdi_gamma(&self) -> bool {
+        self.hdr_active || self.acm_active || !self.supports_gdi_gamma
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,6 +141,16 @@ pub trait DisplayBackend: Send + Sync {
     fn is_extended_gamma_unlocked(&self) -> bool {
         false
     }
+
+    /// Returns `true` if Lumos's quantized `MHC2` ICC bank is installed in Windows Color System.
+    fn are_hdr_profiles_installed(&self) -> bool {
+        false
+    }
+
+    /// Re-checks whether Lumos's quantized `MHC2` ICC bank is installed and returns the latest state.
+    fn refresh_hdr_profiles_installed(&self) -> bool {
+        self.are_hdr_profiles_installed()
+    }
 }
 
 /// Creates the native system display backend on Windows.
@@ -166,6 +187,7 @@ pub struct MockDisplayBackend {
     hardware_brightness: Mutex<BTreeMap<MonitorId, u8>>,
     guard: Mutex<HardwareBrightnessGuard>,
     extended_gamma_unlocked: AtomicBool,
+    hdr_profiles_installed: AtomicBool,
     apply_color_calls: AtomicUsize,
     set_hardware_calls: AtomicUsize,
 }
@@ -178,7 +200,7 @@ impl MockDisplayBackend {
             if mon.supports_ddcci || mon.supports_wmi_brightness {
                 hw.insert(mon.id.clone(), 80);
             }
-            if mon.supports_gdi_gamma && !mon.hdr_active {
+            if !mon.skips_gdi_gamma() {
                 ramps.insert(mon.id.clone(), GammaRamp::neutral());
             }
         }
@@ -190,6 +212,7 @@ impl MockDisplayBackend {
             hardware_brightness: Mutex::new(hw),
             guard: Mutex::new(HardwareBrightnessGuard::default()),
             extended_gamma_unlocked: AtomicBool::new(false),
+            hdr_profiles_installed: AtomicBool::new(false),
             apply_color_calls: AtomicUsize::new(0),
             set_hardware_calls: AtomicUsize::new(0),
         }
@@ -203,6 +226,11 @@ impl MockDisplayBackend {
     pub fn set_extended_gamma_unlocked(&self, unlocked: bool) {
         self.extended_gamma_unlocked
             .store(unlocked, Ordering::SeqCst);
+    }
+
+    pub fn set_hdr_profiles_installed(&self, installed: bool) {
+        self.hdr_profiles_installed
+            .store(installed, Ordering::SeqCst);
     }
 
     pub fn corrupt_gamma_ramp(&self, id: &MonitorId, ramp: GammaRamp) {
@@ -239,7 +267,7 @@ impl DisplayBackend for MockDisplayBackend {
         let Some(live) = monitors.iter().find(|m| m.id == monitor.id) else {
             return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
         };
-        if live.hdr_active || !live.supports_gdi_gamma {
+        if live.skips_gdi_gamma() {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
         drop(monitors);
@@ -310,7 +338,7 @@ impl DisplayBackend for MockDisplayBackend {
             .unwrap_or_else(|p| p.into_inner());
         for mon in &monitors {
             cmds.insert(mon.id.clone(), DisplayCommand::neutral());
-            if mon.supports_gdi_gamma && !mon.hdr_active {
+            if !mon.skips_gdi_gamma() {
                 ramps.insert(mon.id.clone(), GammaRamp::neutral());
                 last.insert(mon.id.clone(), GammaRamp::neutral());
             }
@@ -323,7 +351,7 @@ impl DisplayBackend for MockDisplayBackend {
         let Some(live) = monitors.iter().find(|m| m.id == monitor.id) else {
             return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
         };
-        if live.hdr_active || !live.supports_gdi_gamma {
+        if live.skips_gdi_gamma() {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
         drop(monitors);
@@ -391,6 +419,10 @@ impl DisplayBackend for MockDisplayBackend {
     fn is_extended_gamma_unlocked(&self) -> bool {
         self.extended_gamma_unlocked.load(Ordering::SeqCst)
     }
+
+    fn are_hdr_profiles_installed(&self) -> bool {
+        self.hdr_profiles_installed.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +437,7 @@ mod tests {
             is_primary: true,
             is_internal_panel: false,
             hdr_active: false,
+            acm_active: false,
             supports_gdi_gamma: true,
             supports_ddcci: true,
             supports_wmi_brightness: false,
