@@ -21,7 +21,9 @@ use lumos_display::{DisplayBackend, DisplayCommand, MonitorId, MonitorInfo};
 use lumos_win32::host::{Win32Control, Win32Event, Win32HostHandle};
 use lumos_win32::hotkey::HotkeyAction;
 use lumos_win32::pipe::IncomingRpc;
-use lumos_win32::tray::{TrayAction, TrayStateUpdate, launch_ui_process};
+use lumos_win32::tray::{
+    TrayAction, TrayStateUpdate, launch_dashboard_process, launch_ui_process,
+};
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -815,6 +817,12 @@ impl Coordinator {
             TrayAction::OpenUi => {
                 if let Err(err) = launch_ui_process() {
                     warn!(error = %err, "Failed to launch Lumos UI process");
+                }
+                return;
+            }
+            TrayAction::OpenDashboard => {
+                if let Err(err) = launch_dashboard_process() {
+                    warn!(error = %err, "Failed to launch Lumos Dashboard process");
                 }
                 return;
             }

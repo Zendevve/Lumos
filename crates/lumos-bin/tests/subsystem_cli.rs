@@ -58,7 +58,20 @@ fn cli_help_monitors_and_invalid_modes_work_with_piped_stdio() {
     );
     assert!(help_out.contains("--daemon"), "missing --daemon flag");
     assert!(help_out.contains("--ui"), "missing --ui flag");
+    assert!(
+        help_out.contains("--dashboard"),
+        "missing --dashboard flag"
+    );
     assert!(help_out.contains("cli"), "missing cli subcommand");
+
+    let dash_only = Command::new(bin_path)
+        .arg("--dashboard")
+        .output()
+        .expect("run lumos --dashboard");
+    assert!(
+        !dash_only.status.success(),
+        "--dashboard without --ui must fail clap validation"
+    );
 
     #[cfg(windows)]
     {

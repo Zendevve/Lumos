@@ -1,0 +1,621 @@
+//! App-level shared IPC bridge, single-instance wake guard, and multi-window
+//! lifecycle orchestration across `Flyout` (`360x440`) and `Dashboard` (`880x580`).
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::gpui::{
+    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FocusHandle,
+    TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size,
+};
+use lumos_core::config::LumosConfig;
+use lumos_core::ipc::DaemonStatus;
+use lumos_display::mhc2::{HdrSetupOutcome, setup_hdr_profiles};
+use lumos_display::registry::{
+    GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
+};
+use lumos_win32::apps::enumerate_running_apps;
+use lumos_win32::flyout::{
+    FlyoutPlacement, apply_flyout_hwnd_bounds, resolve_tray_flyout_placement,
+    show_and_activate_flyout_hwnd,
+};
+use lumos_win32::ui_instance::{UiInstanceGuard, UiWakeTarget};
+use tracing::{info, warn};
+
+use crate::dashboard::{
+    DASHBOARD_LOGICAL_HEIGHT, DASHBOARD_LOGICAL_WIDTH, DashboardTab, LumosDashboardView,
+};
+use crate::ipc_client::{ConnectionState, IpcBridge, UiBridgeEvent, UiCommand};
+use crate::logic::UiLifecycleState;
+use crate::{
+    FLYOUT_LOGICAL_HEIGHT, FLYOUT_LOGICAL_WIDTH, IDLE_EXIT_GRACE, LumosFlyoutView,
+    complete_uac_reactivation, extract_hwnd,
+};
+
+/// Window reactivation target preserved while a UAC prompt temporarily steals foreground focus.
+pub(crate) struct UacReactivateTarget {
+    pub window_handle: AnyWindowHandle,
+    pub hwnd: Option<isize>,
+    pub flyout: Option<(FlyoutPlacement, FocusHandle)>,
+}
+
+/// Shared app-level state observed by both [`LumosFlyoutView`] and [`LumosDashboardView`].
+pub(crate) struct UiSharedState {
+    pub ui_guard: Option<UiInstanceGuard>,
+    pub ipc: Option<IpcBridge>,
+    pub lifecycle: UiLifecycleState,
+
+    pub connection: ConnectionState,
+    pub status: Option<DaemonStatus>,
+    pub config: Option<LumosConfig>,
+    pub running_apps: Vec<String>,
+    pub gamma_status: GammaRangeStatus,
+
+    pub uac_in_progress: bool,
+    pub gamma_notice: Option<String>,
+    pub hdr_setup_notice: Option<String>,
+    pub settings_feedback: Option<(String, bool)>,
+    pub last_config_revision: u64,
+    pub last_saved_revision: u64,
+
+    pub flyout_window: Option<AnyWindowHandle>,
+    pub flyout_view: Option<Entity<LumosFlyoutView>>,
+    pub dashboard_window: Option<AnyWindowHandle>,
+    pub dashboard_view: Option<Entity<LumosDashboardView>>,
+    pub last_dashboard_tab: DashboardTab,
+}
+
+impl UiSharedState {
+    pub fn new(
+        ui_guard: UiInstanceGuard,
+        ipc: IpcBridge,
+        initial_target: UiWakeTarget,
+    ) -> Self {
+        Self {
+            ui_guard: Some(ui_guard),
+            ipc: Some(ipc),
+            lifecycle: UiLifecycleState::new_for_target(initial_target),
+            connection: ConnectionState::Connecting,
+            status: None,
+            config: None,
+            running_apps: enumerate_running_apps(),
+            gamma_status: read_gdi_icm_gamma_range_status(),
+            uac_in_progress: false,
+            gamma_notice: None,
+            hdr_setup_notice: None,
+            settings_feedback: None,
+            last_config_revision: 0,
+            last_saved_revision: 0,
+            flyout_window: None,
+            flyout_view: None,
+            dashboard_window: None,
+            dashboard_view: None,
+            last_dashboard_tab: DashboardTab::Schedule,
+        }
+    }
+
+    pub fn send_ipc(&self, cmd: UiCommand) {
+        if let Some(bridge) = &self.ipc {
+            bridge.send(cmd);
+        }
+    }
+
+    pub fn reconnect_now(&self) {
+        if let Some(bridge) = &self.ipc {
+            bridge.reconnect_now();
+        }
+    }
+
+    pub fn refresh_local_system_state(&mut self, cx: &mut Context<Self>) {
+        self.gamma_status = read_gdi_icm_gamma_range_status();
+        self.running_apps = enumerate_running_apps();
+        cx.notify();
+    }
+
+    pub fn handle_ipc_event(&mut self, ev: UiBridgeEvent, cx: &mut Context<Self>) {
+        match ev {
+            UiBridgeEvent::ConnectionChanged(state) => {
+                self.connection = state;
+                if matches!(self.connection, ConnectionState::Connected) {
+                    self.settings_feedback = None;
+                }
+                cx.notify();
+            }
+            UiBridgeEvent::Status(status) => {
+                if status.hdr_profiles_installed && !self.uac_in_progress {
+                    self.hdr_setup_notice = None;
+                }
+                self.status = Some(status);
+                cx.notify();
+            }
+            UiBridgeEvent::Config(config) => {
+                self.config = Some(config);
+                self.last_config_revision = self.last_config_revision.wrapping_add(1);
+                cx.notify();
+            }
+            UiBridgeEvent::ConfigAndStatus { config, status } => {
+                if status.hdr_profiles_installed && !self.uac_in_progress {
+                    self.hdr_setup_notice = None;
+                }
+                self.config = Some(config);
+                self.status = Some(status);
+                self.last_config_revision = self.last_config_revision.wrapping_add(1);
+                self.last_saved_revision = self.last_saved_revision.wrapping_add(1);
+                self.settings_feedback = Some(("Saved settings".to_owned(), false));
+                cx.notify();
+            }
+            UiBridgeEvent::TopologyChanged { monitors } => {
+                if let Some(status) = self.status.as_mut() {
+                    status.monitors = monitors;
+                }
+                cx.notify();
+            }
+            UiBridgeEvent::HdrModeChanged {
+                monitor_id,
+                hdr_active,
+            } => {
+                if let Some(status) = self.status.as_mut()
+                    && let Some(mon) = status.monitors.iter_mut().find(|m| m.id == monitor_id)
+                {
+                    mon.hdr_active = hdr_active;
+                }
+                cx.notify();
+            }
+            UiBridgeEvent::RpcError(err) => {
+                self.settings_feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn on_flyout_shown(&mut self, cx: &mut Context<Self>) {
+        self.lifecycle.on_flyout_shown();
+        self.gamma_status = read_gdi_icm_gamma_range_status();
+        self.running_apps = enumerate_running_apps();
+        self.reconnect_now();
+        cx.notify();
+    }
+
+    pub fn on_flyout_hidden_or_closed(&mut self, clear_handle: bool, cx: &mut Context<Self>) {
+        if clear_handle {
+            self.flyout_window = None;
+            self.flyout_view = None;
+        }
+        if let Some(idle_gen) = self.lifecycle.on_flyout_hidden_or_closed() {
+            self.arm_idle_teardown(idle_gen, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn on_dashboard_opened(&mut self, cx: &mut Context<Self>) {
+        self.lifecycle.on_dashboard_opened();
+        self.gamma_status = read_gdi_icm_gamma_range_status();
+        self.reconnect_now();
+        cx.notify();
+    }
+
+    pub fn on_dashboard_closed(&mut self, cx: &mut Context<Self>) {
+        self.dashboard_window = None;
+        self.dashboard_view = None;
+        if let Some(idle_gen) = self.lifecycle.on_dashboard_closed() {
+            self.arm_idle_teardown(idle_gen, cx);
+        }
+        cx.notify();
+    }
+
+    fn arm_idle_teardown(&self, generation: u64, cx: &mut Context<Self>) {
+        let shared = cx.entity();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(IDLE_EXIT_GRACE).await;
+            cx.update(|cx| {
+                complete_idle_teardown(generation, &shared, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_unlock_gamma(
+        &mut self,
+        reactivate_window: Option<UacReactivateTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uac_in_progress {
+            return;
+        }
+        self.uac_in_progress = true;
+        self.gamma_notice = Some("Waiting for Administrator UAC authorization...".to_owned());
+        cx.notify();
+
+        self.spawn_uac_action(
+            "lumos-uac-unlock",
+            reactivate_window,
+            || unlock_extended_gamma_range(false).map_err(|e| e.to_string()),
+            |this, outcome, _cx| {
+                this.gamma_status = read_gdi_icm_gamma_range_status();
+                match outcome {
+                    Ok(Ok(
+                        UnlockOutcome::UnlockedDirect { reboot_required }
+                        | UnlockOutcome::UnlockedElevated { reboot_required },
+                    )) => {
+                        this.gamma_notice = Some(if reboot_required {
+                            "Registry unlocked! Please sign out or reboot Windows to activate < 2700K ramps."
+                                .to_owned()
+                        } else {
+                            "Extended gamma range unlocked and ready.".to_owned()
+                        });
+                        this.send_ipc(UiCommand::RefreshAll);
+                    }
+                    Ok(Ok(UnlockOutcome::AlreadyUnlocked)) => {
+                        this.gamma_notice = Some(
+                            "GdiIcmGammaRange is already unlocked (reboot required only if changed this session)."
+                                .to_owned(),
+                        );
+                        this.send_ipc(UiCommand::RefreshAll);
+                    }
+                    Ok(Err(err)) => {
+                        this.gamma_notice = Some(format!("Unlock canceled or failed: {err}"));
+                    }
+                    Err(_) => {
+                        this.gamma_notice =
+                            Some("Unlock helper channel closed unexpectedly.".to_owned());
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_setup_hdr(
+        &mut self,
+        reactivate_window: Option<UacReactivateTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uac_in_progress {
+            return;
+        }
+        self.uac_in_progress = true;
+        self.hdr_setup_notice = Some("Waiting for Administrator UAC authorization...".to_owned());
+        cx.notify();
+
+        self.spawn_uac_action(
+            "lumos-uac-setup-hdr",
+            reactivate_window,
+            || setup_hdr_profiles(false, false).map_err(|e| e.to_string()),
+            |this, outcome, _cx| match outcome {
+                Ok(Ok(
+                    HdrSetupOutcome::InstalledDirect { .. }
+                    | HdrSetupOutcome::InstalledElevated { .. }
+                    | HdrSetupOutcome::AlreadyInstalled { .. },
+                )) => {
+                    this.hdr_setup_notice = None;
+                    this.send_ipc(UiCommand::RefreshAll);
+                }
+                Ok(Ok(
+                    HdrSetupOutcome::AlreadyUninstalled
+                    | HdrSetupOutcome::UninstalledDirect { .. }
+                    | HdrSetupOutcome::UninstalledElevated { .. },
+                )) => {
+                    this.hdr_setup_notice = None;
+                }
+                Ok(Err(err)) => {
+                    this.hdr_setup_notice = Some(format!("HDR setup canceled or failed: {err}"));
+                }
+                Err(_) => {
+                    this.hdr_setup_notice =
+                        Some("HDR setup helper channel closed unexpectedly.".to_owned());
+                }
+            },
+            cx,
+        );
+    }
+
+    fn spawn_uac_action<T: Send + 'static>(
+        &self,
+        thread_name: &'static str,
+        reactivate_window: Option<UacReactivateTarget>,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        on_finish: impl FnOnce(
+            &mut Self,
+            Result<Result<T, String>, futures::channel::oneshot::Canceled>,
+            &mut Context<Self>,
+        ) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = futures::channel::oneshot::channel::<Result<T, String>>();
+        std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let _ = tx.send(work());
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.uac_in_progress = false;
+                on_finish(this, outcome, cx);
+                cx.notify();
+            });
+
+            if let Some(target) = reactivate_window {
+                let _ = cx.update_window(target.window_handle, |_, window, cx| {
+                    if target.flyout.is_some() {
+                        complete_uac_reactivation(target.flyout, target.hwnd, window, cx);
+                    } else {
+                        window.activate_window();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn release_resources(&mut self) {
+        if let Some(guard) = self.ui_guard.take() {
+            guard.release_for_shutdown();
+        }
+        if let Some(bridge) = self.ipc.take() {
+            bridge.shutdown();
+        }
+    }
+}
+
+pub(crate) fn handle_wake_target(target: UiWakeTarget, shared: &Entity<UiSharedState>, cx: &mut App) {
+    match target {
+        UiWakeTarget::Flyout => open_or_focus_flyout(shared, cx),
+        UiWakeTarget::Dashboard => open_or_focus_dashboard(shared, cx),
+    }
+}
+
+pub(crate) fn open_or_focus_flyout(shared: &Entity<UiSharedState>, cx: &mut App) {
+    let (tearing_down, existing) = {
+        let s = shared.read(cx);
+        (
+            s.lifecycle.tearing_down(),
+            s.flyout_window.zip(s.flyout_view.clone()),
+        )
+    };
+    if tearing_down {
+        return;
+    }
+
+    if let Some((wh, view)) = existing {
+        let res = wh.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_from_wake(window, cx);
+            });
+        });
+        if res.is_ok() {
+            return;
+        }
+        shared.update(cx, |s, _| {
+            s.flyout_window = None;
+            s.flyout_view = None;
+        });
+    }
+
+    let initial_placement =
+        resolve_tray_flyout_placement(FLYOUT_LOGICAL_WIDTH, FLYOUT_LOGICAL_HEIGHT);
+    let bounds = Bounds::new(
+        point(
+            px(initial_placement.logical_x),
+            px(initial_placement.logical_y),
+        ),
+        size(
+            px(initial_placement.logical_width),
+            px(initial_placement.logical_height),
+        ),
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: true,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        display_id: Some(DisplayId::new(initial_placement.display_id)),
+        ..Default::default()
+    };
+
+    let shared_for_view = shared.clone();
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        let hwnd = extract_hwnd(window);
+        let window_handle = window.window_handle();
+
+        // Defer Win32 SetWindowPos / ShowWindow outside `open_window`'s `&mut App` borrow
+        // so synchronous WM_MOVE/WM_SIZE callbacks never collide with RefCell<App>.
+        let mut async_cx = cx.to_async();
+        let ui_fg = cx.foreground_executor().clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                if let Some(hwnd) = hwnd {
+                    apply_flyout_hwnd_bounds(hwnd, &initial_placement);
+                }
+                let _ = async_cx.update_window(window_handle, |_, window, _| {
+                    window.activate_window();
+                });
+                ui_fg
+                    .spawn(async move {
+                        if let Some(hwnd) = hwnd {
+                            apply_flyout_hwnd_bounds(hwnd, &initial_placement);
+                            let _ = show_and_activate_flyout_hwnd(hwnd, &initial_placement);
+                        }
+                    })
+                    .detach();
+            })
+            .detach();
+
+        cx.new(|cx| {
+            LumosFlyoutView::new(
+                window,
+                window_handle,
+                hwnd,
+                initial_placement,
+                shared_for_view,
+                cx,
+            )
+        })
+    }) {
+        Ok((wh, view)) => {
+            shared.update(cx, |state, cx| {
+                state.flyout_window = Some(wh);
+                state.flyout_view = Some(view);
+                state.on_flyout_shown(cx);
+            });
+        }
+        Err(err) => {
+            warn!("Failed to open Lumos flyout window: {err}");
+            let no_windows = !shared.read(cx).lifecycle.any_window_active()
+                && shared.read(cx).dashboard_window.is_none();
+            if no_windows {
+                shared.update(cx, |s, _| s.release_resources());
+                cx.quit();
+            }
+        }
+    }
+}
+
+pub(crate) fn open_or_focus_dashboard(shared: &Entity<UiSharedState>, cx: &mut App) {
+    let (tearing_down, existing, initial_tab) = {
+        let s = shared.read(cx);
+        (
+            s.lifecycle.tearing_down(),
+            s.dashboard_window.zip(s.dashboard_view.clone()),
+            s.last_dashboard_tab,
+        )
+    };
+    if tearing_down {
+        return;
+    }
+
+    if let Some((wh, view)) = existing {
+        let res = wh.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.focus_from_wake(window, cx);
+            });
+        });
+        if res.is_ok() {
+            shared.update(cx, |s, cx| s.on_dashboard_opened(cx));
+            return;
+        }
+        shared.update(cx, |s, _| {
+            s.dashboard_window = None;
+            s.dashboard_view = None;
+        });
+    }
+
+    let bounds = Bounds::centered(
+        None,
+        size(px(DASHBOARD_LOGICAL_WIDTH), px(DASHBOARD_LOGICAL_HEIGHT)),
+        cx,
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Lumos Dashboard".into()),
+            ..TitleBar::title_bar_options()
+        }),
+        focus: true,
+        show: true,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        window_min_size: Some(size(px(720.0), px(480.0))),
+        ..TitleBar::window_options()
+    };
+
+    let shared_for_view = shared.clone();
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        let hwnd = extract_hwnd(window);
+        let window_handle = window.window_handle();
+
+        let mut async_cx = cx.to_async();
+        cx.foreground_executor()
+            .spawn(async move {
+                let _ = async_cx.update_window(window_handle, |_, window, _| {
+                    window.activate_window();
+                });
+            })
+            .detach();
+
+        cx.new(|cx| {
+            LumosDashboardView::new(
+                window,
+                window_handle,
+                hwnd,
+                initial_tab,
+                shared_for_view,
+                cx,
+            )
+        })
+    }) {
+        Ok((wh, view)) => {
+            shared.update(cx, |state, cx| {
+                state.dashboard_window = Some(wh);
+                state.dashboard_view = Some(view);
+                state.on_dashboard_opened(cx);
+            });
+        }
+        Err(err) => {
+            warn!("Failed to open Lumos Dashboard window: {err}");
+            let no_windows = !shared.read(cx).lifecycle.any_window_active()
+                && shared.read(cx).flyout_window.is_none();
+            if no_windows {
+                shared.update(cx, |s, _| s.release_resources());
+                cx.quit();
+            }
+        }
+    }
+}
+
+fn complete_idle_teardown(generation: u64, shared: &Entity<UiSharedState>, cx: &mut App) {
+    if !shared
+        .read(cx)
+        .lifecycle
+        .should_complete_idle_teardown(generation)
+    {
+        return;
+    }
+
+    let pending_wakes = shared.update(cx, |state, _| {
+        state
+            .ui_guard
+            .as_mut()
+            .map(UiInstanceGuard::abort_shutdown_if_pending_wake)
+            .unwrap_or_default()
+    });
+
+    if pending_wakes.any() {
+        shared.update(cx, |state, _| {
+            if pending_wakes.flyout {
+                state.lifecycle.abort_teardown_for_wake(UiWakeTarget::Flyout);
+            }
+            if pending_wakes.dashboard {
+                state
+                    .lifecycle
+                    .abort_teardown_for_wake(UiWakeTarget::Dashboard);
+            }
+        });
+        if pending_wakes.flyout {
+            open_or_focus_flyout(shared, cx);
+        }
+        if pending_wakes.dashboard {
+            open_or_focus_dashboard(shared, cx);
+        }
+        return;
+    }
+
+    info!("15s idle grace elapsed across all UI windows; tearing down lumos-ui cleanly to 0 MB VRAM");
+    let (flyout_wh, dash_wh) = shared.update(cx, |state, _| {
+        state.lifecycle.begin_teardown();
+        state.release_resources();
+        (state.flyout_window.take(), state.dashboard_window.take())
+    });
+    if let Some(wh) = flyout_wh {
+        let _ = wh.update(cx, |_, window, _| window.remove_window());
+    }
+    if let Some(wh) = dash_wh {
+        let _ = wh.update(cx, |_, window, _| window.remove_window());
+    }
+    cx.quit();
+}
