@@ -29,7 +29,7 @@ use gpui_kit::gpui::{
 };
 use lumos_core::config::{AppRuleAction, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{
-    ApplyProfileParams, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
+    ApplyProfileParams, ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
     SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::schedule::SolarPhase;
@@ -52,9 +52,9 @@ use crate::logic::{
     build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
     format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
-    parse_coordinates, remove_app_rule, resolve_brightness_for_target,
+    parse_coordinates, remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
     resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
-    target_skips_gdi_gamma, upsert_app_rule,
+    upsert_app_rule,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -79,7 +79,10 @@ pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::err
 
     let mut ui_guard = match acquire_ui_instance_or_signal_for(target) {
         Ok(UiStartupRole::SignaledExisting) => {
-            info!(?target, "Woke existing Lumos UI instance; launcher exiting cleanly");
+            info!(
+                ?target,
+                "Woke existing Lumos UI instance; launcher exiting cleanly"
+            );
             return Ok(());
         }
         Ok(UiStartupRole::Primary(guard)) => guard,
@@ -331,13 +334,9 @@ impl LumosFlyoutView {
             },
         ));
 
-        subscriptions.push(cx.observe_in(
-            &shared,
-            window,
-            |this, shared, window, cx| {
-                this.on_shared_state_updated(shared, window, cx);
-            },
-        ));
+        subscriptions.push(cx.observe_in(&shared, window, |this, shared, window, cx| {
+            this.on_shared_state_updated(shared, window, cx);
+        }));
 
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             let uac_in_progress = this.shared.read(cx).uac_in_progress;
@@ -459,7 +458,12 @@ impl LumosFlyoutView {
             self.local_settings_feedback = Some(("Saved settings".to_owned(), false));
         } else if let Some((msg, true)) = shared_fb {
             self.local_settings_feedback = Some((msg, true));
-        } else if conn_connected && self.local_settings_feedback.as_ref().is_some_and(|(_, err)| *err) {
+        } else if conn_connected
+            && self
+                .local_settings_feedback
+                .as_ref()
+                .is_some_and(|(_, err)| *err)
+        {
             self.local_settings_feedback = None;
         }
 
@@ -979,7 +983,8 @@ impl LumosFlyoutView {
     }
 
     fn on_refresh_apps(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.shared.update(cx, |s, cx| s.refresh_local_system_state(cx));
+        self.shared
+            .update(cx, |s, cx| s.refresh_local_system_state(cx));
         cx.notify();
     }
 
@@ -1279,6 +1284,12 @@ impl LumosFlyoutView {
                             })
                             .when_some(color_mode.badge().zip(accent), |this, (badge, color)| {
                                 this.child(cap_badge(badge, color))
+                            })
+                            .when(mon.active_backend == ColorBackendKind::Mhc2, |this| {
+                                this.child(cap_badge("MHC2", theme::accent_cool()))
+                            })
+                            .when(mon.active_backend == ColorBackendKind::Disabled, |this| {
+                                this.child(cap_badge("OFF", theme::text_muted()))
                             }),
                     )
                     .on_click(cx.listener(move |this, _ev, window, cx| {
@@ -1440,15 +1451,24 @@ impl LumosFlyoutView {
     fn render_sliders_section(
         &self,
         status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
         gamma_unlocked_local: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let kelvin_color = theme::kelvin_indicator_color(self.preview_kelvin);
         let online = status.is_some();
-        let selected_skips_gdi_gamma =
-            status.is_some_and(|s| target_skips_gdi_gamma(s, &self.target));
+        let color_temp_ctrl = status.map_or_else(
+            || crate::logic::ColorTempControlState {
+                enabled: false,
+                backend_label: "None",
+                show_gdi_clamp_warning: false,
+                hint: None,
+            },
+            |s| resolve_color_temp_control(s, config, &self.target),
+        );
 
         let clamped_warning = !gamma_unlocked_local
+            && color_temp_ctrl.show_gdi_clamp_warning
             && status.is_some_and(|s| !s.extended_gamma_unlocked && self.preview_kelvin < 2700);
 
         let brightness_method_label = self.brightness_control.method.label();
@@ -1494,6 +1514,18 @@ impl LumosFlyoutView {
                                             .font_medium()
                                             .text_color(theme::text_primary())
                                             .child("Color Temperature"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(color_temp_ctrl.backend_label),
                                     ),
                             )
                             .child(
@@ -1507,7 +1539,7 @@ impl LumosFlyoutView {
                     .child(
                         Slider::new(&self.kelvin_slider)
                             .horizontal()
-                            .disabled(!online || selected_skips_gdi_gamma)
+                            .disabled(!online || !color_temp_ctrl.enabled)
                             .bg(kelvin_color)
                             .text_color(theme::text_primary()),
                     )
@@ -1522,14 +1554,15 @@ impl LumosFlyoutView {
                             .child("6500K")
                             .child("10000K Cool"),
                     )
-                    .when(selected_skips_gdi_gamma, |this| {
+                    .when_some(color_temp_ctrl.hint, |this, hint| {
                         this.child(
-                            div().text_xs().text_color(theme::status_alert()).child(
-                                "HDR/ACM active: Windows skips GDI color temperature ramps.",
-                            ),
+                            div()
+                                .text_xs()
+                                .text_color(theme::status_alert())
+                                .child(hint),
                         )
                     })
-                    .when(clamped_warning && !selected_skips_gdi_gamma, |this| {
+                    .when(clamped_warning, |this| {
                         this.child(
                             div()
                                 .flex()
@@ -1884,6 +1917,7 @@ impl Render for LumosFlyoutView {
                                 })
                                 .child(self.render_sliders_section(
                                     status.as_ref(),
+                                    config.as_ref(),
                                     gamma_status.is_unlocked(),
                                     cx,
                                 ))

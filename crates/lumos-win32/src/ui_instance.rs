@@ -218,9 +218,10 @@ impl UiInstanceGuard {
     pub fn take_pending_wakes(&self) -> PendingUiWakes {
         #[cfg(windows)]
         {
-            self.inner
-                .as_ref()
-                .map_or(PendingUiWakes::default(), win::UiEventHandles::take_pending_wakes)
+            self.inner.as_ref().map_or(
+                PendingUiWakes::default(),
+                win::UiEventHandles::take_pending_wakes,
+            )
         }
         #[cfg(not(windows))]
         {
@@ -251,10 +252,10 @@ impl UiInstanceGuard {
             if let Some(jh) = self.listener.take() {
                 let _ = jh.join();
             }
-            let pending = self
-                .inner
-                .as_ref()
-                .map_or(PendingUiWakes::default(), win::UiEventHandles::take_pending_wakes);
+            let pending = self.inner.as_ref().map_or(
+                PendingUiWakes::default(),
+                win::UiEventHandles::take_pending_wakes,
+            );
             if pending.any() {
                 if let Some(cb) = self.on_wake_cb.clone() {
                     let _ = self.start_listener_with(cb);
@@ -402,21 +403,17 @@ mod win {
 
             let dash_w = to_wide_null(dashboard_event_name);
             // SAFETY: Valid null-terminated name; auto-reset initial=false event.
-            let dash_handle =
-                unsafe { CreateEventW(None, false, false, PCWSTR(dash_w.as_ptr())) }.map_err(
-                    |e| {
-                        Win32Error::Platform(format!(
-                            "CreateEventW('{dashboard_event_name}') failed: {e}"
-                        ))
-                    },
-                )?;
+            let dash_handle = unsafe { CreateEventW(None, false, false, PCWSTR(dash_w.as_ptr())) }
+                .map_err(|e| {
+                    Win32Error::Platform(format!(
+                        "CreateEventW('{dashboard_event_name}') failed: {e}"
+                    ))
+                })?;
             let dash_guard = Arc::new(OwnedHandle(dash_handle));
 
             // SAFETY: Unnamed manual-reset stop event.
-            let stop_handle =
-                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|e| {
-                    Win32Error::Platform(format!("CreateEventW(stop) failed: {e}"))
-                })?;
+            let stop_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .map_err(|e| Win32Error::Platform(format!("CreateEventW(stop) failed: {e}")))?;
 
             Ok(Self {
                 gate_mutex_name: format!("{flyout_event_name}_Gate"),
@@ -485,8 +482,7 @@ mod win {
         for attempt in 0..40 {
             match SingleInstanceMutex::acquire(mutex_name) {
                 Ok(mutex) => {
-                    let handles =
-                        UiEventHandles::create(flyout_event_name, dashboard_event_name)?;
+                    let handles = UiEventHandles::create(flyout_event_name, dashboard_event_name)?;
                     return Ok(UiStartupRole::Primary(UiInstanceGuard {
                         _mutex: mutex,
                         inner: Some(handles),
@@ -510,10 +506,7 @@ mod win {
         Err(Win32Error::AlreadyRunning(mutex_name.to_string()))
     }
 
-    pub(super) fn run_show_wait_loop(
-        handles: UiEventHandles,
-        on_wake: impl Fn(UiWakeTarget),
-    ) {
+    pub(super) fn run_show_wait_loop(handles: UiEventHandles, on_wake: impl Fn(UiWakeTarget)) {
         let wait_handles = [
             handles.flyout_event.0,
             handles.dashboard_event.0,

@@ -267,7 +267,10 @@ pub fn sample_schedule_curve_24h(
     }
 }
 
-fn longest_plateau_span(bands: &[CurvePhaseBand], is_match: impl Fn(SolarPhase) -> bool) -> Option<(f32, f32)> {
+fn longest_plateau_span(
+    bands: &[CurvePhaseBand],
+    is_match: impl Fn(SolarPhase) -> bool,
+) -> Option<(f32, f32)> {
     bands
         .iter()
         .filter(|b| is_match(b.phase))
@@ -303,7 +306,10 @@ fn compute_curve_handles(
     }
 
     let (day_start, day_end) = longest_plateau_span(phase_bands, |p| {
-        matches!(p, SolarPhase::Day | SolarPhase::PolarDay | SolarPhase::Static)
+        matches!(
+            p,
+            SolarPhase::Day | SolarPhase::PolarDay | SolarPhase::Static
+        )
     })
     .unwrap_or((480.0, 960.0));
     let day_mid = (day_start + day_end) * 0.5;
@@ -644,15 +650,17 @@ mod tests {
         let curve = sample_schedule_curve_24h(&cfg, now, 0, 30);
         assert_eq!(curve.phase_bands.len(), 1);
         assert_eq!(curve.phase_bands[0].phase, SolarPhase::Static);
-        assert!(curve
-            .samples
-            .iter()
-            .all(|s| (s.kelvin - 5000.0).abs() < 1e-3 && (s.brightness - 70.0).abs() < 1e-3));
+        assert!(
+            curve
+                .samples
+                .iter()
+                .all(|s| (s.kelvin - 5000.0).abs() < 1e-3 && (s.brightness - 70.0).abs() < 1e-3)
+        );
         assert_eq!(curve.handles.len(), 2);
-        assert!(curve
-            .handles
-            .iter()
-            .all(|h| matches!(h.target, CurveDragTarget::DayKelvin | CurveDragTarget::DayBrightness)));
+        assert!(curve.handles.iter().all(|h| matches!(
+            h.target,
+            CurveDragTarget::DayKelvin | CurveDragTarget::DayBrightness
+        )));
     }
 
     #[test]
@@ -675,7 +683,9 @@ mod tests {
         assert_eq!(drag.apply_preview(&cfg).night_kelvin, 2800);
 
         // Release emits ONE minimal JSON Merge Patch with the final level.
-        let patch = drag.release().expect("changed value must emit patch on release");
+        let patch = drag
+            .release()
+            .expect("changed value must emit patch on release");
         assert!(!drag.is_active());
         assert_eq!(patch["schedule"]["night_kelvin"], 2800);
         assert!(patch["schedule"].get("day_kelvin").is_none());
@@ -746,14 +756,18 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 6, 15, 16, 0, 0).unwrap();
         let solar_curve = sample_schedule_curve_24h(&solar_cfg, now, -4 * 3600, 15);
         assert_eq!(solar_curve.now_phase, SolarPhase::Day);
-        assert!(solar_curve
-            .phase_bands
-            .iter()
-            .any(|band| band.phase == SolarPhase::Night));
-        assert!(solar_curve
-            .phase_bands
-            .iter()
-            .any(|band| matches!(band.phase, SolarPhase::SunriseTransition)));
+        assert!(
+            solar_curve
+                .phase_bands
+                .iter()
+                .any(|band| band.phase == SolarPhase::Night)
+        );
+        assert!(
+            solar_curve
+                .phase_bands
+                .iter()
+                .any(|band| matches!(band.phase, SolarPhase::SunriseTransition))
+        );
 
         // Far vertically from handles (y_px = 190 / 200) resolves via phase band plateau.
         let day_temp = resolve_curve_drag_target(

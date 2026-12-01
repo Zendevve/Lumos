@@ -7,7 +7,9 @@ use lumos_core::config::{
     AppRule, AppRuleAction, BackendOverride, CustomTintConfig, LumosConfig, MonitorConfig,
     ScheduleMode,
 };
-use lumos_core::ipc::{DaemonStatus, MonitorColorMode, MonitorStatus, SetOverrideParams};
+use lumos_core::ipc::{
+    ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, SetOverrideParams,
+};
 use lumos_core::schedule::{NextSolarEvent, SolarEventKind, SolarPhase};
 use lumos_core::state::OverrideSource;
 use lumos_win32::ui_instance::UiWakeTarget;
@@ -146,6 +148,219 @@ pub fn all_monitors_unsynced(status: &DaemonStatus, config: Option<&LumosConfig>
             .all(|m| !monitor_syncs_with_master(config, &m.id))
 }
 
+/// Computed slider state for Color Temperature on the currently selected monitor(s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorTempControlState {
+    pub enabled: bool,
+    pub backend_label: &'static str,
+    pub show_gdi_clamp_warning: bool,
+    pub hint: Option<&'static str>,
+}
+
+fn monitor_backend_override(config: Option<&LumosConfig>, monitor_id: &str) -> BackendOverride {
+    config
+        .and_then(|c| c.monitors.get(monitor_id))
+        .map_or(BackendOverride::Auto, |m| m.backend_override)
+}
+
+fn is_monitor_color_disabled(config: Option<&LumosConfig>, monitor: &MonitorStatus) -> bool {
+    monitor.active_backend == ColorBackendKind::Disabled
+        || monitor_backend_override(config, &monitor.id) == BackendOverride::Disabled
+        || monitor.override_source == OverrideSource::MonitorDisabled.label()
+}
+
+fn monitor_allows_mhc2_software_dimming(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    monitor: &MonitorStatus,
+) -> bool {
+    if is_monitor_color_disabled(config, monitor) {
+        return false;
+    }
+    let override_mode = monitor_backend_override(config, &monitor.id);
+    match monitor.active_backend {
+        ColorBackendKind::Mhc2 => true,
+        ColorBackendKind::Disabled
+        | ColorBackendKind::SkippedHdr
+        | ColorBackendKind::SkippedAcm => false,
+        ColorBackendKind::Gdi => !monitor.color_mode().is_advanced(),
+        ColorBackendKind::None => {
+            if monitor.color_mode().is_advanced() {
+                status.hdr_profiles_installed && override_mode != BackendOverride::Gdi
+            } else if override_mode == BackendOverride::Mhc2 {
+                status.hdr_profiles_installed
+            } else {
+                true
+            }
+        }
+    }
+}
+
+fn resolve_monitor_color_temp(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    monitor: &MonitorStatus,
+) -> ColorTempControlState {
+    if is_monitor_color_disabled(config, monitor) {
+        return ColorTempControlState {
+            enabled: false,
+            backend_label: "Disabled",
+            show_gdi_clamp_warning: false,
+            hint: Some("Color Backend disabled for this display."),
+        };
+    }
+
+    let override_mode = monitor_backend_override(config, &monitor.id);
+    if monitor.active_backend == ColorBackendKind::Mhc2 {
+        return ColorTempControlState {
+            enabled: true,
+            backend_label: "MHC2",
+            show_gdi_clamp_warning: false,
+            hint: None,
+        };
+    }
+
+    if monitor.color_mode().is_advanced() {
+        let backend_label = match monitor.active_backend {
+            ColorBackendKind::SkippedHdr => "Skipped (HDR)",
+            ColorBackendKind::SkippedAcm => "Skipped (ACM)",
+            _ if monitor.hdr_active => "Skipped (HDR)",
+            _ => "Skipped (ACM)",
+        };
+        if override_mode == BackendOverride::Gdi {
+            return ColorTempControlState {
+                enabled: false,
+                backend_label,
+                show_gdi_clamp_warning: false,
+                hint: Some("HDR/ACM active: GDI override cannot apply ramps."),
+            };
+        }
+        if status.hdr_profiles_installed
+            && !matches!(
+                monitor.active_backend,
+                ColorBackendKind::SkippedHdr | ColorBackendKind::SkippedAcm
+            )
+        {
+            return ColorTempControlState {
+                enabled: true,
+                backend_label: "MHC2",
+                show_gdi_clamp_warning: false,
+                hint: None,
+            };
+        }
+        return ColorTempControlState {
+            enabled: false,
+            backend_label,
+            show_gdi_clamp_warning: false,
+            hint: Some("HDR/ACM active: install MHC2 profiles to adjust color temperature."),
+        };
+    }
+
+    if override_mode == BackendOverride::Mhc2 {
+        return if status.hdr_profiles_installed {
+            ColorTempControlState {
+                enabled: true,
+                backend_label: "MHC2",
+                show_gdi_clamp_warning: false,
+                hint: None,
+            }
+        } else {
+            ColorTempControlState {
+                enabled: false,
+                backend_label: "None",
+                show_gdi_clamp_warning: false,
+                hint: Some("MHC2 selected: install MHC2 profiles to adjust color temperature."),
+            }
+        };
+    }
+
+    ColorTempControlState {
+        enabled: true,
+        backend_label: "GDI",
+        show_gdi_clamp_warning: true,
+        hint: None,
+    }
+}
+
+/// Resolves Color Temperature slider interactivity, active Color Backend badge, and hints.
+#[must_use]
+pub fn resolve_color_temp_control(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    target: &TargetSelection,
+) -> ColorTempControlState {
+    match target {
+        TargetSelection::Monitor(id) => {
+            if let Some(m) = status.monitors.iter().find(|m| &m.id == id) {
+                resolve_monitor_color_temp(status, config, m)
+            } else {
+                ColorTempControlState {
+                    enabled: false,
+                    backend_label: "None",
+                    show_gdi_clamp_warning: false,
+                    hint: Some("Monitor disconnected."),
+                }
+            }
+        }
+        TargetSelection::All => {
+            let candidates: Vec<&MonitorStatus> = status
+                .monitors
+                .iter()
+                .filter(|m| monitor_syncs_with_master(config, &m.id))
+                .collect();
+            let pool: Vec<&MonitorStatus> = if candidates.is_empty() {
+                status.monitors.iter().collect()
+            } else {
+                candidates
+            };
+            if pool.is_empty() {
+                return ColorTempControlState {
+                    enabled: false,
+                    backend_label: "None",
+                    show_gdi_clamp_warning: false,
+                    hint: None,
+                };
+            }
+            let states: Vec<(bool, ColorTempControlState)> = pool
+                .iter()
+                .map(|m| (m.is_primary, resolve_monitor_color_temp(status, config, m)))
+                .collect();
+            let enabled = states.iter().any(|(_, s)| s.enabled);
+            let show_gdi_clamp_warning = states
+                .iter()
+                .any(|(_, s)| s.enabled && s.show_gdi_clamp_warning);
+
+            let first_label = states[0].1.backend_label;
+            let all_same = states.iter().all(|(_, s)| s.backend_label == first_label);
+            let has_gdi = states.iter().any(|(_, s)| s.backend_label == "GDI");
+            let has_mhc2 = states.iter().any(|(_, s)| s.backend_label == "MHC2");
+            let backend_label = if all_same {
+                first_label
+            } else if has_gdi && has_mhc2 {
+                "GDI + MHC2"
+            } else {
+                states
+                    .iter()
+                    .find(|(is_primary, _)| *is_primary)
+                    .map_or(first_label, |(_, s)| s.backend_label)
+            };
+
+            let hint = if enabled {
+                None
+            } else {
+                states.iter().find_map(|(_, s)| s.hint)
+            };
+
+            ColorTempControlState {
+                enabled,
+                backend_label,
+                show_gdi_clamp_warning,
+                hint,
+            }
+        }
+    }
+}
+
 /// Resolves the brightness channel (`DDC/CI`, `WMI`, or `Software`) and percentage (`0..=100`).
 #[must_use]
 pub fn resolve_brightness_for_target(
@@ -156,7 +371,7 @@ pub fn resolve_brightness_for_target(
     match target {
         TargetSelection::Monitor(id) => {
             if let Some(m) = status.monitors.iter().find(|m| &m.id == id) {
-                resolve_monitor_brightness(m)
+                resolve_monitor_brightness(status, config, m)
             } else {
                 BrightnessControlState {
                     method: BrightnessMethod::Software,
@@ -205,9 +420,14 @@ pub fn resolve_brightness_for_target(
                     hint: unlinked_hint,
                 }
             } else {
-                let any_hdr_or_acm = pool.iter().any(|m| m.color_mode().is_advanced());
-                let all_hdr_or_acm =
-                    !pool.is_empty() && pool.iter().all(|m| m.color_mode().is_advanced());
+                let any_blocked_advanced = pool.iter().any(|m| {
+                    m.color_mode().is_advanced()
+                        && !monitor_allows_mhc2_software_dimming(status, config, m)
+                });
+                let all_blocked = !pool.is_empty()
+                    && pool
+                        .iter()
+                        .all(|m| !monitor_allows_mhc2_software_dimming(status, config, m));
                 let primary_sw = pool
                     .iter()
                     .copied()
@@ -217,9 +437,11 @@ pub fn resolve_brightness_for_target(
                 BrightnessControlState {
                     method: BrightnessMethod::Software,
                     value: primary_sw,
-                    enabled: !all_hdr_or_acm && !pool.is_empty(),
-                    hint: if any_hdr_or_acm {
-                        Some("HDR/ACM active on display; GDI brightness skipped")
+                    enabled: !all_blocked && !pool.is_empty(),
+                    hint: if any_blocked_advanced {
+                        Some("HDR/ACM active on display; install MHC2 profiles to dim")
+                    } else if all_blocked {
+                        Some("Color Backend disabled for display")
                     } else {
                         unlinked_hint
                     },
@@ -229,17 +451,26 @@ pub fn resolve_brightness_for_target(
     }
 }
 
-fn resolve_monitor_brightness(monitor: &MonitorStatus) -> BrightnessControlState {
+fn resolve_monitor_brightness(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    monitor: &MonitorStatus,
+) -> BrightnessControlState {
     let mode = monitor.color_mode();
+    let mhc2_sw_allowed = monitor_allows_mhc2_software_dimming(status, config, monitor);
     if monitor.supports_ddcci {
         BrightnessControlState {
             method: BrightnessMethod::DdcCi,
             value: monitor.hardware_brightness.unwrap_or(100).min(100),
             enabled: true,
-            hint: match mode {
-                MonitorColorMode::Hdr => Some("HDR active: hardware DDC/CI backlight only"),
-                MonitorColorMode::Acm => Some("ACM active: hardware DDC/CI backlight only"),
-                MonitorColorMode::Sdr => None,
+            hint: if mode.is_advanced() && !mhc2_sw_allowed {
+                match mode {
+                    MonitorColorMode::Hdr => Some("HDR active: hardware DDC/CI backlight only"),
+                    MonitorColorMode::Acm => Some("ACM active: hardware DDC/CI backlight only"),
+                    MonitorColorMode::Sdr => None,
+                }
+            } else {
+                None
             },
         }
     } else if monitor.supports_wmi_brightness {
@@ -249,12 +480,23 @@ fn resolve_monitor_brightness(monitor: &MonitorStatus) -> BrightnessControlState
             enabled: true,
             hint: None,
         }
-    } else if mode.is_advanced() {
+    } else if is_monitor_color_disabled(config, monitor) {
         BrightnessControlState {
             method: BrightnessMethod::Software,
             value: sw_fraction_to_percent(monitor.software_brightness),
             enabled: false,
-            hint: Some("HDR/ACM active without DDC/CI; software dimming disabled"),
+            hint: Some("Color Backend disabled for this display"),
+        }
+    } else if !mhc2_sw_allowed {
+        BrightnessControlState {
+            method: BrightnessMethod::Software,
+            value: sw_fraction_to_percent(monitor.software_brightness),
+            enabled: false,
+            hint: Some(if mode.is_advanced() {
+                "HDR/ACM active without DDC/CI; install MHC2 profiles to dim"
+            } else {
+                "MHC2 selected without DDC/CI; install MHC2 profiles to dim"
+            }),
         }
     } else {
         BrightnessControlState {
@@ -1144,6 +1386,7 @@ mod tests {
             software_brightness: 0.88,
             hardware_brightness: if ddc || wmi { Some(64) } else { None },
             override_source: OverrideSource::Scheduled.label(),
+            active_backend: lumos_core::ipc::ColorBackendKind::None,
         }
     }
 
@@ -1610,5 +1853,115 @@ mod tests {
         dash.begin_teardown();
         assert!(!dash.should_complete_idle_teardown(gen3));
         assert_eq!(dash.on_flyout_hidden_or_closed(), None);
+    }
+
+    #[test]
+    fn flyout_sliders_unlock_for_hdr_and_acm_once_hdr_profiles_installed_and_respect_disabled() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut hdr = sample_monitor("m_hdr", true, false, false, true);
+        hdr.active_backend = lumos_core::ipc::ColorBackendKind::SkippedHdr;
+
+        let mut acm = sample_monitor("m_acm", false, false, false, false);
+        acm.acm_active = true;
+        acm.active_backend = lumos_core::ipc::ColorBackendKind::SkippedAcm;
+
+        let mut hdr_ddc = sample_monitor("m_hdr_ddc", false, true, false, true);
+        hdr_ddc.active_backend = lumos_core::ipc::ColorBackendKind::SkippedHdr;
+
+        // Before HDR bank install: HDR/ACM color temp and software brightness stay gated; DDC/CI stays enabled.
+        let before = sample_status(vec![hdr.clone(), acm.clone(), hdr_ddc.clone()], now);
+        let hdr_ct_before =
+            resolve_color_temp_control(&before, None, &TargetSelection::Monitor("m_hdr".into()));
+        assert!(!hdr_ct_before.enabled);
+        assert_eq!(hdr_ct_before.backend_label, "Skipped (HDR)");
+        assert!(
+            !resolve_brightness_for_target(
+                &before,
+                None,
+                &TargetSelection::Monitor("m_hdr".into())
+            )
+            .enabled
+        );
+        assert!(
+            !resolve_brightness_for_target(
+                &before,
+                None,
+                &TargetSelection::Monitor("m_acm".into())
+            )
+            .enabled
+        );
+        assert_eq!(
+            resolve_brightness_for_target(
+                &before,
+                None,
+                &TargetSelection::Monitor("m_hdr_ddc".into())
+            )
+            .method,
+            BrightnessMethod::DdcCi
+        );
+
+        // After HDR bank install: HDR & ACM Color Temperature and Software Brightness unlock;
+        // GDI 2700K clamp warning stays suppressed; DDC/CI priority stays intact.
+        hdr.active_backend = lumos_core::ipc::ColorBackendKind::Mhc2;
+        acm.active_backend = lumos_core::ipc::ColorBackendKind::Mhc2;
+        hdr_ddc.active_backend = lumos_core::ipc::ColorBackendKind::Mhc2;
+        let mut after = sample_status(vec![hdr, acm, hdr_ddc], now);
+        after.hdr_profiles_installed = true;
+
+        let hdr_ct_after =
+            resolve_color_temp_control(&after, None, &TargetSelection::Monitor("m_hdr".into()));
+        assert!(hdr_ct_after.enabled);
+        assert_eq!(hdr_ct_after.backend_label, "MHC2");
+        assert!(!hdr_ct_after.show_gdi_clamp_warning);
+
+        let acm_ct_after =
+            resolve_color_temp_control(&after, None, &TargetSelection::Monitor("m_acm".into()));
+        assert!(acm_ct_after.enabled);
+        assert_eq!(acm_ct_after.backend_label, "MHC2");
+
+        let hdr_sw =
+            resolve_brightness_for_target(&after, None, &TargetSelection::Monitor("m_hdr".into()));
+        assert_eq!(hdr_sw.method, BrightnessMethod::Software);
+        assert!(hdr_sw.enabled);
+        let acm_sw =
+            resolve_brightness_for_target(&after, None, &TargetSelection::Monitor("m_acm".into()));
+        assert_eq!(acm_sw.method, BrightnessMethod::Software);
+        assert!(acm_sw.enabled);
+        let ddc_ctrl = resolve_brightness_for_target(
+            &after,
+            None,
+            &TargetSelection::Monitor("m_hdr_ddc".into()),
+        );
+        assert_eq!(ddc_ctrl.method, BrightnessMethod::DdcCi);
+        assert!(ddc_ctrl.enabled);
+
+        // Color Backend Disabled keeps sliders gated even when hdr_profiles_installed is true.
+        let mut disabled_cfg = LumosConfig::default();
+        disabled_cfg.monitors.insert(
+            "m_hdr".to_owned(),
+            MonitorConfig {
+                friendly_name: "HDR".to_owned(),
+                sync_with_master: true,
+                kelvin_offset: 0,
+                brightness_offset: 0,
+                backend_override: BackendOverride::Disabled,
+                custom_tint: CustomTintConfig::default(),
+            },
+        );
+        let disabled_ct = resolve_color_temp_control(
+            &after,
+            Some(&disabled_cfg),
+            &TargetSelection::Monitor("m_hdr".into()),
+        );
+        assert!(!disabled_ct.enabled);
+        assert_eq!(disabled_ct.backend_label, "Disabled");
+        assert!(
+            !resolve_brightness_for_target(
+                &after,
+                Some(&disabled_cfg),
+                &TargetSelection::Monitor("m_hdr".into())
+            )
+            .enabled
+        );
     }
 }

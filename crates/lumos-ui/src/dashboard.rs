@@ -8,7 +8,9 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _, TitleBar};
+use gpui_kit::component::{
+    Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _, TitleBar,
+};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext, BorderStyle, Bounds, Context, Corners, DispatchPhase, Edges,
@@ -170,13 +172,9 @@ impl LumosDashboardView {
             },
         ));
 
-        subscriptions.push(cx.observe_in(
-            &shared,
-            window,
-            |this, shared, window, cx| {
-                this.on_shared_state_updated(shared, window, cx);
-            },
-        ));
+        subscriptions.push(cx.observe_in(&shared, window, |this, shared, window, cx| {
+            this.on_shared_state_updated(shared, window, cx);
+        }));
 
         let shared_close = shared.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -324,9 +322,9 @@ impl LumosDashboardView {
 
     fn send_config_patch(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
         self.local_feedback = None;
-        self.shared.read(cx).send_ipc(UiCommand::UpdateConfig(
-            UpdateConfigParams { patch },
-        ));
+        self.shared
+            .read(cx)
+            .send_ipc(UiCommand::UpdateConfig(UpdateConfigParams { patch }));
         cx.notify();
     }
 
@@ -936,7 +934,10 @@ impl LumosDashboardView {
                     } else {
                         ""
                     };
-                    format!("Sunrise {sr} • Sunset {ss}{fb} • {}m ramp", preview_schedule.transition_minutes)
+                    format!(
+                        "Sunrise {sr} • Sunset {ss}{fb} • {}m ramp",
+                        preview_schedule.transition_minutes
+                    )
                 }
                 _ => format!(
                     "{} • {}m ramp",
@@ -1504,7 +1505,11 @@ impl LumosDashboardView {
                             .child(format!(
                                 "{}K • {}",
                                 m.current_kelvin,
-                                if sync { "Synced with Master" } else { "Independent" }
+                                if sync {
+                                    "Synced with Master"
+                                } else {
+                                    "Independent"
+                                }
                             )),
                     )
             })
@@ -1569,7 +1574,10 @@ impl LumosDashboardView {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(theme::text_primary())
-                                .child(SharedString::from(format!("App Rule: {}", rule.process_name))),
+                                .child(SharedString::from(format!(
+                                    "App Rule: {}",
+                                    rule.process_name
+                                ))),
                         )
                         .child(
                             div()
@@ -1650,14 +1658,7 @@ impl LumosDashboardView {
 
 impl Render for LumosDashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            connection,
-            status,
-            config,
-            gamma_status,
-            uac_in_progress,
-            hdr_setup_notice,
-        ) = {
+        let (connection, status, config, gamma_status, uac_in_progress, hdr_setup_notice) = {
             let s = self.shared.read(cx);
             (
                 s.connection.clone(),
@@ -1917,7 +1918,8 @@ fn render_schedule_curve_canvas(
             for band in &curve.phase_bands {
                 let bx = plot_left + plot_w * band.start_x_frac;
                 let bw = (plot_w * (band.end_x_frac - band.start_x_frac)).max(px(1.0));
-                let band_bounds = Bounds::new(point(bx, bounds.top()), size(bw, bounds.size.height));
+                let band_bounds =
+                    Bounds::new(point(bx, bounds.top()), size(bw, bounds.size.height));
                 window.paint_quad(fill(band_bounds, phase_band_fill(band.phase)));
             }
 
@@ -1954,8 +1956,7 @@ fn render_schedule_curve_canvas(
 
             // 4. Brightness dashed curve
             if let Some(first) = curve.samples.first() {
-                let mut bright_path =
-                    PathBuilder::stroke(px(1.75)).dash_array(&[px(5.0), px(4.0)]);
+                let mut bright_path = PathBuilder::stroke(px(1.75)).dash_array(&[px(5.0), px(4.0)]);
                 bright_path.move_to(map_point(first.x_frac, first.brightness_y_frac));
                 for pt in curve.samples.iter().skip(1) {
                     bright_path.line_to(map_point(pt.x_frac, pt.brightness_y_frac));
@@ -1981,7 +1982,10 @@ fn render_schedule_curve_canvas(
             // 6. Live `Now` indicator line + intersection dots
             let now_x = plot_left + plot_w * curve.now_x_frac;
             window.paint_quad(fill(
-                Bounds::new(point(now_x - px(0.75), bounds.top()), size(px(1.5), bounds.size.height)),
+                Bounds::new(
+                    point(now_x - px(0.75), bounds.top()),
+                    size(px(1.5), bounds.size.height),
+                ),
                 theme::text_primary().opacity(0.75),
             ));
             let now_k_pt = map_point(
@@ -2054,7 +2058,8 @@ fn render_schedule_curve_canvas(
                     && ev.button == MouseButton::Left
                     && bounds.contains(&ev.position)
                 {
-                    let rel_x = (f32::from(ev.position.x - plot_bounds.left())).clamp(0.0, plot_w_f);
+                    let rel_x =
+                        (f32::from(ev.position.x - plot_bounds.left())).clamp(0.0, plot_w_f);
                     let rel_y = (f32::from(ev.position.y - plot_bounds.top())).clamp(0.0, plot_h_f);
                     let y_frac = (rel_y / plot_h_f).clamp(0.0, 1.0);
                     if let Some(target) = resolve_curve_drag_target(

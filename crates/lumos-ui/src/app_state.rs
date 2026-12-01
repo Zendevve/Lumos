@@ -64,11 +64,7 @@ pub(crate) struct UiSharedState {
 }
 
 impl UiSharedState {
-    pub fn new(
-        ui_guard: UiInstanceGuard,
-        ipc: IpcBridge,
-        initial_target: UiWakeTarget,
-    ) -> Self {
+    pub fn new(ui_guard: UiInstanceGuard, ipc: IpcBridge, initial_target: UiWakeTarget) -> Self {
         Self {
             ui_guard: Some(ui_guard),
             ipc: Some(ipc),
@@ -358,7 +354,11 @@ impl UiSharedState {
     }
 }
 
-pub(crate) fn handle_wake_target(target: UiWakeTarget, shared: &Entity<UiSharedState>, cx: &mut App) {
+pub(crate) fn handle_wake_target(
+    target: UiWakeTarget,
+    shared: &Entity<UiSharedState>,
+    cx: &mut App,
+) {
     match target {
         UiWakeTarget::Flyout => open_or_focus_flyout(shared, cx),
         UiWakeTarget::Dashboard => open_or_focus_dashboard(shared, cx),
@@ -588,7 +588,9 @@ fn complete_idle_teardown(generation: u64, shared: &Entity<UiSharedState>, cx: &
     if pending_wakes.any() {
         shared.update(cx, |state, _| {
             if pending_wakes.flyout {
-                state.lifecycle.abort_teardown_for_wake(UiWakeTarget::Flyout);
+                state
+                    .lifecycle
+                    .abort_teardown_for_wake(UiWakeTarget::Flyout);
             }
             if pending_wakes.dashboard {
                 state
@@ -605,7 +607,9 @@ fn complete_idle_teardown(generation: u64, shared: &Entity<UiSharedState>, cx: &
         return;
     }
 
-    info!("15s idle grace elapsed across all UI windows; tearing down lumos-ui cleanly to 0 MB VRAM");
+    info!(
+        "15s idle grace elapsed across all UI windows; tearing down lumos-ui cleanly to 0 MB VRAM"
+    );
     let (flyout_wh, dash_wh) = shared.update(cx, |state, _| {
         state.lifecycle.begin_teardown();
         state.release_resources();

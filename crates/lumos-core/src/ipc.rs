@@ -287,6 +287,56 @@ impl MonitorColorMode {
     }
 }
 
+/// Active color transformation backend driving a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorBackendKind {
+    Gdi,
+    Mhc2,
+    Disabled,
+    SkippedHdr,
+    SkippedAcm,
+    #[default]
+    #[serde(other)]
+    None,
+}
+
+impl ColorBackendKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Gdi => "gdi",
+            Self::Mhc2 => "mhc2",
+            Self::Disabled => "disabled",
+            Self::SkippedHdr => "skipped_hdr",
+            Self::SkippedAcm => "skipped_acm",
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Gdi => "GDI",
+            Self::Mhc2 => "MHC2",
+            Self::Disabled => "Disabled",
+            Self::SkippedHdr => "Skipped (HDR)",
+            Self::SkippedAcm => "Skipped (ACM)",
+        }
+    }
+
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Gdi | Self::Mhc2)
+    }
+
+    #[must_use]
+    pub fn is_mhc2(self) -> bool {
+        matches!(self, Self::Mhc2)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorStatus {
     pub id: String,
@@ -301,6 +351,8 @@ pub struct MonitorStatus {
     pub software_brightness: f32,
     pub hardware_brightness: Option<u8>,
     pub override_source: String,
+    #[serde(default)]
+    pub active_backend: ColorBackendKind,
 }
 
 impl MonitorStatus {
@@ -448,5 +500,58 @@ mod tests {
         let encoded = serde_json::to_value(&updated).expect("encode updated status");
         assert_eq!(encoded["hdr_profiles_installed"], true);
         assert_eq!(encoded["monitors"][0]["acm_active"], true);
+    }
+
+    #[test]
+    fn monitor_status_active_backend_serializes_snake_case_and_defaults_safely() {
+        let v1_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": true,
+            "supports_ddcci": false,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "scheduled"
+        });
+        let decoded: MonitorStatus = serde_json::from_value(v1_json).expect("decode v1 monitor");
+        assert_eq!(decoded.active_backend, ColorBackendKind::None);
+
+        let unknown_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": true,
+            "supports_ddcci": false,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "scheduled",
+            "active_backend": "future_backend_v9"
+        });
+        let unknown_decoded: MonitorStatus =
+            serde_json::from_value(unknown_json).expect("unknown active_backend falls back");
+        assert_eq!(unknown_decoded.active_backend, ColorBackendKind::None);
+
+        for (kind, expected_json) in [
+            (ColorBackendKind::None, "none"),
+            (ColorBackendKind::Gdi, "gdi"),
+            (ColorBackendKind::Mhc2, "mhc2"),
+            (ColorBackendKind::Disabled, "disabled"),
+            (ColorBackendKind::SkippedHdr, "skipped_hdr"),
+            (ColorBackendKind::SkippedAcm, "skipped_acm"),
+        ] {
+            let mon = MonitorStatus {
+                active_backend: kind,
+                ..decoded.clone()
+            };
+            let val = serde_json::to_value(&mon).expect("serialize monitor");
+            assert_eq!(val["active_backend"], expected_json);
+            let roundtrip: MonitorStatus = serde_json::from_value(val).expect("roundtrip monitor");
+            assert_eq!(roundtrip.active_backend, kind);
+        }
     }
 }

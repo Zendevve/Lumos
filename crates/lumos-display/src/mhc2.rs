@@ -58,6 +58,113 @@ impl QuantizedMhc2Key {
     }
 }
 
+/// Deterministic key for non-bank custom RGB tint + Software Brightness `MHC2` profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CustomMhc2Key {
+    pub r_milli: u16,
+    pub g_milli: u16,
+    pub b_milli: u16,
+    pub brightness_pct: u8,
+}
+
+impl CustomMhc2Key {
+    /// Quantizes per-channel RGB gains (`0.0..=1.0`, `0.001` resolution) and Software
+    /// Brightness (`10%..=100%`, `1%` resolution) into a deterministic custom profile key.
+    #[must_use]
+    pub fn from_state(rgb_multiplier: [f32; 3], software_brightness: f32) -> Self {
+        let to_milli = |v: f32| -> u16 {
+            let safe = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (f64::from(safe) * 1000.0).round().clamp(0.0, 1000.0) as u16
+        };
+        let safe_sw = if software_brightness.is_finite() {
+            software_brightness.clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        let brightness_pct = (f64::from(safe_sw) * 100.0).round().clamp(10.0, 100.0) as u8;
+        Self {
+            r_milli: to_milli(rgb_multiplier[0]),
+            g_milli: to_milli(rgb_multiplier[1]),
+            b_milli: to_milli(rgb_multiplier[2]),
+            brightness_pct,
+        }
+    }
+
+    #[must_use]
+    pub fn rgb_multiplier(self) -> [f32; 3] {
+        [
+            f32::from(self.r_milli) / 1000.0,
+            f32::from(self.g_milli) / 1000.0,
+            f32::from(self.b_milli) / 1000.0,
+        ]
+    }
+
+    #[must_use]
+    pub fn software_brightness(self) -> f32 {
+        f32::from(self.brightness_pct) / 100.0
+    }
+
+    #[must_use]
+    pub fn filename(self) -> String {
+        format!(
+            "{LUMOS_MHC2_PREFIX}Custom_{:04}_{:04}_{:04}_{:03}pct{LUMOS_MHC2_SUFFIX}",
+            self.r_milli, self.g_milli, self.b_milli, self.brightness_pct
+        )
+    }
+
+    #[must_use]
+    pub fn to_cli_spec(self) -> String {
+        format!(
+            "{},{},{},{}",
+            self.r_milli, self.g_milli, self.b_milli, self.brightness_pct
+        )
+    }
+
+    pub fn parse_cli_spec(spec: &str) -> Result<Self, DisplayError> {
+        let parts: Vec<&str> = spec.trim().split(',').collect();
+        if parts.len() != 4 {
+            return Err(DisplayError::BackendFailure(format!(
+                "invalid custom MHC2 spec '{spec}': expected r_milli,g_milli,b_milli,brightness_pct"
+            )));
+        }
+        let parse_milli = |raw: &str, name: &str| -> Result<u16, DisplayError> {
+            let v: u16 = raw.trim().parse().map_err(|_| {
+                DisplayError::BackendFailure(format!("invalid {name} value '{raw}' in '{spec}'"))
+            })?;
+            if v > 1000 {
+                return Err(DisplayError::BackendFailure(format!(
+                    "{name} ({v}) must be within 0..=1000"
+                )));
+            }
+            Ok(v)
+        };
+        let r_milli = parse_milli(parts[0], "r_milli")?;
+        let g_milli = parse_milli(parts[1], "g_milli")?;
+        let b_milli = parse_milli(parts[2], "b_milli")?;
+        let brightness_pct: u8 = parts[3].trim().parse().map_err(|_| {
+            DisplayError::BackendFailure(format!(
+                "invalid brightness_pct '{}' in '{spec}'",
+                parts[3]
+            ))
+        })?;
+        if !(10..=100).contains(&brightness_pct) {
+            return Err(DisplayError::BackendFailure(format!(
+                "brightness_pct ({brightness_pct}) must be within 10..=100"
+            )));
+        }
+        Ok(Self {
+            r_milli,
+            g_milli,
+            b_milli,
+            brightness_pct,
+        })
+    }
+}
+
 /// Enumerates all 460 `(kelvin, brightness_pct)` pairs in the quantized HDR bank.
 pub fn quantized_bank_keys() -> Vec<QuantizedMhc2Key> {
     let mut keys = Vec::with_capacity(460);
@@ -81,6 +188,34 @@ pub fn is_lumos_mhc2_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     lower.starts_with(&LUMOS_MHC2_PREFIX.to_ascii_lowercase())
         && lower.ends_with(&LUMOS_MHC2_SUFFIX.to_ascii_lowercase())
+}
+
+/// Returns `true` when `filename` matches one of the 460 quantized `200K x 10%` bank slots.
+#[must_use]
+pub fn is_bank_mhc2_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    let Some(stem) = lower
+        .strip_prefix(&LUMOS_MHC2_PREFIX.to_ascii_lowercase())
+        .and_then(|s| s.strip_suffix(&LUMOS_MHC2_SUFFIX.to_ascii_lowercase()))
+    else {
+        return false;
+    };
+    let Some((k_str, b_str)) = stem.split_once("k_") else {
+        return false;
+    };
+    let Some(pct_str) = b_str.strip_suffix("pct") else {
+        return false;
+    };
+    let Ok(kelvin) = k_str.parse::<u16>() else {
+        return false;
+    };
+    let Ok(pct) = pct_str.parse::<u8>() else {
+        return false;
+    };
+    (MHC2_KELVIN_MIN..=MHC2_KELVIN_MAX).contains(&kelvin)
+        && (kelvin - MHC2_KELVIN_MIN).is_multiple_of(MHC2_KELVIN_STEP)
+        && (MHC2_BRIGHTNESS_MIN_PCT..=MHC2_BRIGHTNESS_MAX_PCT).contains(&pct)
+        && pct.is_multiple_of(MHC2_BRIGHTNESS_STEP_PCT)
 }
 
 /// Encodes a binary Windows 11 ICC v4.3 `.icm` profile carrying an `MHC2` calibration tag
@@ -413,11 +548,69 @@ pub fn uninstall_hdr_bank_from_dir(dir: &std::path::Path) -> Result<usize, Displ
     Ok(paths.len())
 }
 
+/// Outcome of installing an on-demand custom non-bank `MHC2` `.icm` profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomMhc2InstallOutcome {
+    AlreadyInstalled,
+    InstalledDirect,
+    InstalledElevated,
+}
+
+/// Returns `true` when `filename` is a single safe basename installed in `dir`.
+#[must_use]
+pub fn is_mhc2_profile_installed_in(dir: &std::path::Path, filename: &str) -> bool {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut comps = std::path::Path::new(trimmed).components();
+    let is_single_normal = matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    is_single_normal && dir.join(trimmed).is_file()
+}
+
+/// Writes a custom non-bank `MHC2` `.icm` profile into `dir` without invoking Windows APIs.
+pub fn install_custom_mhc2_profile_to_dir(
+    dir: &std::path::Path,
+    rgb_multiplier: [f32; 3],
+    software_brightness: f32,
+) -> Result<CustomMhc2Key, DisplayError> {
+    let key = CustomMhc2Key::from_state(rgb_multiplier, software_brightness);
+    std::fs::create_dir_all(dir).map_err(|e| {
+        DisplayError::BackendFailure(format!(
+            "failed to create color profile directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    let bytes = encode_custom_profile(key);
+    let dest = dir.join(key.filename());
+    std::fs::write(&dest, bytes).map_err(|e| {
+        DisplayError::BackendFailure(format!(
+            "failed to write custom MHC2 profile {}: {e}",
+            dest.display()
+        ))
+    })?;
+    Ok(key)
+}
+
 fn encode_key_profile(key: QuantizedMhc2Key) -> Vec<u8> {
     let rgb = kelvin_to_rgb(f64::from(key.kelvin));
     let sw = f32::from(key.brightness_pct) / 100.0;
     let desc = format!("Lumos MHC2 {}K {}%", key.kelvin, key.brightness_pct);
     encode_mhc2_icc_profile(&desc, rgb, sw)
+}
+
+fn encode_custom_profile(key: CustomMhc2Key) -> Vec<u8> {
+    let desc = format!(
+        "Lumos MHC2 Custom RGB({:.3},{:.3},{:.3}) {}%",
+        f32::from(key.r_milli) / 1000.0,
+        f32::from(key.g_milli) / 1000.0,
+        f32::from(key.b_milli) / 1000.0,
+        key.brightness_pct
+    );
+    encode_mhc2_icc_profile(&desc, key.rgb_multiplier(), key.software_brightness())
 }
 
 /// Returns `true` when Lumos's quantized 460-entry `MHC2` ICC bank is installed in Windows Color System.
@@ -432,6 +625,52 @@ pub fn are_hdr_profiles_installed() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Returns `true` when the named `MHC2` `.icm` file is installed in the Windows system color directory.
+#[must_use]
+pub fn is_mhc2_profile_installed(filename: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win::system_color_directory()
+            .map(|dir| is_mhc2_profile_installed_in(&dir, filename))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = filename;
+        false
+    }
+}
+
+/// Installs an on-demand custom non-bank `MHC2` `.icm` profile into Windows Color System,
+/// requesting UAC elevation via `ShellExecuteExW("runas")` only when called interactively
+/// from an unelevated process. Never call automatically during startup or animation ticks.
+pub fn install_custom_mhc2_profile(
+    rgb_multiplier: [f32; 3],
+    software_brightness: f32,
+    already_elevated_attempt: bool,
+) -> Result<CustomMhc2InstallOutcome, DisplayError> {
+    let key = CustomMhc2Key::from_state(rgb_multiplier, software_brightness);
+    install_custom_mhc2_key(key, already_elevated_attempt)
+}
+
+/// Installs a specific [`CustomMhc2Key`] into Windows Color System (requesting UAC on `ERROR_ACCESS_DENIED`).
+pub fn install_custom_mhc2_key(
+    key: CustomMhc2Key,
+    already_elevated_attempt: bool,
+) -> Result<CustomMhc2InstallOutcome, DisplayError> {
+    #[cfg(windows)]
+    {
+        win::install_custom_mhc2_key_system(key, already_elevated_attempt)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, already_elevated_attempt);
+        Err(DisplayError::Unsupported(
+            "MHC2 custom profile installation is only supported on Windows".to_string(),
+        ))
     }
 }
 
@@ -454,23 +693,41 @@ pub fn setup_hdr_profiles(
     }
 }
 
+#[cfg(all(windows, test))]
+pub(crate) use win::query_display_associated_profiles;
+#[cfg(windows)]
+pub(crate) use win::{
+    apply_display_profile_association, query_display_default_profile,
+    restore_display_profile_association,
+};
+
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
 
-    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
-    use windows::Win32::UI::ColorSystem::{
-        GetColorDirectoryW, InstallColorProfileW, UninstallColorProfileW,
+    use tracing::debug;
+    use windows::Win32::Foundation::{
+        E_INVALIDARG, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+        ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HLOCAL, LUID, LocalFree, WIN32_ERROR,
     };
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::ColorSystem::{
+        COLORPROFILESUBTYPE, CPST_EXTENDED_DISPLAY_COLOR_MODE, CPST_RGB_WORKING_SPACE,
+        CPST_STANDARD_DISPLAY_COLOR_MODE, CPT_ICC, ColorProfileAddDisplayAssociation,
+        ColorProfileGetDisplayDefault, ColorProfileGetDisplayList,
+        ColorProfileRemoveDisplayAssociation, ColorProfileSetDisplayDefaultAssociation,
+        GetColorDirectoryW, InstallColorProfileW, UninstallColorProfileW,
+        WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+    };
+    use windows::core::{HRESULT, PCWSTR, PWSTR};
 
     use super::{
-        HdrSetupOutcome, are_hdr_profiles_installed_in, collect_lumos_mhc2_paths,
-        encode_key_profile, quantized_bank_keys,
+        CustomMhc2InstallOutcome, CustomMhc2Key, HdrSetupOutcome, are_hdr_profiles_installed_in,
+        collect_lumos_mhc2_paths, encode_custom_profile, encode_key_profile,
+        is_lumos_mhc2_filename, is_mhc2_profile_installed_in, quantized_bank_keys,
     };
-    use crate::DisplayError;
+    use crate::{DisplayError, Mhc2ColorMode};
 
     struct TempDirGuard(PathBuf);
 
@@ -594,6 +851,66 @@ mod win {
         }
     }
 
+    pub(super) fn install_custom_mhc2_key_system(
+        key: CustomMhc2Key,
+        already_elevated_attempt: bool,
+    ) -> Result<CustomMhc2InstallOutcome, DisplayError> {
+        let color_dir = system_color_directory()?;
+        let filename = key.filename();
+        if is_mhc2_profile_installed_in(&color_dir, &filename) {
+            return Ok(CustomMhc2InstallOutcome::AlreadyInstalled);
+        }
+
+        let stage_dir = TempDirGuard(
+            std::env::temp_dir().join(format!("lumos_mhc2_custom_stage_{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&stage_dir.0).map_err(|e| {
+            DisplayError::BackendFailure(format!(
+                "failed to create custom MHC2 staging directory {}: {e}",
+                stage_dir.0.display()
+            ))
+        })?;
+        let staged_path = stage_dir.0.join(&filename);
+        std::fs::write(&staged_path, encode_custom_profile(key)).map_err(|e| {
+            DisplayError::BackendFailure(format!(
+                "failed to write staged custom MHC2 profile {}: {e}",
+                staged_path.display()
+            ))
+        })?;
+        let wide = os_str_to_wide_null(staged_path.as_os_str());
+        // SAFETY: `wide` points to a valid NUL-terminated UTF-16 path.
+        let ok = unsafe { InstallColorProfileW(PCWSTR::null(), PCWSTR(wide.as_ptr())) };
+        if !ok.as_bool() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
+                drop(stage_dir);
+                let params = format!(
+                    "--install-custom-mhc2 {} --install-custom-mhc2-elevated",
+                    key.to_cli_spec()
+                );
+                ensure_elevated(already_elevated_attempt, "installing custom", &params)?;
+                if is_mhc2_profile_installed_in(&color_dir, &filename) {
+                    return Ok(CustomMhc2InstallOutcome::InstalledElevated);
+                }
+                return Err(DisplayError::BackendFailure(format!(
+                    "elevated helper completed but custom MHC2 profile {filename} is still missing"
+                )));
+            }
+            return Err(DisplayError::BackendFailure(format!(
+                "InstallColorProfileW failed for {filename}: {err}"
+            )));
+        }
+
+        if is_mhc2_profile_installed_in(&color_dir, &filename) {
+            Ok(CustomMhc2InstallOutcome::InstalledDirect)
+        } else {
+            Err(DisplayError::BackendFailure(format!(
+                "InstallColorProfileW finished but {filename} is not present in {}",
+                color_dir.display()
+            )))
+        }
+    }
+
     fn uninstall_system_bank(
         already_elevated_attempt: bool,
     ) -> Result<HdrSetupOutcome, DisplayError> {
@@ -698,6 +1015,359 @@ mod win {
 
     fn os_str_to_wide_null(val: &OsStr) -> Vec<u16> {
         val.encode_wide().chain(Some(0)).collect()
+    }
+
+    struct LocalPwstrGuard(PWSTR);
+
+    impl Drop for LocalPwstrGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated via `LocalAlloc` by `ColorProfileGetDisplayDefault`.
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0.cast())));
+                }
+            }
+        }
+    }
+
+    struct LocalDisplayListGuard {
+        ptr: *mut PWSTR,
+        count: u32,
+    }
+
+    impl LocalDisplayListGuard {
+        fn names(&self) -> Vec<String> {
+            if self.ptr.is_null() || self.count == 0 {
+                return Vec::new();
+            }
+            // SAFETY: `self.ptr` points to `self.count` valid `PWSTR` elements until `self` drops.
+            let entries = unsafe { std::slice::from_raw_parts(self.ptr, self.count as usize) };
+            entries
+                .iter()
+                .filter(|p| !p.is_null())
+                // SAFETY: Each non-null `PWSTR` entry points to a NUL-terminated UTF-16 string.
+                .map(|&p| unsafe { read_pwstr_bounded(p) })
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+    }
+
+    impl Drop for LocalDisplayListGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` was allocated as one `LocalAlloc` block by `ColorProfileGetDisplayList`.
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.ptr.cast())));
+                }
+            }
+        }
+    }
+
+    /// Reads a NUL-terminated UTF-16 string returned by `mscms.dll` with a hard upper bound.
+    unsafe fn read_pwstr_bounded(ptr: PWSTR) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 32_768 {
+            // SAFETY: Caller guarantees `ptr` points to a NUL-terminated UTF-16 buffer.
+            let ch = unsafe { *ptr.0.add(len) };
+            if ch == 0 {
+                break;
+            }
+            len += 1;
+        }
+        // SAFETY: `ptr.0` contains `len` initialized `u16` code units prior to NUL.
+        let slice = unsafe { std::slice::from_raw_parts(ptr.0, len) };
+        String::from_utf16_lossy(slice).trim().to_string()
+    }
+
+    fn hresult_matches_win32(hr: HRESULT, win32: WIN32_ERROR) -> bool {
+        let code = hr.0 as u32;
+        code == (0x8007_0000 | win32.0) || code == win32.0
+    }
+
+    fn is_not_found_hr(hr: HRESULT) -> bool {
+        hresult_matches_win32(hr, ERROR_FILE_NOT_FOUND)
+            || hresult_matches_win32(hr, ERROR_NOT_FOUND)
+    }
+
+    fn is_unsupported_subtype_hr(hr: HRESULT) -> bool {
+        hr == E_INVALIDARG || hresult_matches_win32(hr, ERROR_NOT_SUPPORTED)
+    }
+
+    fn subtypes_for_mode(mode: Mhc2ColorMode) -> &'static [COLORPROFILESUBTYPE] {
+        match mode {
+            Mhc2ColorMode::Extended => &[CPST_EXTENDED_DISPLAY_COLOR_MODE],
+            Mhc2ColorMode::Standard => &[CPST_STANDARD_DISPLAY_COLOR_MODE, CPST_RGB_WORKING_SPACE],
+        }
+    }
+
+    pub(crate) fn query_display_default_profile(
+        adapter_id: LUID,
+        source_id: u32,
+        mode: Mhc2ColorMode,
+    ) -> Result<Option<String>, DisplayError> {
+        let subtypes = subtypes_for_mode(mode);
+        let mut last_err = None;
+
+        for (idx, &subtype) in subtypes.iter().enumerate() {
+            // SAFETY: Passing valid `(adapter_id, source_id)` and capturing returned `PWSTR` in RAII guard.
+            let res = unsafe {
+                ColorProfileGetDisplayDefault(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    adapter_id,
+                    source_id,
+                    CPT_ICC,
+                    subtype,
+                )
+            };
+            match res {
+                Ok(pwstr) => {
+                    let guard = LocalPwstrGuard(pwstr);
+                    // SAFETY: `guard.0` is a valid `mscms.dll`-allocated `PWSTR` until `guard` drops.
+                    let name = unsafe { read_pwstr_bounded(guard.0) };
+                    if name.is_empty() || is_lumos_mhc2_filename(&name) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(name));
+                }
+                Err(err) if is_not_found_hr(err.code()) => {
+                    return Ok(None);
+                }
+                Err(err) if idx + 1 < subtypes.len() && is_unsupported_subtype_hr(err.code()) => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    return Err(DisplayError::BackendFailure(format!(
+                        "ColorProfileGetDisplayDefault failed (source_id={source_id}, mode={mode:?}): {err}"
+                    )));
+                }
+            }
+        }
+
+        match last_err {
+            Some(err) => Err(DisplayError::BackendFailure(format!(
+                "ColorProfileGetDisplayDefault unsupported for source_id={source_id}: {err}"
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn query_display_associated_profiles(
+        adapter_id: LUID,
+        source_id: u32,
+    ) -> Result<Vec<String>, DisplayError> {
+        let mut list_ptr: *mut PWSTR = std::ptr::null_mut();
+        let mut count = 0u32;
+        // SAFETY: Output pointers are stack storage; returned `list_ptr` is wrapped in `LocalDisplayListGuard`.
+        let res = unsafe {
+            ColorProfileGetDisplayList(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                adapter_id,
+                source_id,
+                &mut list_ptr,
+                &mut count,
+            )
+        };
+        let guard = LocalDisplayListGuard {
+            ptr: list_ptr,
+            count,
+        };
+        match res {
+            Ok(()) => Ok(guard.names()),
+            Err(err) if is_not_found_hr(err.code()) => Ok(Vec::new()),
+            Err(err) => Err(DisplayError::BackendFailure(format!(
+                "ColorProfileGetDisplayList failed (source_id={source_id}): {err}"
+            ))),
+        }
+    }
+
+    fn set_display_default_with_fallback(
+        adapter_id: LUID,
+        source_id: u32,
+        mode: Mhc2ColorMode,
+        profile_name: &str,
+    ) -> Result<(), windows::core::Error> {
+        let wide = os_str_to_wide_null(OsStr::new(profile_name));
+        let subtypes = subtypes_for_mode(mode);
+        let mut last_err = None;
+        for (idx, &subtype) in subtypes.iter().enumerate() {
+            // SAFETY: `wide` is NUL-terminated UTF-16 for the duration of the FFI call.
+            let res = unsafe {
+                ColorProfileSetDisplayDefaultAssociation(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    PCWSTR(wide.as_ptr()),
+                    CPT_ICC,
+                    subtype,
+                    adapter_id,
+                    source_id,
+                )
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err) if idx + 1 < subtypes.len() && is_unsupported_subtype_hr(err.code()) => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| windows::core::Error::from(E_INVALIDARG)))
+    }
+
+    fn remove_display_association_ignoring_missing(
+        adapter_id: LUID,
+        source_id: u32,
+        mode: Mhc2ColorMode,
+        profile_name: &str,
+    ) -> Result<(), DisplayError> {
+        let wide = os_str_to_wide_null(OsStr::new(profile_name));
+        let is_advanced = matches!(mode, Mhc2ColorMode::Extended);
+        // SAFETY: `wide` is NUL-terminated UTF-16 for the duration of the call.
+        let res = unsafe {
+            ColorProfileRemoveDisplayAssociation(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                PCWSTR(wide.as_ptr()),
+                adapter_id,
+                source_id,
+                is_advanced,
+            )
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if is_not_found_hr(err.code()) => Ok(()),
+            Err(err) => Err(DisplayError::BackendFailure(format!(
+                "ColorProfileRemoveDisplayAssociation failed for '{profile_name}' (source_id={source_id}): {err}"
+            ))),
+        }
+    }
+
+    pub(crate) fn apply_display_profile_association(
+        adapter_id: LUID,
+        source_id: u32,
+        mode: Mhc2ColorMode,
+        profile_name: &str,
+        prev_lumos_profile: Option<&str>,
+    ) -> Result<(), DisplayError> {
+        let wide = os_str_to_wide_null(OsStr::new(profile_name));
+        let is_advanced = matches!(mode, Mhc2ColorMode::Extended);
+
+        // SAFETY: `wide` is NUL-terminated UTF-16 for the duration of `ColorProfileAddDisplayAssociation`.
+        let add_res = unsafe {
+            ColorProfileAddDisplayAssociation(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                PCWSTR(wide.as_ptr()),
+                adapter_id,
+                source_id,
+                true,
+                is_advanced,
+            )
+        };
+        let already_exists = match &add_res {
+            Ok(()) => false,
+            Err(err) if hresult_matches_win32(err.code(), ERROR_ALREADY_EXISTS) => true,
+            Err(err) => {
+                return Err(DisplayError::BackendFailure(format!(
+                    "ColorProfileAddDisplayAssociation failed for '{profile_name}' (source_id={source_id}, mode={mode:?}): {err}"
+                )));
+            }
+        };
+
+        if let Err(err) =
+            set_display_default_with_fallback(adapter_id, source_id, mode, profile_name)
+        {
+            if !already_exists
+                && matches!(mode, Mhc2ColorMode::Standard)
+                && is_unsupported_subtype_hr(err.code())
+            {
+                debug!(
+                    profile = %profile_name,
+                    source_id,
+                    error = %err,
+                    "ColorProfileSetDisplayDefaultAssociation subtype unsupported on SDR; relying on ColorProfileAddDisplayAssociation default"
+                );
+            } else {
+                return Err(DisplayError::BackendFailure(format!(
+                    "ColorProfileSetDisplayDefaultAssociation failed for '{profile_name}' (source_id={source_id}, mode={mode:?}): {err}"
+                )));
+            }
+        }
+
+        if let Some(prev) = prev_lumos_profile
+            && !prev.eq_ignore_ascii_case(profile_name)
+            && let Err(err) =
+                remove_display_association_ignoring_missing(adapter_id, source_id, mode, prev)
+        {
+            debug!(
+                prev_profile = %prev,
+                source_id,
+                error = %err,
+                "Failed removing previous Lumos WCS association"
+            );
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn restore_display_profile_association(
+        adapter_id: LUID,
+        source_id: u32,
+        mode: Mhc2ColorMode,
+        active_lumos_profile: Option<&str>,
+        original_default: Option<&str>,
+    ) -> Result<(), DisplayError> {
+        let is_advanced = matches!(mode, Mhc2ColorMode::Extended);
+
+        if let Some(orig) = original_default
+            && !orig.is_empty()
+            && !is_lumos_mhc2_filename(orig)
+            && let Err(err) = set_display_default_with_fallback(adapter_id, source_id, mode, orig)
+        {
+            if is_not_found_hr(err.code()) {
+                let orig_w = os_str_to_wide_null(OsStr::new(orig));
+                // SAFETY: `orig_w` is NUL-terminated UTF-16 for the duration of the call.
+                let add_res = unsafe {
+                    ColorProfileAddDisplayAssociation(
+                        WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                        PCWSTR(orig_w.as_ptr()),
+                        adapter_id,
+                        source_id,
+                        true,
+                        is_advanced,
+                    )
+                };
+                if let Err(add_err) = add_res
+                    && !hresult_matches_win32(add_err.code(), ERROR_ALREADY_EXISTS)
+                {
+                    return Err(DisplayError::BackendFailure(format!(
+                        "failed restoring original WCS profile '{orig}' (source_id={source_id}): {add_err}"
+                    )));
+                }
+                let _ = set_display_default_with_fallback(adapter_id, source_id, mode, orig);
+            } else {
+                return Err(DisplayError::BackendFailure(format!(
+                    "ColorProfileSetDisplayDefaultAssociation restore failed for '{orig}' (source_id={source_id}): {err}"
+                )));
+            }
+        }
+
+        if let Some(lumos) = active_lumos_profile {
+            remove_display_association_ignoring_missing(adapter_id, source_id, mode, lumos)?;
+        }
+
+        if let Ok(associated) = query_display_associated_profiles(adapter_id, source_id) {
+            for name in associated {
+                if is_lumos_mhc2_filename(&name) {
+                    let _ = remove_display_association_ignoring_missing(
+                        adapter_id, source_id, mode, &name,
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 
     #[cfg(test)]
@@ -936,6 +1606,50 @@ mod tests {
             std::fs::read(&vendor_profile).expect("vendor profile must remain untouched"),
             b"keep-me"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mhc2_profile_naming_install_check_and_uninstall_work_deterministically() {
+        let key_a = CustomMhc2Key::from_state([1.0, 0.12, 0.05], 0.60);
+        let key_b = CustomMhc2Key::from_state([1.0, 0.1204, 0.0496], 0.602);
+        assert_eq!(key_a, key_b);
+        assert_eq!(
+            key_a.filename(),
+            "Lumos_MHC2_Custom_1000_0120_0050_060pct.icm"
+        );
+        assert!(is_lumos_mhc2_filename(&key_a.filename()));
+        assert!(!is_bank_mhc2_filename(&key_a.filename()));
+        assert!(is_bank_mhc2_filename("Lumos_MHC2_3400K_80pct.icm"));
+        assert!(!is_bank_mhc2_filename("OtherVendorProfile.icm"));
+
+        let parsed = CustomMhc2Key::parse_cli_spec(&key_a.to_cli_spec()).expect("parse cli spec");
+        assert_eq!(parsed, key_a);
+        assert!(CustomMhc2Key::parse_cli_spec("bad").is_err());
+        assert!(CustomMhc2Key::parse_cli_spec("1001,100,100,60").is_err());
+        assert!(CustomMhc2Key::parse_cli_spec("1000,100,100,5").is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("lumos_mhc2_custom_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let vendor = dir.join("VendorDisplay.icm");
+        std::fs::write(&vendor, b"vendor").expect("write vendor profile");
+        assert!(!is_mhc2_profile_installed_in(&dir, &key_a.filename()));
+
+        let installed = install_custom_mhc2_profile_to_dir(&dir, [1.0, 0.12, 0.05], 0.60)
+            .expect("install custom");
+        assert_eq!(installed, key_a);
+        assert!(is_mhc2_profile_installed_in(&dir, &key_a.filename()));
+        assert!(!is_mhc2_profile_installed_in(&dir, "../escape.icm"));
+
+        // `--setup-hdr --uninstall` cleanup removes custom Lumos profiles too while preserving vendor `.icm`.
+        let removed = uninstall_hdr_bank_from_dir(&dir).expect("uninstall lumos profiles");
+        assert_eq!(removed, 1);
+        assert!(!is_mhc2_profile_installed_in(&dir, &key_a.filename()));
+        assert_eq!(std::fs::read(&vendor).unwrap(), b"vendor");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

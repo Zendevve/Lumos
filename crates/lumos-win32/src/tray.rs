@@ -398,7 +398,11 @@ impl LumosTray {
         Ok(this)
     }
 
-    fn record_debounced(slot: &Cell<Option<Instant>>, action: TrayAction, actions: &mut Vec<TrayAction>) {
+    fn record_debounced(
+        slot: &Cell<Option<Instant>>,
+        action: TrayAction,
+        actions: &mut Vec<TrayAction>,
+    ) {
         let now = Instant::now();
         if let Some(prev) = slot.get()
             && now.duration_since(prev) < OPEN_UI_DEBOUNCE
@@ -414,7 +418,11 @@ impl LumosTray {
     }
 
     fn record_open_dashboard(&self, actions: &mut Vec<TrayAction>) {
-        Self::record_debounced(&self.last_open_dashboard, TrayAction::OpenDashboard, actions);
+        Self::record_debounced(
+            &self.last_open_dashboard,
+            TrayAction::OpenDashboard,
+            actions,
+        );
     }
 
     fn apply_menu_state(&self, update: &TrayStateUpdate) {
