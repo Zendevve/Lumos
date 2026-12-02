@@ -32,6 +32,7 @@ use crate::logic::{
     format_solar_countdown_at, format_solar_phase_label, format_status_pill, is_status_paused,
     normalize_hhmm, parse_coordinates, should_show_hdr_setup_banner,
 };
+use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
     CurveDragTarget, CurveEditLayer, CurveHitQuery, ScheduleCurve24h, ScheduleCurveDragTracker,
     build_schedule_hardware_brightness_patch, build_transition_minutes_patch,
@@ -108,8 +109,31 @@ pub(crate) struct LumosDashboardView {
     sunset_input: Entity<InputState>,
     transition_input: Entity<InputState>,
     inputs_hydrated: bool,
+    profiles: ProfilesTabState,
 
     _subscriptions: Vec<Subscription>,
+}
+
+impl ProfilesTabHost for LumosDashboardView {
+    fn profiles_tab(&self) -> &ProfilesTabState {
+        &self.profiles
+    }
+
+    fn profiles_tab_mut(&mut self) -> &mut ProfilesTabState {
+        &mut self.profiles
+    }
+
+    fn shared_state(&self) -> &Entity<UiSharedState> {
+        &self.shared
+    }
+
+    fn uac_reactivate_target(&self) -> Option<UacReactivateTarget> {
+        Some(UacReactivateTarget {
+            window_handle: self.window_handle,
+            hwnd: self.hwnd,
+            flyout: None,
+        })
+    }
 }
 
 impl Focusable for LumosDashboardView {
@@ -137,6 +161,8 @@ impl LumosDashboardView {
         let transition_input = cx.new(|cx| InputState::new(window, cx).placeholder("45"));
 
         let mut subscriptions = Vec::new();
+        let (profiles, profile_subs) = ProfilesTabState::new(window, cx);
+        subscriptions.extend(profile_subs);
 
         for coord_input in [&lat_input, &lon_input] {
             subscriptions.push(cx.subscribe_in(
@@ -224,11 +250,13 @@ impl LumosDashboardView {
             sunset_input,
             transition_input,
             inputs_hydrated: false,
+            profiles,
             _subscriptions: subscriptions,
         };
 
         if let Some(cfg) = &initial_config {
             view.hydrate_inputs(cfg, window, cx);
+            view.profiles.reconcile_with_config(cfg);
             view.inputs_hydrated = true;
         }
 
@@ -258,13 +286,26 @@ impl LumosDashboardView {
 
         if saved_rev != self.seen_saved_revision {
             self.seen_saved_revision = saved_rev;
-            self.local_feedback = Some(("Schedule saved".to_owned(), false));
+            match self.active_tab {
+                DashboardTab::ProfilesAndApps => {
+                    self.profiles.set_feedback("Saved changes", false);
+                }
+                _ => {
+                    self.local_feedback = Some(("Schedule saved".to_owned(), false));
+                }
+            }
         } else if let Some((msg, true)) = rpc_feedback {
-            self.local_feedback = Some((msg, true));
+            if self.active_tab == DashboardTab::ProfilesAndApps {
+                self.profiles.set_feedback(msg, true);
+            } else {
+                self.local_feedback = Some((msg, true));
+            }
         }
 
         if let Some(cfg) = &cfg {
-            let any_focused = self.any_schedule_input_focused(window, cx);
+            self.profiles.reconcile_with_config(cfg);
+            let any_focused = self.any_schedule_input_focused(window, cx)
+                || self.profiles.any_input_focused(window, cx);
             if !self.inputs_hydrated || !any_focused {
                 self.hydrate_inputs(cfg, window, cx);
                 self.inputs_hydrated = true;
@@ -1523,86 +1564,6 @@ impl LumosDashboardView {
         )
     }
 
-    fn render_profiles_placeholder(&self, config: Option<&LumosConfig>) -> impl IntoElement {
-        let mut rows = Vec::new();
-        if let Some(cfg) = config {
-            for (name, prof) in &cfg.profiles {
-                rows.push(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_hairline())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme::text_primary())
-                                .child(SharedString::from(format!("Profile: {name}"))),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!(
-                                    "{}K • SW {}%{}",
-                                    prof.kelvin,
-                                    prof.software_brightness,
-                                    prof.hardware_brightness
-                                        .map_or_else(String::new, |hw| format!(" • HW {hw}%"))
-                                )),
-                        ),
-                );
-            }
-            for rule in &cfg.app_rules {
-                rows.push(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_hairline())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme::text_primary())
-                                .child(SharedString::from(format!(
-                                    "App Rule: {}",
-                                    rule.process_name
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!(
-                                    "{:?}{}",
-                                    rule.action,
-                                    rule.profile_name
-                                        .as_deref()
-                                        .map_or_else(String::new, |p| format!(" ({p})"))
-                                )),
-                        ),
-                );
-            }
-        }
-
-        placeholder_tab_card(
-            "Preset Profiles & App Rules",
-            "Full Preset Profile CRUD (including Custom Tint) and Foreground App Rule management arrive in the Profiles & Apps editor (#7).",
-            rows,
-            "No custom profiles or app rules configured yet.",
-        )
-    }
-
     fn render_hotkeys_placeholder(&self, config: Option<&LumosConfig>) -> impl IntoElement {
         let mut rows = Vec::new();
         if let Some(cfg) = config {
@@ -1658,15 +1619,26 @@ impl LumosDashboardView {
 
 impl Render for LumosDashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (connection, status, config, gamma_status, uac_in_progress, hdr_setup_notice) = {
+        let (
+            connection,
+            status,
+            config,
+            running_apps,
+            gamma_status,
+            uac_in_progress,
+            hdr_setup_notice,
+            custom_mhc2_notice,
+        ) = {
             let s = self.shared.read(cx);
             (
                 s.connection.clone(),
                 s.status.clone(),
                 s.config.clone(),
+                s.running_apps.clone(),
                 s.gamma_status,
                 s.uac_in_progress,
                 s.hdr_setup_notice.clone(),
+                s.custom_mhc2_notice.clone(),
             )
         };
 
@@ -1758,9 +1730,14 @@ impl Render for LumosDashboardView {
                                     .when(
                                         self.active_tab == DashboardTab::ProfilesAndApps,
                                         |this| {
-                                            this.child(
-                                                self.render_profiles_placeholder(config.as_ref()),
-                                            )
+                                            this.child(self.profiles.render(
+                                                status.as_ref(),
+                                                config.as_ref(),
+                                                &running_apps,
+                                                uac_in_progress,
+                                                custom_mhc2_notice.as_ref(),
+                                                cx,
+                                            ))
                                         },
                                     )
                                     .when(

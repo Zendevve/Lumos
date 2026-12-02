@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use lumos_core::config::{
     AppRule, AppRuleAction, BackendOverride, CustomTintConfig, LumosConfig, MonitorConfig,
-    ScheduleMode,
+    ScheduleMode, canonical_builtin_profile_name,
 };
 use lumos_core::ipc::{
     ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, SetOverrideParams,
@@ -595,7 +595,7 @@ fn parse_pause_like_source(active_source: &str) -> Option<(&'static str, Option<
     None
 }
 
-fn extract_app_rule_profile_label(active_source: &str) -> Option<String> {
+fn extract_app_rule_profile_parts(active_source: &str) -> Option<(String, String)> {
     const PROC: &str = "__LUMOS_PROC__";
     const PROF: &str = "__LUMOS_PROF__";
     let template = OverrideSource::AppRule {
@@ -608,11 +608,53 @@ fn extract_app_rule_profile_label(active_source: &str) -> Option<String> {
     let rest = active_source.strip_prefix(prefix)?;
     let rest = rest.strip_suffix(suffix)?;
     let (proc_name, prof_name) = rest.split_once(mid)?;
+    Some((proc_name.trim().to_owned(), prof_name.trim().to_owned()))
+}
+
+fn extract_app_rule_profile_label(active_source: &str) -> Option<String> {
+    let (proc_name, prof_name) = extract_app_rule_profile_parts(active_source)?;
     Some(format!(
         "{} ({})",
-        shorten_label(proc_name.trim(), 12),
-        shorten_label(prof_name.trim(), 10)
+        shorten_label(&proc_name, 12),
+        shorten_label(&prof_name, 10)
     ))
+}
+
+/// Returns the foreground executable name if an [`AppRule`] is currently active.
+#[must_use]
+pub fn active_app_rule_process(status: &DaemonStatus) -> Option<String> {
+    if let Some((proc_name, _)) = extract_app_rule_profile_parts(&status.active_source) {
+        return Some(proc_name);
+    }
+    if let Some(("app", Some(proc_name))) = parse_pause_like_source(&status.active_source)
+        && !proc_name.is_empty()
+    {
+        return Some(proc_name);
+    }
+    None
+}
+
+/// Formats a Preset Profile name into a clean display label (`"warm"` -> `"Warm"`).
+#[must_use]
+pub fn format_profile_display_name(name: &str) -> String {
+    let trimmed = name.trim();
+    match canonical_builtin_profile_name(trimmed) {
+        Some("warm") => "Warm".to_owned(),
+        Some("reading") => "Reading".to_owned(),
+        Some("darkroom") => "Darkroom".to_owned(),
+        Some("movie") => "Movie".to_owned(),
+        Some("neutral") => "Neutral".to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// Returns the active manual Preset Profile name if a `ManualProfile` tier is active.
+#[must_use]
+pub fn active_profile_name(status: &DaemonStatus) -> Option<String> {
+    if is_status_paused(status) {
+        return None;
+    }
+    extract_profile_name(&status.active_source)
 }
 
 fn extract_profile_name(active_source: &str) -> Option<String> {
@@ -673,14 +715,7 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
     }
 
     if let Some(profile) = extract_profile_name(&status.active_source) {
-        let title = match profile.to_ascii_lowercase().as_str() {
-            "warm" => "Warm",
-            "darkroom" => "Darkroom",
-            "neutral" => "Neutral",
-            "reading" => "Reading",
-            "movie" => "Movie",
-            _ => profile.as_str(),
-        };
+        let title = format_profile_display_name(&profile);
         return (format!("Manual • {title}"), StatusTone::Override);
     }
 
@@ -773,19 +808,15 @@ fn shorten_label(text: &str, max_chars: usize) -> String {
 /// Identifies which of the 4 quick-preset pills (`auto`, `warm`, `darkroom`, `neutral`) is active.
 #[must_use]
 pub fn active_preset_key(status: &DaemonStatus) -> Option<&'static str> {
-    if is_status_paused(status) {
-        return None;
-    }
-
-    if let Some(profile) = extract_profile_name(&status.active_source) {
-        return match profile.to_ascii_lowercase().as_str() {
-            "warm" => Some("warm"),
-            "darkroom" => Some("darkroom"),
-            "neutral" => Some("neutral"),
+    if let Some(profile) = active_profile_name(status) {
+        return match canonical_builtin_profile_name(&profile) {
+            Some("warm") => Some("warm"),
+            Some("darkroom") => Some("darkroom"),
+            Some("neutral") => Some("neutral"),
             _ => None,
         };
     }
-    if status.active_source == OverrideSource::Scheduled.label() {
+    if !is_status_paused(status) && status.active_source == OverrideSource::Scheduled.label() {
         Some("auto")
     } else {
         None
@@ -1200,14 +1231,7 @@ pub fn format_rule_action_label(rule: &AppRule) -> String {
     match rule.action {
         AppRuleAction::Pause => "Pause".to_owned(),
         AppRuleAction::Profile => match rule.profile_name.as_deref() {
-            Some(name) if !name.trim().is_empty() => match name.to_ascii_lowercase().as_str() {
-                "warm" => "Warm".to_owned(),
-                "darkroom" => "Darkroom".to_owned(),
-                "neutral" => "Neutral".to_owned(),
-                "reading" => "Reading".to_owned(),
-                "movie" => "Movie".to_owned(),
-                _ => name.trim().to_owned(),
-            },
+            Some(name) if !name.trim().is_empty() => format_profile_display_name(name),
             _ => "Neutral".to_owned(),
         },
     }
