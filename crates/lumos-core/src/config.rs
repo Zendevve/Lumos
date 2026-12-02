@@ -16,6 +16,27 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// Canonical built-in Preset Profile names supported by Lumos.
 pub const BUILTIN_PROFILE_NAMES: [&str; 5] = ["warm", "reading", "darkroom", "movie", "neutral"];
 
+/// Minimum allowed per-monitor color temperature calibration offset in Kelvin.
+pub const MIN_KELVIN_OFFSET: i32 = -2000;
+/// Maximum allowed per-monitor color temperature calibration offset in Kelvin.
+pub const MAX_KELVIN_OFFSET: i32 = 2000;
+/// Minimum allowed per-monitor brightness calibration offset in percentage points.
+pub const MIN_BRIGHTNESS_OFFSET: i32 = -50;
+/// Maximum allowed per-monitor brightness calibration offset in percentage points.
+pub const MAX_BRIGHTNESS_OFFSET: i32 = 50;
+
+/// Clamps a per-monitor Kelvin calibration offset to `-2000..=2000`.
+#[must_use]
+pub fn clamp_kelvin_offset(offset: i32) -> i32 {
+    offset.clamp(MIN_KELVIN_OFFSET, MAX_KELVIN_OFFSET)
+}
+
+/// Clamps a per-monitor brightness calibration offset to `-50..=50`.
+#[must_use]
+pub fn clamp_brightness_offset(offset: i32) -> i32 {
+    offset.clamp(MIN_BRIGHTNESS_OFFSET, MAX_BRIGHTNESS_OFFSET)
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("I/O error accessing config: {0}")]
@@ -537,6 +558,18 @@ impl LumosConfig {
                     "monitor key in [monitors] cannot be empty".to_string(),
                 ));
             }
+            if !(MIN_KELVIN_OFFSET..=MAX_KELVIN_OFFSET).contains(&mon.kelvin_offset) {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.kelvin_offset ({}) must be within {MIN_KELVIN_OFFSET}..={MAX_KELVIN_OFFSET}",
+                    mon.kelvin_offset
+                )));
+            }
+            if !(MIN_BRIGHTNESS_OFFSET..=MAX_BRIGHTNESS_OFFSET).contains(&mon.brightness_offset) {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.brightness_offset ({}) must be within {MIN_BRIGHTNESS_OFFSET}..={MAX_BRIGHTNESS_OFFSET}",
+                    mon.brightness_offset
+                )));
+            }
             validate_rgb_array(
                 &format!("monitors.{id}.custom_tint"),
                 [mon.custom_tint.r, mon.custom_tint.g, mon.custom_tint.b],
@@ -1001,5 +1034,72 @@ profile_name = "color_accurate_neutral"
             empty_name_cfg.validate(),
             Err(ConfigError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn monitor_calibration_offsets_and_custom_tint_validate_bounds() {
+        let valid_edges = r#"
+schema_version = 1
+[monitors."MON_MIN"]
+friendly_name = "Left"
+kelvin_offset = -2000
+brightness_offset = -50
+custom_tint = { enabled = true, r = 0.0, g = 0.5, b = 1.0 }
+
+[monitors."MON_MAX"]
+friendly_name = "Right"
+kelvin_offset = 2000
+brightness_offset = 50
+custom_tint = { enabled = false, r = 1.0, g = 0.0, b = 0.25 }
+"#;
+        assert!(LumosConfig::from_toml_str(valid_edges).is_ok());
+
+        for bad_kelvin in [-2001, 2001] {
+            let raw = format!(
+                r#"
+schema_version = 1
+[monitors."MON_BAD"]
+kelvin_offset = {bad_kelvin}
+"#
+            );
+            let err = LumosConfig::from_toml_str(&raw).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation(_)),
+                "kelvin_offset={bad_kelvin} must fail validation"
+            );
+        }
+
+        for bad_bright in [-51, 51] {
+            let raw = format!(
+                r#"
+schema_version = 1
+[monitors."MON_BAD"]
+brightness_offset = {bad_bright}
+"#
+            );
+            let err = LumosConfig::from_toml_str(&raw).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation(_)),
+                "brightness_offset={bad_bright} must fail validation"
+            );
+        }
+
+        for bad_tint in [
+            r#"{ enabled = true, r = -0.01, g = 1.0, b = 1.0 }"#,
+            r#"{ enabled = true, r = 1.0, g = 1.01, b = 1.0 }"#,
+        ] {
+            let raw = format!(
+                r#"
+schema_version = 1
+[monitors."MON_BAD"]
+custom_tint = {bad_tint}
+"#
+            );
+            let err = LumosConfig::from_toml_str(&raw).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation(_)),
+                "custom_tint={bad_tint} must fail validation"
+            );
+        }
     }
 }

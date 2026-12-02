@@ -21,7 +21,7 @@ use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, UpdateConfigParams};
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
 use serde_json::{Map, Value, json};
 
-use crate::app_state::{UacReactivateTarget, UiSharedState};
+use crate::app_state::{CustomMhc2InstallTarget, UacReactivateTarget, UiSharedState};
 use crate::ipc_client::UiCommand;
 use crate::logic::{
     MAX_KELVIN, MIN_KELVIN, active_app_rule_process, active_profile_name, build_app_rules_patch,
@@ -912,7 +912,12 @@ impl ProfilesTabState {
         if let Some(key) = needed_custom_key {
             let reactivate = host.uac_reactivate_target();
             shared.update(cx, |s, cx| {
-                s.trigger_install_custom_mhc2(key, target_name, reactivate, cx);
+                s.trigger_install_custom_mhc2(
+                    key,
+                    CustomMhc2InstallTarget::Profile(target_name),
+                    reactivate,
+                    cx,
+                );
             });
         }
         cx.notify();
@@ -944,7 +949,12 @@ impl ProfilesTabState {
         };
         let reactivate = host.uac_reactivate_target();
         host.shared_state().update(cx, |s, cx| {
-            s.trigger_install_custom_mhc2(key, profile_name, reactivate, cx);
+            s.trigger_install_custom_mhc2(
+                key,
+                CustomMhc2InstallTarget::Profile(profile_name),
+                reactivate,
+                cx,
+            );
         });
         cx.notify();
     }

@@ -1,0 +1,2386 @@
+//! Pure calibration/tint/backend view-model logic and GPUI Displays tab for `LumosDashboardView`.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _};
+use gpui_kit::gpui::prelude::FluentBuilder as _;
+use gpui_kit::gpui::{
+    AppContext, Context, Entity, Hsla, IntoElement, ParentElement, SharedString, Styled,
+    Subscription, Window, div, px, rgb,
+};
+use lumos_core::color::kelvin_to_rgb;
+use lumos_core::config::{
+    BackendOverride, CustomTintConfig, LumosConfig, MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET,
+    MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET, MonitorConfig, clamp_brightness_offset,
+    clamp_kelvin_offset,
+};
+use lumos_core::ipc::{ColorBackendKind, DaemonStatus, MonitorStatus};
+use lumos_display::mhc2::CustomMhc2Key;
+use lumos_display::registry::GammaRangeStatus;
+use serde_json::{Value, json};
+
+use crate::app_state::UiSharedState;
+use crate::dashboard::LumosDashboardView;
+use crate::logic::{SliderSyncGuard, build_monitor_sync_patch};
+use crate::{cap_badge, color_mode_accent, pill_button_variant, theme};
+
+/// Per-monitor pure calibration & Custom Tint draft state enforcing release-only config commits.
+#[derive(Debug, Default)]
+pub struct MonitorCalibrationDraft {
+    pub kelvin_offset: i32,
+    pub brightness_offset: i32,
+    pub custom_tint: CustomTintConfig,
+    kelvin_guard: SliderSyncGuard,
+    brightness_guard: SliderSyncGuard,
+    tint_guards: [SliderSyncGuard; 3],
+}
+
+impl MonitorCalibrationDraft {
+    #[must_use]
+    pub fn from_config(cfg: Option<&MonitorConfig>) -> Self {
+        let mut draft = Self::default();
+        if let Some(c) = cfg {
+            draft.kelvin_offset = clamp_kelvin_offset(c.kelvin_offset);
+            draft.brightness_offset = clamp_brightness_offset(c.brightness_offset);
+            draft.custom_tint = sanitize_custom_tint(c.custom_tint.clone());
+        }
+        draft
+    }
+
+    pub fn sync_from_config(&mut self, cfg: Option<&MonitorConfig>, now: Instant) -> bool {
+        let target_k = cfg.map_or(0, |c| clamp_kelvin_offset(c.kelvin_offset));
+        let target_b = cfg.map_or(0, |c| clamp_brightness_offset(c.brightness_offset));
+        let target_tint = cfg
+            .map(|c| sanitize_custom_tint(c.custom_tint.clone()))
+            .unwrap_or_default();
+
+        let mut changed = false;
+        if !self.kelvin_guard.should_suppress_external_sync(now) && self.kelvin_offset != target_k {
+            self.kelvin_offset = target_k;
+            changed = true;
+        }
+        if !self.brightness_guard.should_suppress_external_sync(now)
+            && self.brightness_offset != target_b
+        {
+            self.brightness_offset = target_b;
+            changed = true;
+        }
+        if self.custom_tint.enabled != target_tint.enabled {
+            self.custom_tint.enabled = target_tint.enabled;
+            changed = true;
+        }
+        if !self.tint_guards[0].should_suppress_external_sync(now)
+            && (self.custom_tint.r - target_tint.r).abs() > 1e-4
+        {
+            self.custom_tint.r = target_tint.r;
+            changed = true;
+        }
+        if !self.tint_guards[1].should_suppress_external_sync(now)
+            && (self.custom_tint.g - target_tint.g).abs() > 1e-4
+        {
+            self.custom_tint.g = target_tint.g;
+            changed = true;
+        }
+        if !self.tint_guards[2].should_suppress_external_sync(now)
+            && (self.custom_tint.b - target_tint.b).abs() > 1e-4
+        {
+            self.custom_tint.b = target_tint.b;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn on_kelvin_offset_change(&mut self, raw: f32, now: Instant) -> i32 {
+        let snapped = snap_kelvin_offset(raw);
+        self.kelvin_offset = snapped;
+        self.kelvin_guard.on_change(now);
+        snapped
+    }
+
+    pub fn on_kelvin_offset_release(
+        &mut self,
+        raw: f32,
+        now: Instant,
+        config: &LumosConfig,
+        monitor_id: &str,
+        friendly_name: &str,
+    ) -> Value {
+        let snapped = snap_kelvin_offset(raw);
+        self.kelvin_offset = snapped;
+        self.kelvin_guard.on_release(now);
+        build_monitor_kelvin_offset_patch(config, monitor_id, friendly_name, snapped)
+    }
+
+    pub fn on_brightness_offset_change(&mut self, raw: f32, now: Instant) -> i32 {
+        let clamped = snap_brightness_offset(raw);
+        self.brightness_offset = clamped;
+        self.brightness_guard.on_change(now);
+        clamped
+    }
+
+    pub fn on_brightness_offset_release(
+        &mut self,
+        raw: f32,
+        now: Instant,
+        config: &LumosConfig,
+        monitor_id: &str,
+        friendly_name: &str,
+    ) -> Value {
+        let clamped = snap_brightness_offset(raw);
+        self.brightness_offset = clamped;
+        self.brightness_guard.on_release(now);
+        build_monitor_brightness_offset_patch(config, monitor_id, friendly_name, clamped)
+    }
+
+    pub fn on_tint_channel_change(&mut self, channel: usize, raw: f32, now: Instant) -> f32 {
+        let val = snap_tint_channel(raw);
+        self.set_tint_channel(channel, val);
+        if let Some(guard) = self.tint_guards.get_mut(channel) {
+            guard.on_change(now);
+        }
+        val
+    }
+
+    pub fn on_tint_channel_release(
+        &mut self,
+        channel: usize,
+        raw: f32,
+        now: Instant,
+        config: &LumosConfig,
+        monitor_id: &str,
+        friendly_name: &str,
+    ) -> Value {
+        let val = snap_tint_channel(raw);
+        self.set_tint_channel(channel, val);
+        if let Some(guard) = self.tint_guards.get_mut(channel) {
+            guard.on_release(now);
+        }
+        build_monitor_custom_tint_patch(config, monitor_id, friendly_name, self.custom_tint.clone())
+    }
+
+    pub fn reset_guards(&mut self) {
+        self.kelvin_guard.reset();
+        self.brightness_guard.reset();
+        for g in &mut self.tint_guards {
+            g.reset();
+        }
+    }
+
+    fn set_tint_channel(&mut self, channel: usize, val: f32) {
+        match channel {
+            0 => self.custom_tint.r = val,
+            1 => self.custom_tint.g = val,
+            2 => self.custom_tint.b = val,
+            _ => {}
+        }
+    }
+
+    #[must_use]
+    pub fn is_kelvin_suppressed(&self, now: Instant) -> bool {
+        self.kelvin_guard.should_suppress_external_sync(now)
+    }
+
+    #[must_use]
+    pub fn is_brightness_suppressed(&self, now: Instant) -> bool {
+        self.brightness_guard.should_suppress_external_sync(now)
+    }
+
+    #[must_use]
+    pub fn is_tint_suppressed(&self, channel: usize, now: Instant) -> bool {
+        self.tint_guards
+            .get(channel)
+            .is_some_and(|g| g.should_suppress_external_sync(now))
+    }
+}
+
+fn snap_kelvin_offset(raw: f32) -> i32 {
+    if !raw.is_finite() {
+        return 0;
+    }
+    let stepped = (raw / 50.0).round() as i32 * 50;
+    clamp_kelvin_offset(stepped)
+}
+
+fn snap_brightness_offset(raw: f32) -> i32 {
+    if !raw.is_finite() {
+        return 0;
+    }
+    clamp_brightness_offset(raw.round() as i32)
+}
+
+fn snap_tint_channel(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return 1.0;
+    }
+    ((raw.clamp(0.0, 1.0) * 100.0).round() / 100.0).clamp(0.0, 1.0)
+}
+
+#[must_use]
+pub fn sanitize_custom_tint(tint: CustomTintConfig) -> CustomTintConfig {
+    let clamp_ch = |v: f32| -> f32 {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    CustomTintConfig {
+        enabled: tint.enabled,
+        r: clamp_ch(tint.r),
+        g: clamp_ch(tint.g),
+        b: clamp_ch(tint.b),
+    }
+}
+
+#[must_use]
+pub fn monitor_config_base(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+) -> MonitorConfig {
+    let mut entry = config
+        .monitors
+        .get(monitor_id)
+        .cloned()
+        .unwrap_or_else(|| MonitorConfig {
+            friendly_name: friendly_name.to_owned(),
+            ..MonitorConfig::default()
+        });
+    if entry.friendly_name.trim().is_empty() && !friendly_name.trim().is_empty() {
+        entry.friendly_name = friendly_name.to_owned();
+    }
+    entry
+}
+
+fn build_monitor_entry_patch(monitor_id: &str, entry: &MonitorConfig) -> Value {
+    json!({
+        "monitors": {
+            monitor_id: entry
+        }
+    })
+}
+
+#[must_use]
+pub fn build_monitor_kelvin_offset_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    kelvin_offset: i32,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.kelvin_offset = clamp_kelvin_offset(kelvin_offset);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+#[must_use]
+pub fn build_monitor_brightness_offset_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    brightness_offset: i32,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.brightness_offset = clamp_brightness_offset(brightness_offset);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+#[must_use]
+pub fn build_monitor_backend_override_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    backend_override: BackendOverride,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.backend_override = backend_override;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+#[must_use]
+pub fn build_monitor_custom_tint_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    custom_tint: CustomTintConfig,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.custom_tint = sanitize_custom_tint(custom_tint);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+pub fn apply_optimistic_monitor_config(
+    config: &mut Option<LumosConfig>,
+    monitor_id: &str,
+    updated: MonitorConfig,
+) {
+    if let Some(cfg) = config.as_mut() {
+        cfg.monitors.insert(monitor_id.to_owned(), updated);
+    }
+}
+
+#[must_use]
+pub fn monitor_uses_mhc2(monitor: &MonitorStatus, mon_cfg: Option<&MonitorConfig>) -> bool {
+    let override_mode = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
+    match override_mode {
+        BackendOverride::Disabled | BackendOverride::Gdi => false,
+        BackendOverride::Mhc2 => true,
+        BackendOverride::Auto => monitor.color_mode().is_advanced(),
+    }
+}
+
+#[must_use]
+pub fn monitor_needs_hdr_bank_setup(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    monitor: &MonitorStatus,
+) -> bool {
+    let mon_cfg = config.and_then(|c| c.monitors.get(&monitor.id));
+    !status.hdr_profiles_installed && monitor_uses_mhc2(monitor, mon_cfg)
+}
+
+#[must_use]
+pub fn monitor_supports_extended_gamma(
+    monitor: &MonitorStatus,
+    mon_cfg: Option<&MonitorConfig>,
+) -> bool {
+    let override_mode = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
+    !monitor.color_mode().is_advanced()
+        && matches!(override_mode, BackendOverride::Auto | BackendOverride::Gdi)
+}
+
+fn extract_active_profile_from_source(source: &str) -> Option<&str> {
+    if let Some(name) = source.strip_prefix("profile:") {
+        Some(name.trim())
+    } else if let Some((_, name)) = source
+        .strip_prefix("app_rule:")
+        .and_then(|s| s.split_once("->"))
+    {
+        Some(name.trim())
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub fn needed_custom_mhc2_key(
+    monitor: &MonitorStatus,
+    config: &LumosConfig,
+    custom_tint_override: Option<&CustomTintConfig>,
+) -> Option<CustomMhc2Key> {
+    let mon_cfg = config.monitors.get(&monitor.id);
+    if !monitor_uses_mhc2(monitor, mon_cfg) {
+        return None;
+    }
+
+    let tint = custom_tint_override
+        .cloned()
+        .or_else(|| mon_cfg.map(|c| c.custom_tint.clone()))
+        .map(sanitize_custom_tint)?;
+    if !tint.enabled {
+        return None;
+    }
+
+    let expected_rgb = kelvin_to_rgb(f64::from(monitor.current_kelvin));
+    let base_rgb = extract_active_profile_from_source(&monitor.override_source)
+        .and_then(|name| config.resolve_profile(name))
+        .and_then(|prof| prof.tint_rgb)
+        .map(|rgb| {
+            let safe = |v: f32| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            };
+            [safe(rgb[0]), safe(rgb[1]), safe(rgb[2])]
+        })
+        .unwrap_or(expected_rgb);
+
+    let effective_rgb = [
+        (base_rgb[0] * tint.r).clamp(0.0, 1.0),
+        (base_rgb[1] * tint.g).clamp(0.0, 1.0),
+        (base_rgb[2] * tint.b).clamp(0.0, 1.0),
+    ];
+    let max_diff = (0..3)
+        .map(|i| (effective_rgb[i] - expected_rgb[i]).abs())
+        .fold(0.0f32, f32::max);
+    if max_diff <= 0.002 {
+        return None;
+    }
+
+    Some(CustomMhc2Key::from_state(
+        effective_rgb,
+        monitor.software_brightness,
+    ))
+}
+
+pub fn reconcile_monitor_drafts(
+    drafts: &mut BTreeMap<String, MonitorCalibrationDraft>,
+    status: Option<&DaemonStatus>,
+    config: Option<&LumosConfig>,
+    now: Instant,
+) -> Vec<String> {
+    let Some(st) = status else {
+        drafts.clear();
+        return Vec::new();
+    };
+
+    let active_ids: std::collections::BTreeSet<&str> =
+        st.monitors.iter().map(|m| m.id.as_str()).collect();
+    drafts.retain(|id, _| active_ids.contains(id.as_str()));
+
+    let mut changed_ids = Vec::new();
+    for mon in &st.monitors {
+        let mon_cfg = config.and_then(|c| c.monitors.get(&mon.id));
+        if let Some(existing) = drafts.get_mut(&mon.id) {
+            if existing.sync_from_config(mon_cfg, now) {
+                changed_ids.push(mon.id.clone());
+            }
+        } else {
+            drafts.insert(
+                mon.id.clone(),
+                MonitorCalibrationDraft::from_config(mon_cfg),
+            );
+            changed_ids.push(mon.id.clone());
+        }
+    }
+    changed_ids
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CustomMhc2Prompt {
+    pub monitor_id: String,
+    pub friendly_name: String,
+    pub key: CustomMhc2Key,
+}
+
+struct MonitorControlEntry {
+    draft: MonitorCalibrationDraft,
+    kelvin_offset_slider: Entity<SliderState>,
+    brightness_offset_slider: Entity<SliderState>,
+    tint_sliders: [Entity<SliderState>; 3],
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Persistent GPUI state for all active monitors on the Dashboard **Displays** tab.
+#[derive(Default)]
+pub(crate) struct DisplaysTabState {
+    monitors: BTreeMap<String, MonitorControlEntry>,
+    pending_custom_prompt: Option<CustomMhc2Prompt>,
+}
+
+impl DisplaysTabState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sync_from_state(
+        &mut self,
+        status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
+        shared: &Entity<UiSharedState>,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some(st) = status else {
+            self.monitors.clear();
+            self.pending_custom_prompt = None;
+            return;
+        };
+
+        let active_ids: std::collections::BTreeSet<&str> =
+            st.monitors.iter().map(|m| m.id.as_str()).collect();
+        self.monitors
+            .retain(|id, _| active_ids.contains(id.as_str()));
+
+        let now = Instant::now();
+        let mut needed_filenames = Vec::new();
+
+        for mon in &st.monitors {
+            let mon_cfg = config.and_then(|c| c.monitors.get(&mon.id));
+            if let Some(cfg) = config
+                && let Some(key) = needed_custom_mhc2_key(mon, cfg, None)
+            {
+                needed_filenames.push(key.filename());
+            }
+
+            if let Some(entry) = self.monitors.get_mut(&mon.id) {
+                let prev_k = entry.draft.kelvin_offset;
+                let prev_b = entry.draft.brightness_offset;
+                let prev_tint = entry.draft.custom_tint.clone();
+                if entry.draft.sync_from_config(mon_cfg, now) {
+                    if entry.draft.kelvin_offset != prev_k {
+                        let val = entry.draft.kelvin_offset as f32;
+                        entry
+                            .kelvin_offset_slider
+                            .update(cx, |s, cx| s.set_value(val, window, cx));
+                    }
+                    if entry.draft.brightness_offset != prev_b {
+                        let val = entry.draft.brightness_offset as f32;
+                        entry
+                            .brightness_offset_slider
+                            .update(cx, |s, cx| s.set_value(val, window, cx));
+                    }
+                    let next_chs = [
+                        entry.draft.custom_tint.r,
+                        entry.draft.custom_tint.g,
+                        entry.draft.custom_tint.b,
+                    ];
+                    let prev_chs = [prev_tint.r, prev_tint.g, prev_tint.b];
+                    for ch in 0..3 {
+                        if (next_chs[ch] - prev_chs[ch]).abs() > 1e-4 {
+                            let val = next_chs[ch];
+                            entry.tint_sliders[ch].update(cx, |s, cx| s.set_value(val, window, cx));
+                        }
+                    }
+                }
+            } else {
+                let entry = Self::create_monitor_entry(&mon.id, mon_cfg, window, cx);
+                self.monitors.insert(mon.id.clone(), entry);
+            }
+        }
+
+        if !needed_filenames.is_empty() {
+            shared.update(cx, |s, cx| {
+                s.ensure_custom_mhc2_checked(needed_filenames, cx);
+            });
+        }
+
+        if let Some(prompt) = &mut self.pending_custom_prompt {
+            let next_key = config.and_then(|cfg| {
+                st.monitors
+                    .iter()
+                    .find(|m| m.id == prompt.monitor_id)
+                    .and_then(|m| needed_custom_mhc2_key(m, cfg, None))
+            });
+            if let Some(key) = next_key {
+                let installed = shared
+                    .read(cx)
+                    .custom_mhc2_installed
+                    .get(&key.filename())
+                    .copied()
+                    .unwrap_or(false);
+                if installed {
+                    self.pending_custom_prompt = None;
+                } else {
+                    prompt.key = key;
+                }
+            } else {
+                self.pending_custom_prompt = None;
+            }
+        }
+    }
+
+    fn create_monitor_entry(
+        monitor_id: &str,
+        mon_cfg: Option<&MonitorConfig>,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) -> MonitorControlEntry {
+        let draft = MonitorCalibrationDraft::from_config(mon_cfg);
+
+        let kelvin_offset_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_KELVIN_OFFSET as f32)
+                .max(MAX_KELVIN_OFFSET as f32)
+                .step(50.0)
+                .default_value(draft.kelvin_offset as f32)
+        });
+        let brightness_offset_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_BRIGHTNESS_OFFSET as f32)
+                .max(MAX_BRIGHTNESS_OFFSET as f32)
+                .step(1.0)
+                .default_value(draft.brightness_offset as f32)
+        });
+        let tint_r = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.01)
+                .default_value(draft.custom_tint.r)
+        });
+        let tint_g = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.01)
+                .default_value(draft.custom_tint.g)
+        });
+        let tint_b = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.01)
+                .default_value(draft.custom_tint.b)
+        });
+
+        let mut subscriptions = Vec::new();
+
+        let id_k = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &kelvin_offset_slider,
+            window,
+            move |view, _, event: &SliderEvent, _window, cx| {
+                Self::on_kelvin_slider_event(view, &id_k, event, cx);
+            },
+        ));
+
+        let id_b = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &brightness_offset_slider,
+            window,
+            move |view, _, event: &SliderEvent, _window, cx| {
+                Self::on_brightness_slider_event(view, &id_b, event, cx);
+            },
+        ));
+
+        let tint_sliders = [tint_r, tint_g, tint_b];
+        for (channel, slider) in tint_sliders.iter().enumerate() {
+            let id_t = monitor_id.to_owned();
+            subscriptions.push(cx.subscribe_in(
+                slider,
+                window,
+                move |view, _, event: &SliderEvent, _window, cx| {
+                    Self::on_tint_slider_event(view, &id_t, channel, event, cx);
+                },
+            ));
+        }
+
+        MonitorControlEntry {
+            draft,
+            kelvin_offset_slider,
+            brightness_offset_slider,
+            tint_sliders,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn load_monitor_config_and_name(
+        view: &LumosDashboardView,
+        monitor_id: &str,
+        cx: &gpui_kit::gpui::App,
+    ) -> Option<(LumosConfig, String)> {
+        let s = view.shared_entity().read(cx);
+        let cfg = s.config.clone()?;
+        let name = monitor_friendly_name(s.status.as_ref(), &cfg, monitor_id);
+        Some((cfg, name))
+    }
+
+    fn commit_optimistic_monitor_patch(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        updated: MonitorConfig,
+        patch: Value,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        view.shared_entity().update(cx, |s, _| {
+            apply_optimistic_monitor_config(&mut s.config, monitor_id, updated);
+        });
+        view.send_config_patch(patch, cx);
+    }
+
+    fn on_kelvin_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry.draft.on_kelvin_offset_change(val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let Some((cfg, friendly_name)) =
+                    Self::load_monitor_config_and_name(view, monitor_id, cx)
+                else {
+                    return;
+                };
+                let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                    return;
+                };
+                let patch = entry.draft.on_kelvin_offset_release(
+                    val.start(),
+                    now,
+                    &cfg,
+                    monitor_id,
+                    &friendly_name,
+                );
+                let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+                updated.kelvin_offset = entry.draft.kelvin_offset;
+                Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+            }
+        }
+    }
+
+    fn on_brightness_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry.draft.on_brightness_offset_change(val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let Some((cfg, friendly_name)) =
+                    Self::load_monitor_config_and_name(view, monitor_id, cx)
+                else {
+                    return;
+                };
+                let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                    return;
+                };
+                let patch = entry.draft.on_brightness_offset_release(
+                    val.start(),
+                    now,
+                    &cfg,
+                    monitor_id,
+                    &friendly_name,
+                );
+                let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+                updated.brightness_offset = entry.draft.brightness_offset;
+                Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+            }
+        }
+    }
+
+    fn on_tint_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        channel: usize,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry
+                        .draft
+                        .on_tint_channel_change(channel, val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let Some((cfg, friendly_name)) =
+                    Self::load_monitor_config_and_name(view, monitor_id, cx)
+                else {
+                    return;
+                };
+                let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                    return;
+                };
+                let patch = entry.draft.on_tint_channel_release(
+                    channel,
+                    val.start(),
+                    now,
+                    &cfg,
+                    monitor_id,
+                    &friendly_name,
+                );
+                let tint = entry.draft.custom_tint.clone();
+                let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+                updated.custom_tint = tint.clone();
+                view.shared_entity().update(cx, |s, _| {
+                    apply_optimistic_monitor_config(&mut s.config, monitor_id, updated);
+                });
+                Self::maybe_prompt_custom_mhc2(view, monitor_id, &friendly_name, Some(&tint), cx);
+                view.send_config_patch(patch, cx);
+            }
+        }
+    }
+
+    fn on_toggle_sync(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        sync: bool,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let patch = build_monitor_sync_patch(&cfg, monitor_id, &friendly_name, sync);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.sync_with_master = sync;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_select_backend_override(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        backend_override: BackendOverride,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let patch = build_monitor_backend_override_patch(
+            &cfg,
+            monitor_id,
+            &friendly_name,
+            backend_override,
+        );
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.backend_override = backend_override;
+        view.shared_entity().update(cx, |s, _| {
+            apply_optimistic_monitor_config(&mut s.config, monitor_id, updated);
+        });
+        Self::maybe_prompt_custom_mhc2(view, monitor_id, &friendly_name, None, cx);
+        view.send_config_patch(patch, cx);
+    }
+
+    fn on_reset_kelvin_offset(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.kelvin_offset = 0;
+            entry.draft.reset_guards();
+            entry
+                .kelvin_offset_slider
+                .update(cx, |s, cx| s.set_value(0.0, window, cx));
+        }
+        let patch = build_monitor_kelvin_offset_patch(&cfg, monitor_id, &friendly_name, 0);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.kelvin_offset = 0;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_reset_brightness_offset(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.brightness_offset = 0;
+            entry.draft.reset_guards();
+            entry
+                .brightness_offset_slider
+                .update(cx, |s, cx| s.set_value(0.0, window, cx));
+        }
+        let patch = build_monitor_brightness_offset_patch(&cfg, monitor_id, &friendly_name, 0);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.brightness_offset = 0;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_toggle_custom_tint(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        enabled: bool,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let next_tint = if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.custom_tint.enabled = enabled;
+            entry.draft.custom_tint.clone()
+        } else {
+            let mut tint = monitor_config_base(&cfg, monitor_id, &friendly_name).custom_tint;
+            tint.enabled = enabled;
+            tint
+        };
+        let patch =
+            build_monitor_custom_tint_patch(&cfg, monitor_id, &friendly_name, next_tint.clone());
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.custom_tint = next_tint.clone();
+        view.shared_entity().update(cx, |s, _| {
+            apply_optimistic_monitor_config(&mut s.config, monitor_id, updated);
+        });
+        Self::maybe_prompt_custom_mhc2(view, monitor_id, &friendly_name, Some(&next_tint), cx);
+        view.send_config_patch(patch, cx);
+    }
+
+    fn on_reset_custom_tint(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let enabled = view
+            .displays
+            .monitors
+            .get(monitor_id)
+            .is_some_and(|e| e.draft.custom_tint.enabled);
+        let reset = CustomTintConfig {
+            enabled,
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.custom_tint = reset.clone();
+            entry.draft.reset_guards();
+            for slider in &entry.tint_sliders {
+                slider.update(cx, |s, cx| s.set_value(1.0, window, cx));
+            }
+        }
+        let patch =
+            build_monitor_custom_tint_patch(&cfg, monitor_id, &friendly_name, reset.clone());
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.custom_tint = reset;
+        view.displays.pending_custom_prompt = None;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn maybe_prompt_custom_mhc2(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        friendly_name: &str,
+        tint_override: Option<&CustomTintConfig>,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let key_opt = {
+            let s = view.shared_entity().read(cx);
+            let (Some(status), Some(cfg)) = (s.status.as_ref(), s.config.as_ref()) else {
+                return;
+            };
+            let Some(mon) = status.monitors.iter().find(|m| m.id == monitor_id) else {
+                return;
+            };
+            needed_custom_mhc2_key(mon, cfg, tint_override)
+        };
+
+        let Some(key) = key_opt else {
+            if view
+                .displays
+                .pending_custom_prompt
+                .as_ref()
+                .is_some_and(|p| p.monitor_id == monitor_id)
+            {
+                view.displays.pending_custom_prompt = None;
+            }
+            return;
+        };
+
+        let filename = key.filename();
+        let installed = view
+            .shared_entity()
+            .read(cx)
+            .custom_mhc2_installed
+            .get(&filename)
+            .copied();
+
+        view.shared_entity().update(cx, |s, cx| {
+            s.ensure_custom_mhc2_checked(vec![filename], cx);
+        });
+
+        if installed != Some(true) {
+            view.displays.pending_custom_prompt = Some(CustomMhc2Prompt {
+                monitor_id: monitor_id.to_owned(),
+                friendly_name: friendly_name.to_owned(),
+                key,
+            });
+        } else {
+            view.displays.pending_custom_prompt = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &self,
+        status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
+        gamma_status: GammaRangeStatus,
+        uac_in_progress: bool,
+        gamma_notice: Option<&str>,
+        custom_mhc2_notice: Option<&(String, bool)>,
+        custom_mhc2_installed: &BTreeMap<String, bool>,
+        local_feedback: Option<&(String, bool)>,
+        cx: &mut Context<LumosDashboardView>,
+    ) -> impl IntoElement {
+        let monitors = status.map(|s| s.monitors.as_slice()).unwrap_or(&[]);
+        let gamma_unlocked =
+            gamma_status.is_unlocked() || status.is_some_and(|s| s.extended_gamma_unlocked);
+        let any_sdr_gamma = monitors.iter().any(|m| {
+            let mon_cfg = config.and_then(|c| c.monitors.get(&m.id));
+            monitor_supports_extended_gamma(m, mon_cfg)
+        });
+        let any_needs_hdr_bank = status.is_some_and(|st| {
+            monitors
+                .iter()
+                .any(|m| monitor_needs_hdr_bank_setup(st, config, m))
+        });
+
+        let (unlock_style, unlock_border) =
+            pill_button_variant(false, Some(theme::accent_warm()), cx);
+        let (hdr_btn_style, hdr_btn_border) =
+            pill_button_variant(false, Some(theme::accent_warm()), cx);
+        let (dismiss_style, dismiss_border) = pill_button_variant(false, None, cx);
+
+        let cards: Vec<_> = monitors
+            .iter()
+            .filter_map(|m| {
+                let entry = self.monitors.get(&m.id)?;
+                Some(self.render_monitor_card(
+                    m,
+                    entry,
+                    status,
+                    config,
+                    gamma_unlocked,
+                    uac_in_progress,
+                    custom_mhc2_installed,
+                    cx,
+                ))
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .when_some(local_feedback, |this, (msg, is_err)| {
+                this.child(notice_banner(msg, *is_err))
+            })
+            .when_some(custom_mhc2_notice, |this, (msg, is_err)| {
+                this.child(notice_banner(msg, *is_err))
+            })
+            .when_some(gamma_notice, |this, msg| {
+                this.child(notice_banner(msg, false))
+            })
+            .when_some(self.pending_custom_prompt.as_ref(), |this, prompt| {
+                let (install_style, install_border) =
+                    pill_button_variant(false, Some(theme::accent_warm()), cx);
+                let key = prompt.key;
+                let fname = prompt.friendly_name.clone();
+                this.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(8.0))
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::accent_warm())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(14.0))
+                                        .text_color(theme::accent_warm()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_primary())
+                                        .child(SharedString::from(format!(
+                                            "Custom Tint saved for {}. Install custom MHC2 profile ({}) to apply on HDR/ACM.",
+                                            prompt.friendly_name,
+                                            prompt.key.filename()
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    Button::new("disp-prompt-install-mhc2")
+                                        .compact()
+                                        .xsmall()
+                                        .custom(install_style)
+                                        .border_1()
+                                        .border_color(install_border)
+                                        .label(if uac_in_progress {
+                                            "Authorizing..."
+                                        } else {
+                                            "Install Custom MHC2"
+                                        })
+                                        .disabled(uac_in_progress)
+                                        .on_click(cx.listener(move |view, _ev, _window, cx| {
+                                            view.on_install_custom_mhc2(key, fname.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("disp-prompt-dismiss-mhc2")
+                                        .compact()
+                                        .xsmall()
+                                        .custom(dismiss_style)
+                                        .border_1()
+                                        .border_color(dismiss_border)
+                                        .label("Dismiss")
+                                        .on_click(cx.listener(|view, _ev, _window, cx| {
+                                            view.displays.pending_custom_prompt = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Header overview card
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child("Displays & Per-Monitor Calibration"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Adjust Sync with Master, Color Backend, Calibration Offsets (commit on release), and multiplicative Custom Tint."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(any_needs_hdr_bank, |this| {
+                                this.child(
+                                    Button::new("disp-global-setup-hdr")
+                                        .compact()
+                                        .xsmall()
+                                        .custom(hdr_btn_style)
+                                        .border_1()
+                                        .border_color(hdr_btn_border)
+                                        .label(if uac_in_progress {
+                                            "Authorizing..."
+                                        } else {
+                                            "Setup HDR"
+                                        })
+                                        .disabled(uac_in_progress)
+                                        .on_click(cx.listener(|view, _ev, _window, cx| {
+                                            view.on_setup_hdr(cx);
+                                        })),
+                                )
+                            })
+                            .when(!gamma_unlocked && any_sdr_gamma, |this| {
+                                this.child(
+                                    Button::new("disp-global-unlock-gamma")
+                                        .compact()
+                                        .xsmall()
+                                        .custom(unlock_style)
+                                        .border_1()
+                                        .border_color(unlock_border)
+                                        .label(if uac_in_progress {
+                                            "Authorizing..."
+                                        } else {
+                                            "Unlock Extended Gamma"
+                                        })
+                                        .disabled(uac_in_progress)
+                                        .on_click(cx.listener(|view, _ev, _window, cx| {
+                                            view.on_unlock_gamma(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when(cards.is_empty(), |this| {
+                this.child(
+                    div()
+                        .p(px(16.0))
+                        .rounded(px(10.0))
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("No active monitors reported by daemon yet."),
+                )
+            })
+            .children(cards)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_monitor_card(
+        &self,
+        mon: &MonitorStatus,
+        entry: &MonitorControlEntry,
+        status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
+        gamma_unlocked: bool,
+        uac_in_progress: bool,
+        custom_mhc2_installed: &BTreeMap<String, bool>,
+        cx: &mut Context<LumosDashboardView>,
+    ) -> gpui_kit::gpui::Div {
+        let mon_cfg = config.and_then(|c| c.monitors.get(&mon.id));
+        let sync_with_master = mon_cfg.is_none_or(|c| c.sync_with_master);
+        let backend_override = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
+        let online = config.is_some();
+
+        let color_mode = mon.color_mode();
+        let supports_ext_gamma = monitor_supports_extended_gamma(mon, mon_cfg);
+        let needs_hdr_setup =
+            status.is_some_and(|st| monitor_needs_hdr_bank_setup(st, config, mon));
+
+        let brightness_readout = if mon.supports_ddcci || mon.supports_wmi_brightness {
+            format!("HW {}%", mon.hardware_brightness.unwrap_or(100).min(100))
+        } else {
+            format!(
+                "SW {}%",
+                (mon.software_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
+            )
+        };
+
+        let display_name = if mon.friendly_name.trim().is_empty() {
+            mon.id.clone()
+        } else {
+            mon.friendly_name.clone()
+        };
+
+        let k_off = entry.draft.kelvin_offset;
+        let b_off = entry.draft.brightness_offset;
+        let tint = &entry.draft.custom_tint;
+        let custom_mhc2_key = config.and_then(|cfg| needed_custom_mhc2_key(mon, cfg, Some(tint)));
+        let custom_mhc2_ready = custom_mhc2_key.as_ref().is_some_and(|k| {
+            custom_mhc2_installed
+                .get(&k.filename())
+                .copied()
+                .unwrap_or(false)
+        });
+
+        let (reset_k_style, reset_k_border) = pill_button_variant(false, None, cx);
+        let (reset_b_style, reset_b_border) = pill_button_variant(false, None, cx);
+        let (reset_tint_style, reset_tint_border) = pill_button_variant(false, None, cx);
+        let (setup_hdr_style, setup_hdr_border) =
+            pill_button_variant(false, Some(theme::accent_warm()), cx);
+        let (unlock_style, unlock_border) =
+            pill_button_variant(false, Some(theme::accent_warm()), cx);
+
+        let backend_buttons: Vec<_> = [
+            (BackendOverride::Auto, "Auto"),
+            (BackendOverride::Gdi, "Gdi"),
+            (BackendOverride::Mhc2, "Mhc2"),
+            (BackendOverride::Disabled, "Disabled"),
+        ]
+        .into_iter()
+        .map(|(mode, label)| {
+            let selected = backend_override == mode;
+            let accent = match mode {
+                BackendOverride::Disabled => Some(theme::status_alert()),
+                BackendOverride::Mhc2 => Some(theme::accent_warm()),
+                _ => Some(theme::accent_cool()),
+            };
+            let (style, border) = pill_button_variant(selected, accent, cx);
+            let mon_id = mon.id.clone();
+            Button::new(SharedString::from(format!(
+                "disp-backend-{label}-{}",
+                mon.id
+            )))
+            .compact()
+            .xsmall()
+            .custom(style)
+            .border_1()
+            .border_color(border)
+            .label(label)
+            .disabled(!online)
+            .on_click(cx.listener(move |view, _ev, _window, cx| {
+                Self::on_select_backend_override(view, &mon_id, mode, cx);
+            }))
+        })
+        .collect();
+
+        let backend_hint = match backend_override {
+            BackendOverride::Disabled => {
+                Some("Color Backend disabled: neutral gamma & default WCS profile active.")
+            }
+            BackendOverride::Gdi if color_mode.is_advanced() => {
+                Some("HDR/ACM active: Windows bypasses GDI gamma ramps; use Auto or MHC2.")
+            }
+            BackendOverride::Mhc2 if status.is_some_and(|s| !s.hdr_profiles_installed) => {
+                Some("MHC2 bank not installed yet — click Setup HDR to install.")
+            }
+            _ => None,
+        };
+
+        let tint_is_unit = (tint.r - 1.0).abs() < 1e-3
+            && (tint.g - 1.0).abs() < 1e-3
+            && (tint.b - 1.0).abs() < 1e-3;
+        let tint_swatch = rgb_to_hsla(tint.r, tint.g, tint.b);
+        let tint_caption = if monitor_uses_mhc2(mon, mon_cfg) {
+            "Multiplies RGB gains; HDR/ACM monitors require an installed custom MHC2 profile (.icm)."
+        } else {
+            "Multiplies RGB gains multiplicatively over Kelvin / Preset Profile GDI Gamma Ramps."
+        };
+
+        let mon_id_sync = mon.id.clone();
+        let mon_id_reset_k = mon.id.clone();
+        let mon_id_reset_b = mon.id.clone();
+        let mon_id_tint_toggle = mon.id.clone();
+        let mon_id_tint_reset = mon.id.clone();
+
+        div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // 1. Monitor Header & Capability Badges
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child(SharedString::from(display_name.clone())),
+                                    )
+                                    .when(mon.is_primary, |this| {
+                                        this.child(cap_badge("Primary", theme::accent_cool()))
+                                    })
+                                    .child(cap_badge(
+                                        color_mode.label(),
+                                        color_mode_accent(color_mode)
+                                            .unwrap_or_else(theme::text_secondary),
+                                    ))
+                                    .when(mon.supports_ddcci, |this| {
+                                        this.child(cap_badge("DDC", theme::accent_cool()))
+                                    })
+                                    .when(!mon.supports_ddcci && mon.supports_wmi_brightness, |this| {
+                                        this.child(cap_badge("WMI", theme::accent_cool()))
+                                    })
+                                    .child(cap_badge(
+                                        mon.active_backend.label(),
+                                        backend_badge_color(mon.active_backend),
+                                    ))
+                                    .when(supports_ext_gamma, |this| {
+                                        this.child(cap_badge(
+                                            if gamma_unlocked {
+                                                "Ext. Gamma: Unlocked"
+                                            } else {
+                                                "Ext. Gamma: Locked"
+                                            },
+                                            if gamma_unlocked {
+                                                theme::status_green()
+                                            } else {
+                                                theme::accent_warm()
+                                            },
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(SharedString::from(format!(
+                                        "{} • {}K • {} • {}",
+                                        mon.id,
+                                        mon.current_kelvin,
+                                        brightness_readout,
+                                        mon.override_source
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(needs_hdr_setup, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-setup-hdr-{}",
+                                        mon.id
+                                    )))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(setup_hdr_style)
+                                    .border_1()
+                                    .border_color(setup_hdr_border)
+                                    .label(if uac_in_progress {
+                                        "Authorizing..."
+                                    } else {
+                                        "Setup HDR"
+                                    })
+                                    .disabled(uac_in_progress)
+                                    .on_click(cx.listener(|view, _ev, _window, cx| {
+                                        view.on_setup_hdr(cx);
+                                    })),
+                                )
+                            })
+                            .when(supports_ext_gamma && !gamma_unlocked, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-unlock-gamma-{}",
+                                        mon.id
+                                    )))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(unlock_style)
+                                    .border_1()
+                                    .border_color(unlock_border)
+                                    .label(if uac_in_progress {
+                                        "Authorizing..."
+                                    } else {
+                                        "Unlock"
+                                    })
+                                    .disabled(uac_in_progress)
+                                    .on_click(cx.listener(|view, _ev, _window, cx| {
+                                        view.on_unlock_gamma(cx);
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+            // 2. Sync with Master & Color Backend
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child("Sync with Master"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(if sync_with_master {
+                                        "Follows Master target, schedules, and presets with calibration offsets."
+                                    } else {
+                                        "Independent: ignores Master sliders and global presets."
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Switch::new(SharedString::from(format!("disp-sync-{}", mon.id)))
+                            .checked(sync_with_master)
+                            .disabled(!online)
+                            .with_size(Size::Small)
+                            .color(theme::accent_cool())
+                            .on_change(cx.listener(move |view, checked: &bool, _window, cx| {
+                                Self::on_toggle_sync(view, &mon_id_sync, *checked, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Color Backend"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Select Auto, GDI Gamma Ramp, MHC2 Profile, or Disabled."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(backend_buttons),
+                            ),
+                    )
+                    .when_some(backend_hint, |this, hint| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::accent_warm())
+                                .child(hint),
+                        )
+                    }),
+            )
+            .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+            // 3. Calibration Offsets (commit on pointer release)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Temperature Offset"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(if k_off < 0 {
+                                                        theme::accent_warm()
+                                                    } else if k_off > 0 {
+                                                        theme::accent_cool()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .child(SharedString::from(format_signed_offset(
+                                                        k_off, "K",
+                                                    ))),
+                                            )
+                                            .when(k_off != 0, |this| {
+                                                this.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "disp-k-reset-{}",
+                                                        mon.id
+                                                    )))
+                                                    .compact()
+                                                    .xsmall()
+                                                    .custom(reset_k_style)
+                                                    .border_1()
+                                                    .border_color(reset_k_border)
+                                                    .label("Reset")
+                                                    .disabled(!online)
+                                                    .on_click(cx.listener(
+                                                        move |view, _ev, window, cx| {
+                                                            Self::on_reset_kelvin_offset(
+                                                                view,
+                                                                &mon_id_reset_k,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Slider::new(&entry.kelvin_offset_slider)
+                                    .horizontal()
+                                    .disabled(!online)
+                                    .bg(if k_off < 0 {
+                                        theme::accent_warm()
+                                    } else {
+                                        theme::accent_cool()
+                                    })
+                                    .text_color(theme::text_primary()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(10.0))
+                                    .text_color(theme::text_muted())
+                                    .child("-2000K")
+                                    .child("0K")
+                                    .child("+2000K"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme::text_primary())
+                                                    .child("Brightness Offset"),
+                                            )
+                                            .when(
+                                                !mon.supports_ddcci && !mon.supports_wmi_brightness,
+                                                |this| {
+                                                    this.child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme::text_muted())
+                                                            .child("(requires DDC/CI or WMI)"),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(SharedString::from(format_signed_offset(
+                                                        b_off, "%",
+                                                    ))),
+                                            )
+                                            .when(b_off != 0, |this| {
+                                                this.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "disp-b-reset-{}",
+                                                        mon.id
+                                                    )))
+                                                    .compact()
+                                                    .xsmall()
+                                                    .custom(reset_b_style)
+                                                    .border_1()
+                                                    .border_color(reset_b_border)
+                                                    .label("Reset")
+                                                    .disabled(!online)
+                                                    .on_click(cx.listener(
+                                                        move |view, _ev, window, cx| {
+                                                            Self::on_reset_brightness_offset(
+                                                                view,
+                                                                &mon_id_reset_b,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Slider::new(&entry.brightness_offset_slider)
+                                    .horizontal()
+                                    .disabled(!online)
+                                    .bg(theme::text_primary())
+                                    .text_color(theme::text_primary()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(10.0))
+                                    .text_color(theme::text_muted())
+                                    .child("-50%")
+                                    .child("0%")
+                                    .child("+50%"),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+            // 4. Custom Tint (R/G/B 0.0..=1.0)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .size(px(18.0))
+                                            .rounded(px(4.0))
+                                            .bg(tint_swatch)
+                                            .border_1()
+                                            .border_color(theme::border_strong()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme::text_primary())
+                                                    .child("Custom Tint"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(tint_caption),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(!tint_is_unit, |this| {
+                                        this.child(
+                                            Button::new(SharedString::from(format!(
+                                                "disp-tint-reset-{}",
+                                                mon.id
+                                            )))
+                                            .compact()
+                                            .xsmall()
+                                            .custom(reset_tint_style)
+                                            .border_1()
+                                            .border_color(reset_tint_border)
+                                            .label("Reset 1.0")
+                                            .disabled(!online)
+                                            .on_click(cx.listener(
+                                                move |view, _ev, window, cx| {
+                                                    Self::on_reset_custom_tint(
+                                                        view,
+                                                        &mon_id_tint_reset,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                        )
+                                    })
+                                    .child(
+                                        Switch::new(SharedString::from(format!(
+                                            "disp-tint-toggle-{}",
+                                            mon.id
+                                        )))
+                                        .checked(tint.enabled)
+                                        .disabled(!online)
+                                        .with_size(Size::Small)
+                                        .color(theme::accent_cool())
+                                        .on_change(cx.listener(
+                                            move |view, checked: &bool, _window, cx| {
+                                                Self::on_toggle_custom_tint(
+                                                    view,
+                                                    &mon_id_tint_toggle,
+                                                    *checked,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .child(render_tint_channel_row(
+                        "R",
+                        tint.r,
+                        rgb(0xF87171).into(),
+                        &entry.tint_sliders[0],
+                        !online,
+                    ))
+                    .child(render_tint_channel_row(
+                        "G",
+                        tint.g,
+                        rgb(0x4ADE80).into(),
+                        &entry.tint_sliders[1],
+                        !online,
+                    ))
+                    .child(render_tint_channel_row(
+                        "B",
+                        tint.b,
+                        rgb(0x60A5FA).into(),
+                        &entry.tint_sliders[2],
+                        !online,
+                    ))
+                    .when_some(custom_mhc2_key, |this, key| {
+                        let (inst_style, inst_border) =
+                            pill_button_variant(false, Some(theme::accent_warm()), cx);
+                        let fname = display_name.clone();
+                        if custom_mhc2_ready {
+                            this.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::bg_elevated())
+                                    .border_1()
+                                    .border_color(theme::status_green().opacity(0.5))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(12.0))
+                                            .text_color(theme::status_green()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::status_green())
+                                            .child(SharedString::from(format!(
+                                                "Custom MHC2 profile installed ({})",
+                                                key.filename()
+                                            ))),
+                                    ),
+                            )
+                        } else {
+                            this.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::bg_elevated())
+                                    .border_1()
+                                    .border_color(theme::accent_warm().opacity(0.6))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(12.0))
+                                                    .text_color(theme::accent_warm()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_primary())
+                                                    .truncate()
+                                                    .child(SharedString::from(format!(
+                                                        "Custom MHC2 profile needed for HDR/ACM tint ({})",
+                                                        key.filename()
+                                                    ))),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "disp-install-custom-mhc2-{}",
+                                            mon.id
+                                        )))
+                                        .compact()
+                                        .xsmall()
+                                        .custom(inst_style)
+                                        .border_1()
+                                        .border_color(inst_border)
+                                        .label(if uac_in_progress {
+                                            "Authorizing..."
+                                        } else {
+                                            "Install Custom MHC2"
+                                        })
+                                        .disabled(uac_in_progress)
+                                        .on_click(cx.listener(move |view, _ev, _window, cx| {
+                                            view.on_install_custom_mhc2(key, fname.clone(), cx);
+                                        })),
+                                    ),
+                            )
+                        }
+                    }),
+            )
+    }
+}
+
+fn monitor_friendly_name(
+    status: Option<&DaemonStatus>,
+    config: &LumosConfig,
+    monitor_id: &str,
+) -> String {
+    status
+        .and_then(|s| s.monitors.iter().find(|m| m.id == monitor_id))
+        .map(|m| m.friendly_name.clone())
+        .or_else(|| {
+            config
+                .monitors
+                .get(monitor_id)
+                .map(|m| m.friendly_name.clone())
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| monitor_id.to_owned())
+}
+
+fn format_signed_offset(val: i32, unit: &str) -> String {
+    if val > 0 {
+        format!("+{val}{unit}")
+    } else {
+        format!("{val}{unit}")
+    }
+}
+
+fn backend_badge_color(kind: ColorBackendKind) -> Hsla {
+    match kind {
+        ColorBackendKind::Gdi => theme::accent_cool(),
+        ColorBackendKind::Mhc2 => theme::status_green(),
+        ColorBackendKind::Disabled | ColorBackendKind::None => theme::text_muted(),
+        ColorBackendKind::SkippedHdr | ColorBackendKind::SkippedAcm => theme::accent_warm(),
+    }
+}
+
+fn rgb_to_hsla(r: f32, g: f32, b: f32) -> Hsla {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let hex = (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b);
+    rgb(hex).into()
+}
+
+fn render_tint_channel_row(
+    label: &'static str,
+    value: f32,
+    color: Hsla,
+    slider: &Entity<SliderState>,
+    disabled: bool,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w(px(16.0))
+                .text_xs()
+                .font_semibold()
+                .text_color(color)
+                .child(label),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Slider::new(slider)
+                    .horizontal()
+                    .disabled(disabled)
+                    .bg(color)
+                    .text_color(theme::text_primary()),
+            ),
+        )
+        .child(
+            div()
+                .w(px(36.0))
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .child(SharedString::from(format!("{value:.2}"))),
+        )
+}
+
+fn notice_banner(msg: &str, is_err: bool) -> impl IntoElement {
+    let accent = if is_err {
+        theme::status_alert()
+    } else {
+        theme::status_green()
+    };
+    div()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(accent)
+        .text_xs()
+        .text_color(accent)
+        .child(SharedString::from(msg.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use lumos_core::config::ProfileConfig;
+    use lumos_core::ipc::MonitorColorMode;
+    use lumos_core::schedule::SolarPhase;
+    use lumos_core::state::OverrideSource;
+
+    use super::*;
+
+    fn mk_monitor(id: &str, hdr: bool, acm: bool, ddc: bool, wmi: bool) -> MonitorStatus {
+        MonitorStatus {
+            id: id.to_owned(),
+            friendly_name: format!("Monitor {id}"),
+            is_primary: id == "M1",
+            hdr_active: hdr,
+            acm_active: acm,
+            supports_ddcci: ddc,
+            supports_wmi_brightness: wmi,
+            current_kelvin: 4000,
+            software_brightness: 1.0,
+            hardware_brightness: (ddc || wmi).then_some(70),
+            override_source: OverrideSource::Scheduled.label(),
+            active_backend: if hdr {
+                ColorBackendKind::SkippedHdr
+            } else if acm {
+                ColorBackendKind::SkippedAcm
+            } else {
+                ColorBackendKind::Gdi
+            },
+        }
+    }
+
+    fn mk_status(monitors: Vec<MonitorStatus>, hdr_installed: bool) -> DaemonStatus {
+        DaemonStatus {
+            version: "0.2.0".to_owned(),
+            active_source: OverrideSource::Scheduled.label(),
+            solar_phase: SolarPhase::Night,
+            next_event: None,
+            pause_remaining_secs: None,
+            extended_gamma_unlocked: false,
+            hdr_profiles_installed: hdr_installed,
+            hotkey_errors: BTreeMap::new(),
+            monitors,
+        }
+    }
+
+    #[test]
+    fn monitor_patch_builders_preserve_fields_and_clamp_bounds() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary OLED".to_owned(),
+                sync_with_master: false,
+                kelvin_offset: 200,
+                brightness_offset: -10,
+                backend_override: BackendOverride::Mhc2,
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: 1.0,
+                    g: 0.9,
+                    b: 0.8,
+                },
+            },
+        );
+
+        let k_patch = build_monitor_kelvin_offset_patch(&cfg, "M1", "Primary OLED", 5000);
+        assert_eq!(k_patch["monitors"]["M1"]["kelvin_offset"], 2000);
+        assert_eq!(k_patch["monitors"]["M1"]["sync_with_master"], false);
+        assert_eq!(k_patch["monitors"]["M1"]["backend_override"], "mhc2");
+
+        let b_patch = build_monitor_brightness_offset_patch(&cfg, "M1", "Primary OLED", -99);
+        assert_eq!(b_patch["monitors"]["M1"]["brightness_offset"], -50);
+        assert_eq!(b_patch["monitors"]["M1"]["kelvin_offset"], 200);
+
+        let be_patch =
+            build_monitor_backend_override_patch(&cfg, "M1", "Primary OLED", BackendOverride::Gdi);
+        assert_eq!(be_patch["monitors"]["M1"]["backend_override"], "gdi");
+        assert_eq!(be_patch["monitors"]["M1"]["custom_tint"]["enabled"], true);
+
+        let tint_patch = build_monitor_custom_tint_patch(
+            &cfg,
+            "M1",
+            "Primary OLED",
+            CustomTintConfig {
+                enabled: true,
+                r: 1.5,
+                g: 0.75,
+                b: -0.2,
+            },
+        );
+        assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["r"], 1.0);
+        assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["g"], 0.75);
+        assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["b"], 0.0);
+        assert_eq!(tint_patch["monitors"]["M1"]["brightness_offset"], -10);
+    }
+
+    #[test]
+    fn calibration_and_tint_sliders_commit_only_on_release_and_suppress_external_jitter() {
+        let cfg = LumosConfig::default();
+        let mut draft = MonitorCalibrationDraft::from_config(None);
+        let t0 = Instant::now();
+
+        // Dragging updates preview only and suppresses external config sync during drag.
+        let preview_k = draft.on_kelvin_offset_change(370.0, t0);
+        assert_eq!(preview_k, 350);
+        assert_eq!(draft.kelvin_offset, 350);
+        assert!(draft.is_kelvin_suppressed(t0 + Duration::from_millis(50)));
+
+        let preview_b = draft.on_brightness_offset_change(-22.0, t0);
+        assert_eq!(preview_b, -22);
+        assert_eq!(draft.brightness_offset, -22);
+        assert!(draft.is_brightness_suppressed(t0 + Duration::from_millis(50)));
+
+        let preview_r = draft.on_tint_channel_change(0, 0.844, t0);
+        assert!((preview_r - 0.84).abs() < 1e-4);
+        assert!(draft.is_tint_suppressed(0, t0 + Duration::from_millis(50)));
+
+        // Incoming stale config while dragging must NOT snap preview values back.
+        let changed = draft.sync_from_config(None, t0 + Duration::from_millis(100));
+        assert!(!changed);
+        assert_eq!(draft.kelvin_offset, 350);
+        assert_eq!(draft.brightness_offset, -22);
+        assert!((draft.custom_tint.r - 0.84).abs() < 1e-4);
+
+        // Release emits the single config patch.
+        let t_rel = t0 + Duration::from_millis(200);
+        let k_patch = draft.on_kelvin_offset_release(410.0, t_rel, &cfg, "M1", "Desk");
+        assert_eq!(k_patch["monitors"]["M1"]["kelvin_offset"], 400);
+
+        let b_patch = draft.on_brightness_offset_release(-25.0, t_rel, &cfg, "M1", "Desk");
+        assert_eq!(b_patch["monitors"]["M1"]["brightness_offset"], -25);
+
+        let tint_patch = draft.on_tint_channel_release(1, 0.65, t_rel, &cfg, "M1", "Desk");
+        assert!(
+            (tint_patch["monitors"]["M1"]["custom_tint"]["g"]
+                .as_f64()
+                .unwrap()
+                - 0.65)
+                .abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn custom_mhc2_key_and_setup_applicability_detect_hdr_acm_and_sdr_correctly() {
+        let sdr = mk_monitor("M_SDR", false, false, true, false);
+        let hdr = mk_monitor("M_HDR", true, false, false, false);
+        let acm = mk_monitor("M_ACM", false, true, false, true);
+        assert_eq!(sdr.color_mode(), MonitorColorMode::Sdr);
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M_SDR".to_owned(),
+            MonitorConfig {
+                friendly_name: "SDR".to_owned(),
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: 1.0,
+                    g: 0.85,
+                    b: 0.70,
+                },
+                ..MonitorConfig::default()
+            },
+        );
+        cfg.monitors.insert(
+            "M_HDR".to_owned(),
+            MonitorConfig {
+                friendly_name: "HDR".to_owned(),
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: 1.0,
+                    g: 0.85,
+                    b: 0.70,
+                },
+                ..MonitorConfig::default()
+            },
+        );
+        cfg.monitors.insert(
+            "M_ACM".to_owned(),
+            MonitorConfig {
+                friendly_name: "ACM".to_owned(),
+                custom_tint: CustomTintConfig {
+                    enabled: false,
+                    r: 1.0,
+                    g: 0.5,
+                    b: 0.5,
+                },
+                ..MonitorConfig::default()
+            },
+        );
+
+        // SDR on Auto uses GDI Gamma Ramps -> no custom MHC2 install needed; Extended Gamma applies.
+        assert_eq!(needed_custom_mhc2_key(&sdr, &cfg, None), None);
+        assert!(monitor_supports_extended_gamma(
+            &sdr,
+            cfg.monitors.get("M_SDR")
+        ));
+
+        // HDR with Custom Tint enabled computes the exact CustomMhc2Key matching daemon target RGB.
+        let hdr_key = needed_custom_mhc2_key(&hdr, &cfg, None).expect("HDR needs custom MHC2");
+        let base_4000 = kelvin_to_rgb(4000.0);
+        let expected_hdr_key = CustomMhc2Key::from_state(
+            [base_4000[0], base_4000[1] * 0.85, base_4000[2] * 0.70],
+            1.0,
+        );
+        assert_eq!(hdr_key, expected_hdr_key);
+        assert!(!monitor_supports_extended_gamma(
+            &hdr,
+            cfg.monitors.get("M_HDR")
+        ));
+
+        // ACM with Custom Tint disabled needs no custom MHC2, but still needs HDR bank if uninstalled.
+        assert_eq!(needed_custom_mhc2_key(&acm, &cfg, None), None);
+        let status_uninstalled = mk_status(vec![sdr.clone(), hdr.clone(), acm.clone()], false);
+        assert!(!monitor_needs_hdr_bank_setup(
+            &status_uninstalled,
+            Some(&cfg),
+            &sdr
+        ));
+        assert!(monitor_needs_hdr_bank_setup(
+            &status_uninstalled,
+            Some(&cfg),
+            &hdr
+        ));
+        assert!(monitor_needs_hdr_bank_setup(
+            &status_uninstalled,
+            Some(&cfg),
+            &acm
+        ));
+
+        // Switching SDR to BackendOverride::Mhc2 makes custom MHC2 + HDR bank setup applicable!
+        cfg.monitors.get_mut("M_SDR").unwrap().backend_override = BackendOverride::Mhc2;
+        assert!(needed_custom_mhc2_key(&sdr, &cfg, None).is_some());
+        assert!(monitor_needs_hdr_bank_setup(
+            &status_uninstalled,
+            Some(&cfg),
+            &sdr
+        ));
+        assert!(!monitor_supports_extended_gamma(
+            &sdr,
+            cfg.monitors.get("M_SDR")
+        ));
+
+        // Active preset profile with `tint_rgb` ("darkroom") composes multiplicatively in custom MHC2 key.
+        let mut hdr_darkroom = hdr.clone();
+        hdr_darkroom.current_kelvin = 1900;
+        hdr_darkroom.software_brightness = 0.60;
+        hdr_darkroom.override_source = OverrideSource::ManualProfile {
+            name: "darkroom".to_owned(),
+        }
+        .label();
+        cfg.profiles.insert(
+            "darkroom".to_owned(),
+            ProfileConfig {
+                kelvin: 1900,
+                software_brightness: 60,
+                hardware_brightness: Some(15),
+                tint_rgb: Some([1.0, 0.12, 0.05]),
+            },
+        );
+        let dr_key = needed_custom_mhc2_key(&hdr_darkroom, &cfg, None).expect("darkroom custom");
+        assert_eq!(
+            dr_key,
+            CustomMhc2Key::from_state([1.0, 0.12 * 0.85, 0.05 * 0.70], 0.60)
+        );
+    }
+
+    #[test]
+    fn hotplug_reconcile_removes_unplugged_monitors_and_adds_new_monitors_cleanly() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M2".to_owned(),
+            MonitorConfig {
+                friendly_name: "Side".to_owned(),
+                kelvin_offset: -300,
+                ..MonitorConfig::default()
+            },
+        );
+        let m1 = mk_monitor("M1", false, false, true, false);
+        let m2 = mk_monitor("M2", true, false, false, false);
+        let now = Instant::now();
+
+        let mut drafts = BTreeMap::new();
+        let st1 = mk_status(vec![m1.clone(), m2.clone()], true);
+        reconcile_monitor_drafts(&mut drafts, Some(&st1), Some(&cfg), now);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts["M2"].kelvin_offset, -300);
+
+        // Unplug M1 and plug M3
+        let m3 = mk_monitor("M3", false, true, false, false);
+        let st2 = mk_status(vec![m2, m3], true);
+        let _ = Utc::now();
+        reconcile_monitor_drafts(&mut drafts, Some(&st2), Some(&cfg), now);
+        assert!(!drafts.contains_key("M1"));
+        assert!(drafts.contains_key("M2"));
+        assert!(drafts.contains_key("M3"));
+    }
+}

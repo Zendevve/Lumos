@@ -7,7 +7,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{MAX_KELVIN, MIN_KELVIN, NEUTRAL_KELVIN, kelvin_to_rgb};
-use crate::config::{AppRuleAction, BackendOverride, DdcciConfig, LumosConfig, MonitorConfig};
+use crate::config::{
+    AppRuleAction, BackendOverride, DdcciConfig, LumosConfig, MonitorConfig,
+    clamp_brightness_offset, clamp_kelvin_offset,
+};
 use crate::ipc::PauseMode;
 use crate::schedule::{ScheduleEvaluation, evaluate_schedule, smooth_cosine};
 
@@ -384,7 +387,8 @@ impl StateMachine {
             let kelvin = match mon_ov.kelvin {
                 Some(k) => f64::from(k),
                 None => {
-                    let offset = f64::from(mon_cfg.map(|m| m.kelvin_offset).unwrap_or(0));
+                    let offset =
+                        f64::from(mon_cfg.map_or(0, |m| clamp_kelvin_offset(m.kelvin_offset)));
                     (schedule_eval.kelvin + offset).clamp(MIN_KELVIN, MAX_KELVIN)
                 }
             };
@@ -392,7 +396,8 @@ impl StateMachine {
             let hw = match mon_ov.hw_brightness {
                 Some(h) => Some(h.min(100)),
                 None => baseline_hw.map(|b| {
-                    let offset = mon_cfg.map(|m| m.brightness_offset).unwrap_or(0);
+                    let offset =
+                        mon_cfg.map_or(0, |m| clamp_brightness_offset(m.brightness_offset));
                     apply_brightness_offset(b, offset)
                 }),
             };
@@ -471,7 +476,9 @@ fn resolve_profile_target(config: &LumosConfig, name: &str) -> Option<TargetDisp
 }
 
 fn apply_brightness_offset(base: u8, offset: i32) -> u8 {
-    i32::from(base).saturating_add(offset).clamp(0, 100) as u8
+    i32::from(base)
+        .saturating_add(clamp_brightness_offset(offset))
+        .clamp(0, 100) as u8
 }
 
 fn sanitize_channel(val: f32) -> f32 {
@@ -496,7 +503,8 @@ fn apply_monitor_offsets(
         );
     };
 
-    let k = (master_kelvin + f64::from(cfg.kelvin_offset)).clamp(MIN_KELVIN, MAX_KELVIN);
+    let k = (master_kelvin + f64::from(clamp_kelvin_offset(cfg.kelvin_offset)))
+        .clamp(MIN_KELVIN, MAX_KELVIN);
     let hw = master_hw_brightness.map(|b| apply_brightness_offset(b, cfg.brightness_offset));
     let state = TargetDisplayState::from_kelvin(k, master_sw_brightness, hw);
     apply_monitor_tint(state, Some(cfg))
@@ -1006,9 +1014,13 @@ mod tests {
             },
         );
         let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
         let mut sm = StateMachine::new();
         let (_, resolved) = sm.resolve_monitor("MON_EXTREME", &cfg, night, 0);
-        assert_eq!(resolved.target.hw_brightness, Some(100));
+        // `i32::MAX` clamps to `+50` (`35 + 50 = 85` at night; `80 + 50 -> 100` saturated in day).
+        assert_eq!(resolved.target.hw_brightness, Some(85));
+        let (_, resolved_day) = sm.resolve_monitor("MON_EXTREME", &cfg, day, 0);
+        assert_eq!(resolved_day.target.hw_brightness, Some(100));
 
         let ddc_cfg = DdcciConfig::default();
         let mut guard = EepromGuardState::default();
@@ -1041,5 +1053,100 @@ mod tests {
         for ch in nan_resolved.target.rgb_multiplier {
             assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
         }
+    }
+
+    #[test]
+    fn calibration_offsets_clamp_to_bounds_and_compose_custom_tint_with_sync_independence() {
+        let mut cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+
+        cfg.monitors.insert(
+            "MON_CLAMP_HI".to_string(),
+            MonitorConfig {
+                friendly_name: "Hi Clamp".to_string(),
+                sync_with_master: true,
+                kelvin_offset: 5000,
+                brightness_offset: 120,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: 1.4,
+                    g: 0.8,
+                    b: -0.2,
+                },
+            },
+        );
+        cfg.monitors.insert(
+            "MON_CLAMP_LO".to_string(),
+            MonitorConfig {
+                friendly_name: "Lo Clamp".to_string(),
+                sync_with_master: false,
+                kelvin_offset: -5000,
+                brightness_offset: -120,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: 0.9,
+                    g: 0.5,
+                    b: 0.25,
+                },
+            },
+        );
+
+        let mut sm = StateMachine::new();
+        // Scheduled night (3200K, 35%): +5000K clamps to +2000K -> 5200K, +120% clamps to +50% -> 85%
+        let (_, hi_night) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert!((hi_night.target.kelvin - 5200.0).abs() < 1e-6);
+        assert_eq!(hi_night.target.hw_brightness, Some(85));
+        let expected_hi_rgb = kelvin_to_rgb(5200.0);
+        assert!((hi_night.target.rgb_multiplier[0] - expected_hi_rgb[0] * 1.0).abs() < 1e-5);
+        assert!((hi_night.target.rgb_multiplier[1] - expected_hi_rgb[1] * 0.8).abs() < 1e-5);
+        assert!((hi_night.target.rgb_multiplier[2] - 0.0).abs() < 1e-5);
+
+        // Scheduled day (6500K, 80%): -5000K clamps to -2000K -> 4500K, -120% clamps to -50% -> 30%
+        let (_, lo_day) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert!((lo_day.target.kelvin - 4500.0).abs() < 1e-6);
+        assert_eq!(lo_day.target.hw_brightness, Some(30));
+
+        // Partial independent override (kelvin only) still clamps brightness_offset to -50
+        sm.set_override(Some("MON_CLAMP_LO"), Some(5000), None, None, None);
+        let (_, lo_partial) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert_eq!(lo_partial.source, OverrideSource::MonitorIndependent);
+        assert!((lo_partial.target.kelvin - 5000.0).abs() < 1e-6);
+        assert_eq!(lo_partial.target.hw_brightness, Some(30));
+
+        // Master interactive override affects synced MON_CLAMP_HI (+2000K, +50%) but NOT unsynced MON_CLAMP_LO
+        sm.set_override(None, Some(4000), Some(0.9), Some(40), None);
+        let (_, hi_master) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert_eq!(hi_master.source, OverrideSource::ManualInteractive);
+        assert!((hi_master.target.kelvin - 6000.0).abs() < 1e-6);
+        assert_eq!(hi_master.target.hw_brightness, Some(90));
+        let (_, lo_still_indep) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert_eq!(lo_still_indep.source, OverrideSource::MonitorIndependent);
+        assert!((lo_still_indep.target.kelvin - 5000.0).abs() < 1e-6);
+
+        // ManualProfile (`darkroom` has tint_rgb=[1.0, 0.12, 0.05]) composes multiplicatively with custom_tint on synced monitor
+        sm.apply_profile("darkroom");
+        let (_, hi_darkroom) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert_eq!(
+            hi_darkroom.source,
+            OverrideSource::ManualProfile {
+                name: "darkroom".to_string()
+            }
+        );
+        assert!((hi_darkroom.target.rgb_multiplier[0] - 1.0).abs() < 1e-5);
+        assert!((hi_darkroom.target.rgb_multiplier[1] - (0.12 * 0.8)).abs() < 1e-5);
+        assert!((hi_darkroom.target.rgb_multiplier[2] - 0.0).abs() < 1e-5);
+
+        // Unsynced MON_CLAMP_LO with MonitorIndependent override stays independent over ManualProfile
+        let (_, lo_over_prof) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert_eq!(lo_over_prof.source, OverrideSource::MonitorIndependent);
+
+        // Pause restores neutral ignoring custom_tint
+        let (eval, _) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        sm.set_pause(PauseMode::Indefinite, night, &eval);
+        let (_, hi_paused) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert_eq!(hi_paused.target, TargetDisplayState::neutral());
     }
 }
