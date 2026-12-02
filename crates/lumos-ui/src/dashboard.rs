@@ -23,9 +23,11 @@ use lumos_core::config::{LumosConfig, ScheduleMode};
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
 use lumos_core::state::OverrideSource;
+use lumos_display::mhc2::CustomMhc2Key;
 use lumos_display::registry::GammaRangeStatus;
 
 use crate::app_state::{UacReactivateTarget, UiSharedState};
+use crate::displays_tab::DisplaysTabState;
 use crate::ipc_client::{ConnectionState, UiCommand};
 use crate::logic::{
     StatusTone, build_coordinates_patch, build_manual_times_patch, build_schedule_mode_patch,
@@ -37,7 +39,7 @@ use crate::schedule_curve::{
     build_schedule_hardware_brightness_patch, build_transition_minutes_patch,
     parse_transition_minutes, resolve_curve_drag_target, sample_schedule_curve_24h,
 };
-use crate::{cap_badge, color_mode_accent, icon_surface_variant, pill_button_variant, theme};
+use crate::{icon_surface_variant, pill_button_variant, theme};
 
 /// Dashboard logical default dimensions (`880x580`).
 pub const DASHBOARD_LOGICAL_WIDTH: f32 = 880.0;
@@ -99,6 +101,7 @@ pub(crate) struct LumosDashboardView {
     active_tab: DashboardTab,
     curve_edit_layer: CurveEditLayer,
     curve_drag: ScheduleCurveDragTracker,
+    pub(crate) displays: DisplaysTabState,
     local_feedback: Option<(String, bool)>,
     seen_saved_revision: u64,
 
@@ -203,9 +206,9 @@ impl LumosDashboardView {
         })
         .detach();
 
-        let (initial_config, initial_saved_rev) = {
+        let (initial_status, initial_config, initial_saved_rev) = {
             let s = shared.read(cx);
-            (s.config.clone(), s.last_saved_revision)
+            (s.status.clone(), s.config.clone(), s.last_saved_revision)
         };
 
         let mut view = Self {
@@ -216,6 +219,7 @@ impl LumosDashboardView {
             active_tab: initial_tab,
             curve_edit_layer: CurveEditLayer::Temperature,
             curve_drag: ScheduleCurveDragTracker::new(),
+            displays: DisplaysTabState::new(),
             local_feedback: None,
             seen_saved_revision: initial_saved_rev,
             lat_input,
@@ -231,6 +235,14 @@ impl LumosDashboardView {
             view.hydrate_inputs(cfg, window, cx);
             view.inputs_hydrated = true;
         }
+        let shared_for_displays = view.shared.clone();
+        view.displays.sync_from_state(
+            initial_status.as_ref(),
+            initial_config.as_ref(),
+            &shared_for_displays,
+            window,
+            cx,
+        );
 
         view
     }
@@ -247,9 +259,10 @@ impl LumosDashboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (cfg, saved_rev, rpc_feedback) = {
+        let (st, cfg, saved_rev, rpc_feedback) = {
             let s = shared.read(cx);
             (
+                s.status.clone(),
                 s.config.clone(),
                 s.last_saved_revision,
                 s.settings_feedback.clone(),
@@ -258,7 +271,11 @@ impl LumosDashboardView {
 
         if saved_rev != self.seen_saved_revision {
             self.seen_saved_revision = saved_rev;
-            self.local_feedback = Some(("Schedule saved".to_owned(), false));
+            let msg = match self.active_tab {
+                DashboardTab::Displays => "Display calibration saved",
+                _ => "Schedule saved",
+            };
+            self.local_feedback = Some((msg.to_owned(), false));
         } else if let Some((msg, true)) = rpc_feedback {
             self.local_feedback = Some((msg, true));
         }
@@ -270,6 +287,8 @@ impl LumosDashboardView {
                 self.inputs_hydrated = true;
             }
         }
+        self.displays
+            .sync_from_state(st.as_ref(), cfg.as_ref(), &shared, window, cx);
         cx.notify();
     }
 
@@ -320,7 +339,11 @@ impl LumosDashboardView {
         cx.notify();
     }
 
-    fn send_config_patch(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
+    pub(crate) fn shared_entity(&self) -> &Entity<UiSharedState> {
+        &self.shared
+    }
+
+    pub(crate) fn send_config_patch(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
         self.local_feedback = None;
         self.shared
             .read(cx)
@@ -353,14 +376,37 @@ impl LumosDashboardView {
         cx.notify();
     }
 
-    fn on_setup_hdr(&mut self, cx: &mut Context<Self>) {
-        let reactivate = Some(UacReactivateTarget {
+    fn uac_reactivate_target(&self) -> Option<UacReactivateTarget> {
+        Some(UacReactivateTarget {
             window_handle: self.window_handle,
             hwnd: self.hwnd,
             flyout: None,
-        });
+        })
+    }
+
+    pub(crate) fn on_setup_hdr(&mut self, cx: &mut Context<Self>) {
+        let reactivate = self.uac_reactivate_target();
         self.shared.update(cx, |s, cx| {
             s.trigger_setup_hdr(reactivate, cx);
+        });
+    }
+
+    pub(crate) fn on_unlock_gamma(&mut self, cx: &mut Context<Self>) {
+        let reactivate = self.uac_reactivate_target();
+        self.shared.update(cx, |s, cx| {
+            s.trigger_unlock_gamma(reactivate, cx);
+        });
+    }
+
+    pub(crate) fn on_install_custom_mhc2(
+        &mut self,
+        key: CustomMhc2Key,
+        friendly_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let reactivate = self.uac_reactivate_target();
+        self.shared.update(cx, |s, cx| {
+            s.trigger_install_custom_mhc2(key, friendly_name, reactivate, cx);
         });
     }
 
@@ -1453,76 +1499,6 @@ impl LumosDashboardView {
             )
     }
 
-    fn render_displays_placeholder(
-        &self,
-        status: Option<&DaemonStatus>,
-        config: Option<&LumosConfig>,
-    ) -> impl IntoElement {
-        let monitors = status.map(|s| s.monitors.as_slice()).unwrap_or(&[]);
-        let rows: Vec<_> = monitors
-            .iter()
-            .map(|m| {
-                let sync = config
-                    .and_then(|c| c.monitors.get(&m.id))
-                    .is_none_or(|mc| mc.sync_with_master);
-                let color_mode = m.color_mode();
-                div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(theme::bg_elevated())
-                    .border_1()
-                    .border_color(theme::border_hairline())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme::text_primary())
-                                    .child(SharedString::from(m.friendly_name.clone())),
-                            )
-                            .when_some(
-                                color_mode.badge().zip(color_mode_accent(color_mode)),
-                                |this, (badge, color)| this.child(cap_badge(badge, color)),
-                            )
-                            .when(m.supports_ddcci, |this| {
-                                this.child(cap_badge("DDC", theme::accent_cool()))
-                            })
-                            .when(!m.supports_ddcci && m.supports_wmi_brightness, |this| {
-                                this.child(cap_badge("WMI", theme::accent_cool()))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(format!(
-                                "{}K • {}",
-                                m.current_kelvin,
-                                if sync {
-                                    "Synced with Master"
-                                } else {
-                                    "Independent"
-                                }
-                            )),
-                    )
-            })
-            .collect();
-
-        placeholder_tab_card(
-            "Displays & Per-Monitor Calibration",
-            "Per-Monitor Calibration Offsets, Sync with Master, Custom Tint RGB sliders, and Color Backend overrides arrive in the Displays editor (#6).",
-            rows,
-            "No active monitors reported yet.",
-        )
-    }
-
     fn render_profiles_placeholder(&self, config: Option<&LumosConfig>) -> impl IntoElement {
         let mut rows = Vec::new();
         if let Some(cfg) = config {
@@ -1658,7 +1634,17 @@ impl LumosDashboardView {
 
 impl Render for LumosDashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (connection, status, config, gamma_status, uac_in_progress, hdr_setup_notice) = {
+        let (
+            connection,
+            status,
+            config,
+            gamma_status,
+            uac_in_progress,
+            gamma_notice,
+            hdr_setup_notice,
+            custom_mhc2_notice,
+            custom_mhc2_installed,
+        ) = {
             let s = self.shared.read(cx);
             (
                 s.connection.clone(),
@@ -1666,7 +1652,10 @@ impl Render for LumosDashboardView {
                 s.config.clone(),
                 s.gamma_status,
                 s.uac_in_progress,
+                s.gamma_notice.clone(),
                 s.hdr_setup_notice.clone(),
+                s.custom_mhc2_notice.clone(),
+                s.custom_mhc2_installed.clone(),
             )
         };
 
@@ -1750,9 +1739,16 @@ impl Render for LumosDashboardView {
                                         this.child(self.render_schedule_tab(config.as_ref(), cx))
                                     })
                                     .when(self.active_tab == DashboardTab::Displays, |this| {
-                                        this.child(self.render_displays_placeholder(
+                                        this.child(self.displays.render(
                                             status.as_ref(),
                                             config.as_ref(),
+                                            gamma_status,
+                                            uac_in_progress,
+                                            gamma_notice.as_deref(),
+                                            custom_mhc2_notice.as_ref(),
+                                            &custom_mhc2_installed,
+                                            self.local_feedback.as_ref(),
+                                            cx,
                                         ))
                                     })
                                     .when(

@@ -3,6 +3,7 @@
 
 mod app_state;
 mod dashboard;
+pub mod displays_tab;
 pub mod ipc_client;
 pub mod logic;
 pub mod schedule_curve;

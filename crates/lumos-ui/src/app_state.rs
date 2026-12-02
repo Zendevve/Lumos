@@ -1,6 +1,8 @@
 //! App-level shared IPC bridge, single-instance wake guard, and multi-window
 //! lifecycle orchestration across `Flyout` (`360x440`) and `Dashboard` (`880x580`).
 
+use std::collections::BTreeMap;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FocusHandle,
@@ -8,7 +10,10 @@ use gpui_kit::gpui::{
 };
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::DaemonStatus;
-use lumos_display::mhc2::{HdrSetupOutcome, setup_hdr_profiles};
+use lumos_display::mhc2::{
+    CustomMhc2InstallOutcome, CustomMhc2Key, HdrSetupOutcome, install_custom_mhc2_key,
+    is_mhc2_profile_installed, setup_hdr_profiles,
+};
 use lumos_display::registry::{
     GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
 };
@@ -52,6 +57,9 @@ pub(crate) struct UiSharedState {
     pub uac_in_progress: bool,
     pub gamma_notice: Option<String>,
     pub hdr_setup_notice: Option<String>,
+    pub custom_mhc2_notice: Option<(String, bool)>,
+    pub custom_mhc2_installed: BTreeMap<String, bool>,
+    pub custom_mhc2_pending_check: BTreeMap<String, ()>,
     pub settings_feedback: Option<(String, bool)>,
     pub last_config_revision: u64,
     pub last_saved_revision: u64,
@@ -77,6 +85,9 @@ impl UiSharedState {
             uac_in_progress: false,
             gamma_notice: None,
             hdr_setup_notice: None,
+            custom_mhc2_notice: None,
+            custom_mhc2_installed: BTreeMap::new(),
+            custom_mhc2_pending_check: BTreeMap::new(),
             settings_feedback: None,
             last_config_revision: 0,
             last_saved_revision: 0,
@@ -184,8 +195,77 @@ impl UiSharedState {
     pub fn on_dashboard_opened(&mut self, cx: &mut Context<Self>) {
         self.lifecycle.on_dashboard_opened();
         self.gamma_status = read_gdi_icm_gamma_range_status();
+        self.recheck_tracked_custom_mhc2(cx);
         self.reconnect_now();
         cx.notify();
+    }
+
+    pub fn ensure_custom_mhc2_checked(&mut self, filenames: Vec<String>, cx: &mut Context<Self>) {
+        let missing: Vec<String> = filenames
+            .into_iter()
+            .filter(|name| {
+                !self.custom_mhc2_installed.contains_key(name)
+                    && !self.custom_mhc2_pending_check.contains_key(name)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for name in &missing {
+            self.custom_mhc2_pending_check.insert(name.clone(), ());
+        }
+        self.spawn_custom_mhc2_checks(missing, cx);
+    }
+
+    pub fn recheck_tracked_custom_mhc2(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .custom_mhc2_installed
+            .keys()
+            .filter(|name| !self.custom_mhc2_pending_check.contains_key(*name))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for name in &keys {
+            self.custom_mhc2_pending_check.insert(name.clone(), ());
+        }
+        self.spawn_custom_mhc2_checks(keys, cx);
+    }
+
+    fn spawn_custom_mhc2_checks(&self, filenames: Vec<String>, cx: &mut Context<Self>) {
+        let (tx, rx) = futures::channel::oneshot::channel::<Vec<(String, bool)>>();
+        std::thread::Builder::new()
+            .name("lumos-mhc2-check".to_owned())
+            .spawn(move || {
+                let results = filenames
+                    .into_iter()
+                    .map(|name| {
+                        let installed = is_mhc2_profile_installed(&name);
+                        (name, installed)
+                    })
+                    .collect();
+                let _ = tx.send(results);
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(results) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    let mut any_changed = false;
+                    for (name, installed) in results {
+                        this.custom_mhc2_pending_check.remove(&name);
+                        if this.custom_mhc2_installed.insert(name, installed) != Some(installed) {
+                            any_changed = true;
+                        }
+                    }
+                    if any_changed {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn on_dashboard_closed(&mut self, cx: &mut Context<Self>) {
@@ -297,6 +377,58 @@ impl UiSharedState {
                 Err(_) => {
                     this.hdr_setup_notice =
                         Some("HDR setup helper channel closed unexpectedly.".to_owned());
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_install_custom_mhc2(
+        &mut self,
+        key: CustomMhc2Key,
+        friendly_name: String,
+        reactivate_window: Option<UacReactivateTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uac_in_progress {
+            return;
+        }
+        let filename = key.filename();
+        self.uac_in_progress = true;
+        self.custom_mhc2_notice = Some((
+            format!("Waiting for Administrator UAC authorization for {friendly_name}..."),
+            false,
+        ));
+        cx.notify();
+
+        self.spawn_uac_action(
+            "lumos-uac-custom-mhc2",
+            reactivate_window,
+            move || install_custom_mhc2_key(key, false).map_err(|e| e.to_string()),
+            move |this, outcome, _cx| match outcome {
+                Ok(Ok(
+                    CustomMhc2InstallOutcome::AlreadyInstalled
+                    | CustomMhc2InstallOutcome::InstalledDirect
+                    | CustomMhc2InstallOutcome::InstalledElevated,
+                )) => {
+                    this.custom_mhc2_installed.insert(filename, true);
+                    this.custom_mhc2_notice = Some((
+                        format!("Installed custom MHC2 profile for {friendly_name}."),
+                        false,
+                    ));
+                    this.send_ipc(UiCommand::RefreshAll);
+                }
+                Ok(Err(err)) => {
+                    this.custom_mhc2_notice = Some((
+                        format!("Custom MHC2 install canceled or failed: {err}"),
+                        true,
+                    ));
+                }
+                Err(_) => {
+                    this.custom_mhc2_notice = Some((
+                        "Custom MHC2 install helper channel closed unexpectedly.".to_owned(),
+                        true,
+                    ));
                 }
             },
             cx,
