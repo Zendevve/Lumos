@@ -151,6 +151,20 @@ pub fn install_console_ctrl_handler(
     }
 }
 
+/// Sends a console `CTRL_BREAK_EVENT` interrupt to `process_group_id` (for child processes
+/// spawned with `CREATE_NEW_PROCESS_GROUP`).
+pub fn send_console_break(process_group_id: u32) -> Result<(), Win32Error> {
+    #[cfg(windows)]
+    {
+        win::send_console_break(process_group_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = process_group_id;
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
@@ -162,9 +176,9 @@ mod win {
     };
     use windows::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
-        CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleProcessList, GetStdHandle,
-        STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
-        SetStdHandle,
+        CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GenerateConsoleCtrlEvent, GetConsoleProcessList,
+        GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        SetConsoleCtrlHandler, SetStdHandle,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
@@ -348,6 +362,15 @@ mod win {
                 }
             }
         }
+    }
+
+    pub fn send_console_break(process_group_id: u32) -> Result<(), Win32Error> {
+        // SAFETY: Delivers a Win32 console break signal to the target process group ID.
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_group_id) }.map_err(|e| {
+            Win32Error::Platform(format!(
+                "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, {process_group_id}) failed: {e}"
+            ))
+        })
     }
 
     type CtrlCallback = Arc<dyn Fn(ConsoleCtrlEvent) + Send + Sync>;

@@ -25,6 +25,28 @@ pub const MIN_BRIGHTNESS_OFFSET: i32 = -50;
 /// Maximum allowed per-monitor brightness calibration offset in percentage points.
 pub const MAX_BRIGHTNESS_OFFSET: i32 = 50;
 
+/// Normalizes an executable name (`code` -> `code.exe`, trims whitespace/quotes/paths).
+#[must_use]
+pub fn normalize_executable_name(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_matches('"');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let file_part = cleaned.rsplit(['\\', '/']).next().unwrap_or(cleaned).trim();
+    if file_part.is_empty() {
+        return None;
+    }
+    let lower = file_part.to_ascii_lowercase();
+    if lower == ".exe" {
+        return None;
+    }
+    if lower.ends_with(".exe") {
+        Some(lower)
+    } else {
+        Some(format!("{lower}.exe"))
+    }
+}
+
 /// Clamps a per-monitor Kelvin calibration offset to `-2000..=2000`.
 #[must_use]
 pub fn clamp_kelvin_offset(offset: i32) -> i32 {
@@ -468,6 +490,41 @@ impl LumosConfig {
             return default_builtin_profile(canonical);
         }
         None
+    }
+
+    /// Returns `true` when `name` is a built-in preset whose persisted `[profiles]` entry
+    /// differs from its canonical default.
+    #[must_use]
+    pub fn is_builtin_profile_overridden(&self, name: &str) -> bool {
+        let Some(canonical) = canonical_builtin_profile_name(name) else {
+            return false;
+        };
+        let Some(default_prof) = default_builtin_profile(canonical) else {
+            return false;
+        };
+        self.profiles.iter().any(|(k, p)| {
+            canonical_builtin_profile_name(k) == Some(canonical) && p != &default_prof
+        })
+    }
+
+    /// Lists all executable names in `self.app_rules` bound to `profile_name`.
+    #[must_use]
+    pub fn referencing_apps_for_profile(&self, profile_name: &str) -> Vec<String> {
+        let target_builtin = canonical_builtin_profile_name(profile_name);
+        self.app_rules
+            .iter()
+            .filter(|rule| {
+                rule.action == AppRuleAction::Profile
+                    && rule.profile_name.as_deref().is_some_and(|bound| {
+                        if let Some(canon) = target_builtin {
+                            canonical_builtin_profile_name(bound) == Some(canon)
+                        } else {
+                            bound.trim().eq_ignore_ascii_case(profile_name.trim())
+                        }
+                    })
+            })
+            .map(|rule| rule.process_name.clone())
+            .collect()
     }
 
     /// Validates invariants across all config sections.
@@ -1101,5 +1158,24 @@ custom_tint = {bad_tint}
                 "custom_tint={bad_tint} must fail validation"
             );
         }
+    }
+
+    #[test]
+    fn normalizes_executable_names_consistently() {
+        assert_eq!(
+            normalize_executable_name("code"),
+            Some("code.exe".to_string())
+        );
+        assert_eq!(
+            normalize_executable_name(r#"  "C:\Tools\Photoshop.EXE" "#),
+            Some("photoshop.exe".to_string())
+        );
+        assert_eq!(
+            normalize_executable_name("/usr/bin/vlc"),
+            Some("vlc.exe".to_string())
+        );
+        assert_eq!(normalize_executable_name("   \"\"  "), None);
+        assert_eq!(normalize_executable_name(r"C:\Dir\"), None);
+        assert_eq!(normalize_executable_name(".exe"), None);
     }
 }
