@@ -6,6 +6,7 @@ mod dashboard;
 pub mod hotkeys_tab;
 pub mod ipc_client;
 pub mod logic;
+pub mod profiles_tab;
 pub mod schedule_curve;
 mod settings;
 pub mod theme;

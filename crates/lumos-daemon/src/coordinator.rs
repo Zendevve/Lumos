@@ -1395,6 +1395,12 @@ impl Coordinator {
             }
         }
 
+        if let Some(active) = &self.state_machine.active_profile
+            && new_cfg.resolve_profile(active).is_none()
+        {
+            self.state_machine.active_profile = None;
+        }
+
         self.config = new_cfg;
         self.reconcile_monitors(true, true);
         self.sync_tray_and_events();
@@ -2645,6 +2651,181 @@ mod tests {
             backend.active_wcs_profile(&hdr_mon.id).as_deref(),
             Some("Orig_HDR.icm")
         );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_update_config_rejects_referenced_profile_delete_and_clears_deleted_active_profile()
+    {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.profiles.insert(
+            "focus_warm".to_string(),
+            lumos_core::config::ProfileConfig {
+                kelvin: 3600,
+                software_brightness: 85,
+                hardware_brightness: None,
+                tint_rgb: None,
+            },
+        );
+        cfg.app_rules.push(AppRule {
+            process_name: "Code.exe".to_string(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("focus_warm".to_string()),
+        });
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_profile_delete_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // Apply custom profile `focus_warm`.
+        let st_applied: DaemonStatus = serde_json::from_value(
+            call_rpc(
+                &rpc_tx,
+                LumosCommand::ApplyProfile(ApplyProfileParams {
+                    name: "focus_warm".to_string(),
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_applied.active_source, "profile:focus_warm");
+
+        // Deleting `focus_warm` while referenced by an AppRule fails with RPC_INVALID_PARAMS.
+        let delete_err = call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "profiles": {
+                        "focus_warm": null
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(delete_err.code, RPC_INVALID_PARAMS);
+
+        // Removing the AppRule and then deleting `focus_warm` succeeds and clears stale active_profile.
+        let delete_ok = call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "app_rules": [],
+                    "profiles": {
+                        "focus_warm": null
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let st_after: DaemonStatus = serde_json::from_value(delete_ok["status"].clone()).unwrap();
+        assert_eq!(st_after.active_source, "scheduled");
+
+        // Re-creating a profile with the previously deleted name must NOT resurrect the stale active_profile.
+        let recreated = call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "profiles": {
+                        "focus_warm": {
+                            "kelvin": 3100,
+                            "software_brightness": 80
+                        }
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let st_recreated: DaemonStatus =
+            serde_json::from_value(recreated["status"].clone()).unwrap();
+        assert_eq!(st_recreated.active_source, "scheduled");
+
+        // Built-in restore (removing override from `[profiles]`) works even when referenced by AppRule.
+        let override_and_rule = call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "profiles": {
+                        "warm": {
+                            "kelvin": 3000,
+                            "software_brightness": 95
+                        }
+                    },
+                    "app_rules": [
+                        {
+                            "process_name": "Code.exe",
+                            "action": "profile",
+                            "profile_name": "warm"
+                        }
+                    ]
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let cfg_overridden: LumosConfig =
+            serde_json::from_value(override_and_rule["config"].clone()).unwrap();
+        assert_eq!(cfg_overridden.profiles["warm"].kelvin, 3000);
+
+        let restored = call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "profiles": {
+                        "warm": null
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let cfg_restored: LumosConfig = serde_json::from_value(restored["config"].clone()).unwrap();
+        assert!(!cfg_restored.profiles.contains_key("warm"));
+        assert_eq!(
+            cfg_restored.resolve_profile("warm"),
+            lumos_core::config::default_builtin_profile("warm")
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

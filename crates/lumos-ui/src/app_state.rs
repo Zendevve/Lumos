@@ -7,8 +7,11 @@ use gpui_kit::gpui::{
     TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use lumos_core::config::LumosConfig;
-use lumos_core::ipc::DaemonStatus;
-use lumos_display::mhc2::{HdrSetupOutcome, setup_hdr_profiles};
+use lumos_core::ipc::{ApplyProfileParams, DaemonStatus};
+use lumos_display::mhc2::{
+    CustomMhc2InstallOutcome, CustomMhc2Key, HdrSetupOutcome, install_custom_mhc2_key,
+    setup_hdr_profiles,
+};
 use lumos_display::registry::{
     GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
 };
@@ -24,7 +27,7 @@ use crate::dashboard::{
     DASHBOARD_LOGICAL_HEIGHT, DASHBOARD_LOGICAL_WIDTH, DashboardTab, LumosDashboardView,
 };
 use crate::ipc_client::{ConnectionState, IpcBridge, UiBridgeEvent, UiCommand};
-use crate::logic::UiLifecycleState;
+use crate::logic::{UiLifecycleState, active_profile_name};
 use crate::{
     FLYOUT_LOGICAL_HEIGHT, FLYOUT_LOGICAL_WIDTH, IDLE_EXIT_GRACE, LumosFlyoutView,
     complete_uac_reactivation, extract_hwnd,
@@ -52,6 +55,7 @@ pub(crate) struct UiSharedState {
     pub uac_in_progress: bool,
     pub gamma_notice: Option<String>,
     pub hdr_setup_notice: Option<String>,
+    pub custom_mhc2_notice: Option<(String, bool)>,
     pub settings_feedback: Option<(String, bool)>,
     pub last_config_revision: u64,
     pub last_saved_revision: u64,
@@ -77,6 +81,7 @@ impl UiSharedState {
             uac_in_progress: false,
             gamma_notice: None,
             hdr_setup_notice: None,
+            custom_mhc2_notice: None,
             settings_feedback: None,
             last_config_revision: 0,
             last_saved_revision: 0,
@@ -184,6 +189,7 @@ impl UiSharedState {
     pub fn on_dashboard_opened(&mut self, cx: &mut Context<Self>) {
         self.lifecycle.on_dashboard_opened();
         self.gamma_status = read_gdi_icm_gamma_range_status();
+        self.running_apps = enumerate_running_apps();
         self.reconnect_now();
         cx.notify();
     }
@@ -297,6 +303,71 @@ impl UiSharedState {
                 Err(_) => {
                     this.hdr_setup_notice =
                         Some("HDR setup helper channel closed unexpectedly.".to_owned());
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_install_custom_mhc2(
+        &mut self,
+        key: CustomMhc2Key,
+        profile_name: String,
+        reactivate_window: Option<UacReactivateTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uac_in_progress {
+            self.custom_mhc2_notice = Some((
+                "An Administrator authorization is already in progress.".to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.uac_in_progress = true;
+        let filename = key.filename();
+        self.custom_mhc2_notice = Some((
+            format!("Installing custom HDR profile {filename} (awaiting UAC)..."),
+            false,
+        ));
+        cx.notify();
+
+        self.spawn_uac_action(
+            "lumos-uac-custom-mhc2",
+            reactivate_window,
+            move || install_custom_mhc2_key(key, false).map_err(|e| e.to_string()),
+            move |this, outcome, _cx| match outcome {
+                Ok(Ok(
+                    CustomMhc2InstallOutcome::AlreadyInstalled
+                    | CustomMhc2InstallOutcome::InstalledDirect
+                    | CustomMhc2InstallOutcome::InstalledElevated,
+                )) => {
+                    this.custom_mhc2_notice =
+                        Some((format!("Custom HDR profile {filename} installed."), false));
+                    let is_active_profile = this
+                        .status
+                        .as_ref()
+                        .and_then(active_profile_name)
+                        .is_some_and(|active| active.eq_ignore_ascii_case(&profile_name));
+                    if is_active_profile {
+                        this.send_ipc(UiCommand::ApplyProfile(ApplyProfileParams {
+                            name: profile_name,
+                        }));
+                    } else {
+                        this.send_ipc(UiCommand::RefreshAll);
+                    }
+                }
+                Ok(Err(err)) => {
+                    this.custom_mhc2_notice = Some((
+                        format!("Custom HDR .icm install canceled or failed: {err}"),
+                        true,
+                    ));
+                }
+                Err(_) => {
+                    this.custom_mhc2_notice = Some((
+                        "Custom HDR .icm helper channel closed unexpectedly.".to_owned(),
+                        true,
+                    ));
                 }
             },
             cx,

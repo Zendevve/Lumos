@@ -13,6 +13,9 @@ use thiserror::Error;
 /// Current configuration schema version supported by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// Canonical built-in Preset Profile names supported by Lumos.
+pub const BUILTIN_PROFILE_NAMES: [&str; 5] = ["warm", "reading", "darkroom", "movie", "neutral"];
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("I/O error accessing config: {0}")]
@@ -46,12 +49,7 @@ impl Default for LumosConfig {
         let mut profiles = BTreeMap::new();
         profiles.insert(
             "darkroom".to_string(),
-            ProfileConfig {
-                kelvin: 1900,
-                software_brightness: 60,
-                hardware_brightness: Some(15),
-                tint_rgb: Some([1.0, 0.12, 0.05]),
-            },
+            default_builtin_profile("darkroom").expect("canonical darkroom preset"),
         );
 
         Self {
@@ -278,6 +276,68 @@ fn default_software_brightness() -> u8 {
     100
 }
 
+/// Returns the canonical built-in preset name (`warm`, `reading`, `darkroom`, `movie`, `neutral`)
+/// if `name` matches a built-in Preset Profile or its legacy alias (`color_accurate_neutral`).
+#[must_use]
+pub fn canonical_builtin_profile_name(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "warm" => Some("warm"),
+        "reading" => Some("reading"),
+        "darkroom" => Some("darkroom"),
+        "movie" => Some("movie"),
+        "neutral" | "color_accurate_neutral" => Some("neutral"),
+        _ => None,
+    }
+}
+
+/// Returns the default [`ProfileConfig`] for a built-in Preset Profile (or `None` for custom/unknown names).
+#[must_use]
+pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
+    match canonical_builtin_profile_name(name)? {
+        "warm" => Some(ProfileConfig {
+            kelvin: 3200,
+            software_brightness: 100,
+            hardware_brightness: None,
+            tint_rgb: None,
+        }),
+        "reading" => Some(ProfileConfig {
+            kelvin: 4100,
+            software_brightness: 90,
+            hardware_brightness: Some(65),
+            tint_rgb: None,
+        }),
+        "darkroom" => Some(ProfileConfig {
+            kelvin: 1900,
+            software_brightness: 60,
+            hardware_brightness: Some(15),
+            tint_rgb: Some([1.0, 0.12, 0.05]),
+        }),
+        "movie" => Some(ProfileConfig {
+            kelvin: 5600,
+            software_brightness: 100,
+            hardware_brightness: Some(80),
+            tint_rgb: None,
+        }),
+        "neutral" => Some(ProfileConfig {
+            kelvin: 6500,
+            software_brightness: 100,
+            hardware_brightness: None,
+            tint_rgb: None,
+        }),
+        _ => None,
+    }
+}
+
+/// Returns all canonical built-in Preset Profiles keyed by canonical lowercase name.
+#[must_use]
+pub fn default_builtin_profiles() -> BTreeMap<String, ProfileConfig> {
+    BUILTIN_PROFILE_NAMES
+        .iter()
+        .filter_map(|&name| default_builtin_profile(name).map(|prof| (name.to_string(), prof)))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeysConfig {
@@ -376,41 +436,17 @@ impl LumosConfig {
         {
             return Some(found.clone());
         }
-        let lower = trimmed.to_ascii_lowercase();
-
-        match lower.as_str() {
-            "warm" => Some(ProfileConfig {
-                kelvin: 3200,
-                software_brightness: 100,
-                hardware_brightness: None,
-                tint_rgb: None,
-            }),
-            "reading" => Some(ProfileConfig {
-                kelvin: 4100,
-                software_brightness: 90,
-                hardware_brightness: Some(65),
-                tint_rgb: None,
-            }),
-            "darkroom" => Some(ProfileConfig {
-                kelvin: 1900,
-                software_brightness: 60,
-                hardware_brightness: Some(15),
-                tint_rgb: Some([1.0, 0.12, 0.05]),
-            }),
-            "movie" => Some(ProfileConfig {
-                kelvin: 5600,
-                software_brightness: 100,
-                hardware_brightness: Some(80),
-                tint_rgb: None,
-            }),
-            "neutral" | "color_accurate_neutral" => Some(ProfileConfig {
-                kelvin: 6500,
-                software_brightness: 100,
-                hardware_brightness: None,
-                tint_rgb: None,
-            }),
-            _ => None,
+        if let Some(canonical) = canonical_builtin_profile_name(trimmed) {
+            if let Some((_, found)) = self
+                .profiles
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(canonical))
+            {
+                return Some(found.clone());
+            }
+            return default_builtin_profile(canonical);
         }
+        None
     }
 
     /// Validates invariants across all config sections.
@@ -486,6 +522,12 @@ impl LumosConfig {
                         rule.process_name
                     )));
                 }
+                if self.resolve_profile(profile).is_none() {
+                    return Err(ConfigError::Validation(format!(
+                        "app rule for '{}' references unknown profile '{profile}'",
+                        rule.process_name
+                    )));
+                }
             }
         }
 
@@ -502,6 +544,11 @@ impl LumosConfig {
         }
 
         for (name, profile) in &self.profiles {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "profile key in [profiles] cannot be empty".to_string(),
+                ));
+            }
             validate_kelvin(&format!("profiles.{name}.kelvin"), profile.kelvin)?;
             if !(10..=100).contains(&profile.software_brightness) {
                 return Err(ConfigError::Validation(format!(
@@ -636,6 +683,10 @@ kelvin = 1900
 software_brightness = 60
 hardware_brightness = 15
 tint_rgb = [1.0, 0.12, 0.05]
+
+[profiles.focus_warm]
+kelvin = 3600
+software_brightness = 85
 
 [hotkeys]
 toggle_pause = "Ctrl+Alt+P"
@@ -811,5 +862,144 @@ backend_override = "overlay"
             legacy_parsed.monitors["MON_1"].backend_override,
             BackendOverride::Mhc2
         );
+    }
+
+    #[test]
+    fn canonical_builtin_defaults_and_override_precedence() {
+        assert_eq!(
+            BUILTIN_PROFILE_NAMES,
+            ["warm", "reading", "darkroom", "movie", "neutral"]
+        );
+
+        let defaults = default_builtin_profiles();
+        assert_eq!(defaults.len(), 5);
+        assert_eq!(
+            default_builtin_profile("warm"),
+            Some(ProfileConfig {
+                kelvin: 3200,
+                software_brightness: 100,
+                hardware_brightness: None,
+                tint_rgb: None,
+            })
+        );
+        assert_eq!(
+            default_builtin_profile("Reading"),
+            Some(ProfileConfig {
+                kelvin: 4100,
+                software_brightness: 90,
+                hardware_brightness: Some(65),
+                tint_rgb: None,
+            })
+        );
+        assert_eq!(
+            default_builtin_profile("darkroom"),
+            Some(ProfileConfig {
+                kelvin: 1900,
+                software_brightness: 60,
+                hardware_brightness: Some(15),
+                tint_rgb: Some([1.0, 0.12, 0.05]),
+            })
+        );
+        assert_eq!(
+            default_builtin_profile("MOVIE"),
+            Some(ProfileConfig {
+                kelvin: 5600,
+                software_brightness: 100,
+                hardware_brightness: Some(80),
+                tint_rgb: None,
+            })
+        );
+        assert_eq!(
+            default_builtin_profile(" color_accurate_neutral "),
+            default_builtin_profile("neutral")
+        );
+        assert_eq!(default_builtin_profile("unknown_custom"), None);
+        assert_eq!(
+            canonical_builtin_profile_name("color_accurate_neutral"),
+            Some("neutral")
+        );
+        assert_eq!(canonical_builtin_profile_name("focus_warm"), None);
+
+        // User override on `neutral` also takes precedence for `color_accurate_neutral` alias.
+        let mut cfg = LumosConfig::default();
+        let custom_neutral = ProfileConfig {
+            kelvin: 6300,
+            software_brightness: 95,
+            hardware_brightness: Some(75),
+            tint_rgb: None,
+        };
+        cfg.profiles
+            .insert("neutral".to_string(), custom_neutral.clone());
+        assert_eq!(cfg.resolve_profile("neutral"), Some(custom_neutral.clone()));
+        assert_eq!(
+            cfg.resolve_profile("color_accurate_neutral"),
+            Some(custom_neutral)
+        );
+    }
+
+    #[test]
+    fn validates_app_rule_profile_referential_integrity_and_non_empty_profile_names() {
+        let missing_ref = r#"
+schema_version = 1
+
+[[app_rules]]
+process_name = "Code.exe"
+action = "profile"
+profile_name = "nonexistent_preset"
+"#;
+        let err = LumosConfig::from_toml_str(missing_ref).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)));
+
+        let builtin_ref = r#"
+schema_version = 1
+
+[[app_rules]]
+process_name = "Code.exe"
+action = "profile"
+profile_name = "reading"
+
+[[app_rules]]
+process_name = "Color.exe"
+action = "profile"
+profile_name = "color_accurate_neutral"
+"#;
+        assert!(LumosConfig::from_toml_str(builtin_ref).is_ok());
+
+        let mut cfg = LumosConfig::default();
+        cfg.profiles.insert(
+            "focus_warm".to_string(),
+            ProfileConfig {
+                kelvin: 3600,
+                software_brightness: 90,
+                hardware_brightness: None,
+                tint_rgb: None,
+            },
+        );
+        cfg.app_rules.push(AppRule {
+            process_name: "Code.exe".to_string(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("focus_warm".to_string()),
+        });
+        assert!(cfg.validate().is_ok());
+
+        // Removing the referenced custom profile fails validation.
+        cfg.profiles.remove("focus_warm");
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+
+        // Empty profile key is also rejected.
+        let mut empty_name_cfg = LumosConfig::default();
+        empty_name_cfg.profiles.insert(
+            "   ".to_string(),
+            ProfileConfig {
+                kelvin: 4000,
+                software_brightness: 90,
+                hardware_brightness: None,
+                tint_rgb: None,
+            },
+        );
+        assert!(matches!(
+            empty_name_cfg.validate(),
+            Err(ConfigError::Validation(_))
+        ));
     }
 }
