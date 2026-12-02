@@ -1403,6 +1403,7 @@ mod tests {
             pause_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: false,
+            hotkey_errors: Default::default(),
             monitors,
         }
     }

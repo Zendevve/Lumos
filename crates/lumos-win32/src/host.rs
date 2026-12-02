@@ -1,6 +1,7 @@
 //! Dedicated Win32 message-pump thread uniting hidden power/display HWND,
 //! `tray-icon` + `muda`, `global-hotkey`, and `SetWinEventHook` watchers.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,7 +11,7 @@ use lumos_core::state::ForegroundContext;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::Win32Error;
-use crate::hotkey::{HotkeyAction, LumosHotkeys};
+use crate::hotkey::{HotkeyAction, LumosHotkeys, hotkey_manager_unavailable_errors};
 use crate::power_events::{HiddenEventWindow, PowerWindowEvent, TrayRetryHandle};
 use crate::tray::{LumosTray, TrayAction, TrayStateUpdate};
 use crate::window_watch::WindowWatcher;
@@ -28,6 +29,7 @@ pub enum Win32Event {
     ForegroundChanged(ForegroundContext),
     TrayAction(TrayAction),
     HotkeyAction(HotkeyAction),
+    HotkeyErrors(BTreeMap<String, String>),
     CloseRequested,
     EndSessionRequested(Option<SyncSender<()>>),
 }
@@ -217,6 +219,8 @@ mod win {
     struct PumpState {
         tray: Option<LumosTray>,
         hotkeys: Option<LumosHotkeys>,
+        hotkeys_enabled: bool,
+        hotkey_init_error: Option<String>,
         retry_handle: Option<TrayRetryHandle>,
         should_quit: bool,
     }
@@ -224,6 +228,7 @@ mod win {
     fn process_pending_controls(
         controls: &Arc<Mutex<Vec<Win32Control>>>,
         pump_state: &mut PumpState,
+        event_tx: &UnboundedSender<Win32Event>,
     ) {
         let items: Vec<Win32Control> = {
             let mut guard = controls.lock().unwrap_or_else(|p| p.into_inner());
@@ -243,7 +248,15 @@ mod win {
                 }
                 Win32Control::UpdateHotkeys(cfg) => {
                     if let Some(hotkeys) = &mut pump_state.hotkeys {
-                        hotkeys.apply_config(&cfg);
+                        let errors = hotkeys.apply_config(&cfg);
+                        let _ = event_tx.send(Win32Event::HotkeyErrors(errors));
+                    } else if pump_state.hotkeys_enabled {
+                        let reason = pump_state
+                            .hotkey_init_error
+                            .as_deref()
+                            .unwrap_or("hotkey manager failed to initialize");
+                        let errors = hotkey_manager_unavailable_errors(&cfg, reason);
+                        let _ = event_tx.send(Win32Event::HotkeyErrors(errors));
                     }
                 }
                 Win32Control::Shutdown => {
@@ -265,6 +278,8 @@ mod win {
         let pump_state = Rc::new(RefCell::new(PumpState {
             tray: None,
             hotkeys: None,
+            hotkeys_enabled: options.enable_hotkeys,
+            hotkey_init_error: None,
             retry_handle: None,
             should_quit: false,
         }));
@@ -317,7 +332,7 @@ mod win {
                 }
                 PowerWindowEvent::ControlWake => {
                     let mut st = pump_for_cb.borrow_mut();
-                    process_pending_controls(&controls_for_cb, &mut st);
+                    process_pending_controls(&controls_for_cb, &mut st, &pw_tx);
                 }
             })) {
                 Ok(w) => Some(w),
@@ -343,22 +358,29 @@ mod win {
             None
         };
 
-        let hotkeys = if options.enable_hotkeys {
+        let (hotkeys, hotkey_init_error) = if options.enable_hotkeys {
             match LumosHotkeys::new(&options.hotkeys) {
-                Ok(h) => Some(h),
+                Ok((h, errs)) => {
+                    let _ = event_tx.send(Win32Event::HotkeyErrors(errs));
+                    (Some(h), None)
+                }
                 Err(err) => {
                     warn!(error = %err, "Failed to initialize global hotkeys; continuing without hotkeys");
-                    None
+                    let reason = err.to_string();
+                    let errs = hotkey_manager_unavailable_errors(&options.hotkeys, &reason);
+                    let _ = event_tx.send(Win32Event::HotkeyErrors(errs));
+                    (None, Some(reason))
                 }
             }
         } else {
-            None
+            (None, None)
         };
 
         {
             let mut st = pump_state.borrow_mut();
             st.tray = tray;
             st.hotkeys = hotkeys;
+            st.hotkey_init_error = hotkey_init_error;
             st.retry_handle = hidden_window.as_ref().map(HiddenEventWindow::retry_handle);
         }
 
@@ -385,7 +407,7 @@ mod win {
         // Drain any controls queued right after ready
         let early_quit = {
             let mut st = pump_state.borrow_mut();
-            process_pending_controls(&controls, &mut st);
+            process_pending_controls(&controls, &mut st, &event_tx);
             st.should_quit
         };
 
@@ -408,7 +430,7 @@ mod win {
                 }
 
                 let mut st = pump_state.borrow_mut();
-                process_pending_controls(&controls, &mut st);
+                process_pending_controls(&controls, &mut st, &event_tx);
 
                 if let Some(tray) = &st.tray {
                     for action in tray.drain_events() {
@@ -474,5 +496,70 @@ mod tests {
         host.shutdown_and_join();
         // Should cleanly drain any initial foreground event without panicking
         let _ = rx.try_recv();
+    }
+
+    #[test]
+    fn win32_host_emits_hotkey_errors_at_startup_and_on_update_hotkeys() {
+        use global_hotkey::GlobalHotKeyManager;
+        use global_hotkey::hotkey::HotKey;
+        use std::time::{Duration, Instant};
+
+        let external_mgr = GlobalHotKeyManager::new().expect("external hotkey manager");
+        let claimed: HotKey = "Ctrl+Alt+Shift+F17".parse().expect("parse claimed key");
+        external_mgr.register(claimed).expect("claim F17");
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let opts = Win32HostOptions {
+            enable_power_window: true,
+            enable_tray: false,
+            enable_hotkeys: true,
+            enable_window_watch: false,
+            hotkeys: HotkeysConfig {
+                toggle_pause: "Ctrl+Alt+Shift+F17".to_string(),
+                temp_warmer: "NotARealCombo".to_string(),
+                temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
+                brightness_up: "".to_string(),
+                brightness_down: "".to_string(),
+            },
+            ..Win32HostOptions::default()
+        };
+        let mut host = Win32HostHandle::spawn(opts, tx).expect("spawn Win32HostHandle");
+
+        let recv_hotkey_errors = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Win32Event>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(ev) = rx.try_recv() {
+                    if let Win32Event::HotkeyErrors(errs) = ev {
+                        return errs;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            panic!("timed out waiting for Win32Event::HotkeyErrors");
+        };
+
+        let initial_errs = recv_hotkey_errors(&mut rx);
+        assert!(initial_errs.contains_key("toggle_pause"));
+        assert!(initial_errs.contains_key("temp_warmer"));
+        assert!(!initial_errs.contains_key("temp_cooler"));
+        assert!(!initial_errs.contains_key("brightness_up"));
+
+        external_mgr.unregister(claimed).expect("release F17");
+        host.send_control(Win32Control::UpdateHotkeys(HotkeysConfig {
+            toggle_pause: "Ctrl+Alt+Shift+F17".to_string(),
+            temp_warmer: "".to_string(),
+            temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
+            brightness_up: "".to_string(),
+            brightness_down: "".to_string(),
+        }));
+
+        let reloaded_errs = recv_hotkey_errors(&mut rx);
+        assert!(
+            reloaded_errs.is_empty(),
+            "expected cleared hotkey errors after reload, got {reloaded_errs:?}"
+        );
+
+        host.shutdown_and_join();
     }
 }
