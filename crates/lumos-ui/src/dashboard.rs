@@ -15,22 +15,29 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext, BorderStyle, Bounds, Context, Corners, DispatchPhase, Edges,
     Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
-    Point, Render, SharedString, Styled, Subscription, WeakEntity, Window, canvas, div, fill,
-    point, px, quad, size,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, Pixels, Point, Render, SharedString, Styled, Subscription, WeakEntity, Window,
+    canvas, div, fill, point, px, quad, size,
 };
-use lumos_core::config::{LumosConfig, ScheduleMode};
+use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
 use lumos_core::state::OverrideSource;
 use lumos_display::registry::GammaRangeStatus;
 
 use crate::app_state::{UacReactivateTarget, UiSharedState};
+use crate::hotkeys_tab::{
+    HotkeySlot, HotkeysTabCallbacks, HotkeysTabKeyResult, HotkeysTabProps, HotkeysTabState,
+    build_ddcci_eeprom_delta_patch, build_ddcci_eeprom_interval_patch, build_ddcci_enabled_patch,
+    build_gamma_watchdog_interval_patch, build_restore_gamma_on_exit_patch,
+    render_hotkeys_and_system_tab,
+};
 use crate::ipc_client::{ConnectionState, UiCommand};
 use crate::logic::{
-    StatusTone, build_coordinates_patch, build_manual_times_patch, build_schedule_mode_patch,
-    format_solar_countdown_at, format_solar_phase_label, format_status_pill, is_status_paused,
-    normalize_hhmm, parse_coordinates, should_show_hdr_setup_banner,
+    StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
+    build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
+    format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
+    parse_coordinates, should_show_hdr_setup_banner,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
@@ -100,6 +107,7 @@ pub(crate) struct LumosDashboardView {
     active_tab: DashboardTab,
     curve_edit_layer: CurveEditLayer,
     curve_drag: ScheduleCurveDragTracker,
+    hotkeys_tab: HotkeysTabState,
     local_feedback: Option<(String, bool)>,
     seen_saved_revision: u64,
 
@@ -242,6 +250,7 @@ impl LumosDashboardView {
             active_tab: initial_tab,
             curve_edit_layer: CurveEditLayer::Temperature,
             curve_drag: ScheduleCurveDragTracker::new(),
+            hotkeys_tab: HotkeysTabState::new(),
             local_feedback: None,
             seen_saved_revision: initial_saved_rev,
             lat_input,
@@ -290,15 +299,20 @@ impl LumosDashboardView {
                 DashboardTab::ProfilesAndApps => {
                     self.profiles.set_feedback("Saved changes", false);
                 }
-                _ => {
+                DashboardTab::Schedule => {
                     self.local_feedback = Some(("Schedule saved".to_owned(), false));
                 }
+                _ => {}
             }
         } else if let Some((msg, true)) = rpc_feedback {
-            if self.active_tab == DashboardTab::ProfilesAndApps {
-                self.profiles.set_feedback(msg, true);
-            } else {
-                self.local_feedback = Some((msg, true));
+            match self.active_tab {
+                DashboardTab::ProfilesAndApps => {
+                    self.profiles.set_feedback(msg, true);
+                }
+                DashboardTab::Schedule => {
+                    self.local_feedback = Some((msg, true));
+                }
+                _ => {}
             }
         }
 
@@ -354,6 +368,9 @@ impl LumosDashboardView {
     }
 
     fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
+        if tab != DashboardTab::HotkeysAndSystem {
+            self.hotkeys_tab.cancel_capture();
+        }
         self.active_tab = tab;
         self.shared.update(cx, |s, _| {
             s.last_dashboard_tab = tab;
@@ -363,9 +380,10 @@ impl LumosDashboardView {
 
     fn send_config_patch(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
         self.local_feedback = None;
-        self.shared
-            .read(cx)
-            .send_ipc(UiCommand::UpdateConfig(UpdateConfigParams { patch }));
+        self.shared.update(cx, |s, _| {
+            s.settings_feedback = None;
+            s.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams { patch }));
+        });
         cx.notify();
     }
 
@@ -1564,61 +1582,233 @@ impl LumosDashboardView {
         )
     }
 
-    fn render_hotkeys_placeholder(&self, config: Option<&LumosConfig>) -> impl IntoElement {
-        let mut rows = Vec::new();
-        if let Some(cfg) = config {
-            let bindings = [
-                ("Toggle Pause", cfg.hotkeys.toggle_pause.as_str()),
-                ("Warmer Color Temp", cfg.hotkeys.temp_warmer.as_str()),
-                ("Cooler Color Temp", cfg.hotkeys.temp_cooler.as_str()),
-                ("Brightness Up", cfg.hotkeys.brightness_up.as_str()),
-                ("Brightness Down", cfg.hotkeys.brightness_down.as_str()),
-            ];
-            for (label, binding) in bindings {
-                rows.push(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_hairline())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme::text_primary())
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(theme::bg_canvas())
-                                .border_1()
-                                .border_color(theme::border_hairline())
-                                .text_xs()
-                                .text_color(theme::accent_cool())
-                                .child(SharedString::from(binding.to_owned())),
-                        ),
-                );
+    fn apply_hotkey_binding_patch(
+        &mut self,
+        slot: HotkeySlot,
+        binding: String,
+        patch: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                slot.set_in(&mut cfg.hotkeys, binding);
+            }
+            if let Some(st) = s.status.as_mut() {
+                st.hotkey_errors.remove(slot.config_key());
+            }
+        });
+        self.send_config_patch(patch, cx);
+    }
+
+    fn handle_hotkey_capture_keydown(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        match self.hotkeys_tab.handle_keystroke(keystroke) {
+            HotkeysTabKeyResult::NotCapturing | HotkeysTabKeyResult::ConsumedNoPatch => {
+                cx.notify();
+            }
+            HotkeysTabKeyResult::ApplyBinding {
+                slot,
+                binding,
+                patch,
+            } => {
+                self.apply_hotkey_binding_patch(slot, binding, patch, cx);
             }
         }
+    }
 
-        placeholder_tab_card(
-            "Hotkeys & System Controls",
-            "Interactive Hotkey Binding capture, Gamma Watchdog interval, DDC/CI EEPROM Guard tuning, and System settings arrive in #5.",
-            rows,
-            "Connecting to daemon to load hotkey bindings...",
+    fn on_begin_hotkey_capture(
+        &mut self,
+        slot: HotkeySlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.begin_capture(slot);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn on_cancel_hotkey_capture(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.cancel_capture();
+        cx.notify();
+    }
+
+    fn on_clear_hotkey_slot(
+        &mut self,
+        slot: HotkeySlot,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.cancel_capture();
+        self.hotkeys_tab
+            .set_notice(format!("Cleared {} shortcut", slot.label()), false);
+        self.apply_hotkey_binding_patch(slot, String::new(), slot.build_patch(""), cx);
+    }
+
+    fn on_reset_hotkeys_defaults(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.cancel_capture();
+        self.hotkeys_tab
+            .set_notice("Restored default global hotkey bindings", false);
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.hotkeys = HotkeysConfig::default();
+            }
+            if let Some(st) = s.status.as_mut() {
+                st.hotkey_errors.clear();
+            }
+        });
+        self.send_config_patch(HotkeySlot::build_reset_defaults_patch(), cx);
+    }
+
+    fn on_toggle_autostart(&mut self, checked: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.autostart = checked;
+            }
+        });
+        self.send_config_patch(build_autostart_patch(checked), cx);
+    }
+
+    fn on_toggle_fullscreen(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.automation.pause_on_fullscreen = checked;
+            }
+        });
+        self.send_config_patch(build_pause_on_fullscreen_patch(checked), cx);
+    }
+
+    fn on_toggle_restore_gamma(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.restore_gamma_on_exit = checked;
+            }
+        });
+        self.send_config_patch(build_restore_gamma_on_exit_patch(checked), cx);
+    }
+
+    fn on_set_watchdog_interval(
+        &mut self,
+        secs: u64,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.gamma_watchdog_interval_secs = secs;
+            }
+        });
+        self.send_config_patch(build_gamma_watchdog_interval_patch(secs), cx);
+    }
+
+    fn on_toggle_ddcci_enabled(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.ddcci.enabled = checked;
+            }
+        });
+        self.send_config_patch(build_ddcci_enabled_patch(checked), cx);
+    }
+
+    fn on_set_ddcci_delta(&mut self, delta: u8, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        let clamped = delta.clamp(2, 100);
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.ddcci.eeprom_min_delta_percent = clamped;
+            }
+        });
+        self.send_config_patch(build_ddcci_eeprom_delta_patch(clamped), cx);
+    }
+
+    fn on_set_ddcci_interval(&mut self, secs: u64, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        let clamped = secs.max(60);
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.ddcci.eeprom_min_interval_secs = clamped;
+            }
+        });
+        self.send_config_patch(build_ddcci_eeprom_interval_patch(clamped), cx);
+    }
+
+    fn on_unlock_gamma(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let reactivate = Some(UacReactivateTarget {
+            window_handle: self.window_handle,
+            hwnd: self.hwnd,
+            flyout: None,
+        });
+        self.shared.update(cx, |s, cx| {
+            s.trigger_unlock_gamma(reactivate, cx);
+        });
+    }
+
+    fn render_hotkeys_tab(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::gpui::Div {
+        let (status, config, gamma_status, uac_in_progress, gamma_notice, rpc_feedback) = {
+            let s = self.shared.read(cx);
+            (
+                s.status.clone(),
+                s.config.clone(),
+                s.gamma_status,
+                s.uac_in_progress,
+                s.gamma_notice.clone(),
+                s.settings_feedback.clone(),
+            )
+        };
+        render_hotkeys_and_system_tab(
+            HotkeysTabProps {
+                state: &self.hotkeys_tab,
+                status: status.as_ref(),
+                config: config.as_ref(),
+                gamma_status,
+                uac_in_progress,
+                gamma_notice: gamma_notice.as_deref(),
+                rpc_feedback: rpc_feedback.as_ref(),
+            },
+            window,
+            cx,
+            HotkeysTabCallbacks {
+                on_begin_capture: Self::on_begin_hotkey_capture,
+                on_cancel_capture: Self::on_cancel_hotkey_capture,
+                on_clear_slot: Self::on_clear_hotkey_slot,
+                on_reset_hotkeys: Self::on_reset_hotkeys_defaults,
+                on_toggle_autostart: Self::on_toggle_autostart,
+                on_toggle_fullscreen: Self::on_toggle_fullscreen,
+                on_toggle_restore_gamma: Self::on_toggle_restore_gamma,
+                on_set_watchdog_interval: Self::on_set_watchdog_interval,
+                on_toggle_ddcci_enabled: Self::on_toggle_ddcci_enabled,
+                on_set_ddcci_delta: Self::on_set_ddcci_delta,
+                on_set_ddcci_interval: Self::on_set_ddcci_interval,
+                on_unlock_gamma: Self::on_unlock_gamma,
+            },
         )
     }
 }
 
 impl Render for LumosDashboardView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             connection,
             status,
@@ -1650,6 +1840,17 @@ impl Render for LumosDashboardView {
         div()
             .id("lumos-dashboard-root")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.active_tab == DashboardTab::HotkeysAndSystem
+                    && this.hotkeys_tab.is_capturing()
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if !ev.is_held {
+                        this.handle_hotkey_capture_keydown(&ev.keystroke, cx);
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 if ev.keystroke.key == "escape" && this.curve_drag.is_active() {
                     this.curve_drag.cancel();
@@ -1742,11 +1943,7 @@ impl Render for LumosDashboardView {
                                     )
                                     .when(
                                         self.active_tab == DashboardTab::HotkeysAndSystem,
-                                        |this| {
-                                            this.child(
-                                                self.render_hotkeys_placeholder(config.as_ref()),
-                                            )
-                                        },
+                                        |this| this.child(self.render_hotkeys_tab(window, cx)),
                                     ),
                             ),
                     ),

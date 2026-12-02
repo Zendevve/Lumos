@@ -2467,6 +2467,7 @@ mod tests {
             pause_remaining_secs: None,
             extended_gamma_unlocked: true,
             hdr_profiles_installed: true,
+            hotkey_errors: Default::default(),
             monitors: Vec::new(),
         }
     }

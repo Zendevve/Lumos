@@ -1,5 +1,7 @@
 //! Shared JSON-RPC 2.0 IPC protocol types for `--daemon`, `--ui`, and `cli`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::schedule::{NextSolarEvent, SolarPhase};
@@ -372,6 +374,8 @@ pub struct DaemonStatus {
     pub extended_gamma_unlocked: bool,
     #[serde(default)]
     pub hdr_profiles_installed: bool,
+    #[serde(default)]
+    pub hotkey_errors: BTreeMap<String, String>,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -500,6 +504,36 @@ mod tests {
         let encoded = serde_json::to_value(&updated).expect("encode updated status");
         assert_eq!(encoded["hdr_profiles_installed"], true);
         assert_eq!(encoded["monitors"][0]["acm_active"], true);
+    }
+
+    #[test]
+    fn daemon_status_hotkey_errors_defaults_empty_and_round_trips() {
+        let prior_json = serde_json::json!({
+            "version": "0.1.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "hdr_profiles_installed": false,
+            "monitors": []
+        });
+        let decoded: DaemonStatus =
+            serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
+        assert!(decoded.hotkey_errors.is_empty());
+
+        let mut errors = std::collections::BTreeMap::new();
+        errors.insert(
+            "toggle_pause".to_string(),
+            "Shortcut 'Ctrl+Alt+P' is already claimed by another application".to_string(),
+        );
+        let with_errors = DaemonStatus {
+            hotkey_errors: errors.clone(),
+            ..decoded
+        };
+        let roundtrip: DaemonStatus =
+            serde_json::from_value(serde_json::to_value(&with_errors).unwrap()).unwrap();
+        assert_eq!(roundtrip.hotkey_errors, errors);
     }
 
     #[test]

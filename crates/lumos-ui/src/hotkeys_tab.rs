@@ -1,0 +1,1515 @@
+//! Hotkeys & System Dashboard tab: interactive shortcut capture, inline conflict
+//! diagnostics, autostart/fullscreen toggles, Gamma Watchdog, DDC/CI guard tuning,
+//! and Extended Gamma Range UAC unlock.
+
+use std::collections::BTreeMap;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, Size, StyledExt as _};
+use gpui_kit::gpui::prelude::FluentBuilder as _;
+use gpui_kit::gpui::{
+    Context, Div, Keystroke, ParentElement, SharedString, Styled, Window, div, px,
+};
+use lumos_core::config::{HotkeysConfig, LumosConfig};
+use lumos_core::ipc::DaemonStatus;
+use lumos_display::registry::GammaRangeStatus;
+use lumos_win32::hotkey::parse_hotkey_binding;
+use serde_json::{Value, json};
+
+use crate::{icon_surface_variant, pill_button_variant, theme};
+
+/// Interactive shortcut slots corresponding 1-to-1 with [`HotkeysConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeySlot {
+    TogglePause,
+    TempWarmer,
+    TempCooler,
+    BrightnessUp,
+    BrightnessDown,
+}
+
+impl HotkeySlot {
+    pub const ALL: [Self; 5] = [
+        Self::TogglePause,
+        Self::TempWarmer,
+        Self::TempCooler,
+        Self::BrightnessUp,
+        Self::BrightnessDown,
+    ];
+
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::TogglePause => "toggle_pause",
+            Self::TempWarmer => "temp_warmer",
+            Self::TempCooler => "temp_cooler",
+            Self::BrightnessUp => "brightness_up",
+            Self::BrightnessDown => "brightness_down",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TogglePause => "Toggle Pause",
+            Self::TempWarmer => "Warmer Color Temp",
+            Self::TempCooler => "Cooler Color Temp",
+            Self::BrightnessUp => "Brightness Up",
+            Self::BrightnessDown => "Brightness Down",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::TogglePause => "Toggle temporary neutral 6500K pause across displays",
+            Self::TempWarmer => "Shift Color Temperature warmer by 200K",
+            Self::TempCooler => "Shift Color Temperature cooler by 200K",
+            Self::BrightnessUp => "Increase Hardware (or Software) Brightness by 5%",
+            Self::BrightnessDown => "Decrease Hardware (or Software) Brightness by 5%",
+        }
+    }
+
+    #[must_use]
+    pub fn binding_in(self, cfg: &HotkeysConfig) -> &str {
+        match self {
+            Self::TogglePause => cfg.toggle_pause.as_str(),
+            Self::TempWarmer => cfg.temp_warmer.as_str(),
+            Self::TempCooler => cfg.temp_cooler.as_str(),
+            Self::BrightnessUp => cfg.brightness_up.as_str(),
+            Self::BrightnessDown => cfg.brightness_down.as_str(),
+        }
+    }
+
+    pub fn set_in(self, cfg: &mut HotkeysConfig, value: String) {
+        match self {
+            Self::TogglePause => cfg.toggle_pause = value,
+            Self::TempWarmer => cfg.temp_warmer = value,
+            Self::TempCooler => cfg.temp_cooler = value,
+            Self::BrightnessUp => cfg.brightness_up = value,
+            Self::BrightnessDown => cfg.brightness_down = value,
+        }
+    }
+
+    #[must_use]
+    pub fn build_patch(self, binding: &str) -> Value {
+        json!({
+            "hotkeys": {
+                self.config_key(): binding
+            }
+        })
+    }
+
+    #[must_use]
+    pub fn build_reset_defaults_patch() -> Value {
+        json!({
+            "hotkeys": HotkeysConfig::default()
+        })
+    }
+}
+
+/// Outcome of inspecting a single GPUI [`Keystroke`] in shortcut capture mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyCaptureOutcome {
+    IgnoreModifierOnly,
+    Cancel,
+    Clear,
+    Rejected(String),
+    Captured(String),
+}
+
+/// Result of dispatching a [`Keystroke`] to [`HotkeysTabState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeysTabKeyResult {
+    NotCapturing,
+    ConsumedNoPatch,
+    ApplyBinding {
+        slot: HotkeySlot,
+        binding: String,
+        patch: Value,
+    },
+}
+
+/// State machine for interactive shortcut capture in the Hotkeys & System tab.
+#[derive(Debug, Default)]
+pub struct HotkeysTabState {
+    capturing_slot: Option<HotkeySlot>,
+    capture_hint: Option<(String, bool)>,
+}
+
+impl HotkeysTabState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn is_capturing(&self) -> bool {
+        self.capturing_slot.is_some()
+    }
+
+    #[must_use]
+    pub fn capturing_slot(&self) -> Option<HotkeySlot> {
+        self.capturing_slot
+    }
+
+    #[must_use]
+    pub fn capture_hint(&self) -> Option<&(String, bool)> {
+        self.capture_hint.as_ref()
+    }
+
+    pub fn begin_capture(&mut self, slot: HotkeySlot) {
+        self.capturing_slot = Some(slot);
+        self.capture_hint = None;
+    }
+
+    pub fn cancel_capture(&mut self) {
+        self.capturing_slot = None;
+        self.capture_hint = None;
+    }
+
+    pub fn clear_hint(&mut self) {
+        self.capture_hint = None;
+    }
+
+    pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.capture_hint = Some((msg.into(), is_error));
+    }
+
+    pub fn handle_keystroke(&mut self, keystroke: &Keystroke) -> HotkeysTabKeyResult {
+        let Some(slot) = self.capturing_slot else {
+            return HotkeysTabKeyResult::NotCapturing;
+        };
+
+        match capture_hotkey_keystroke(keystroke) {
+            HotkeyCaptureOutcome::IgnoreModifierOnly => HotkeysTabKeyResult::ConsumedNoPatch,
+            HotkeyCaptureOutcome::Cancel => {
+                self.capturing_slot = None;
+                self.capture_hint = None;
+                HotkeysTabKeyResult::ConsumedNoPatch
+            }
+            HotkeyCaptureOutcome::Clear => {
+                self.capturing_slot = None;
+                self.capture_hint = Some((format!("Cleared {} shortcut", slot.label()), false));
+                HotkeysTabKeyResult::ApplyBinding {
+                    slot,
+                    binding: String::new(),
+                    patch: slot.build_patch(""),
+                }
+            }
+            HotkeyCaptureOutcome::Rejected(msg) => {
+                self.capture_hint = Some((msg, true));
+                HotkeysTabKeyResult::ConsumedNoPatch
+            }
+            HotkeyCaptureOutcome::Captured(combo) => {
+                self.capturing_slot = None;
+                self.capture_hint = Some((format!("Updated {} to {combo}", slot.label()), false));
+                HotkeysTabKeyResult::ApplyBinding {
+                    slot,
+                    patch: slot.build_patch(&combo),
+                    binding: combo,
+                }
+            }
+        }
+    }
+}
+
+/// Restores unshifted US key + implied `Shift` when `gpui-pre-windows` sets
+/// `modifiers.shift = false` and stores the shifted glyph (e.g. `!` -> `1`, `+` -> `=`).
+fn unshift_windows_key(key: &str) -> Option<&'static str> {
+    match key {
+        "~" => Some("`"),
+        "!" => Some("1"),
+        "@" => Some("2"),
+        "#" => Some("3"),
+        "$" => Some("4"),
+        "%" => Some("5"),
+        "^" => Some("6"),
+        "&" => Some("7"),
+        "*" => Some("8"),
+        "(" => Some("9"),
+        ")" => Some("0"),
+        "_" => Some("-"),
+        "+" => Some("="),
+        "{" => Some("["),
+        "}" => Some("]"),
+        "|" => Some("\\"),
+        ":" => Some(";"),
+        "\"" => Some("'"),
+        "<" => Some(","),
+        ">" => Some("."),
+        "?" => Some("/"),
+        _ => None,
+    }
+}
+
+fn canonicalize_hotkey_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next()?;
+        if ch.is_ascii_alphabetic() {
+            return Some(ch.to_ascii_uppercase().to_string());
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch.to_string());
+        }
+        if matches!(
+            ch,
+            '`' | '-' | '=' | '[' | ']' | '\\' | ';' | '\'' | ',' | '.' | '/'
+        ) {
+            return Some(ch.to_string());
+        }
+        if ch == ' ' {
+            return Some("Space".to_owned());
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(num) = lower
+        .strip_prefix('f')
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|&n| (1..=24).contains(&n))
+    {
+        return Some(format!("F{num}"));
+    }
+
+    let mapped = match lower.as_str() {
+        "space" => "Space",
+        "backspace" => "Backspace",
+        "enter" | "return" => "Enter",
+        "tab" => "Tab",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "escape" | "esc" => "Escape",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "back" | "browserback" => "BrowserBack",
+        "forward" | "browserforward" => "BrowserForward",
+        "menu" | "contextmenu" => "ContextMenu",
+        "printscreen" => "PrintScreen",
+        "scrolllock" => "ScrollLock",
+        "pause" | "pausebreak" => "Pause",
+        "capslock" => "CapsLock",
+        "numlock" => "NumLock",
+        _ => return None,
+    };
+    Some(mapped.to_owned())
+}
+
+/// Converts a GPUI [`Keystroke`] into a modifier-guarded global hotkey capture outcome.
+#[must_use]
+pub fn capture_hotkey_keystroke(keystroke: &Keystroke) -> HotkeyCaptureOutcome {
+    let trimmed = keystroke.key.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if keystroke.is_modifier_key()
+        || matches!(
+            lower.as_str(),
+            "" | "shift"
+                | "control"
+                | "alt"
+                | "platform"
+                | "function"
+                | "ctrl"
+                | "meta"
+                | "win"
+                | "super"
+        )
+    {
+        return HotkeyCaptureOutcome::IgnoreModifierOnly;
+    }
+
+    let ctrl = keystroke.modifiers.control;
+    let alt = keystroke.modifiers.alt;
+    let mut shift = keystroke.modifiers.shift;
+    let win = keystroke.modifiers.platform;
+
+    let base_key = if let Some(unshifted) = unshift_windows_key(trimmed) {
+        shift = true;
+        unshifted
+    } else {
+        trimmed
+    };
+    let has_modifier = ctrl || alt || shift || win;
+    let base_lower = base_key.to_ascii_lowercase();
+
+    if !has_modifier && base_lower == "escape" {
+        return HotkeyCaptureOutcome::Cancel;
+    }
+    if !has_modifier && matches!(base_lower.as_str(), "backspace" | "delete") {
+        return HotkeyCaptureOutcome::Clear;
+    }
+    if !has_modifier {
+        let display_key = canonicalize_hotkey_key(base_key).unwrap_or_else(|| trimmed.to_owned());
+        return HotkeyCaptureOutcome::Rejected(format!(
+            "'{display_key}' requires at least one modifier (Ctrl, Alt, Shift, or Win). Press Esc to cancel, or Backspace/Delete to clear."
+        ));
+    }
+
+    let Some(key_token) = canonicalize_hotkey_key(base_key) else {
+        return HotkeyCaptureOutcome::Rejected(format!(
+            "Key '{}' is not supported as a global hotkey.",
+            keystroke.key
+        ));
+    };
+
+    let mut parts = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("Ctrl".to_owned());
+    }
+    if alt {
+        parts.push("Alt".to_owned());
+    }
+    if shift {
+        parts.push("Shift".to_owned());
+    }
+    if win {
+        parts.push("Win".to_owned());
+    }
+    parts.push(key_token);
+    let combo = parts.join("+");
+
+    match parse_hotkey_binding(&combo) {
+        Ok(_) => HotkeyCaptureOutcome::Captured(combo),
+        Err(err) => HotkeyCaptureOutcome::Rejected(format!(
+            "Shortcut '{combo}' could not be parsed ({err})."
+        )),
+    }
+}
+
+/// Returns the live OS registration or parse diagnostic for `slot` from [`DaemonStatus`], if any.
+#[must_use]
+pub fn slot_error(status: Option<&DaemonStatus>, slot: HotkeySlot) -> Option<&str> {
+    status.and_then(|s| s.hotkey_errors.get(slot.config_key()).map(String::as_str))
+}
+
+#[must_use]
+pub fn build_restore_gamma_on_exit_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "restore_gamma_on_exit": enabled
+        }
+    })
+}
+
+#[must_use]
+pub fn build_gamma_watchdog_interval_patch(interval_secs: u64) -> Value {
+    json!({
+        "general": {
+            "gamma_watchdog_interval_secs": interval_secs
+        }
+    })
+}
+
+#[must_use]
+pub fn build_ddcci_enabled_patch(enabled: bool) -> Value {
+    json!({
+        "ddcci": {
+            "enabled": enabled
+        }
+    })
+}
+
+#[must_use]
+pub fn build_ddcci_eeprom_delta_patch(min_delta_percent: u8) -> Value {
+    json!({
+        "ddcci": {
+            "eeprom_min_delta_percent": min_delta_percent.clamp(2, 100)
+        }
+    })
+}
+
+#[must_use]
+pub fn build_ddcci_eeprom_interval_patch(min_interval_secs: u64) -> Value {
+    json!({
+        "ddcci": {
+            "eeprom_min_interval_secs": min_interval_secs.max(60)
+        }
+    })
+}
+
+pub(crate) struct HotkeysTabProps<'a> {
+    pub state: &'a HotkeysTabState,
+    pub status: Option<&'a DaemonStatus>,
+    pub config: Option<&'a LumosConfig>,
+    pub gamma_status: GammaRangeStatus,
+    pub uac_in_progress: bool,
+    pub gamma_notice: Option<&'a str>,
+    pub rpc_feedback: Option<&'a (String, bool)>,
+}
+
+pub(crate) struct HotkeysTabCallbacks<V: 'static> {
+    pub on_begin_capture: fn(&mut V, HotkeySlot, &mut Window, &mut Context<V>),
+    pub on_cancel_capture: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_clear_slot: fn(&mut V, HotkeySlot, &mut Window, &mut Context<V>),
+    pub on_reset_hotkeys: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_toggle_autostart: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_toggle_fullscreen: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_toggle_restore_gamma: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_set_watchdog_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
+    pub on_toggle_ddcci_enabled: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_set_ddcci_delta: fn(&mut V, u8, &mut Window, &mut Context<V>),
+    pub on_set_ddcci_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
+    pub on_unlock_gamma: fn(&mut V, &mut Window, &mut Context<V>),
+}
+
+pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
+    props: HotkeysTabProps<'_>,
+    _window: &mut Window,
+    cx: &mut Context<V>,
+    cb: HotkeysTabCallbacks<V>,
+) -> Div {
+    let config = props.config;
+    let status = props.status;
+    let empty_errors = BTreeMap::new();
+    let hotkey_errors = status.map_or(&empty_errors, |s| &s.hotkey_errors);
+    let conflict_count = hotkey_errors.len();
+
+    let capturing_slot = props.state.capturing_slot();
+    let capture_hint = props.state.capture_hint();
+
+    let (reset_style, reset_border) = icon_surface_variant(false, cx);
+    let unlocked =
+        props.gamma_status.is_unlocked() || status.is_some_and(|s| s.extended_gamma_unlocked);
+    let (unlock_style, unlock_border) = if unlocked {
+        pill_button_variant(false, None, cx)
+    } else {
+        pill_button_variant(true, Some(theme::accent_warm()), cx)
+    };
+
+    let autostart = config.is_some_and(|c| c.general.autostart);
+    let pause_fullscreen = config.is_some_and(|c| c.automation.pause_on_fullscreen);
+    let restore_gamma = config.is_some_and(|c| c.general.restore_gamma_on_exit);
+    let watchdog_secs = config.map_or(5, |c| c.general.gamma_watchdog_interval_secs);
+    let ddcci_enabled = config.is_some_and(|c| c.ddcci.enabled);
+    let ddcci_delta = config.map_or(2, |c| c.ddcci.eeprom_min_delta_percent);
+    let ddcci_interval = config.map_or(60, |c| c.ddcci.eeprom_min_interval_secs);
+    let slider_debounce = config.map_or(250, |c| c.ddcci.slider_debounce_ms);
+
+    let slot_rows: Vec<_> = HotkeySlot::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            let is_capturing = capturing_slot == Some(slot);
+            let current_binding = config
+                .map(|c| slot.binding_in(&c.hotkeys).trim().to_owned())
+                .unwrap_or_default();
+            let is_empty = current_binding.is_empty();
+            let slot_error = slot_error(status, slot).map(ToOwned::to_owned);
+            let inline_rejection = if is_capturing {
+                capture_hint
+                    .filter(|(_, is_err)| *is_err)
+                    .map(|(msg, _)| msg.clone())
+            } else {
+                None
+            };
+
+            let row_border = if is_capturing {
+                theme::accent_warm()
+            } else if slot_error.is_some() {
+                theme::status_alert()
+            } else {
+                theme::border_hairline()
+            };
+
+            let (slot_btn_style, slot_btn_border) = if is_capturing {
+                pill_button_variant(true, Some(theme::accent_warm()), cx)
+            } else {
+                pill_button_variant(false, None, cx)
+            };
+            let (clear_style, clear_border) = icon_surface_variant(false, cx);
+            let (cancel_style, cancel_border) = icon_surface_variant(false, cx);
+
+            let slot_btn_label = if is_capturing {
+                "Press shortcut...".to_owned()
+            } else if is_empty {
+                "Unbound — Click to bind".to_owned()
+            } else {
+                current_binding.clone()
+            };
+
+            let on_begin = cb.on_begin_capture;
+            let on_cancel = cb.on_cancel_capture;
+            let on_clear = cb.on_clear_slot;
+
+            div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(row_border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .child(slot.label()),
+                                        )
+                                        .when(is_capturing, |this| {
+                                            this.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme::bg_canvas())
+                                                    .border_1()
+                                                    .border_color(theme::accent_warm())
+                                                    .text_size(px(10.0))
+                                                    .font_semibold()
+                                                    .text_color(theme::accent_warm())
+                                                    .child("Capturing"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(slot.description()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    Button::new(("dash-hk-slot", idx))
+                                        .compact()
+                                        .small()
+                                        .custom(slot_btn_style)
+                                        .border_1()
+                                        .border_color(slot_btn_border)
+                                        .label(SharedString::from(slot_btn_label))
+                                        .disabled(config.is_none())
+                                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            on_begin(this, slot, window, cx);
+                                        })),
+                                )
+                                .when(is_capturing, |this| {
+                                    this.child(
+                                        Button::new(("dash-hk-cancel", idx))
+                                            .compact()
+                                            .xsmall()
+                                            .custom(cancel_style)
+                                            .border_1()
+                                            .border_color(cancel_border)
+                                            .label("Cancel")
+                                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                                on_cancel(this, window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new(("dash-hk-clear", idx))
+                                        .compact()
+                                        .xsmall()
+                                        .custom(clear_style)
+                                        .border_1()
+                                        .border_color(clear_border)
+                                        .label("Clear")
+                                        .disabled(config.is_none() || (is_empty && !is_capturing))
+                                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            on_clear(this, slot, window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when_some(inline_rejection, |this, hint| {
+                    this.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::accent_warm())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .size(px(12.0))
+                                    .text_color(theme::accent_warm()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(theme::accent_warm())
+                                    .child(SharedString::from(hint)),
+                            ),
+                    )
+                })
+                .when_some(slot_error, |this, err| {
+                    this.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::status_alert())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(12.0))
+                                    .text_color(theme::status_alert()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(theme::status_alert())
+                                    .child(SharedString::from(err)),
+                            ),
+                    )
+                })
+        })
+        .collect();
+
+    let banner_notice: Option<(String, bool)> = props
+        .rpc_feedback
+        .filter(|(_, is_err)| *is_err)
+        .cloned()
+        .or_else(|| {
+            capture_hint
+                .filter(|(_, is_err)| !*is_err || capturing_slot.is_none())
+                .cloned()
+        });
+
+    let on_reset_hotkeys = cb.on_reset_hotkeys;
+    let on_toggle_autostart = cb.on_toggle_autostart;
+    let on_toggle_fullscreen = cb.on_toggle_fullscreen;
+    let on_toggle_restore_gamma = cb.on_toggle_restore_gamma;
+    let on_set_watchdog_interval = cb.on_set_watchdog_interval;
+    let on_toggle_ddcci_enabled = cb.on_toggle_ddcci_enabled;
+    let on_set_ddcci_delta = cb.on_set_ddcci_delta;
+    let on_set_ddcci_interval = cb.on_set_ddcci_interval;
+    let on_unlock_gamma = cb.on_unlock_gamma;
+
+    let watchdog_chips: Vec<_> = [0u64, 2, 5, 10, 30]
+        .into_iter()
+        .map(|secs| {
+            let selected = watchdog_secs == secs;
+            let (st, bd) = pill_button_variant(selected, Some(theme::accent_cool()), cx);
+            let label = if secs == 0 {
+                "Off".to_owned()
+            } else {
+                format!("{secs}s")
+            };
+            Button::new(("dash-sys-wd", secs as usize))
+                .compact()
+                .xsmall()
+                .custom(st)
+                .border_1()
+                .border_color(bd)
+                .label(SharedString::from(label))
+                .disabled(config.is_none())
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    on_set_watchdog_interval(this, secs, window, cx);
+                }))
+        })
+        .collect();
+
+    let delta_chips: Vec<_> = [2u8, 5, 10]
+        .into_iter()
+        .map(|delta| {
+            let selected = ddcci_delta == delta;
+            let (st, bd) = pill_button_variant(selected, Some(theme::accent_cool()), cx);
+            Button::new(("dash-sys-delta", usize::from(delta)))
+                .compact()
+                .xsmall()
+                .custom(st)
+                .border_1()
+                .border_color(bd)
+                .label(format!("{delta}%"))
+                .disabled(config.is_none() || !ddcci_enabled)
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    on_set_ddcci_delta(this, delta, window, cx);
+                }))
+        })
+        .collect();
+
+    let interval_chips: Vec<_> = [60u64, 120, 300]
+        .into_iter()
+        .map(|secs| {
+            let selected = ddcci_interval == secs;
+            let (st, bd) = pill_button_variant(selected, Some(theme::accent_cool()), cx);
+            Button::new(("dash-sys-ddcci-int", secs as usize))
+                .compact()
+                .xsmall()
+                .custom(st)
+                .border_1()
+                .border_color(bd)
+                .label(format!("{secs}s"))
+                .disabled(config.is_none() || !ddcci_enabled)
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    on_set_ddcci_interval(this, secs, window, cx);
+                }))
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .when_some(banner_notice, |this, (msg, is_err)| {
+            let accent = if is_err {
+                theme::status_alert()
+            } else {
+                theme::status_green()
+            };
+            this.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(accent)
+                    .text_xs()
+                    .text_color(accent)
+                    .child(SharedString::from(msg)),
+            )
+        })
+        // 1. Hotkey Bindings Card
+        .child(
+            div()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .child("Global Hotkey Bindings"),
+                                        )
+                                        .when(conflict_count > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(theme::bg_elevated())
+                                                    .border_1()
+                                                    .border_color(theme::status_alert())
+                                                    .text_size(px(10.0))
+                                                    .font_semibold()
+                                                    .text_color(theme::status_alert())
+                                                    .child(format!(
+                                                        "{conflict_count} Conflict{}",
+                                                        if conflict_count == 1 { "" } else { "s" }
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Click a binding to capture a modifier+key combo (Ctrl, Alt, Shift, Win). Backspace/Delete clears; Esc cancels."),
+                                ),
+                        )
+                        .child(
+                            Button::new("dash-hk-reset-defaults")
+                                .compact()
+                                .xsmall()
+                                .custom(reset_style)
+                                .border_1()
+                                .border_color(reset_border)
+                                .icon(IconName::RotateCw)
+                                .label("Reset Defaults")
+                                .disabled(config.is_none())
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    on_reset_hotkeys(this, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                .when(config.is_none(), |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Connecting to daemon to load hotkey bindings..."),
+                    )
+                })
+                .when(config.is_some(), |this| this.children(slot_rows)),
+        )
+        // 2. System, Startup, Extended Gamma & Display Protection Card
+        .child(
+            div()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("System & Display Protection"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Configure Windows startup, fullscreen automation, Extended Gamma Range unlock, and DDC/CI EEPROM Guard policy."),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Start with Windows
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Start with Windows"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Launches lumos.exe --daemon at sign-in via HKCU Run"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("dash-sys-autostart")
+                                .checked(autostart)
+                                .disabled(config.is_none())
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle_autostart(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Pause on Fullscreen
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Pause on Fullscreen Apps"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Automatically pause color shifting when a fullscreen game or video enters foreground"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("dash-sys-pause-fullscreen")
+                                .checked(pause_fullscreen)
+                                .disabled(config.is_none())
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle_fullscreen(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Restore Gamma on Exit
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Restore Neutral Gamma on Exit"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Reset all managed monitors to 6500K neutral LUTs when the daemon exits"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("dash-sys-restore-gamma")
+                                .checked(restore_gamma)
+                                .disabled(config.is_none())
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle_restore_gamma(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Extended Gamma Range (GdiIcmGammaRange)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .child("Extended Gamma Range (GdiIcmGammaRange)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if unlocked {
+                                                    theme::status_green()
+                                                } else {
+                                                    theme::accent_warm()
+                                                })
+                                                .child(match props.gamma_status {
+                                                    GammaRangeStatus::Unlocked => {
+                                                        "Unlocked (GdiIcmGammaRange=256)".to_owned()
+                                                    }
+                                                    _ if unlocked => {
+                                                        "Unlocked (daemon active)".to_owned()
+                                                    }
+                                                    GammaRangeStatus::Locked {
+                                                        current_value: Some(v),
+                                                    } => format!(
+                                                        "Locked (value={v}; < 2700K ramps clamped)"
+                                                    ),
+                                                    GammaRangeStatus::Locked {
+                                                        current_value: None,
+                                                    } => "Locked (Windows restricts < 2700K GDI ramps)"
+                                                        .to_owned(),
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("dash-sys-unlock-gamma")
+                                        .compact()
+                                        .small()
+                                        .custom(unlock_style)
+                                        .border_1()
+                                        .border_color(unlock_border)
+                                        .label(if props.uac_in_progress {
+                                            "Authorizing..."
+                                        } else if unlocked {
+                                            "Unlocked"
+                                        } else {
+                                            "Unlock (UAC)"
+                                        })
+                                        .disabled(unlocked || props.uac_in_progress)
+                                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            on_unlock_gamma(this, window, cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(props.gamma_notice, |this, notice| {
+                            this.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::bg_elevated())
+                                    .border_1()
+                                    .border_color(theme::accent_warm())
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .child(SharedString::from(notice.to_owned())),
+                            )
+                        }),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Gamma Watchdog Interval
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Gamma Watchdog Interval"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Periodic check restoring GDI Gamma Ramps if overwritten externally"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(watchdog_chips),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // DDC/CI & EEPROM Guard
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .child("DDC/CI Hardware Brightness & EEPROM Guard"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(format!(
+                                                    "Interactive drag debounce: {slider_debounce}ms • Scheduled writes enforce delta & cooldown thresholds"
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new("dash-sys-ddcci-enabled")
+                                        .checked(ddcci_enabled)
+                                        .disabled(config.is_none())
+                                        .with_size(Size::Small)
+                                        .color(theme::accent_cool())
+                                        .on_change(cx.listener(
+                                            move |this, checked: &bool, window, cx| {
+                                                on_toggle_ddcci_enabled(this, *checked, window, cx);
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child("Min Delta:"),
+                                        )
+                                        .children(delta_chips),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child("Min Cooldown:"),
+                                        )
+                                        .children(interval_chips),
+                                ),
+                        ),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui::Modifiers;
+    use lumos_win32::hotkey::parse_hotkey_binding;
+
+    fn ks(modifiers: Modifiers, key: &str) -> Keystroke {
+        Keystroke {
+            modifiers,
+            key: key.to_owned(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn captures_modifier_plus_key_combinations_across_all_modifiers() {
+        let cases = [
+            (
+                Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Modifiers::none()
+                },
+                "p",
+                "Ctrl+Alt+P",
+            ),
+            (
+                Modifiers {
+                    alt: true,
+                    platform: true,
+                    ..Modifiers::none()
+                },
+                "up",
+                "Alt+Win+Up",
+            ),
+            (
+                Modifiers {
+                    control: true,
+                    shift: true,
+                    ..Modifiers::none()
+                },
+                "f12",
+                "Ctrl+Shift+F12",
+            ),
+            (
+                Modifiers {
+                    control: true,
+                    alt: true,
+                    shift: true,
+                    platform: true,
+                    ..Modifiers::none()
+                },
+                "space",
+                "Ctrl+Alt+Shift+Win+Space",
+            ),
+        ];
+
+        for (mods, key, expected) in cases {
+            let outcome = capture_hotkey_keystroke(&ks(mods, key));
+            assert_eq!(outcome, HotkeyCaptureOutcome::Captured(expected.to_owned()));
+            assert!(
+                parse_hotkey_binding(expected).is_ok(),
+                "captured '{expected}' must parse via lumos_win32"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_windows_shift_digit_and_oem_quirk() {
+        let ctrl = Modifiers::control();
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+        let alt = Modifiers::alt();
+
+        let cases = [
+            (ctrl, "!", "Ctrl+Shift+1"),
+            (Modifiers::none(), "@", "Shift+2"),
+            (ctrl_alt, "+", "Ctrl+Alt+Shift+="),
+            (alt, "?", "Alt+Shift+/"),
+            (ctrl, "~", "Ctrl+Shift+`"),
+            (ctrl, "back", "Ctrl+BrowserBack"),
+            (ctrl, "forward", "Ctrl+BrowserForward"),
+            (ctrl, "menu", "Ctrl+ContextMenu"),
+        ];
+
+        for (mods, key, expected) in cases {
+            let outcome = capture_hotkey_keystroke(&ks(mods, key));
+            assert_eq!(outcome, HotkeyCaptureOutcome::Captured(expected.to_owned()));
+            assert!(
+                parse_hotkey_binding(expected).is_ok(),
+                "normalized '{expected}' must parse cleanly via HotKey::from_str"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bare_single_keys_without_modifiers_and_ignores_modifier_only() {
+        for mod_key in ["shift", "control", "alt", "platform", "function", ""] {
+            assert_eq!(
+                capture_hotkey_keystroke(&ks(Modifiers::none(), mod_key)),
+                HotkeyCaptureOutcome::IgnoreModifierOnly
+            );
+        }
+
+        let mut state = HotkeysTabState::new();
+        state.begin_capture(HotkeySlot::TogglePause);
+        for bare in ["p", "f5", "up", "space", "enter", "tab"] {
+            let res = state.handle_keystroke(&ks(Modifiers::none(), bare));
+            assert_eq!(res, HotkeysTabKeyResult::ConsumedNoPatch);
+            assert!(
+                state.is_capturing(),
+                "bare '{bare}' must keep capture active"
+            );
+            assert_eq!(state.capturing_slot(), Some(HotkeySlot::TogglePause));
+            let hint = state
+                .capture_hint()
+                .expect("expected inline rejection hint");
+            assert!(hint.1, "rejection hint should be marked as error");
+            assert!(
+                hint.0.to_ascii_lowercase().contains("modifier"),
+                "hint should explain modifier requirement: {}",
+                hint.0
+            );
+        }
+    }
+
+    #[test]
+    fn cancels_on_escape_and_clears_on_backspace_or_delete() {
+        let mut state = HotkeysTabState::new();
+
+        // Bare Esc cancels without producing a patch.
+        state.begin_capture(HotkeySlot::TempWarmer);
+        assert_eq!(
+            state.handle_keystroke(&ks(Modifiers::none(), "escape")),
+            HotkeysTabKeyResult::ConsumedNoPatch
+        );
+        assert!(!state.is_capturing());
+        assert_eq!(state.capture_hint(), None);
+
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+
+        // Modified Esc is captured rather than canceling.
+        state.begin_capture(HotkeySlot::TempWarmer);
+        assert_eq!(
+            state.handle_keystroke(&ks(ctrl_alt, "escape")),
+            HotkeysTabKeyResult::ApplyBinding {
+                slot: HotkeySlot::TempWarmer,
+                binding: "Ctrl+Alt+Escape".to_owned(),
+                patch: HotkeySlot::TempWarmer.build_patch("Ctrl+Alt+Escape"),
+            }
+        );
+        assert!(!state.is_capturing());
+
+        // Bare Backspace clears to "".
+        state.begin_capture(HotkeySlot::BrightnessUp);
+        assert_eq!(
+            state.handle_keystroke(&ks(Modifiers::none(), "backspace")),
+            HotkeysTabKeyResult::ApplyBinding {
+                slot: HotkeySlot::BrightnessUp,
+                binding: String::new(),
+                patch: HotkeySlot::BrightnessUp.build_patch(""),
+            }
+        );
+        assert!(!state.is_capturing());
+
+        // Bare Delete clears to "".
+        state.begin_capture(HotkeySlot::BrightnessDown);
+        assert_eq!(
+            state.handle_keystroke(&ks(Modifiers::none(), "delete")),
+            HotkeysTabKeyResult::ApplyBinding {
+                slot: HotkeySlot::BrightnessDown,
+                binding: String::new(),
+                patch: HotkeySlot::BrightnessDown.build_patch(""),
+            }
+        );
+        assert!(!state.is_capturing());
+
+        // Modified Backspace captures as shortcut rather than clearing.
+        state.begin_capture(HotkeySlot::TogglePause);
+        assert_eq!(
+            state.handle_keystroke(&ks(ctrl_alt, "backspace")),
+            HotkeysTabKeyResult::ApplyBinding {
+                slot: HotkeySlot::TogglePause,
+                binding: "Ctrl+Alt+Backspace".to_owned(),
+                patch: HotkeySlot::TogglePause.build_patch("Ctrl+Alt+Backspace"),
+            }
+        );
+    }
+
+    #[test]
+    fn all_five_slots_build_patches_and_update_config_cleanly() {
+        let mut cfg = HotkeysConfig::default();
+        let expected_keys = [
+            "toggle_pause",
+            "temp_warmer",
+            "temp_cooler",
+            "brightness_up",
+            "brightness_down",
+        ];
+
+        for (slot, key) in HotkeySlot::ALL.into_iter().zip(expected_keys) {
+            assert_eq!(slot.config_key(), key);
+            assert!(!slot.binding_in(&cfg).is_empty());
+            slot.set_in(&mut cfg, "Ctrl+Shift+F9".to_owned());
+            assert_eq!(slot.binding_in(&cfg), "Ctrl+Shift+F9");
+            assert_eq!(slot.build_patch(""), json!({ "hotkeys": { key: "" } }));
+        }
+
+        let reset = HotkeySlot::build_reset_defaults_patch();
+        assert_eq!(reset["hotkeys"]["toggle_pause"], "Ctrl+Alt+P");
+        assert_eq!(reset["hotkeys"]["brightness_down"], "Ctrl+Alt+Left");
+    }
+
+    #[test]
+    fn system_patch_builders_produce_valid_merge_patches() {
+        assert_eq!(
+            build_restore_gamma_on_exit_patch(false),
+            json!({ "general": { "restore_gamma_on_exit": false } })
+        );
+        assert_eq!(
+            build_gamma_watchdog_interval_patch(10),
+            json!({ "general": { "gamma_watchdog_interval_secs": 10 } })
+        );
+        assert_eq!(
+            build_ddcci_enabled_patch(false),
+            json!({ "ddcci": { "enabled": false } })
+        );
+        assert_eq!(
+            build_ddcci_eeprom_delta_patch(1),
+            json!({ "ddcci": { "eeprom_min_delta_percent": 2 } })
+        );
+        assert_eq!(
+            build_ddcci_eeprom_interval_patch(15),
+            json!({ "ddcci": { "eeprom_min_interval_secs": 60 } })
+        );
+    }
+
+    #[test]
+    fn slot_error_reads_live_daemon_hotkey_diagnostics_and_clears_when_resolved() {
+        let mut errors = BTreeMap::new();
+        errors.insert(
+            "toggle_pause".to_owned(),
+            "Shortcut 'Ctrl+Alt+P' is already claimed by another application".to_owned(),
+        );
+        let mut status = DaemonStatus {
+            version: "0.1.0".to_owned(),
+            active_source: "scheduled".to_owned(),
+            solar_phase: lumos_core::schedule::SolarPhase::Day,
+            next_event: None,
+            pause_remaining_secs: None,
+            extended_gamma_unlocked: false,
+            hdr_profiles_installed: false,
+            hotkey_errors: errors,
+            monitors: Vec::new(),
+        };
+
+        assert!(slot_error(Some(&status), HotkeySlot::TogglePause).is_some());
+        assert_eq!(slot_error(Some(&status), HotkeySlot::TempWarmer), None);
+        assert_eq!(slot_error(None, HotkeySlot::TogglePause), None);
+
+        status
+            .hotkey_errors
+            .remove(HotkeySlot::TogglePause.config_key());
+        assert_eq!(slot_error(Some(&status), HotkeySlot::TogglePause), None);
+    }
+}

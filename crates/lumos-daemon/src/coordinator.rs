@@ -137,6 +137,7 @@ pub(crate) struct Coordinator {
     last_broadcast_status: Option<DaemonStatus>,
     last_tray_state: Option<TrayStateUpdate>,
     last_hdr_profiles_installed: bool,
+    hotkey_errors: BTreeMap<String, String>,
     last_anim_tick: Instant,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
@@ -196,6 +197,7 @@ impl Coordinator {
             last_broadcast_status: None,
             last_tray_state: None,
             last_hdr_profiles_installed: false,
+            hotkey_errors: BTreeMap::new(),
             last_anim_tick: Instant::now(),
             exiting: false,
             pending_endsession_ack: None,
@@ -203,6 +205,9 @@ impl Coordinator {
 
         coord.reconcile_monitors(true, true);
         coord.sync_tray_and_events();
+        while let Ok(ev) = coord.win32_rx.try_recv() {
+            coord.handle_win32_event(ev).await;
+        }
         coord
     }
 
@@ -996,6 +1001,13 @@ impl Coordinator {
             Win32Event::HotkeyAction(action) => {
                 self.handle_hotkey_action(action);
             }
+            Win32Event::HotkeyErrors(errors) => {
+                if self.hotkey_errors != errors {
+                    debug!(?errors, "Updated global hotkey registration errors");
+                    self.hotkey_errors = errors;
+                    self.sync_tray_and_events();
+                }
+            }
             Win32Event::CloseRequested => {
                 info!("WM_CLOSE received; shutting down daemon cleanly");
                 self.begin_shutdown();
@@ -1352,10 +1364,15 @@ impl Coordinator {
             warn!(error = %err, "Failed updating HKCU Run autostart key");
         }
 
-        if new_cfg.hotkeys != self.config.hotkeys
-            && let Some(host) = &self.win32_host
-        {
-            host.send_control(Win32Control::UpdateHotkeys(new_cfg.hotkeys.clone()));
+        if new_cfg.hotkeys != self.config.hotkeys {
+            clear_changed_hotkey_errors(
+                &self.config.hotkeys,
+                &new_cfg.hotkeys,
+                &mut self.hotkey_errors,
+            );
+            if let Some(host) = &self.win32_host {
+                host.send_control(Win32Control::UpdateHotkeys(new_cfg.hotkeys.clone()));
+            }
         }
 
         if new_cfg.ddcci != self.config.ddcci {
@@ -1451,6 +1468,7 @@ impl Coordinator {
             pause_remaining_secs,
             extended_gamma_unlocked: self.hw_runner.backend().is_extended_gamma_unlocked(),
             hdr_profiles_installed: self.hw_runner.backend().are_hdr_profiles_installed(),
+            hotkey_errors: self.hotkey_errors.clone(),
             monitors,
         }
     }
@@ -1507,6 +1525,18 @@ impl Coordinator {
         if self.last_broadcast_status.as_ref() != Some(&status) {
             self.last_broadcast_status = Some(status.clone());
             let _ = self.events_tx.send(DaemonEvent::StateChanged(status));
+        }
+    }
+}
+
+fn clear_changed_hotkey_errors(
+    prev: &lumos_core::config::HotkeysConfig,
+    next: &lumos_core::config::HotkeysConfig,
+    errors: &mut BTreeMap<String, String>,
+) {
+    for action in HotkeyAction::ALL {
+        if action.binding_in(prev).trim() != action.binding_in(next).trim() {
+            errors.remove(action.config_key());
         }
     }
 }
@@ -2794,6 +2824,159 @@ mod tests {
             lumos_core::config::default_builtin_profile("warm")
         );
 
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_reports_and_updates_live_hotkey_errors_across_update_config() {
+        use lumos_core::config::HotkeysConfig;
+        use lumos_win32::host::Win32HostOptions;
+        use lumos_win32::hotkey::LumosHotkeys;
+
+        let (external_hotkeys, ext_errs) = LumosHotkeys::new(&HotkeysConfig {
+            toggle_pause: "Ctrl+Alt+Shift+F16".to_string(),
+            temp_warmer: String::new(),
+            temp_cooler: String::new(),
+            brightness_up: String::new(),
+            brightness_down: String::new(),
+        })
+        .expect("claim F16 via external LumosHotkeys");
+        assert!(ext_errs.is_empty());
+
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.hotkeys = HotkeysConfig {
+            toggle_pause: "Ctrl+Alt+Shift+F16".to_string(),
+            temp_warmer: "NotARealKeyCombo".to_string(),
+            temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
+            brightness_up: "".to_string(),
+            brightness_down: "".to_string(),
+        };
+
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![test_mon(
+            false, false,
+        )]));
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let host_opts = Win32HostOptions {
+            enable_power_window: true,
+            enable_tray: false,
+            enable_hotkeys: true,
+            enable_window_watch: false,
+            hotkeys: cfg.hotkeys.clone(),
+            ..Win32HostOptions::default()
+        };
+        let win32_host =
+            Win32HostHandle::spawn(host_opts, win32_tx).expect("spawn Win32HostHandle");
+
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_hotkeys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            Some(win32_host),
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // 1. Initial status reports OS conflict on toggle_pause and parse error on temp_warmer.
+        let st_initial: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(st_initial.hotkey_errors.contains_key("toggle_pause"));
+        assert!(st_initial.hotkey_errors.contains_key("temp_warmer"));
+        assert!(!st_initial.hotkey_errors.contains_key("temp_cooler"));
+
+        // 2. Rebind toggle_pause cleanly and clear temp_warmer -> StateChanged & GetStatus clear errors.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "hotkeys": {
+                        "toggle_pause": "Ctrl+Alt+Shift+F22",
+                        "temp_warmer": ""
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let cleared = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events_rx.recv().await {
+                    Ok(DaemonEvent::StateChanged(st)) if st.hotkey_errors.is_empty() => break st,
+                    Ok(_) => continue,
+                    Err(e) => panic!("events_rx error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for cleared hotkey_errors StateChanged");
+        assert!(cleared.hotkey_errors.is_empty());
+
+        // 3. Reintroduce an OS conflict + parse failure via UpdateConfig -> live telemetry updates.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "hotkeys": {
+                        "brightness_up": "Ctrl+Alt+Shift+F16",
+                        "brightness_down": "InvalidShortcutToken"
+                    }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let errored = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events_rx.recv().await {
+                    Ok(DaemonEvent::StateChanged(st))
+                        if st.hotkey_errors.contains_key("brightness_up")
+                            && st.hotkey_errors.contains_key("brightness_down") =>
+                    {
+                        break st;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("events_rx error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for populated hotkey_errors StateChanged");
+        assert_eq!(errored.hotkey_errors.len(), 2);
+
+        let st_after: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(st_after.hotkey_errors, errored.hotkey_errors);
+
+        drop(external_hotkeys);
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
