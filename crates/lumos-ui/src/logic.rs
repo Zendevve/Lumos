@@ -1177,20 +1177,7 @@ pub fn build_manual_times_patch(sunrise: &str, sunset: &str) -> Value {
 /// Normalizes an executable name (`code` -> `code.exe`, trims whitespace/quotes/paths).
 #[must_use]
 pub fn normalize_app_exe(raw: &str) -> Option<String> {
-    let cleaned = raw.trim().trim_matches('"');
-    if cleaned.is_empty() {
-        return None;
-    }
-    let file_part = cleaned.rsplit(['\\', '/']).next().unwrap_or(cleaned).trim();
-    if file_part.is_empty() {
-        return None;
-    }
-    let lower = file_part.to_ascii_lowercase();
-    if lower.ends_with(".exe") {
-        Some(lower)
-    } else {
-        Some(format!("{lower}.exe"))
-    }
+    lumos_core::config::normalize_executable_name(raw)
 }
 
 /// Inserts or updates an app rule in a copy of the configured rules.

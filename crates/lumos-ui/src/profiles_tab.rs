@@ -65,16 +65,7 @@ pub enum AppRuleTarget {
 /// Returns `true` when `name` is a built-in preset whose effective `[profiles]` entry differs from its canonical default.
 #[must_use]
 pub fn is_builtin_overridden(config: &LumosConfig, name: &str) -> bool {
-    let Some(canonical) = canonical_builtin_profile_name(name) else {
-        return false;
-    };
-    let Some(default_prof) = default_builtin_profile(canonical) else {
-        return false;
-    };
-    config
-        .profiles
-        .iter()
-        .any(|(k, p)| canonical_builtin_profile_name(k) == Some(canonical) && p != &default_prof)
+    config.is_builtin_profile_overridden(name)
 }
 
 /// Returns `true` when any canonical built-in preset is overridden in `config.profiles`.
@@ -88,22 +79,7 @@ pub fn any_builtin_overridden(config: &LumosConfig) -> bool {
 /// Lists all executable names in `config.app_rules` bound to `profile_name`.
 #[must_use]
 pub fn referencing_apps_for_profile(config: &LumosConfig, profile_name: &str) -> Vec<String> {
-    let target_builtin = canonical_builtin_profile_name(profile_name);
-    config
-        .app_rules
-        .iter()
-        .filter(|rule| {
-            rule.action == AppRuleAction::Profile
-                && rule.profile_name.as_deref().is_some_and(|bound| {
-                    if let Some(canon) = target_builtin {
-                        canonical_builtin_profile_name(bound) == Some(canon)
-                    } else {
-                        bound.trim().eq_ignore_ascii_case(profile_name.trim())
-                    }
-                })
-        })
-        .map(|rule| rule.process_name.clone())
-        .collect()
+    config.referencing_apps_for_profile(profile_name)
 }
 
 /// Builds the ordered catalog of canonical built-in presets followed by user custom Preset Profiles.
