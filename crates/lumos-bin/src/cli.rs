@@ -697,11 +697,24 @@ pub(crate) enum CliCustomMhc2InstallOutcome {
     Skipped(String),
 }
 
-/// Spawns the current executable with `--install-custom-mhc2 <spec>` (inherited
-/// stdio, waits for completion) so the elevated install helper runs exactly as
-/// from the Dashboard. The `LUMOS_NO_CUSTOM_MHC2_INSTALL` env opt-out returns a
-/// `Skipped` outcome without spawning (test safety: never trigger real UAC).
-fn invoke_custom_mhc2_install(plan: &CustomMhc2InstallPlan) -> CliCustomMhc2InstallOutcome {
+/// Spawns the current executable with `--install-custom-mhc2 <spec>` so the elevated
+/// install helper runs exactly as from the Dashboard. The
+/// `LUMOS_NO_CUSTOM_MHC2_INSTALL` env opt-out returns a `Skipped` outcome without
+/// spawning (test safety: never trigger real UAC).
+///
+/// Stdio handling branches on the caller's output mode:
+/// - Human mode (`json_output == false`): stdio is inherited, so the helper's own
+///   progress/error lines (including any interactive UAC feedback) flow straight
+///   to the terminal as today.
+/// - JSON mode (`json_output == true`): stdout/stderr are piped and captured via
+///   `output()`. The child's stdout is discarded (never forwarded to our stdout,
+///   which would corrupt the JSON payload printed afterwards); its stderr is
+///   forwarded to our stderr only, keeping diagnostics off stdout. Success/failure
+///   is reflected in the `custom_mhc2_install` JSON field from the exit status.
+fn invoke_custom_mhc2_install(
+    plan: &CustomMhc2InstallPlan,
+    json_output: bool,
+) -> CliCustomMhc2InstallOutcome {
     if std::env::var_os(LUMOS_NO_CUSTOM_MHC2_INSTALL_ENV).is_some_and(|v| !v.is_empty() && v != "0")
     {
         return CliCustomMhc2InstallOutcome::Skipped(format!(
@@ -716,6 +729,32 @@ fn invoke_custom_mhc2_install(plan: &CustomMhc2InstallPlan) -> CliCustomMhc2Inst
             ));
         }
     };
+    if json_output {
+        return match std::process::Command::new(exe)
+            .args(plan.cli_args())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(output) => {
+                // Captured stdout is discarded so stdout stays machine-readable JSON;
+                // stderr diagnostics go to stderr only (never stdout).
+                let _ = std::io::stderr().write_all(&output.stderr);
+                if output.status.success() {
+                    CliCustomMhc2InstallOutcome::Installed
+                } else {
+                    CliCustomMhc2InstallOutcome::Failed(format!(
+                        "custom MHC2 install helper exited with {}",
+                        output.status
+                    ))
+                }
+            }
+            Err(err) => CliCustomMhc2InstallOutcome::Failed(format!(
+                "failed to spawn custom MHC2 install helper: {err}"
+            )),
+        };
+    }
     match std::process::Command::new(exe)
         .args(plan.cli_args())
         .status()
@@ -973,7 +1012,9 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                 &next_profile,
                 is_mhc2_profile_installed,
             );
-            let install_outcome = install_plan.as_ref().map(invoke_custom_mhc2_install);
+            let install_outcome = install_plan
+                .as_ref()
+                .map(|plan| invoke_custom_mhc2_install(plan, json));
             let hint = match (&install_plan, &install_outcome) {
                 (Some(plan), Some(outcome)) => custom_mhc2_install_note(plan, outcome),
                 _ => None,
@@ -1624,7 +1665,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             let install_plan = updated_live_mon.and_then(|mon| {
                 plan_custom_mhc2_install_for_monitor(mon, &effective_cfg, is_mhc2_profile_installed)
             });
-            let install_outcome = install_plan.as_ref().map(invoke_custom_mhc2_install);
+            let install_outcome = install_plan
+                .as_ref()
+                .map(|plan| invoke_custom_mhc2_install(plan, json));
             let hint = match (&install_plan, &install_outcome) {
                 (Some(plan), Some(outcome)) => custom_mhc2_install_note(plan, outcome),
                 _ => monitor_mhc2_hint(
