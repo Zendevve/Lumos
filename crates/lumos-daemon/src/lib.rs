@@ -354,6 +354,7 @@ mod tests {
         ApplyProfileParams, DaemonEvent, LumosCommand, PauseMode, SetOverrideParams,
         SetPauseParams, UpdateConfigParams,
     };
+    use lumos_core::state::OverrideSource;
     use lumos_display::{MockDisplayBackend, MonitorId, MonitorInfo, RectI32};
     use lumos_win32::pipe::{PipeClient, PipeMessage, send_command_sync};
 
@@ -466,7 +467,7 @@ mod tests {
                 .unwrap();
             let pause_status: lumos_core::ipc::DaemonStatus =
                 serde_json::from_value(pause_resp.result.unwrap()).unwrap();
-            assert_eq!(pause_status.active_source, "manual_pause");
+            assert_eq!(pause_status.active_source, OverrideSource::ManualPause);
             assert!(pause_status.pause_remaining_secs.unwrap_or(0) > 0);
 
             // Receive StateChanged event
@@ -527,7 +528,12 @@ mod tests {
                 .unwrap();
             let prof_status: lumos_core::ipc::DaemonStatus =
                 serde_json::from_value(prof_resp.result.unwrap()).unwrap();
-            assert_eq!(prof_status.active_source, "profile:reading");
+            assert_eq!(
+                prof_status.active_source,
+                OverrideSource::ManualProfile {
+                    name: "reading".to_owned()
+                }
+            );
             tokio::time::sleep(Duration::from_millis(480)).await;
 
             // Watchdog test: corrupt gamma ramp to neutral and confirm 1s watchdog restores reading 4100K LUT

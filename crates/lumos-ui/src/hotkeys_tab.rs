@@ -15,7 +15,10 @@ use lumos_core::config::{HotkeysConfig, LumosConfig};
 use lumos_core::ipc::DaemonStatus;
 use lumos_display::registry::GammaRangeStatus;
 use lumos_win32::hotkey::parse_hotkey_binding;
-use serde_json::{Value, json};
+use serde_json::Value;
+
+#[cfg(test)]
+use serde_json::json;
 
 use crate::{icon_surface_variant, pill_button_variant, theme};
 
@@ -94,18 +97,12 @@ impl HotkeySlot {
 
     #[must_use]
     pub fn build_patch(self, binding: &str) -> Value {
-        json!({
-            "hotkeys": {
-                self.config_key(): binding
-            }
-        })
+        lumos_core::config_intent::build_hotkey_patch(self.config_key(), binding)
     }
 
     #[must_use]
     pub fn build_reset_defaults_patch() -> Value {
-        json!({
-            "hotkeys": HotkeysConfig::default()
-        })
+        lumos_core::config_intent::build_hotkey_reset_defaults_patch()
     }
 }
 
@@ -389,50 +386,10 @@ pub fn slot_error(status: Option<&DaemonStatus>, slot: HotkeySlot) -> Option<&st
     status.and_then(|s| s.hotkey_errors.get(slot.config_key()).map(String::as_str))
 }
 
-#[must_use]
-pub fn build_restore_gamma_on_exit_patch(enabled: bool) -> Value {
-    json!({
-        "general": {
-            "restore_gamma_on_exit": enabled
-        }
-    })
-}
-
-#[must_use]
-pub fn build_gamma_watchdog_interval_patch(interval_secs: u64) -> Value {
-    json!({
-        "general": {
-            "gamma_watchdog_interval_secs": interval_secs
-        }
-    })
-}
-
-#[must_use]
-pub fn build_ddcci_enabled_patch(enabled: bool) -> Value {
-    json!({
-        "ddcci": {
-            "enabled": enabled
-        }
-    })
-}
-
-#[must_use]
-pub fn build_ddcci_eeprom_delta_patch(min_delta_percent: u8) -> Value {
-    json!({
-        "ddcci": {
-            "eeprom_min_delta_percent": min_delta_percent.clamp(2, 100)
-        }
-    })
-}
-
-#[must_use]
-pub fn build_ddcci_eeprom_interval_patch(min_interval_secs: u64) -> Value {
-    json!({
-        "ddcci": {
-            "eeprom_min_interval_secs": min_interval_secs.max(60)
-        }
-    })
-}
+pub use lumos_core::config_intent::{
+    build_ddcci_eeprom_delta_patch, build_ddcci_eeprom_interval_patch, build_ddcci_enabled_patch,
+    build_gamma_watchdog_interval_patch, build_restore_gamma_on_exit_patch,
+};
 
 pub(crate) struct HotkeysTabProps<'a> {
     pub state: &'a HotkeysTabState,
@@ -488,9 +445,15 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let restore_gamma = config.is_some_and(|c| c.general.restore_gamma_on_exit);
     let watchdog_secs = config.map_or(5, |c| c.general.gamma_watchdog_interval_secs);
     let ddcci_enabled = config.is_some_and(|c| c.ddcci.enabled);
-    let ddcci_delta = config.map_or(2, |c| c.ddcci.eeprom_min_delta_percent);
-    let ddcci_interval = config.map_or(60, |c| c.ddcci.eeprom_min_interval_secs);
-    let slider_debounce = config.map_or(250, |c| c.ddcci.slider_debounce_ms);
+    let ddcci_delta = config.map_or(lumos_core::state::EEPROM_MIN_DELTA_PERCENT_FLOOR, |c| {
+        c.ddcci.eeprom_min_delta_percent
+    });
+    let ddcci_interval = config.map_or(lumos_core::state::EEPROM_MIN_INTERVAL_SECS_FLOOR, |c| {
+        c.ddcci.eeprom_min_interval_secs
+    });
+    let slider_debounce = config.map_or(lumos_core::state::EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, |c| {
+        c.ddcci.slider_debounce_ms
+    });
 
     let slot_rows: Vec<_> = HotkeySlot::ALL
         .into_iter()
@@ -1493,7 +1456,7 @@ mod tests {
         );
         let mut status = DaemonStatus {
             version: "0.1.0".to_owned(),
-            active_source: "scheduled".to_owned(),
+            active_source: lumos_core::state::OverrideSource::Scheduled,
             solar_phase: lumos_core::schedule::SolarPhase::Day,
             next_event: None,
             pause_remaining_secs: None,

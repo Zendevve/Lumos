@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::LumosCommand;
+use lumos_core::state::OverrideSource;
 use lumos_daemon::{DaemonOptions, run_daemon_with_backend};
 use lumos_display::{MockDisplayBackend, MonitorId, MonitorInfo, RectI32};
 use lumos_win32::pipe::{PipeClient, send_command_sync};
@@ -437,7 +438,10 @@ fn cli_profiles_crud_apply_and_app_rule_referential_integrity_work_end_to_end() 
         String::from_utf8_lossy(&apply_compat.stderr)
     );
     let status_val: serde_json::Value = serde_json::from_slice(&apply_compat.stdout).unwrap();
-    assert_eq!(status_val["active_source"], "profile:darkroom");
+    assert_eq!(
+        status_val["active_source"],
+        serde_json::json!({ "manual_profile": { "name": "darkroom" } })
+    );
 
     // 2. `profiles list --json` returns built-ins + custom + active state + referencing_apps.
     let list_out = harness.run_cli(&["cli", "profiles", "list", "--json"]);
@@ -532,20 +536,19 @@ fn cli_profiles_crud_apply_and_app_rule_referential_integrity_work_end_to_end() 
     let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
     assert!(!persisted.profiles.contains_key("amber_hdr"));
 
-    // 7. Overriding a built-in profile and then calling `profiles delete <builtin>` resets override.
+    // 7. Canonical semantics: deleting a built-in preset is rejected (the
+    // Dashboard offers Restore default instead); the override stays persisted.
     let override_warm = harness.run_cli(&[
         "cli", "profiles", "set", "warm", "--kelvin", "2600", "--json",
     ]);
     assert!(override_warm.status.success());
     let reset_warm = harness.run_cli(&["cli", "profiles", "delete", "warm", "--json"]);
     assert!(
-        reset_warm.status.success(),
-        "reset overridden built-in failed: {}",
-        String::from_utf8_lossy(&reset_warm.stderr)
+        !reset_warm.status.success(),
+        "deleting a built-in preset must be rejected"
     );
-    let reset_json: serde_json::Value = serde_json::from_slice(&reset_warm.stdout).unwrap();
-    assert_eq!(reset_json["reset_builtin"], true);
-    assert_eq!(reset_json["profile"]["kelvin"], 3200);
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    assert_eq!(persisted.profiles["warm"].kelvin, 2600);
 }
 
 #[cfg(windows)]
@@ -805,7 +808,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
     );
     let mock_status = DaemonStatus {
         version: "0.2.0".to_string(),
-        active_source: "scheduled".to_string(),
+        active_source: OverrideSource::Scheduled,
         solar_phase: SolarPhase::Day,
         next_event: None,
         pause_remaining_secs: None,
@@ -934,12 +937,12 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         current_kelvin: 3400,
         software_brightness: 0.9,
         hardware_brightness: Some(70),
-        override_source: "scheduled".to_string(),
+        override_source: OverrideSource::Scheduled,
         active_backend: ColorBackendKind::Mhc2,
     };
     let sample_status = DaemonStatus {
         version: "0.2.0".to_string(),
-        active_source: "scheduled".to_string(),
+        active_source: OverrideSource::Scheduled,
         solar_phase: SolarPhase::Night,
         next_event: None,
         pause_remaining_secs: None,

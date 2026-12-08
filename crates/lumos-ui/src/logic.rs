@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
 use lumos_core::config::{
     AppRule, AppRuleAction, BackendOverride, CustomTintConfig, LumosConfig, MonitorConfig,
     ScheduleMode, canonical_builtin_profile_name,
@@ -13,11 +14,16 @@ use lumos_core::ipc::{
 use lumos_core::schedule::{NextSolarEvent, SolarEventKind, SolarPhase};
 use lumos_core::state::OverrideSource;
 use lumos_win32::ui_instance::UiWakeTarget;
-use serde_json::{Value, json};
+use serde_json::Value;
 
+pub use lumos_core::config_intent::{
+    build_app_rules_patch, build_autostart_patch, build_coordinates_patch,
+    build_manual_times_patch, build_monitor_sync_patch, build_pause_on_fullscreen_patch,
+    build_schedule_mode_patch, remove_app_rule, upsert_app_rule,
+};
 pub const MIN_KELVIN: u16 = 1000;
 pub const MAX_KELVIN: u16 = 10000;
-pub const HARDWARE_DEBOUNCE_MS: u64 = 250;
+pub const HARDWARE_DEBOUNCE_MS: u64 = lumos_core::state::EEPROM_SLIDER_DEBOUNCE_MS_FLOOR;
 pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
 pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
 
@@ -163,10 +169,30 @@ fn monitor_backend_override(config: Option<&LumosConfig>, monitor_id: &str) -> B
         .map_or(BackendOverride::Auto, |m| m.backend_override)
 }
 
-fn is_monitor_color_disabled(config: Option<&LumosConfig>, monitor: &MonitorStatus) -> bool {
-    monitor.active_backend == ColorBackendKind::Disabled
-        || monitor_backend_override(config, &monitor.id) == BackendOverride::Disabled
-        || monitor.override_source == OverrideSource::MonitorDisabled.label()
+/// The lumos-core Color Backend decision for this Monitor, from the same
+/// facts the coordinator uses. `mhc2_available` is the installed-bank flag
+/// the UI can see; custom-profile availability stays daemon-side.
+fn monitor_color_backend(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    monitor: &MonitorStatus,
+) -> ColorBackendKind {
+    select_color_backend(ColorBackendFacts {
+        hdr_active: monitor.hdr_active,
+        acm_active: monitor.acm_active,
+        backend_override: monitor_backend_override(config, &monitor.id),
+        mhc2_available: status.hdr_profiles_installed,
+        monitor_disabled: monitor.override_source == OverrideSource::MonitorDisabled
+            || monitor.active_backend == ColorBackendKind::Disabled,
+    })
+}
+
+fn is_monitor_color_disabled(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    monitor: &MonitorStatus,
+) -> bool {
+    monitor_color_backend(status, config, monitor) == ColorBackendKind::Disabled
 }
 
 fn monitor_allows_mhc2_software_dimming(
@@ -174,26 +200,10 @@ fn monitor_allows_mhc2_software_dimming(
     config: Option<&LumosConfig>,
     monitor: &MonitorStatus,
 ) -> bool {
-    if is_monitor_color_disabled(config, monitor) {
-        return false;
-    }
-    let override_mode = monitor_backend_override(config, &monitor.id);
-    match monitor.active_backend {
-        ColorBackendKind::Mhc2 => true,
-        ColorBackendKind::Disabled
-        | ColorBackendKind::SkippedHdr
-        | ColorBackendKind::SkippedAcm => false,
-        ColorBackendKind::Gdi => !monitor.color_mode().is_advanced(),
-        ColorBackendKind::None => {
-            if monitor.color_mode().is_advanced() {
-                status.hdr_profiles_installed && override_mode != BackendOverride::Gdi
-            } else if override_mode == BackendOverride::Mhc2 {
-                status.hdr_profiles_installed
-            } else {
-                true
-            }
-        }
-    }
+    matches!(
+        monitor_color_backend(status, config, monitor),
+        ColorBackendKind::Gdi | ColorBackendKind::Mhc2
+    )
 }
 
 fn resolve_monitor_color_temp(
@@ -201,87 +211,46 @@ fn resolve_monitor_color_temp(
     config: Option<&LumosConfig>,
     monitor: &MonitorStatus,
 ) -> ColorTempControlState {
-    if is_monitor_color_disabled(config, monitor) {
-        return ColorTempControlState {
+    let override_mode = monitor_backend_override(config, &monitor.id);
+    match monitor_color_backend(status, config, monitor) {
+        ColorBackendKind::Disabled => ColorTempControlState {
             enabled: false,
             backend_label: "Disabled",
             show_gdi_clamp_warning: false,
             hint: Some("Color Backend disabled for this display."),
-        };
-    }
-
-    let override_mode = monitor_backend_override(config, &monitor.id);
-    if monitor.active_backend == ColorBackendKind::Mhc2 {
-        return ColorTempControlState {
+        },
+        ColorBackendKind::Mhc2 => ColorTempControlState {
             enabled: true,
             backend_label: "MHC2",
             show_gdi_clamp_warning: false,
             hint: None,
-        };
-    }
-
-    if monitor.color_mode().is_advanced() {
-        let backend_label = match monitor.active_backend {
-            ColorBackendKind::SkippedHdr => "Skipped (HDR)",
-            ColorBackendKind::SkippedAcm => "Skipped (ACM)",
-            _ if monitor.hdr_active => "Skipped (HDR)",
-            _ => "Skipped (ACM)",
-        };
-        if override_mode == BackendOverride::Gdi {
-            return ColorTempControlState {
+        },
+        ColorBackendKind::Gdi => ColorTempControlState {
+            enabled: true,
+            backend_label: "GDI",
+            show_gdi_clamp_warning: true,
+            hint: None,
+        },
+        kind @ (ColorBackendKind::SkippedHdr | ColorBackendKind::SkippedAcm) => {
+            ColorTempControlState {
                 enabled: false,
-                backend_label,
+                backend_label: kind.label(),
                 show_gdi_clamp_warning: false,
-                hint: Some("HDR/ACM active: GDI override cannot apply ramps."),
-            };
+                hint: Some(if override_mode == BackendOverride::Gdi {
+                    "HDR/ACM active: GDI override cannot apply ramps."
+                } else {
+                    "HDR/ACM active: install MHC2 profiles to adjust color temperature."
+                }),
+            }
         }
-        if status.hdr_profiles_installed
-            && !matches!(
-                monitor.active_backend,
-                ColorBackendKind::SkippedHdr | ColorBackendKind::SkippedAcm
-            )
-        {
-            return ColorTempControlState {
-                enabled: true,
-                backend_label: "MHC2",
-                show_gdi_clamp_warning: false,
-                hint: None,
-            };
-        }
-        return ColorTempControlState {
+        ColorBackendKind::None => ColorTempControlState {
             enabled: false,
-            backend_label,
+            backend_label: "None",
             show_gdi_clamp_warning: false,
-            hint: Some("HDR/ACM active: install MHC2 profiles to adjust color temperature."),
-        };
-    }
-
-    if override_mode == BackendOverride::Mhc2 {
-        return if status.hdr_profiles_installed {
-            ColorTempControlState {
-                enabled: true,
-                backend_label: "MHC2",
-                show_gdi_clamp_warning: false,
-                hint: None,
-            }
-        } else {
-            ColorTempControlState {
-                enabled: false,
-                backend_label: "None",
-                show_gdi_clamp_warning: false,
-                hint: Some("MHC2 selected: install MHC2 profiles to adjust color temperature."),
-            }
-        };
-    }
-
-    ColorTempControlState {
-        enabled: true,
-        backend_label: "GDI",
-        show_gdi_clamp_warning: true,
-        hint: None,
+            hint: Some("MHC2 selected: install MHC2 profiles to adjust color temperature."),
+        },
     }
 }
-
 /// Resolves Color Temperature slider interactivity, active Color Backend badge, and hints.
 #[must_use]
 pub fn resolve_color_temp_control(
@@ -480,7 +449,7 @@ fn resolve_monitor_brightness(
             enabled: true,
             hint: None,
         }
-    } else if is_monitor_color_disabled(config, monitor) {
+    } else if is_monitor_color_disabled(status, config, monitor) {
         BrightnessControlState {
             method: BrightnessMethod::Software,
             value: sw_fraction_to_percent(monitor.software_brightness),
@@ -539,79 +508,33 @@ pub enum StatusTone {
     Override,
 }
 
-fn label_prefix_before_sentinel(rendered: String, sentinel: &str) -> String {
-    rendered
-        .split_once(sentinel)
-        .map_or(rendered.clone(), |(prefix, _)| prefix.to_owned())
-}
-
-fn parse_pause_like_source(active_source: &str) -> Option<(&'static str, Option<String>)> {
-    if active_source == OverrideSource::ManualPause.label() {
-        return Some(("manual", None));
-    }
-
-    const SENTINEL: &str = "__LUMOS_PROC__";
-    let fs_template = OverrideSource::FullscreenPause {
-        process_name: SENTINEL.to_owned(),
-    }
-    .label();
-    let fs_prefix = label_prefix_before_sentinel(fs_template.clone(), SENTINEL);
-    if let Some(rest) = active_source.strip_prefix(&fs_prefix) {
-        let suffix = fs_template.split_once(SENTINEL).map_or("", |(_, s)| s);
-        let proc_name = rest.strip_suffix(suffix).unwrap_or(rest).trim();
-        return Some(("fullscreen", Some(proc_name.to_owned())));
-    }
-
-    // Compare against `AppRule` without a profile (`Pause` action) separately from `Some(profile)`.
-    let app_pause_exact = OverrideSource::AppRule {
-        process_name: SENTINEL.to_owned(),
-        profile_name: None,
-    }
-    .label();
-    let app_profile_template = OverrideSource::AppRule {
-        process_name: SENTINEL.to_owned(),
-        profile_name: Some("__LUMOS_PROF__".to_owned()),
-    }
-    .label();
-    let app_profile_prefix = label_prefix_before_sentinel(app_profile_template.clone(), SENTINEL);
-    if let Some((pause_prefix, pause_suffix)) = app_pause_exact.split_once(SENTINEL)
-        && let Some(rest) = active_source.strip_prefix(pause_prefix)
-    {
-        // Only classify as pause if it does not look like the profile-rule template (when templates differ).
-        let matches_profile_shape = app_profile_template != app_pause_exact
-            && active_source.starts_with(&app_profile_prefix)
-            && app_profile_template
-                .split_once("__LUMOS_PROF__")
-                .is_some_and(|(between, tail)| {
-                    active_source.contains(between.split(SENTINEL).nth(1).unwrap_or(between))
-                        && (tail.is_empty() || active_source.ends_with(tail))
-                });
-        if !matches_profile_shape {
-            let cleaned = rest.strip_suffix(pause_suffix).unwrap_or(rest).trim();
-            return Some(("app", Some(cleaned.to_owned())));
+fn parse_pause_like_source(
+    active_source: &OverrideSource,
+) -> Option<(&'static str, Option<String>)> {
+    match active_source {
+        OverrideSource::ManualPause => Some(("manual", None)),
+        OverrideSource::FullscreenPause { process_name } => {
+            Some(("fullscreen", Some(process_name.clone())))
         }
+        OverrideSource::AppRule {
+            process_name,
+            profile_name: None,
+        } => Some(("app", Some(process_name.clone()))),
+        _ => None,
     }
-
-    None
 }
 
-fn extract_app_rule_profile_parts(active_source: &str) -> Option<(String, String)> {
-    const PROC: &str = "__LUMOS_PROC__";
-    const PROF: &str = "__LUMOS_PROF__";
-    let template = OverrideSource::AppRule {
-        process_name: PROC.to_owned(),
-        profile_name: Some(PROF.to_owned()),
+fn extract_app_rule_profile_parts(active_source: &OverrideSource) -> Option<(String, String)> {
+    match active_source {
+        OverrideSource::AppRule {
+            process_name,
+            profile_name: Some(profile_name),
+        } => Some((process_name.clone(), profile_name.clone())),
+        _ => None,
     }
-    .label();
-    let (prefix, rest_tmpl) = template.split_once(PROC)?;
-    let (mid, suffix) = rest_tmpl.split_once(PROF)?;
-    let rest = active_source.strip_prefix(prefix)?;
-    let rest = rest.strip_suffix(suffix)?;
-    let (proc_name, prof_name) = rest.split_once(mid)?;
-    Some((proc_name.trim().to_owned(), prof_name.trim().to_owned()))
 }
 
-fn extract_app_rule_profile_label(active_source: &str) -> Option<String> {
+fn extract_app_rule_profile_label(active_source: &OverrideSource) -> Option<String> {
     let (proc_name, prof_name) = extract_app_rule_profile_parts(active_source)?;
     Some(format!(
         "{} ({})",
@@ -619,7 +542,6 @@ fn extract_app_rule_profile_label(active_source: &str) -> Option<String> {
         shorten_label(&prof_name, 10)
     ))
 }
-
 /// Returns the foreground executable name if an [`AppRule`] is currently active.
 #[must_use]
 pub fn active_app_rule_process(status: &DaemonStatus) -> Option<String> {
@@ -657,22 +579,12 @@ pub fn active_profile_name(status: &DaemonStatus) -> Option<String> {
     extract_profile_name(&status.active_source)
 }
 
-fn extract_profile_name(active_source: &str) -> Option<String> {
-    const SENTINEL: &str = "__LUMOS_PROF__";
-    let template = OverrideSource::ManualProfile {
-        name: SENTINEL.to_owned(),
-    }
-    .label();
-    let (prefix, suffix) = template.split_once(SENTINEL)?;
-    let rest = active_source.strip_prefix(prefix)?;
-    let name = rest.strip_suffix(suffix).unwrap_or(rest).trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_owned())
+fn extract_profile_name(active_source: &OverrideSource) -> Option<String> {
+    match active_source {
+        OverrideSource::ManualProfile { name } if !name.is_empty() => Some(name.clone()),
+        _ => None,
     }
 }
-
 /// Returns `true` when the daemon is currently paused (manual, fullscreen, or app pause rule).
 #[must_use]
 pub fn is_status_paused(status: &DaemonStatus) -> bool {
@@ -719,9 +631,10 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
         return (format!("Manual • {title}"), StatusTone::Override);
     }
 
-    if status.active_source == OverrideSource::ManualInteractive.label()
-        || status.active_source == OverrideSource::MonitorIndependent.label()
-    {
+    if matches!(
+        status.active_source,
+        OverrideSource::ManualInteractive | OverrideSource::MonitorIndependent
+    ) {
         return ("Manual Override".to_owned(), StatusTone::Override);
     }
 
@@ -816,7 +729,7 @@ pub fn active_preset_key(status: &DaemonStatus) -> Option<&'static str> {
             _ => None,
         };
     }
-    if !is_status_paused(status) && status.active_source == OverrideSource::Scheduled.label() {
+    if !is_status_paused(status) && status.active_source == OverrideSource::Scheduled {
         Some("auto")
     } else {
         None
@@ -1140,76 +1053,10 @@ pub fn normalize_hhmm(raw: &str, label: &str) -> Result<String, String> {
     Ok(format!("{hour:02}:{minute:02}"))
 }
 
-/// Builds a JSON Merge Patch updating `schedule.mode`.
-#[must_use]
-pub fn build_schedule_mode_patch(mode: ScheduleMode) -> Value {
-    json!({
-        "schedule": {
-            "mode": mode
-        }
-    })
-}
-
-/// Builds a JSON Merge Patch updating `schedule.latitude` and `schedule.longitude`.
-#[must_use]
-pub fn build_coordinates_patch(lat: f64, lon: f64) -> Value {
-    json!({
-        "schedule": {
-            "mode": ScheduleMode::Solar,
-            "latitude": lat,
-            "longitude": lon
-        }
-    })
-}
-
-/// Builds a JSON Merge Patch updating manual sunrise and sunset times.
-#[must_use]
-pub fn build_manual_times_patch(sunrise: &str, sunset: &str) -> Value {
-    json!({
-        "schedule": {
-            "mode": ScheduleMode::Manual,
-            "manual_sunrise": sunrise,
-            "manual_sunset": sunset
-        }
-    })
-}
-
 /// Normalizes an executable name (`code` -> `code.exe`, trims whitespace/quotes/paths).
 #[must_use]
 pub fn normalize_app_exe(raw: &str) -> Option<String> {
     lumos_core::config::normalize_executable_name(raw)
-}
-
-/// Inserts or updates an app rule in a copy of the configured rules.
-#[must_use]
-pub fn upsert_app_rule(
-    rules: &[AppRule],
-    exe_input: &str,
-    action: AppRuleAction,
-) -> Option<Vec<AppRule>> {
-    let process_name = normalize_app_exe(exe_input)?;
-    let profile_name = match action {
-        AppRuleAction::Pause => None,
-        AppRuleAction::Profile => Some("neutral".to_owned()),
-    };
-    let mut updated = rules.to_vec();
-    if let Some(existing) = updated
-        .iter_mut()
-        .find(|rule| rule.process_name.eq_ignore_ascii_case(&process_name))
-    {
-        existing.action = action;
-        existing.profile_name = match action {
-            AppRuleAction::Pause => None,
-            AppRuleAction::Profile => existing.profile_name.clone().or(profile_name),
-        };
-    } else {
-        updated.push(AppRule {
-            process_name,
-            action,
-            profile_name,
-        });
-    }
-    Some(updated)
 }
 
 /// Human-readable label for an [`AppRule`]'s configured action or profile name.
@@ -1222,70 +1069,6 @@ pub fn format_rule_action_label(rule: &AppRule) -> String {
             _ => "Neutral".to_owned(),
         },
     }
-}
-
-/// Removes an app rule by executable name (case-insensitive).
-#[must_use]
-pub fn remove_app_rule(rules: &[AppRule], process_name: &str) -> Vec<AppRule> {
-    rules
-        .iter()
-        .filter(|rule| !rule.process_name.eq_ignore_ascii_case(process_name))
-        .cloned()
-        .collect()
-}
-
-/// Builds a JSON Merge Patch replacing `app_rules`.
-#[must_use]
-pub fn build_app_rules_patch(rules: &[AppRule]) -> Value {
-    json!({ "app_rules": rules })
-}
-
-/// Builds a JSON Merge Patch updating `general.autostart`.
-#[must_use]
-pub fn build_autostart_patch(enabled: bool) -> Value {
-    json!({
-        "general": {
-            "autostart": enabled
-        }
-    })
-}
-
-/// Builds a JSON Merge Patch updating `automation.pause_on_fullscreen`.
-#[must_use]
-pub fn build_pause_on_fullscreen_patch(enabled: bool) -> Value {
-    json!({
-        "automation": {
-            "pause_on_fullscreen": enabled
-        }
-    })
-}
-
-/// Builds a JSON Merge Patch toggling `sync_with_master` for a specific monitor ID.
-#[must_use]
-pub fn build_monitor_sync_patch(
-    config: &LumosConfig,
-    monitor_id: &str,
-    friendly_name: &str,
-    sync: bool,
-) -> Value {
-    let mut entry = config
-        .monitors
-        .get(monitor_id)
-        .cloned()
-        .unwrap_or_else(|| MonitorConfig {
-            friendly_name: friendly_name.to_owned(),
-            sync_with_master: sync,
-            kelvin_offset: 0,
-            brightness_offset: 0,
-            backend_override: BackendOverride::Auto,
-            custom_tint: CustomTintConfig::default(),
-        });
-    entry.sync_with_master = sync;
-    json!({
-        "monitors": {
-            monitor_id: entry
-        }
-    })
 }
 
 /// Pure state machine gating `--ui` process 15 s idle teardown across both Flyout and Dashboard windows.
@@ -1396,7 +1179,7 @@ mod tests {
             current_kelvin: 4100,
             software_brightness: 0.88,
             hardware_brightness: if ddc || wmi { Some(64) } else { None },
-            override_source: OverrideSource::Scheduled.label(),
+            override_source: OverrideSource::Scheduled,
             active_backend: lumos_core::ipc::ColorBackendKind::None,
         }
     }
@@ -1404,7 +1187,7 @@ mod tests {
     fn sample_status(monitors: Vec<MonitorStatus>, now: DateTime<Utc>) -> DaemonStatus {
         DaemonStatus {
             version: "0.1.0".to_owned(),
-            active_source: OverrideSource::Scheduled.label(),
+            active_source: OverrideSource::Scheduled,
             solar_phase: SolarPhase::SunsetTransition,
             next_event: Some(NextSolarEvent {
                 kind: SolarEventKind::Sunset,
@@ -1543,7 +1326,7 @@ mod tests {
             "Sunset in 1h 24m -> 3200K"
         );
 
-        status.active_source = OverrideSource::ManualPause.label();
+        status.active_source = OverrideSource::ManualPause;
         status.pause_remaining_secs = Some(900);
         assert_eq!(
             format_status_pill(&status),
@@ -1555,23 +1338,20 @@ mod tests {
         status.active_source = OverrideSource::AppRule {
             process_name: "photoshop.exe".to_owned(),
             profile_name: Some("neutral".to_owned()),
-        }
-        .label();
+        };
         assert!(!is_status_paused(&status));
         assert_eq!(format_status_pill(&status).1, StatusTone::Override);
 
         status.active_source = OverrideSource::AppRule {
             process_name: "vlc.exe".to_owned(),
             profile_name: None,
-        }
-        .label();
+        };
         assert!(is_status_paused(&status));
         assert_eq!(format_status_pill(&status).1, StatusTone::Paused);
 
         status.active_source = OverrideSource::ManualProfile {
             name: "darkroom".to_owned(),
-        }
-        .label();
+        };
         assert_eq!(
             format_status_pill(&status),
             ("Manual • Darkroom".to_owned(), StatusTone::Override)
@@ -1595,10 +1375,11 @@ mod tests {
             normalize_app_exe(r#"C:\Apps\Code"#),
             Some("code.exe".to_owned())
         );
-        let rules = upsert_app_rule(&[], "Photoshop", AppRuleAction::Pause).expect("rule");
+        let rules = upsert_app_rule(&[], "Photoshop", AppRuleAction::Pause, None).expect("rule");
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].process_name, "photoshop.exe");
-        let rules = upsert_app_rule(&rules, "PHOTOSHOP.EXE", AppRuleAction::Profile).expect("rule");
+        let rules =
+            upsert_app_rule(&rules, "PHOTOSHOP.EXE", AppRuleAction::Profile, None).expect("rule");
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].action, AppRuleAction::Profile);
         assert_eq!(rules[0].profile_name.as_deref(), Some("neutral"));
@@ -1764,7 +1545,8 @@ mod tests {
         }];
         assert_eq!(format_rule_action_label(&initial[0]), "Darkroom");
 
-        let paused = upsert_app_rule(&initial, "resolve.exe", AppRuleAction::Pause).expect("pause");
+        let paused =
+            upsert_app_rule(&initial, "resolve.exe", AppRuleAction::Pause, None).expect("pause");
         assert_eq!(paused[0].action, AppRuleAction::Pause);
         assert_eq!(paused[0].profile_name, None);
         assert_eq!(format_rule_action_label(&paused[0]), "Pause");

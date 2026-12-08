@@ -568,7 +568,7 @@ mod tests {
                         LumosCommand::GetStatus => {
                             let status = DaemonStatus {
                                 version: "0.1.0".to_owned(),
-                                active_source: OverrideSource::Scheduled.label(),
+                                active_source: OverrideSource::Scheduled,
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
@@ -586,7 +586,7 @@ mod tests {
                                     current_kelvin: 6500,
                                     software_brightness: 1.0,
                                     hardware_brightness: Some(80),
-                                    override_source: OverrideSource::Scheduled.label(),
+                                    override_source: OverrideSource::Scheduled,
                                     active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                 }],
                             };
@@ -717,7 +717,7 @@ mod tests {
                         LumosCommand::GetStatus => {
                             let status = DaemonStatus {
                                 version: "0.1.0".to_owned(),
-                                active_source: OverrideSource::Scheduled.label(),
+                                active_source: OverrideSource::Scheduled,
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
@@ -740,7 +740,7 @@ mod tests {
                         LumosCommand::SetOverride(p) => {
                             let status = DaemonStatus {
                                 version: "0.1.0".to_owned(),
-                                active_source: OverrideSource::ManualInteractive.label(),
+                                active_source: OverrideSource::ManualInteractive,
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
@@ -758,7 +758,7 @@ mod tests {
                                     current_kelvin: p.kelvin.unwrap_or(6500),
                                     software_brightness: 1.0,
                                     hardware_brightness: None,
-                                    override_source: OverrideSource::ManualInteractive.label(),
+                                    override_source: OverrideSource::ManualInteractive,
                                     active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                 }],
                             };

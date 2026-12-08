@@ -709,6 +709,9 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
 pub const EEPROM_MIN_DELTA_PERCENT_FLOOR: u8 = 2;
 /// AGENTS.md Rule 4 hardware floor: scheduled DDC/CI writes require at least this cooldown.
 pub const EEPROM_MIN_INTERVAL_SECS_FLOOR: u64 = 60;
+/// AGENTS.md Rule 4 hardware floor: interactive drags debounce at least this long
+/// before a DDC/CI write is queued. Single source for coordinator and UI.
+pub const EEPROM_SLIDER_DEBOUNCE_MS_FLOOR: u64 = 250;
 
 /// Per-monitor EEPROM protection state enforcing minimum brightness delta and cooldown
 /// between scheduled DDC/CI hardware writes.

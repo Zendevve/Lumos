@@ -258,6 +258,7 @@ mod tests {
         RuleAction, RuleActionArg, resolve_ipc_pipe_name_from,
     };
     use lumos_core::ipc::{IPC_PIPE_NAME, MonitorColorMode};
+    use lumos_core::state::OverrideSource;
 
     #[test]
     fn cli_args_parse_modes_and_subcommands() {
@@ -747,7 +748,7 @@ mod tests {
         hk_errors.insert("toggle_pause".to_string(), "conflict".to_string());
         let st = DaemonStatus {
             version: "0.2.0".to_string(),
-            active_source: "scheduled".to_string(),
+            active_source: OverrideSource::Scheduled,
             solar_phase: SolarPhase::SunsetTransition,
             next_event: None,
             pause_remaining_secs: None,
@@ -765,7 +766,7 @@ mod tests {
                 current_kelvin: 3800,
                 software_brightness: 1.0,
                 hardware_brightness: Some(80),
-                override_source: "scheduled".to_string(),
+                override_source: OverrideSource::Scheduled,
                 active_backend: ColorBackendKind::Gdi,
             }],
         };

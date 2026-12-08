@@ -5,12 +5,12 @@ use chrono::{DateTime, Duration, NaiveTime, Timelike, Utc};
 use lumos_core::config::{ScheduleConfig, ScheduleMode};
 use lumos_core::schedule::{SolarPhase, evaluate_schedule};
 use lumos_core::solar::calculate_solar_times;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::logic::{MAX_KELVIN, MIN_KELVIN};
 
 pub const MINUTES_PER_DAY: f32 = 1440.0;
-pub const MAX_TRANSITION_MINUTES: u32 = 180;
+pub const MAX_TRANSITION_MINUTES: u32 = lumos_core::config_intent::MAX_TRANSITION_MINUTES;
 
 /// Which metric clicks outside a handle's radius default to when dragging vertically on a plateau.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -548,37 +548,29 @@ pub fn parse_transition_minutes(raw: &str) -> Result<u32, String> {
 /// Builds a JSON Merge Patch updating one dragged Day/Night Kelvin or Brightness field.
 #[must_use]
 pub fn build_schedule_level_patch(target: CurveDragTarget, value: u32) -> Value {
-    let key = match target {
-        CurveDragTarget::DayKelvin => "day_kelvin",
-        CurveDragTarget::NightKelvin => "night_kelvin",
-        CurveDragTarget::DayBrightness => "day_brightness",
-        CurveDragTarget::NightBrightness => "night_brightness",
-    };
-    json!({
-        "schedule": {
-            key: value
+    let field = match target {
+        CurveDragTarget::DayKelvin => lumos_core::config_intent::ScheduleLevelField::DayKelvin,
+        CurveDragTarget::NightKelvin => lumos_core::config_intent::ScheduleLevelField::NightKelvin,
+        CurveDragTarget::DayBrightness => {
+            lumos_core::config_intent::ScheduleLevelField::DayBrightness
         }
-    })
+        CurveDragTarget::NightBrightness => {
+            lumos_core::config_intent::ScheduleLevelField::NightBrightness
+        }
+    };
+    lumos_core::config_intent::build_schedule_level_patch(field, value)
 }
 
 /// Builds a JSON Merge Patch updating `schedule.transition_minutes`.
 #[must_use]
 pub fn build_transition_minutes_patch(minutes: u32) -> Value {
-    json!({
-        "schedule": {
-            "transition_minutes": minutes.min(MAX_TRANSITION_MINUTES)
-        }
-    })
+    lumos_core::config_intent::build_transition_minutes_patch(minutes)
 }
 
 /// Builds a JSON Merge Patch updating `schedule.schedule_hardware_brightness`.
 #[must_use]
 pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
-    json!({
-        "schedule": {
-            "schedule_hardware_brightness": enabled
-        }
-    })
+    lumos_core::config_intent::build_schedule_hardware_brightness_patch(enabled)
 }
 
 /// Validated Day/Night Kelvin + Brightness levels from the Schedule tab numeric inputs.
@@ -633,14 +625,12 @@ pub fn parse_day_night_levels(
 /// Builds one JSON Merge Patch updating all four schedule Day/Night level fields.
 #[must_use]
 pub fn build_day_night_levels_patch(levels: &DayNightLevels) -> Value {
-    json!({
-        "schedule": {
-            "day_kelvin": levels.day_kelvin.clamp(u32::from(MIN_KELVIN), u32::from(MAX_KELVIN)),
-            "night_kelvin": levels.night_kelvin.clamp(u32::from(MIN_KELVIN), u32::from(MAX_KELVIN)),
-            "day_brightness": levels.day_brightness.clamp(10, 100),
-            "night_brightness": levels.night_brightness.clamp(10, 100),
-        }
-    })
+    lumos_core::config_intent::build_day_night_levels_patch(
+        levels.day_kelvin,
+        levels.night_kelvin,
+        levels.day_brightness,
+        levels.night_brightness,
+    )
 }
 
 #[cfg(test)]

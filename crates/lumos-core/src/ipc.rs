@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::schedule::{NextSolarEvent, SolarPhase};
+use crate::state::OverrideSource;
 
 /// Windows Named Pipe endpoint shared between daemon, UI, and CLI.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\lumos-ipc-v1";
@@ -352,7 +353,7 @@ pub struct MonitorStatus {
     pub current_kelvin: u32,
     pub software_brightness: f32,
     pub hardware_brightness: Option<u8>,
-    pub override_source: String,
+    pub override_source: OverrideSource,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
 }
@@ -367,7 +368,7 @@ impl MonitorStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub version: String,
-    pub active_source: String,
+    pub active_source: OverrideSource,
     pub solar_phase: SolarPhase,
     pub next_event: Option<NextSolarEvent>,
     pub pause_remaining_secs: Option<u64>,

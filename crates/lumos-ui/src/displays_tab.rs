@@ -13,6 +13,7 @@ use gpui_kit::gpui::{
     Subscription, Window, div, px, rgb,
 };
 use lumos_core::color::kelvin_to_rgb;
+use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
 use lumos_core::config::{
     BackendOverride, CustomTintConfig, LumosConfig, MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET,
     MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET, MonitorConfig, clamp_brightness_offset,
@@ -21,7 +22,13 @@ use lumos_core::config::{
 use lumos_core::ipc::{ColorBackendKind, DaemonStatus, MonitorStatus};
 use lumos_display::mhc2::CustomMhc2Key;
 use lumos_display::registry::GammaRangeStatus;
-use serde_json::{Value, json};
+use serde_json::Value;
+
+pub use lumos_core::config_intent::{
+    build_monitor_backend_override_patch, build_monitor_brightness_offset_patch,
+    build_monitor_custom_tint_patch, build_monitor_entry_patch, build_monitor_kelvin_offset_patch,
+    monitor_config_base, sanitize_custom_tint,
+};
 
 use crate::app_state::UiSharedState;
 use crate::dashboard::LumosDashboardView;
@@ -219,99 +226,6 @@ fn snap_tint_channel(raw: f32) -> f32 {
     ((raw.clamp(0.0, 1.0) * 100.0).round() / 100.0).clamp(0.0, 1.0)
 }
 
-#[must_use]
-pub fn sanitize_custom_tint(tint: CustomTintConfig) -> CustomTintConfig {
-    let clamp_ch = |v: f32| -> f32 {
-        if v.is_finite() {
-            v.clamp(0.0, 1.0)
-        } else {
-            1.0
-        }
-    };
-    CustomTintConfig {
-        enabled: tint.enabled,
-        r: clamp_ch(tint.r),
-        g: clamp_ch(tint.g),
-        b: clamp_ch(tint.b),
-    }
-}
-
-#[must_use]
-pub fn monitor_config_base(
-    config: &LumosConfig,
-    monitor_id: &str,
-    friendly_name: &str,
-) -> MonitorConfig {
-    let mut entry = config
-        .monitors
-        .get(monitor_id)
-        .cloned()
-        .unwrap_or_else(|| MonitorConfig {
-            friendly_name: friendly_name.to_owned(),
-            ..MonitorConfig::default()
-        });
-    if entry.friendly_name.trim().is_empty() && !friendly_name.trim().is_empty() {
-        entry.friendly_name = friendly_name.to_owned();
-    }
-    entry
-}
-
-fn build_monitor_entry_patch(monitor_id: &str, entry: &MonitorConfig) -> Value {
-    json!({
-        "monitors": {
-            monitor_id: entry
-        }
-    })
-}
-
-#[must_use]
-pub fn build_monitor_kelvin_offset_patch(
-    config: &LumosConfig,
-    monitor_id: &str,
-    friendly_name: &str,
-    kelvin_offset: i32,
-) -> Value {
-    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
-    entry.kelvin_offset = clamp_kelvin_offset(kelvin_offset);
-    build_monitor_entry_patch(monitor_id, &entry)
-}
-
-#[must_use]
-pub fn build_monitor_brightness_offset_patch(
-    config: &LumosConfig,
-    monitor_id: &str,
-    friendly_name: &str,
-    brightness_offset: i32,
-) -> Value {
-    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
-    entry.brightness_offset = clamp_brightness_offset(brightness_offset);
-    build_monitor_entry_patch(monitor_id, &entry)
-}
-
-#[must_use]
-pub fn build_monitor_backend_override_patch(
-    config: &LumosConfig,
-    monitor_id: &str,
-    friendly_name: &str,
-    backend_override: BackendOverride,
-) -> Value {
-    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
-    entry.backend_override = backend_override;
-    build_monitor_entry_patch(monitor_id, &entry)
-}
-
-#[must_use]
-pub fn build_monitor_custom_tint_patch(
-    config: &LumosConfig,
-    monitor_id: &str,
-    friendly_name: &str,
-    custom_tint: CustomTintConfig,
-) -> Value {
-    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
-    entry.custom_tint = sanitize_custom_tint(custom_tint);
-    build_monitor_entry_patch(monitor_id, &entry)
-}
-
 pub fn apply_optimistic_monitor_config(
     config: &mut Option<LumosConfig>,
     monitor_id: &str,
@@ -324,12 +238,17 @@ pub fn apply_optimistic_monitor_config(
 
 #[must_use]
 pub fn monitor_uses_mhc2(monitor: &MonitorStatus, mon_cfg: Option<&MonitorConfig>) -> bool {
-    let override_mode = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
-    match override_mode {
-        BackendOverride::Disabled | BackendOverride::Gdi => false,
-        BackendOverride::Mhc2 => true,
-        BackendOverride::Auto => monitor.color_mode().is_advanced(),
-    }
+    // Probe: would the lumos-core decision route this Monitor to MHC2
+    // if a target were available?
+    select_color_backend(ColorBackendFacts {
+        hdr_active: monitor.hdr_active,
+        acm_active: monitor.acm_active,
+        backend_override: mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override),
+        mhc2_available: true,
+        monitor_disabled: monitor.override_source
+            == lumos_core::state::OverrideSource::MonitorDisabled
+            || monitor.active_backend == ColorBackendKind::Disabled,
+    }) == ColorBackendKind::Mhc2
 }
 
 #[must_use]
@@ -347,21 +266,23 @@ pub fn monitor_supports_extended_gamma(
     monitor: &MonitorStatus,
     mon_cfg: Option<&MonitorConfig>,
 ) -> bool {
-    let override_mode = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
-    !monitor.color_mode().is_advanced()
-        && matches!(override_mode, BackendOverride::Auto | BackendOverride::Gdi)
+    select_color_backend(ColorBackendFacts {
+        hdr_active: monitor.hdr_active,
+        acm_active: monitor.acm_active,
+        backend_override: mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override),
+        mhc2_available: false,
+        monitor_disabled: false,
+    }) == ColorBackendKind::Gdi
 }
 
-fn extract_active_profile_from_source(source: &str) -> Option<&str> {
-    if let Some(name) = source.strip_prefix("profile:") {
-        Some(name.trim())
-    } else if let Some((_, name)) = source
-        .strip_prefix("app_rule:")
-        .and_then(|s| s.split_once("->"))
-    {
-        Some(name.trim())
-    } else {
-        None
+fn extract_active_profile_from_source(source: &lumos_core::state::OverrideSource) -> Option<&str> {
+    match source {
+        lumos_core::state::OverrideSource::ManualProfile { name } => Some(name),
+        lumos_core::state::OverrideSource::AppRule {
+            profile_name: Some(name),
+            ..
+        } => Some(name),
+        _ => None,
     }
 }
 
@@ -1440,7 +1361,7 @@ impl DisplaysTabState {
                                         mon.id,
                                         mon.current_kelvin,
                                         brightness_readout,
-                                        mon.override_source
+                                        mon.override_source.label()
                                     ))),
                             ),
                     )
@@ -2106,7 +2027,7 @@ mod tests {
             current_kelvin: 4000,
             software_brightness: 1.0,
             hardware_brightness: (ddc || wmi).then_some(70),
-            override_source: OverrideSource::Scheduled.label(),
+            override_source: OverrideSource::Scheduled,
             active_backend: if hdr {
                 ColorBackendKind::SkippedHdr
             } else if acm {
@@ -2120,7 +2041,7 @@ mod tests {
     fn mk_status(monitors: Vec<MonitorStatus>, hdr_installed: bool) -> DaemonStatus {
         DaemonStatus {
             version: "0.2.0".to_owned(),
-            active_source: OverrideSource::Scheduled.label(),
+            active_source: OverrideSource::Scheduled,
             solar_phase: SolarPhase::Night,
             next_event: None,
             pause_remaining_secs: None,
@@ -2335,8 +2256,7 @@ mod tests {
         hdr_darkroom.software_brightness = 0.60;
         hdr_darkroom.override_source = OverrideSource::ManualProfile {
             name: "darkroom".to_owned(),
-        }
-        .label();
+        };
         cfg.profiles.insert(
             "darkroom".to_owned(),
             ProfileConfig {

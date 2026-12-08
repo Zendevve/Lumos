@@ -18,9 +18,15 @@ use lumos_core::config::{
     ProfileConfig, canonical_builtin_profile_name, clamp_brightness_offset,
     default_builtin_profile,
 };
+pub use lumos_core::config_intent::{
+    build_delete_profile_patch, build_restore_all_builtins_patch,
+    build_restore_builtin_profile_patch, build_save_profile_patch,
+};
 use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, UpdateConfigParams};
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
-use serde_json::{Map, Value, json};
+
+#[cfg(test)]
+use serde_json::Value;
 
 use crate::app_state::{CustomMhc2InstallTarget, UacReactivateTarget, UiSharedState};
 use crate::ipc_client::UiCommand;
@@ -211,151 +217,6 @@ pub fn validate_profile_draft(
             tint_rgb,
         },
     ))
-}
-
-/// Builds a JSON Merge Patch creating, updating, or atomically renaming a Preset Profile.
-///
-/// Renames null the prior key and repoint any matching `app_rules` entries in the same patch
-/// so referential integrity remains satisfied atomically.
-#[must_use]
-pub fn build_save_profile_patch(
-    config: &LumosConfig,
-    original_name: Option<&str>,
-    target_name: &str,
-    profile: &ProfileConfig,
-) -> Value {
-    let mut profiles_patch = Map::new();
-    let mut root = Map::new();
-
-    if let Some(orig) = original_name {
-        let orig_trimmed = orig.trim();
-        if orig_trimmed != target_name {
-            for k in config.profiles.keys() {
-                if k.trim().eq_ignore_ascii_case(orig_trimmed) && k != target_name {
-                    profiles_patch.insert(k.clone(), Value::Null);
-                }
-            }
-            if !orig_trimmed.is_empty() && !profiles_patch.contains_key(orig_trimmed) {
-                profiles_patch.insert(orig_trimmed.to_owned(), Value::Null);
-            }
-
-            let mut rules_changed = false;
-            let updated_rules: Vec<AppRule> = config
-                .app_rules
-                .iter()
-                .map(|rule| {
-                    if rule.action == AppRuleAction::Profile
-                        && rule
-                            .profile_name
-                            .as_deref()
-                            .is_some_and(|p| p.trim().eq_ignore_ascii_case(orig_trimmed))
-                    {
-                        rules_changed = true;
-                        AppRule {
-                            process_name: rule.process_name.clone(),
-                            action: AppRuleAction::Profile,
-                            profile_name: Some(target_name.to_owned()),
-                        }
-                    } else {
-                        rule.clone()
-                    }
-                })
-                .collect();
-            if rules_changed {
-                root.insert(
-                    "app_rules".to_owned(),
-                    serde_json::to_value(updated_rules).unwrap_or(Value::Null),
-                );
-            }
-        }
-    }
-
-    if let Some(canon) = canonical_builtin_profile_name(target_name) {
-        for k in config.profiles.keys() {
-            if canonical_builtin_profile_name(k) == Some(canon) && k != target_name {
-                profiles_patch.insert(k.clone(), Value::Null);
-            }
-        }
-    } else {
-        for k in config.profiles.keys() {
-            if k.trim().eq_ignore_ascii_case(target_name) && k != target_name {
-                profiles_patch.insert(k.clone(), Value::Null);
-            }
-        }
-    }
-
-    let prof_val = serde_json::to_value(profile).unwrap_or_else(|_| json!({}));
-    profiles_patch.insert(target_name.to_owned(), prof_val);
-    root.insert("profiles".to_owned(), Value::Object(profiles_patch));
-    Value::Object(root)
-}
-
-/// Builds a JSON Merge Patch deleting custom profile `name`, blocking if built-in or still referenced by any `AppRule`.
-pub fn build_delete_profile_patch(config: &LumosConfig, name: &str) -> Result<Value, String> {
-    let trimmed = name.trim();
-    if canonical_builtin_profile_name(trimmed).is_some() {
-        return Err("Built-in presets cannot be deleted; use Restore default instead.".to_owned());
-    }
-    let refs = referencing_apps_for_profile(config, trimmed);
-    if !refs.is_empty() {
-        return Err(format!(
-            "Cannot delete '{trimmed}': referenced by App Rule(s) for {}. Reassign or remove those rules first.",
-            refs.join(", ")
-        ));
-    }
-
-    let mut profiles_patch = Map::new();
-    for k in config.profiles.keys() {
-        if k.trim().eq_ignore_ascii_case(trimmed) {
-            profiles_patch.insert(k.clone(), Value::Null);
-        }
-    }
-    if profiles_patch.is_empty() && !trimmed.is_empty() {
-        profiles_patch.insert(trimmed.to_owned(), Value::Null);
-    }
-
-    Ok(json!({ "profiles": profiles_patch }))
-}
-
-/// Builds a JSON Merge Patch restoring one built-in preset to its canonical default (or `None` if already default).
-#[must_use]
-pub fn build_restore_builtin_profile_patch(
-    config: &LumosConfig,
-    builtin_name: &str,
-) -> Option<Value> {
-    let canon = canonical_builtin_profile_name(builtin_name)?;
-    if !is_builtin_overridden(config, canon) {
-        return None;
-    }
-    let mut profiles_patch = Map::new();
-    for k in config.profiles.keys() {
-        if canonical_builtin_profile_name(k) == Some(canon) {
-            profiles_patch.insert(k.clone(), Value::Null);
-        }
-    }
-    if profiles_patch.is_empty() {
-        None
-    } else {
-        Some(json!({ "profiles": profiles_patch }))
-    }
-}
-
-/// Builds a JSON Merge Patch restoring all overridden built-in presets while leaving custom profiles intact.
-#[must_use]
-pub fn build_restore_all_builtins_patch(config: &LumosConfig) -> Option<Value> {
-    let mut profiles_patch = Map::new();
-    for k in config.profiles.keys() {
-        if let Some(canon) = canonical_builtin_profile_name(k)
-            && is_builtin_overridden(config, canon)
-        {
-            profiles_patch.insert(k.clone(), Value::Null);
-        }
-    }
-    if profiles_patch.is_empty() {
-        None
-    } else {
-        Some(json!({ "profiles": profiles_patch }))
-    }
 }
 
 /// Lists all global App Rule binding targets: `Pause`, built-in presets, then custom Preset Profiles.
@@ -2525,7 +2386,7 @@ mod tests {
 
     use super::*;
 
-    fn sample_status(active_source: String) -> DaemonStatus {
+    fn sample_status(active_source: OverrideSource) -> DaemonStatus {
         DaemonStatus {
             version: "0.2.0".to_owned(),
             active_source,
@@ -2574,12 +2435,9 @@ mod tests {
         assert!(is_builtin_overridden(&cfg, "warm"));
         assert!(any_builtin_overridden(&cfg));
 
-        let status = sample_status(
-            OverrideSource::ManualProfile {
-                name: "focus_warm".to_owned(),
-            }
-            .label(),
-        );
+        let status = sample_status(OverrideSource::ManualProfile {
+            name: "focus_warm".to_owned(),
+        });
         let catalog = build_profile_catalog(Some(&cfg), Some(&status));
         assert_eq!(catalog.len(), 6);
 
@@ -2917,10 +2775,10 @@ mod tests {
                 current_kelvin: 6500,
                 software_brightness: 1.0,
                 hardware_brightness: None,
-                override_source: "scheduled".to_owned(),
+                override_source: OverrideSource::Scheduled,
                 active_backend: ColorBackendKind::Gdi,
             }],
-            ..sample_status("scheduled".to_owned())
+            ..sample_status(OverrideSource::Scheduled)
         };
         assert_eq!(
             custom_mhc2_key_needing_install_with(Some(&sdr_status), Some(&cfg), tinted, |_| false),

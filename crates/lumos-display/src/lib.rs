@@ -143,17 +143,15 @@ pub trait DisplayBackend: Send + Sync {
     }
 
     /// Applies hardware brightness enforcing the EEPROM protection policy and retries.
+    /// Required: no default bypass — every adapter must route through the guard.
     fn set_hardware_brightness_with_policy(
         &self,
         monitor: &MonitorInfo,
         percent: u8,
-        _now: DateTime<Utc>,
-        _is_interactive_commit: bool,
-        _config_override: Option<&DdcciConfig>,
-    ) -> Result<HardwareWriteStatus, DisplayError> {
-        self.set_hardware_brightness(monitor, percent)
-            .map(|()| HardwareWriteStatus::Written { attempts: 1 })
-    }
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError>;
 
     /// Updates the stored DDC/CI EEPROM protection configuration.
     fn update_ddcci_config(&self, _config: DdcciConfig) {}

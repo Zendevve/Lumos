@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, kelvin_to_rgb};
+use lumos_core::color_backend::{ColorBackendFacts, select_color_backend, skipped_color_backend};
 use lumos_core::config::{BackendOverride, LumosConfig};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus,
@@ -14,7 +14,8 @@ use lumos_core::ipc::{
 };
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::state::{
-    DisplayTransitionState, OverrideSource, ResolvedMonitorState, StateMachine, TargetDisplayState,
+    DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, ResolvedMonitorState,
+    StateMachine, TargetDisplayState,
 };
 use lumos_display::guard::{HardwareWriteStatus, utc_now};
 use lumos_display::mhc2::{CustomMhc2Key, QuantizedMhc2Key};
@@ -34,7 +35,6 @@ use crate::patch::apply_config_patch;
 
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 const SCHEDULE_EVAL_INTERVAL: Duration = Duration::from_secs(10);
-const MIN_SLIDER_DEBOUNCE_MS: u64 = 250;
 const MIN_MHC2_UPDATE_INTERVAL_MS: u64 = 250;
 const MIN_MHC2_UPDATE_INTERVAL: Duration = Duration::from_millis(MIN_MHC2_UPDATE_INTERVAL_MS);
 const HOTKEY_KELVIN_STEP: i32 = 200;
@@ -98,7 +98,6 @@ struct MonitorRuntime {
     resolved: ResolvedMonitorState,
     last_hw_brightness: Option<u8>,
     in_flight_hw: Option<(u64, u8)>,
-    last_scheduled_hw_attempt_at: Option<DateTime<Utc>>,
     pending_hw_commit: Option<PendingHwCommit>,
     gdi_active: bool,
     last_mhc2_target: Option<Mhc2Target>,
@@ -118,7 +117,6 @@ impl MonitorRuntime {
             resolved,
             last_hw_brightness: initial_hw,
             in_flight_hw: None,
-            last_scheduled_hw_attempt_at: None,
             pending_hw_commit: None,
             gdi_active: false,
             last_mhc2_target: None,
@@ -361,7 +359,7 @@ impl Coordinator {
                 .monitors
                 .get(&mon.info.id.0)
                 .map_or(BackendOverride::Auto, |c| c.backend_override);
-            if !should_apply_mhc2(&mon.info, backend_override)
+            if select_backend(&mon.info, backend_override, true, false) != ColorBackendKind::Mhc2
                 || is_neutral_pause_or_exit(&mon.resolved.source)
                 || mon.resolved.source == OverrideSource::MonitorDisabled
             {
@@ -400,7 +398,7 @@ impl Coordinator {
                 .monitors
                 .get(&mon.info.id.0)
                 .map_or(BackendOverride::Auto, |c| c.backend_override);
-            if should_apply_gdi(&mon.info, backend_override)
+            if select_backend(&mon.info, backend_override, false, false) == ColorBackendKind::Gdi
                 && mon.resolved.source != OverrideSource::MonitorDisabled
             {
                 let cur = mon.transition.current();
@@ -492,7 +490,7 @@ impl Coordinator {
             .config
             .ddcci
             .slider_debounce_ms
-            .max(MIN_SLIDER_DEBOUNCE_MS);
+            .max(EEPROM_SLIDER_DEBOUNCE_MS_FLOOR);
         let debounce_deadline = now_inst + Duration::from_millis(debounce_ms);
         let ddcci_cfg = self.config.ddcci.clone();
         let hdr_installed = self.hw_runner.backend().are_hdr_profiles_installed();
@@ -519,10 +517,21 @@ impl Coordinator {
             let prev_source = self.monitors[idx].resolved.source.clone();
             self.monitors[idx].resolved = resolved.clone();
 
-            let use_gdi = should_apply_gdi(&self.monitors[idx].info, backend_override)
-                && resolved.source != OverrideSource::MonitorDisabled;
-            let use_mhc2 = should_apply_mhc2(&self.monitors[idx].info, backend_override)
-                && resolved.source != OverrideSource::MonitorDisabled;
+            let custom_installed =
+                custom_mhc2_key_if_divergent(&resolved.target).is_some_and(|key| {
+                    self.hw_runner
+                        .backend()
+                        .is_mhc2_profile_installed(&key.filename())
+                });
+            let decision = select_color_backend(ColorBackendFacts {
+                hdr_active: self.monitors[idx].info.hdr_active,
+                acm_active: self.monitors[idx].info.acm_active,
+                backend_override,
+                mhc2_available: hdr_installed || custom_installed,
+                monitor_disabled: resolved.source == OverrideSource::MonitorDisabled,
+            });
+            let use_gdi = decision == ColorBackendKind::Gdi;
+            let use_mhc2 = decision == ColorBackendKind::Mhc2;
 
             if !use_gdi
                 && self.monitors[idx].gdi_active
@@ -595,7 +604,10 @@ impl Coordinator {
                         self.monitors[idx].active_backend = if hdr_installed {
                             ColorBackendKind::Mhc2
                         } else {
-                            skipped_backend_for(&self.monitors[idx].info)
+                            skipped_color_backend(
+                                self.monitors[idx].info.hdr_active,
+                                self.monitors[idx].info.acm_active,
+                            )
                         };
                     } else if let Some(target_key) = resolve_mhc2_target(
                         &resolved.target,
@@ -636,12 +648,13 @@ impl Coordinator {
                     } else {
                         self.monitors[idx].pending_mhc2 = None;
                         self.restore_mhc2_at(idx);
-                        self.monitors[idx].active_backend =
-                            skipped_backend_for(&self.monitors[idx].info);
+                        self.monitors[idx].active_backend = skipped_color_backend(
+                            self.monitors[idx].info.hdr_active,
+                            self.monitors[idx].info.acm_active,
+                        );
                     }
                 } else {
-                    self.monitors[idx].active_backend =
-                        skipped_backend_for(&self.monitors[idx].info);
+                    self.monitors[idx].active_backend = decision;
                 }
             }
 
@@ -740,12 +753,9 @@ impl Coordinator {
                 let should_check = allow_scheduled_hw
                     || prev_source != resolved.source
                     || self.monitors[idx].last_hw_brightness != Some(hw_pct);
-                let rate_ok = self.monitors[idx]
-                    .last_scheduled_hw_attempt_at
-                    .is_none_or(|prev_at| (now - prev_at).num_seconds() >= 5 || now < prev_at);
-                if should_check && rate_ok && self.monitors[idx].last_hw_brightness != Some(hw_pct)
-                {
-                    self.monitors[idx].last_scheduled_hw_attempt_at = Some(now);
+                // The core EEPROM Guard (delta + cooldown floors) is the single
+                // rate authority for scheduled writes; no local attempt gate.
+                if should_check && self.monitors[idx].last_hw_brightness != Some(hw_pct) {
                     let seq = self.alloc_hw_seq();
                     let mon = &mut self.monitors[idx];
                     mon.in_flight_hw = Some((seq, hw_pct));
@@ -780,7 +790,7 @@ impl Coordinator {
                 .monitors
                 .get(&mon.info.id.0)
                 .map_or(BackendOverride::Auto, |c| c.backend_override);
-            if !should_apply_gdi(&mon.info, backend_override) {
+            if select_backend(&mon.info, backend_override, false, false) != ColorBackendKind::Gdi {
                 continue;
             }
             let cur = mon.transition.current();
@@ -1426,7 +1436,7 @@ impl Coordinator {
                     .monitors
                     .get(&m.info.id.0)
                     .map_or(BackendOverride::Auto, |c| c.backend_override);
-                if !should_apply_mhc2(&m.info, backend_override)
+                if select_backend(&m.info, backend_override, true, false) != ColorBackendKind::Mhc2
                     || m.resolved.source == OverrideSource::MonitorDisabled
                     || is_neutral_pause_or_exit(&m.resolved.source)
                 {
@@ -1458,7 +1468,7 @@ impl Coordinator {
                     current_kelvin: cur.kelvin.round().clamp(MIN_KELVIN, MAX_KELVIN) as u32,
                     software_brightness: cur.sw_brightness,
                     hardware_brightness: m.last_hw_brightness.or(m.resolved.target.hw_brightness),
-                    override_source: m.resolved.source.label(),
+                    override_source: m.resolved.source.clone(),
                     active_backend: m.active_backend,
                 }
             })
@@ -1475,15 +1485,15 @@ impl Coordinator {
         {
             primary.override_source.clone()
         } else if self.state_machine.exiting {
-            OverrideSource::SystemExit.label()
+            OverrideSource::SystemExit
         } else if self.state_machine.pause.is_some() {
-            OverrideSource::ManualPause.label()
+            OverrideSource::ManualPause
         } else if let Some(prof) = &self.state_machine.active_profile {
-            OverrideSource::ManualProfile { name: prof.clone() }.label()
+            OverrideSource::ManualProfile { name: prof.clone() }
         } else if self.state_machine.master_override.is_some() {
-            OverrideSource::ManualInteractive.label()
+            OverrideSource::ManualInteractive
         } else {
-            OverrideSource::Scheduled.label()
+            OverrideSource::Scheduled
         };
 
         let pause_remaining_secs = self.state_machine.pause.as_ref().and_then(|p| {
@@ -1533,7 +1543,7 @@ impl Coordinator {
                 None => "Lumos — Paused".to_string(),
             }
         } else {
-            format!("Lumos — {kelvin_str} ({})", status.active_source)
+            format!("Lumos — {kelvin_str} ({})", status.active_source.label())
         };
 
         TrayStateUpdate {
@@ -1572,19 +1582,21 @@ fn clear_changed_hotkey_errors(
     }
 }
 
-fn should_apply_gdi(mon: &MonitorInfo, override_mode: BackendOverride) -> bool {
-    if mon.skips_gdi_gamma() {
-        return false;
-    }
-    matches!(override_mode, BackendOverride::Auto | BackendOverride::Gdi)
-}
-
-fn should_apply_mhc2(mon: &MonitorInfo, override_mode: BackendOverride) -> bool {
-    match override_mode {
-        BackendOverride::Disabled | BackendOverride::Gdi => false,
-        BackendOverride::Mhc2 => true,
-        BackendOverride::Auto => mon.hdr_active || mon.acm_active,
-    }
+/// Adapts MonitorInfo + BackendOverride into the lumos-core Color Backend
+/// selection module. `mhc2_available = true` probes the MHC2 route intent.
+fn select_backend(
+    info: &MonitorInfo,
+    backend_override: BackendOverride,
+    mhc2_available: bool,
+    monitor_disabled: bool,
+) -> ColorBackendKind {
+    select_color_backend(ColorBackendFacts {
+        hdr_active: info.hdr_active,
+        acm_active: info.acm_active,
+        backend_override,
+        mhc2_available,
+        monitor_disabled,
+    })
 }
 
 fn is_neutral_pause_or_exit(source: &OverrideSource) -> bool {
@@ -1598,16 +1610,6 @@ fn is_neutral_pause_or_exit(source: &OverrideSource) -> bool {
                 ..
             }
     )
-}
-
-fn skipped_backend_for(info: &MonitorInfo) -> ColorBackendKind {
-    if info.hdr_active {
-        ColorBackendKind::SkippedHdr
-    } else if info.acm_active {
-        ColorBackendKind::SkippedAcm
-    } else {
-        ColorBackendKind::None
-    }
 }
 
 fn custom_mhc2_key_if_divergent(target: &TargetDisplayState) -> Option<CustomMhc2Key> {
@@ -1909,7 +1911,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(260)).await;
         let st_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
         let st: DaemonStatus = serde_json::from_value(st_json).unwrap();
-        assert_eq!(st.active_source, "manual_override");
+        assert_eq!(st.active_source, OverrideSource::ManualInteractive);
         assert_eq!(st.monitors[0].current_kelvin, 3200);
         // Step 2 committed 42% (and subsequent ReturnToAuto/AppRule respected 60s EEPROM cooldown),
         // so interactive BrightnessDown steps 42% -> 37%.
@@ -2004,7 +2006,7 @@ mod tests {
         .await;
         let run_handle = tokio::spawn(coord.run());
 
-        // Bug 1 repro: commit (kelvin=4000, hw=50) [animates, so last_scheduled_hw_attempt_at stays None],
+        // Bug 1 repro: commit (kelvin=4000, hw=50) [animates, so no scheduled HW write runs],
         // then within 60s commit (hw=49) without kelvin change -> reconcile_monitors must NOT overwrite
         // is_interactive_commit=true with false!
         call_rpc(
@@ -2182,7 +2184,8 @@ mod tests {
             .find(|m| m.id == mon2.id.0)
             .expect("mon2 status");
         assert_eq!(
-            mon2_status.override_source, "scheduled",
+            mon2_status.override_source,
+            OverrideSource::Scheduled,
             "re-enabling sync_with_master must clear independent override and follow master/schedule"
         );
 
@@ -2766,7 +2769,12 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(st_applied.active_source, "profile:focus_warm");
+        assert_eq!(
+            st_applied.active_source,
+            OverrideSource::ManualProfile {
+                name: "focus_warm".to_owned()
+            }
+        );
 
         // Deleting `focus_warm` while referenced by an AppRule fails with RPC_INVALID_PARAMS.
         let delete_err = call_rpc(
@@ -2798,7 +2806,7 @@ mod tests {
         .await
         .unwrap();
         let st_after: DaemonStatus = serde_json::from_value(delete_ok["status"].clone()).unwrap();
-        assert_eq!(st_after.active_source, "scheduled");
+        assert_eq!(st_after.active_source, OverrideSource::Scheduled);
 
         // Re-creating a profile with the previously deleted name must NOT resurrect the stale active_profile.
         let recreated = call_rpc(
@@ -2818,7 +2826,7 @@ mod tests {
         .unwrap();
         let st_recreated: DaemonStatus =
             serde_json::from_value(recreated["status"].clone()).unwrap();
-        assert_eq!(st_recreated.active_source, "scheduled");
+        assert_eq!(st_recreated.active_source, OverrideSource::Scheduled);
 
         // Built-in restore (removing override from `[profiles]`) works even when referenced by AppRule.
         let override_and_rule = call_rpc(

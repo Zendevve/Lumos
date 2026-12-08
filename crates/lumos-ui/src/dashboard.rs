@@ -720,13 +720,13 @@ impl LumosDashboardView {
         };
 
         let paused = status.is_some_and(is_status_paused);
-        let can_return_to_auto = status.is_some_and(|s| {
-            is_status_paused(s) || s.active_source != OverrideSource::Scheduled.label()
-        });
+        let can_return_to_auto = status
+            .is_some_and(|s| is_status_paused(s) || s.active_source != OverrideSource::Scheduled);
         let phase_label = status.map_or("Waiting for daemon", |s| {
             format_solar_phase_label(s.solar_phase)
         });
-        let override_source = status.map_or("offline", |s| s.active_source.as_str());
+        let override_source =
+            status.map_or_else(|| "offline".to_owned(), |s| s.active_source.label());
         let mode = config.map(|c| c.schedule.mode);
         let countdown = status.map_or_else(
             || match connection {
@@ -1825,7 +1825,7 @@ impl LumosDashboardView {
 
     fn on_set_ddcci_delta(&mut self, delta: u8, _window: &mut Window, cx: &mut Context<Self>) {
         self.hotkeys_tab.clear_hint();
-        let clamped = delta.clamp(2, 100);
+        let clamped = delta.clamp(lumos_core::state::EEPROM_MIN_DELTA_PERCENT_FLOOR, 100);
         self.shared.update(cx, |s, _| {
             if let Some(cfg) = s.config.as_mut() {
                 cfg.ddcci.eeprom_min_delta_percent = clamped;
@@ -1836,7 +1836,7 @@ impl LumosDashboardView {
 
     fn on_set_ddcci_interval(&mut self, secs: u64, _window: &mut Window, cx: &mut Context<Self>) {
         self.hotkeys_tab.clear_hint();
-        let clamped = secs.max(60);
+        let clamped = secs.max(lumos_core::state::EEPROM_MIN_INTERVAL_SECS_FLOOR);
         self.shared.update(cx, |s, _| {
             if let Some(cfg) = s.config.as_mut() {
                 cfg.ddcci.eeprom_min_interval_secs = clamped;

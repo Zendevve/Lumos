@@ -7,8 +7,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{ArgGroup, Subcommand, ValueEnum};
+use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
 use lumos_core::config::{
-    AppRule, AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
+    AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
     MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET, MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET,
     MonitorConfig, ProfileConfig, canonical_builtin_profile_name, default_builtin_profile,
     normalize_executable_name,
@@ -18,6 +19,7 @@ use lumos_core::ipc::{
     MonitorColorMode, MonitorStatus, PauseMode, RPC_INVALID_PARAMS, RpcError, SetOverrideParams,
     SetPauseParams, UpdateConfigParams,
 };
+use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
 use lumos_display::registry::{GammaRangeStatus, read_gdi_icm_gamma_range_status};
 use lumos_win32::Win32Error;
@@ -26,7 +28,7 @@ use lumos_win32::pipe::{
     EventStreamOutcome, SyncPipeClient, event_stream_stop_pair, stream_events_sync,
 };
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 pub(crate) const IPC_PIPE_ENV_VAR: &str = "LUMOS_IPC_PIPE";
 pub(crate) const IPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -531,11 +533,10 @@ struct ProfileCatalogEntry {
 }
 
 fn extract_active_manual_profile(status: Option<&DaemonStatus>) -> Option<String> {
-    let src = status?.active_source.as_str();
-    src.strip_prefix("profile:")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    match &status?.active_source {
+        OverrideSource::ManualProfile { name } if !name.is_empty() => Some(name.clone()),
+        _ => None,
+    }
 }
 
 fn build_profile_catalog(
@@ -928,13 +929,7 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
             };
 
             let canon_builtin = canonical_builtin_profile_name(trimmed);
-            let mut profiles_patch = Map::new();
             let target_key = if let Some(canon) = canon_builtin {
-                for k in cfg.profiles.keys() {
-                    if canonical_builtin_profile_name(k) == Some(canon) && k != canon {
-                        profiles_patch.insert(k.clone(), Value::Null);
-                    }
-                }
                 canon.to_owned()
             } else if let Some(existing_key) = cfg
                 .profiles
@@ -983,9 +978,12 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                 next_profile.tint_rgb = Some(rgb);
             }
 
-            let prof_val = serde_json::to_value(&next_profile).unwrap_or(Value::Null);
-            profiles_patch.insert(target_key.clone(), prof_val);
-            let patch = json!({ "profiles": profiles_patch });
+            let patch = lumos_core::config_intent::build_save_profile_patch(
+                &cfg,
+                Some(&target_key),
+                &target_key,
+                &next_profile,
+            );
 
             let result = match session_call(
                 &mut session,
@@ -1076,48 +1074,18 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                 Err(code) => return code,
             };
 
-            let mut profiles_patch = Map::new();
-            let mut reset_builtin = false;
-            let deleted_name: String;
-
-            if let Some(canon) = canonical_builtin_profile_name(trimmed) {
-                if !cfg.is_builtin_profile_overridden(canon) {
-                    return fail_cli_error(
-                        format!(
-                            "Built-in profile '{canon}' cannot be deleted (and has no custom override to reset)."
-                        ),
-                        json,
-                        ExitCode::FAILURE,
-                    );
-                }
-                for k in cfg.profiles.keys() {
-                    if canonical_builtin_profile_name(k) == Some(canon) {
-                        profiles_patch.insert(k.clone(), Value::Null);
-                    }
-                }
-                reset_builtin = true;
-                deleted_name = canon.to_owned();
-            } else {
-                let mut found_key = None;
-                for k in cfg.profiles.keys() {
-                    if k.trim().eq_ignore_ascii_case(trimmed) {
-                        profiles_patch.insert(k.clone(), Value::Null);
-                        if found_key.is_none() {
-                            found_key = Some(k.clone());
-                        }
-                    }
-                }
-                let Some(key) = found_key else {
-                    return fail_cli_error(
-                        format!("Profile '{trimmed}' does not exist."),
-                        json,
-                        ExitCode::FAILURE,
-                    );
-                };
-                deleted_name = key;
-            }
-
-            let patch = json!({ "profiles": profiles_patch });
+            // Canonical Dashboard semantics: built-ins cannot be deleted and
+            // referenced profiles are blocked (lumos-core config-intent).
+            let patch = match lumos_core::config_intent::build_delete_profile_patch(&cfg, trimmed) {
+                Ok(patch) => patch,
+                Err(msg) => return fail_cli_error(msg, json, ExitCode::FAILURE),
+            };
+            let deleted_name = cfg
+                .profiles
+                .keys()
+                .find(|k| k.trim().eq_ignore_ascii_case(trimmed))
+                .cloned()
+                .unwrap_or_else(|| trimmed.to_owned());
             let result = match session_call(
                 &mut session,
                 &pipe_name,
@@ -1129,25 +1097,14 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
             };
 
             if json {
-                let restored_prof = if reset_builtin {
-                    default_builtin_profile(&deleted_name)
-                } else {
-                    None
-                };
                 return print_json_pretty(&json!({
                     "deleted": deleted_name,
-                    "reset_builtin": reset_builtin,
-                    "profile": restored_prof,
                     "status": result.get("status").cloned().unwrap_or(Value::Null),
                     "config": result.get("config").cloned().unwrap_or(Value::Null),
                 }));
             }
 
-            if reset_builtin {
-                println!("Reset built-in profile '{deleted_name}' override to defaults.");
-            } else {
-                println!("Deleted profile '{deleted_name}'.");
-            }
+            println!("Deleted profile '{deleted_name}'.");
             ExitCode::SUCCESS
         }
     }
@@ -1237,28 +1194,25 @@ fn handle_cli_rule(action: RuleAction) -> ExitCode {
                     {
                         existing_key.clone()
                     } else {
-                        raw_prof.to_owned()
+                        return fail_cli_error(
+                            format!("Preset Profile '{raw_prof}' does not exist."),
+                            json,
+                            ExitCode::from(2),
+                        );
                     };
                     (AppRuleAction::Profile, Some(canonical))
                 }
             };
 
-            let mut updated_rules = cfg.app_rules.clone();
-            if let Some(existing) = updated_rules
-                .iter_mut()
-                .find(|r| r.process_name.eq_ignore_ascii_case(&process_name))
-            {
-                existing.action = rule_action;
-                existing.profile_name = resolved_profile.clone();
-            } else {
-                updated_rules.push(AppRule {
-                    process_name: process_name.clone(),
-                    action: rule_action,
-                    profile_name: resolved_profile.clone(),
-                });
-            }
+            let updated_rules = lumos_core::config_intent::upsert_app_rule(
+                &cfg.app_rules,
+                &process_name,
+                rule_action,
+                resolved_profile.as_deref(),
+            )
+            .expect("process name was normalized above");
 
-            let patch = json!({ "app_rules": updated_rules });
+            let patch = lumos_core::config_intent::build_app_rules_patch(&updated_rules);
             let result = match session_call(
                 &mut session,
                 &pipe_name,
@@ -1303,19 +1257,19 @@ fn handle_cli_rule(action: RuleAction) -> ExitCode {
                 Err(code) => return code,
             };
 
-            let mut removed = Vec::new();
-            let mut remaining = Vec::with_capacity(cfg.app_rules.len());
-            for rule in &cfg.app_rules {
-                let matches = rule.process_name.eq_ignore_ascii_case(trimmed)
-                    || normalized
-                        .as_deref()
-                        .is_some_and(|n| rule.process_name.eq_ignore_ascii_case(n));
-                if matches {
-                    removed.push(rule.process_name.clone());
-                } else {
-                    remaining.push(rule.clone());
-                }
-            }
+            let remove_target = normalized.unwrap_or_else(|| trimmed.to_owned());
+            let remaining =
+                lumos_core::config_intent::remove_app_rule(&cfg.app_rules, &remove_target);
+            let removed: Vec<String> = cfg
+                .app_rules
+                .iter()
+                .filter(|rule| {
+                    remaining
+                        .iter()
+                        .all(|kept| !kept.process_name.eq_ignore_ascii_case(&rule.process_name))
+                })
+                .map(|rule| rule.process_name.clone())
+                .collect();
 
             if removed.is_empty() {
                 return fail_cli_error(
@@ -1325,7 +1279,7 @@ fn handle_cli_rule(action: RuleAction) -> ExitCode {
                 );
             }
 
-            let patch = json!({ "app_rules": remaining });
+            let patch = lumos_core::config_intent::build_app_rules_patch(&remaining);
             let result = match session_call(
                 &mut session,
                 &pipe_name,
@@ -1364,7 +1318,7 @@ struct MergedMonitorView<'a> {
     current_kelvin: u32,
     software_brightness: f32,
     hardware_brightness: Option<u8>,
-    override_source: &'a str,
+    override_source: &'a OverrideSource,
     active_backend: ColorBackendKind,
     sync_with_master: bool,
     kelvin_offset: i32,
@@ -1394,11 +1348,15 @@ fn monitor_mhc2_hint(
     mon_cfg: &MonitorConfig,
     status: Option<&DaemonStatus>,
 ) -> Option<String> {
-    let uses_mhc2 = match mon_cfg.backend_override {
-        BackendOverride::Mhc2 => true,
-        BackendOverride::Auto => mon.is_some_and(|m| m.color_mode().is_advanced()),
-        BackendOverride::Gdi | BackendOverride::Disabled => false,
-    };
+    // Probe the lumos-core Color Backend decision with availability assumed,
+    // so the hint matches the coordinator's route intent.
+    let uses_mhc2 = select_color_backend(ColorBackendFacts {
+        hdr_active: mon.is_some_and(|m| m.hdr_active),
+        acm_active: mon.is_some_and(|m| m.acm_active),
+        backend_override: mon_cfg.backend_override,
+        mhc2_available: true,
+        monitor_disabled: false,
+    }) == ColorBackendKind::Mhc2;
     if !uses_mhc2 {
         return None;
     }
@@ -1522,7 +1480,7 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         m.current_kelvin,
                         m.software_brightness * 100.0,
                         hw,
-                        m.override_source,
+                        m.override_source.label(),
                     );
                 }
             }
@@ -1630,11 +1588,7 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.custom_tint.enabled = enabled;
             }
 
-            let patch = json!({
-                "monitors": {
-                    trimmed_id: &entry
-                }
-            });
+            let patch = lumos_core::config_intent::build_monitor_entry_patch(trimmed_id, &entry);
             let result = match session_call(
                 &mut session,
                 &pipe_name,
@@ -1733,11 +1687,7 @@ fn update_hotkey_slot(slot: HotkeyAction, binding: &str, json: bool) -> ExitCode
         Err(code) => return code,
     };
     let key = slot.config_key();
-    let patch = json!({
-        "hotkeys": {
-            key: binding
-        }
-    });
+    let patch = lumos_core::config_intent::build_hotkey_patch(key, binding);
     let result = match session_call(
         &mut session,
         &pipe_name,
@@ -1871,7 +1821,7 @@ pub(crate) fn format_human_event(evt: &DaemonEvent) -> String {
             };
             format!(
                 "[state_changed] source={} | phase={:?} | monitors={} ({}){}",
-                status.active_source,
+                status.active_source.label(),
                 status.solar_phase,
                 status.monitors.len(),
                 primary,
@@ -2059,7 +2009,8 @@ fn handle_cli_config(action: ConfigAction) -> ExitCode {
             {
                 println!(
                     "Updated Lumos configuration (source={}, phase={:?}).",
-                    status.active_source, status.solar_phase
+                    status.active_source.label(),
+                    status.solar_phase
                 );
             } else {
                 println!("Updated Lumos configuration.");
@@ -2099,7 +2050,7 @@ fn print_human_status(status: &DaemonStatus) {
     println!(
         "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={} | hdr_profiles={}{}",
         status.version,
-        status.active_source,
+        status.active_source.label(),
         status.solar_phase,
         next_str,
         status.extended_gamma_unlocked,
@@ -2130,7 +2081,7 @@ fn print_human_status(status: &DaemonStatus) {
                 m.current_kelvin,
                 m.software_brightness * 100.0,
                 hw,
-                m.override_source,
+                m.override_source.label(),
             );
         }
     }
@@ -2279,7 +2230,7 @@ mod tests {
             current_kelvin: 4000,
             software_brightness: 0.90,
             hardware_brightness: None,
-            override_source: "scheduled".to_string(),
+            override_source: OverrideSource::Scheduled,
             active_backend: ColorBackendKind::Mhc2,
         }
     }
@@ -2362,7 +2313,7 @@ mod tests {
         let mon = plan_test_monitor(true);
         let status = DaemonStatus {
             version: "0.1.0".to_string(),
-            active_source: "scheduled".to_string(),
+            active_source: OverrideSource::Scheduled,
             solar_phase: lumos_core::schedule::SolarPhase::Day,
             next_event: None,
             pause_remaining_secs: None,

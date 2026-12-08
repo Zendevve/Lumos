@@ -946,7 +946,7 @@ impl LumosFlyoutView {
             let Some(cfg) = &s.config else {
                 return;
             };
-            upsert_app_rule(&cfg.app_rules, &raw, self.pending_rule_action)
+            upsert_app_rule(&cfg.app_rules, &raw, self.pending_rule_action, None)
         };
         let Some(next_rules) = next_rules else {
             self.local_settings_feedback =
@@ -972,7 +972,7 @@ impl LumosFlyoutView {
             let Some(cfg) = &s.config else {
                 return;
             };
-            upsert_app_rule(&cfg.app_rules, &exe, self.pending_rule_action)
+            upsert_app_rule(&cfg.app_rules, &exe, self.pending_rule_action, None)
         };
         if let Some(next_rules) = next_rules {
             self.send_ipc(
@@ -1011,7 +1011,7 @@ impl LumosFlyoutView {
                 AppRuleAction::Pause => AppRuleAction::Profile,
                 AppRuleAction::Profile => AppRuleAction::Pause,
             };
-            upsert_app_rule(&cfg.app_rules, &exe, next)
+            upsert_app_rule(&cfg.app_rules, &exe, next, None)
         };
         if let Some(next_rules) = next_rules {
             self.send_ipc(
