@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
+use lumos_core::color_backend::RgbGainPercent;
 use lumos_core::config::DdcciConfig;
 use lumos_core::state::{EepromGuardState, RgbGainGuardState};
 use tracing::warn;
@@ -181,17 +182,17 @@ impl HardwareRgbGainGuard {
     pub fn write_guarded_with_config<F>(
         &mut self,
         monitor_id: &MonitorId,
-        target_percent: [u8; 3],
+        target_percent: RgbGainPercent,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
         mut write_fn: F,
     ) -> Result<HardwareWriteStatus, DisplayError>
     where
-        F: FnMut([u8; 3]) -> Result<(), DisplayError>,
+        F: FnMut(RgbGainPercent) -> Result<(), DisplayError>,
     {
         let cfg = config_override.unwrap_or(&self.config);
-        let clamped = target_percent.map(|v| v.min(100));
+        let clamped = RgbGainPercent::new(target_percent.0);
         let guard = self.per_monitor.entry(monitor_id.clone()).or_default();
 
         if !guard.should_write(clamped, now, is_interactive_commit, cfg) {

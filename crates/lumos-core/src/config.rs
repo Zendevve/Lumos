@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveTime;
 use serde::{Deserialize, Serialize};
+
+use crate::color_backend::RgbGainPercent;
 use thiserror::Error;
 
 /// Current configuration schema version supported by this build.
@@ -294,14 +296,8 @@ pub struct MonitorConfig {
     pub custom_tint: CustomTintConfig,
     /// Hardware RGB Gain percent per channel (R/G/B), applied in the panel
     /// scaler via DDC/CI. Neutral `[100, 100, 100]` is the no-op.
-    pub hardware_rgb_gain: [u8; 3],
+    pub hardware_rgb_gain: RgbGainPercent,
 }
-
-/// Default Hardware RGB Gain percent for one channel (neutral).
-pub const DEFAULT_HARDWARE_RGB_GAIN_PERCENT: u8 = 100;
-
-/// The neutral Hardware RGB Gain triple (no panel change).
-pub const NEUTRAL_HARDWARE_RGB_GAIN: [u8; 3] = [DEFAULT_HARDWARE_RGB_GAIN_PERCENT; 3];
 
 impl Default for MonitorConfig {
     fn default() -> Self {
@@ -312,7 +308,7 @@ impl Default for MonitorConfig {
             brightness_offset: 0,
             backend_override: BackendOverride::Auto,
             custom_tint: CustomTintConfig::default(),
-            hardware_rgb_gain: NEUTRAL_HARDWARE_RGB_GAIN,
+            hardware_rgb_gain: RgbGainPercent::NEUTRAL,
         }
     }
 }
@@ -329,7 +325,7 @@ pub struct ProfileConfig {
     /// Optional Hardware RGB Gain percent triple applied on activation
     /// (absent = panel gains unchanged), mirroring `hardware_brightness`.
     #[serde(default)]
-    pub hardware_rgb_gain: Option<[u8; 3]>,
+    pub hardware_rgb_gain: Option<RgbGainPercent>,
 }
 
 fn default_software_brightness() -> u8 {
@@ -700,8 +696,8 @@ fn validate_kelvin(field: &str, kelvin: u32) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_rgb_gain_percent(field: &str, gain: [u8; 3]) -> Result<(), ConfigError> {
-    for (idx, val) in gain.iter().enumerate() {
+fn validate_rgb_gain_percent(field: &str, gain: RgbGainPercent) -> Result<(), ConfigError> {
+    for (idx, val) in gain.0.iter().enumerate() {
         if *val > 100 {
             return Err(ConfigError::Validation(format!(
                 "{field}[{idx}] ({val}) must be <= 100"

@@ -981,7 +981,7 @@ pub fn apply_optimistic_monitor_sync(
                 brightness_offset: 0,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
             },
         );
     }
@@ -1442,7 +1442,7 @@ mod tests {
                 brightness_offset: 5,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
             },
         );
         let mon_patch = build_monitor_sync_patch(&cfg, "m1", "Primary", false);
@@ -1528,7 +1528,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
             },
         );
         let mut k_status = multi_status;
@@ -1744,7 +1744,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Disabled,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
             },
         );
         let disabled_ct = resolve_color_temp_control(

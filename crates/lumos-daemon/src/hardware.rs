@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use lumos_core::color::GammaRamp;
 use lumos_core::config::DdcciConfig;
-use lumos_display::RgbGainCapabilities;
 use lumos_display::guard::HardwareWriteStatus;
 use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
+use lumos_display::{RgbGainCapabilities, RgbGainPercent};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -58,7 +58,7 @@ struct PendingColorState {
 struct PendingRgbGainWrite {
     seq: u64,
     monitor: MonitorInfo,
-    percent: [u8; 3],
+    percent: RgbGainPercent,
     now: DateTime<Utc>,
     is_interactive_commit: bool,
     ddcci_config: DdcciConfig,
@@ -91,7 +91,7 @@ pub enum RgbGainWorkerOutcome {
     Write {
         seq: u64,
         monitor_id: MonitorId,
-        requested: [u8; 3],
+        requested: RgbGainPercent,
         result: Result<HardwareWriteStatus, DisplayError>,
     },
 }
@@ -400,7 +400,7 @@ impl HardwareRunner {
         &self,
         seq: u64,
         monitor: MonitorInfo,
-        percent: [u8; 3],
+        percent: RgbGainPercent,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         ddcci_config: DdcciConfig,
@@ -409,7 +409,7 @@ impl HardwareRunner {
         if st.shutdown {
             return;
         }
-        let clamped = percent.map(|v| v.min(100));
+        let clamped = RgbGainPercent::new(percent.0);
         let preserve_interactive = st
             .rgb_gain_writes
             .get(&monitor.id)

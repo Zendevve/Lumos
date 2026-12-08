@@ -37,7 +37,7 @@ pub mod wmi;
 #[cfg(windows)]
 pub use windows_backend::WindowsDisplayBackend;
 
-pub use lumos_core::color_backend::RgbGainCapabilities;
+pub use lumos_core::color_backend::{RgbGainCapabilities, RgbGainPercent};
 
 /// Stable display identifier derived from EDID or Windows device path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -165,7 +165,7 @@ pub trait DisplayBackend: Send + Sync {
     fn set_rgb_gain_with_policy(
         &self,
         monitor: &MonitorInfo,
-        percent: [u8; 3],
+        percent: RgbGainPercent,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
@@ -266,7 +266,7 @@ pub struct MockDisplayBackend {
     gamma_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     hardware_brightness: Mutex<BTreeMap<MonitorId, u8>>,
-    rgb_gains: Mutex<BTreeMap<MonitorId, [u8; 3]>>,
+    rgb_gains: Mutex<BTreeMap<MonitorId, RgbGainPercent>>,
     rgb_gain_capabilities: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
     guard: Mutex<HardwareBrightnessGuard>,
     rgb_gain_guard: Mutex<crate::guard::HardwareRgbGainGuard>,
@@ -295,7 +295,7 @@ impl MockDisplayBackend {
                 hw.insert(mon.id.clone(), 80);
             }
             if mon.supports_ddcci {
-                rgb_gains.insert(mon.id.clone(), [100, 100, 100]);
+                rgb_gains.insert(mon.id.clone(), RgbGainPercent::NEUTRAL);
                 rgb_caps.insert(
                     mon.id.clone(),
                     RgbGainCapabilities {
@@ -418,7 +418,7 @@ impl MockDisplayBackend {
             .insert(id.clone(), caps);
     }
 
-    pub fn rgb_gain(&self, id: &MonitorId) -> Option<[u8; 3]> {
+    pub fn rgb_gain(&self, id: &MonitorId) -> Option<RgbGainPercent> {
         self.rgb_gains
             .lock()
             .expect("mock lock poisoned")
@@ -632,7 +632,7 @@ impl DisplayBackend for MockDisplayBackend {
     fn set_rgb_gain_with_policy(
         &self,
         monitor: &MonitorInfo,
-        percent: [u8; 3],
+        percent: RgbGainPercent,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
@@ -658,7 +658,7 @@ impl DisplayBackend for MockDisplayBackend {
                 self.rgb_gains
                     .lock()
                     .expect("mock lock poisoned")
-                    .insert(monitor.id.clone(), pct.map(|v| v.min(100)));
+                    .insert(monitor.id.clone(), pct);
                 Ok(())
             },
         )

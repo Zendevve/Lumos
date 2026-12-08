@@ -141,7 +141,7 @@ impl WindowsDisplayBackend {
     pub fn set_rgb_gain_with_policy(
         &self,
         monitor: &MonitorInfo,
-        percent: [u8; 3],
+        percent: crate::RgbGainPercent,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
@@ -601,7 +601,7 @@ impl DisplayBackend for WindowsDisplayBackend {
     fn set_rgb_gain_with_policy(
         &self,
         monitor: &MonitorInfo,
-        percent: [u8; 3],
+        percent: crate::RgbGainPercent,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,

@@ -2825,7 +2825,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Mhc2,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
             },
         );
         assert_eq!(

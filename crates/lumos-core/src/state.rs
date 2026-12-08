@@ -7,9 +7,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{MAX_KELVIN, MIN_KELVIN, NEUTRAL_KELVIN, kelvin_to_rgb};
+use crate::color_backend::RgbGainPercent;
 use crate::config::{
     AppRuleAction, BackendOverride, DdcciConfig, LumosConfig, MonitorConfig,
-    NEUTRAL_HARDWARE_RGB_GAIN, clamp_brightness_offset, clamp_kelvin_offset,
+    clamp_brightness_offset, clamp_kelvin_offset,
 };
 use crate::ipc::PauseMode;
 use crate::schedule::{ScheduleEvaluation, evaluate_schedule, smooth_cosine};
@@ -24,7 +25,7 @@ pub struct TargetDisplayState {
     pub sw_brightness: f32,
     pub hw_brightness: Option<u8>,
     /// Hardware RGB Gain percent per channel resolved for this Monitor.
-    pub rgb_gain: [u8; 3],
+    pub rgb_gain: RgbGainPercent,
 }
 
 impl TargetDisplayState {
@@ -34,7 +35,7 @@ impl TargetDisplayState {
             rgb_multiplier: [1.0, 1.0, 1.0],
             sw_brightness: 1.0,
             hw_brightness: None,
-            rgb_gain: NEUTRAL_HARDWARE_RGB_GAIN,
+            rgb_gain: RgbGainPercent::NEUTRAL,
         }
     }
 
@@ -54,7 +55,7 @@ impl TargetDisplayState {
             rgb_multiplier: kelvin_to_rgb(clamped_k),
             sw_brightness: sw,
             hw_brightness: hw_brightness.map(|b| b.min(100)),
-            rgb_gain: NEUTRAL_HARDWARE_RGB_GAIN,
+            rgb_gain: RgbGainPercent::NEUTRAL,
         }
     }
 
@@ -495,7 +496,7 @@ impl StateMachine {
 fn resolve_profile_target(
     config: &LumosConfig,
     name: &str,
-) -> Option<(TargetDisplayState, bool, Option<[u8; 3]>)> {
+) -> Option<(TargetDisplayState, bool, Option<RgbGainPercent>)> {
     let prof = config.resolve_profile(name)?;
     let sw = (f32::from(prof.software_brightness) / 100.0).clamp(0.1, 1.0);
     let mut state =
@@ -596,12 +597,14 @@ fn apply_monitor_offsets(
 
 /// Effective Hardware RGB Gain: an explicit Preset Profile gain wins,
 /// otherwise the Monitor's saved gain (neutral when unsaved).
-fn effective_rgb_gain(mon_cfg: Option<&MonitorConfig>, profile_gain: Option<[u8; 3]>) -> [u8; 3] {
-    profile_gain
-        .unwrap_or_else(|| mon_cfg.map_or(NEUTRAL_HARDWARE_RGB_GAIN, |m| m.hardware_rgb_gain))
+fn effective_rgb_gain(
+    mon_cfg: Option<&MonitorConfig>,
+    profile_gain: Option<RgbGainPercent>,
+) -> RgbGainPercent {
+    profile_gain.unwrap_or_else(|| mon_cfg.map_or(RgbGainPercent::NEUTRAL, |m| m.hardware_rgb_gain))
 }
 
-fn with_rgb_gain(mut state: TargetDisplayState, gain: [u8; 3]) -> TargetDisplayState {
+fn with_rgb_gain(mut state: TargetDisplayState, gain: RgbGainPercent) -> TargetDisplayState {
     state.rgb_gain = gain;
     state
 }
@@ -837,14 +840,14 @@ impl EepromGuardState {
 /// not consume the brightness cooldown window and vice versa (ADR-0007).
 #[derive(Debug, Clone, Default)]
 pub struct RgbGainGuardState {
-    last_written: Option<[u8; 3]>,
+    last_written: Option<RgbGainPercent>,
     last_written_at: Option<DateTime<Utc>>,
 }
 
 impl RgbGainGuardState {
     pub fn should_write(
         &self,
-        target_percent: [u8; 3],
+        target_percent: RgbGainPercent,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         cfg: &DdcciConfig,
@@ -852,7 +855,7 @@ impl RgbGainGuardState {
         if !cfg.enabled {
             return false;
         }
-        let clamped = target_percent.map(|v| v.min(100));
+        let clamped = RgbGainPercent::new(target_percent.0);
         if self.last_written == Some(clamped) {
             return false;
         }
@@ -863,8 +866,9 @@ impl RgbGainGuardState {
 
         if let Some(prev) = self.last_written {
             let max_delta = prev
+                .0
                 .iter()
-                .zip(clamped.iter())
+                .zip(clamped.0.iter())
                 .map(|(p, t)| p.abs_diff(*t))
                 .max()
                 .unwrap_or(0);
@@ -888,8 +892,8 @@ impl RgbGainGuardState {
         true
     }
 
-    pub fn record_write(&mut self, percent: [u8; 3], now: DateTime<Utc>) {
-        self.last_written = Some(percent.map(|v| v.min(100)));
+    pub fn record_write(&mut self, percent: RgbGainPercent, now: DateTime<Utc>) {
+        self.last_written = Some(RgbGainPercent::new(percent.0));
         self.last_written_at = Some(now);
     }
 
@@ -942,7 +946,7 @@ mod tests {
                 brightness_offset: 10,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: RgbGainPercent::NEUTRAL,
             },
         );
         cfg
@@ -1221,7 +1225,7 @@ mod tests {
                 brightness_offset: -20,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: RgbGainPercent::NEUTRAL,
             },
         );
         let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
@@ -1422,7 +1426,7 @@ mod tests {
                     g: 0.8,
                     b: -0.2,
                 },
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: RgbGainPercent::NEUTRAL,
             },
         );
         cfg.monitors.insert(
@@ -1439,7 +1443,7 @@ mod tests {
                     g: 0.5,
                     b: 0.25,
                 },
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: RgbGainPercent::NEUTRAL,
             },
         );
 
@@ -1505,7 +1509,7 @@ mod tests {
         cfg.monitors
             .get_mut("MON_2")
             .expect("MON_2")
-            .hardware_rgb_gain = [80, 90, 100];
+            .hardware_rgb_gain = RgbGainPercent::new([80, 90, 100]);
         cfg.profiles.insert(
             "gain_prof".to_string(),
             crate::config::ProfileConfig {
@@ -1513,24 +1517,24 @@ mod tests {
                 software_brightness: 80,
                 hardware_brightness: None,
                 tint_rgb: None,
-                hardware_rgb_gain: Some([70, 60, 50]),
+                hardware_rgb_gain: Some(RgbGainPercent::new([70, 60, 50])),
             },
         );
         let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
         let mut sm = StateMachine::new();
 
         let (_, sched) = sm.resolve_monitor("MON_2", &cfg, night, 0);
-        assert_eq!(sched.target.rgb_gain, [80, 90, 100]);
+        assert_eq!(sched.target.rgb_gain, RgbGainPercent::new([80, 90, 100]));
 
         sm.apply_profile("gain_prof");
         let (_, prof) = sm.resolve_monitor("MON_2", &cfg, night, 0);
-        assert_eq!(prof.target.rgb_gain, [70, 60, 50]);
+        assert_eq!(prof.target.rgb_gain, RgbGainPercent::new([70, 60, 50]));
 
         sm.return_to_auto();
         let (eval, _) = sm.resolve_monitor("MON_2", &cfg, night, 0);
         sm.set_pause(PauseMode::Indefinite, night, &eval);
         let (_, paused) = sm.resolve_monitor("MON_2", &cfg, night, 0);
-        assert_eq!(paused.target.rgb_gain, [80, 90, 100]);
+        assert_eq!(paused.target.rgb_gain, RgbGainPercent::new([80, 90, 100]));
         assert!((paused.target.kelvin - NEUTRAL_KELVIN).abs() < 1e-6);
     }
 
@@ -1539,12 +1543,13 @@ mod tests {
         let cfg = DdcciConfig::default();
         let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
         let mut guard = RgbGainGuardState::default();
-        assert!(guard.should_write([80, 80, 80], t0, false, &cfg));
-        guard.record_write([80, 80, 80], t0);
-        assert!(!guard.should_write([80, 80, 80], t0 + Duration::hours(1), true, &cfg));
-        assert!(!guard.should_write([79, 80, 80], t0 + Duration::hours(1), false, &cfg));
-        assert!(!guard.should_write([70, 80, 80], t0 + Duration::seconds(30), false, &cfg));
-        assert!(guard.should_write([70, 80, 80], t0 + Duration::seconds(61), false, &cfg));
-        assert!(guard.should_write([81, 80, 80], t0 + Duration::seconds(10), true, &cfg));
+        let g = RgbGainPercent::new;
+        assert!(guard.should_write(g([80, 80, 80]), t0, false, &cfg));
+        guard.record_write(g([80, 80, 80]), t0);
+        assert!(!guard.should_write(g([80, 80, 80]), t0 + Duration::hours(1), true, &cfg));
+        assert!(!guard.should_write(g([79, 80, 80]), t0 + Duration::hours(1), false, &cfg));
+        assert!(!guard.should_write(g([70, 80, 80]), t0 + Duration::seconds(30), false, &cfg));
+        assert!(guard.should_write(g([70, 80, 80]), t0 + Duration::seconds(61), false, &cfg));
+        assert!(guard.should_write(g([81, 80, 80]), t0 + Duration::seconds(10), true, &cfg));
     }
 }

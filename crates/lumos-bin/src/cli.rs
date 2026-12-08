@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{ArgGroup, Subcommand, ValueEnum};
-use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
+use lumos_core::color_backend::{
+    ColorBackendFacts, RgbChannel, RgbGainPercent, select_color_backend,
+};
 use lumos_core::config::{
     AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
     MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET, MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET,
@@ -1356,7 +1358,7 @@ struct MergedMonitorView<'a> {
     brightness_offset: i32,
     backend_override: BackendOverride,
     custom_tint: CustomTintConfig,
-    hardware_rgb_gain: [u8; 3],
+    hardware_rgb_gain: RgbGainPercent,
 }
 
 #[derive(Debug, Serialize)]
@@ -1510,9 +1512,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         m.kelvin_offset,
                         m.brightness_offset,
                         tint,
-                        m.hardware_rgb_gain[0],
-                        m.hardware_rgb_gain[1],
-                        m.hardware_rgb_gain[2],
+                        m.hardware_rgb_gain.get(RgbChannel::Red),
+                        m.hardware_rgb_gain.get(RgbChannel::Green),
+                        m.hardware_rgb_gain.get(RgbChannel::Blue),
                         m.current_kelvin,
                         m.software_brightness * 100.0,
                         hw,
@@ -1635,9 +1637,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.custom_tint.enabled = enabled;
             }
             if clear_rgb_gain {
-                entry.hardware_rgb_gain = lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+                entry.hardware_rgb_gain = RgbGainPercent::NEUTRAL;
             } else if let Some(gain) = parsed_gain {
-                entry.hardware_rgb_gain = gain;
+                entry.hardware_rgb_gain = RgbGainPercent::new(gain);
             }
 
             let patch = lumos_core::config_intent::build_monitor_entry_patch(trimmed_id, &entry);
@@ -1711,9 +1713,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.custom_tint.r,
                 entry.custom_tint.g,
                 entry.custom_tint.b,
-                entry.hardware_rgb_gain[0],
-                entry.hardware_rgb_gain[1],
-                entry.hardware_rgb_gain[2],
+                entry.hardware_rgb_gain.get(RgbChannel::Red),
+                entry.hardware_rgb_gain.get(RgbChannel::Green),
+                entry.hardware_rgb_gain.get(RgbChannel::Blue),
             );
             if let (Some(plan), Some(CliCustomMhc2InstallOutcome::Installed)) =
                 (&install_plan, &install_outcome)
@@ -2302,7 +2304,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Auto,
                 custom_tint: tint,
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: RgbGainPercent::NEUTRAL,
             },
         );
         cfg

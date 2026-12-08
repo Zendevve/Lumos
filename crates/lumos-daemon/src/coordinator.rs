@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, kelvin_to_rgb};
 use lumos_core::color_backend::{
-    ColorBackendFacts, RgbGainCapabilities, select_color_backend, skipped_color_backend,
+    ColorBackendFacts, RgbGainCapabilities, RgbGainPercent, select_color_backend,
+    skipped_color_backend,
 };
-use lumos_core::config::{BackendOverride, LumosConfig, NEUTRAL_HARDWARE_RGB_GAIN};
+use lumos_core::config::{BackendOverride, LumosConfig};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus,
     PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
@@ -83,7 +84,7 @@ struct PendingHwCommit {
 
 #[derive(Debug, Clone)]
 struct PendingRgbGain {
-    percent: [u8; 3],
+    percent: RgbGainPercent,
     is_interactive: bool,
     /// Interactive writes debounce; scheduled writes have no deadline and
     /// retry on the next reconcile tick when the guard defers them.
@@ -119,9 +120,9 @@ struct MonitorRuntime {
     active_backend: ColorBackendKind,
     rgb_gain_capabilities: Option<RgbGainCapabilities>,
     rgb_gain_caps_in_flight: bool,
-    last_applied_rgb_gain: Option<[u8; 3]>,
+    last_applied_rgb_gain: Option<RgbGainPercent>,
     pending_rgb_gain: Option<PendingRgbGain>,
-    in_flight_rgb_gain: Option<(u64, [u8; 3])>,
+    in_flight_rgb_gain: Option<(u64, RgbGainPercent)>,
 }
 
 impl MonitorRuntime {
@@ -871,7 +872,7 @@ impl Coordinator {
                         .is_some_and(|c| c.any())
                 {
                     if self.monitors[idx].last_applied_rgb_gain.is_none()
-                        && resolved.target.rgb_gain == NEUTRAL_HARDWARE_RGB_GAIN
+                        && resolved.target.rgb_gain == RgbGainPercent::NEUTRAL
                     {
                         self.monitors[idx].last_applied_rgb_gain = Some(resolved.target.rgb_gain);
                     }
@@ -1133,7 +1134,7 @@ impl Coordinator {
                 {
                     let target_gain = self.monitors[idx].resolved.target.rgb_gain;
                     if self.monitors[idx].last_applied_rgb_gain.is_none()
-                        && target_gain == NEUTRAL_HARDWARE_RGB_GAIN
+                        && target_gain == RgbGainPercent::NEUTRAL
                     {
                         self.monitors[idx].last_applied_rgb_gain = Some(target_gain);
                     }
@@ -3831,7 +3832,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Auto,
                 custom_tint: lumos_core::config::CustomTintConfig::default(),
-                hardware_rgb_gain: [80, 90, 100],
+                hardware_rgb_gain: RgbGainPercent::new([80, 90, 100]),
             },
         );
 
@@ -3874,11 +3875,14 @@ mod tests {
         // capabilities are reported back in MonitorStatus.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline
-            && backend.rgb_gain(&mon.id) != Some([80, 90, 100])
+            && backend.rgb_gain(&mon.id) != Some(RgbGainPercent::new([80, 90, 100]))
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(backend.rgb_gain(&mon.id), Some([80, 90, 100]));
+        assert_eq!(
+            backend.rgb_gain(&mon.id),
+            Some(RgbGainPercent::new([80, 90, 100]))
+        );
 
         let status_val = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
         let status: DaemonStatus = serde_json::from_value(status_val).unwrap();
@@ -3898,7 +3902,10 @@ mod tests {
         .unwrap();
         let calls_after_pause = backend.set_rgb_gain_call_count();
         tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(backend.rgb_gain(&mon.id), Some([80, 90, 100]));
+        assert_eq!(
+            backend.rgb_gain(&mon.id),
+            Some(RgbGainPercent::new([80, 90, 100]))
+        );
         assert_eq!(backend.set_rgb_gain_call_count(), calls_after_pause);
 
         // Direct config set back to neutral applies after the debounce window.
@@ -3922,11 +3929,14 @@ mod tests {
         .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline
-            && backend.rgb_gain(&mon.id) != Some([100, 100, 100])
+            && backend.rgb_gain(&mon.id) != Some(RgbGainPercent::new([100, 100, 100]))
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(backend.rgb_gain(&mon.id), Some([100, 100, 100]));
+        assert_eq!(
+            backend.rgb_gain(&mon.id),
+            Some(RgbGainPercent::new([100, 100, 100]))
+        );
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

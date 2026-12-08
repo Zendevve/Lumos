@@ -13,7 +13,9 @@ use gpui_kit::gpui::{
     Subscription, Window, div, px, rgb,
 };
 use lumos_core::color::kelvin_to_rgb;
-use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
+use lumos_core::color_backend::{
+    ColorBackendFacts, RgbChannel, RgbGainPercent, select_color_backend,
+};
 use lumos_core::config::{
     BackendOverride, CustomTintConfig, LumosConfig, MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET,
     MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET, MonitorConfig, clamp_brightness_offset,
@@ -41,7 +43,7 @@ pub struct MonitorCalibrationDraft {
     pub kelvin_offset: i32,
     pub brightness_offset: i32,
     pub custom_tint: CustomTintConfig,
-    pub hardware_rgb_gain: [u8; 3],
+    pub hardware_rgb_gain: RgbGainPercent,
     kelvin_guard: SliderSyncGuard,
     brightness_guard: SliderSyncGuard,
     tint_guards: [SliderSyncGuard; 3],
@@ -54,13 +56,32 @@ impl Default for MonitorCalibrationDraft {
             kelvin_offset: 0,
             brightness_offset: 0,
             custom_tint: CustomTintConfig::default(),
-            hardware_rgb_gain: lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN,
+            hardware_rgb_gain: RgbGainPercent::NEUTRAL,
             kelvin_guard: SliderSyncGuard::default(),
             brightness_guard: SliderSyncGuard::default(),
             tint_guards: Default::default(),
             gain_guards: Default::default(),
         }
     }
+}
+
+/// Syncs three guarded channel values from `target` unless the per-channel
+/// guard suppresses external sync; returns whether anything changed.
+fn sync_guarded_channels<T: Copy>(
+    current: &mut [T; 3],
+    target: &[T; 3],
+    guards: &[SliderSyncGuard; 3],
+    now: Instant,
+    differs: impl Fn(T, T) -> bool,
+) -> bool {
+    let mut changed = false;
+    for ch in 0..3 {
+        if !guards[ch].should_suppress_external_sync(now) && differs(current[ch], target[ch]) {
+            current[ch] = target[ch];
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn snap_rgb_gain_percent(raw: f32) -> u8 {
@@ -78,7 +99,7 @@ impl MonitorCalibrationDraft {
             draft.kelvin_offset = clamp_kelvin_offset(c.kelvin_offset);
             draft.brightness_offset = clamp_brightness_offset(c.brightness_offset);
             draft.custom_tint = sanitize_custom_tint(c.custom_tint.clone());
-            draft.hardware_rgb_gain = c.hardware_rgb_gain.map(|v| v.min(100));
+            draft.hardware_rgb_gain = RgbGainPercent::new(c.hardware_rgb_gain.0);
         }
         draft
     }
@@ -105,34 +126,28 @@ impl MonitorCalibrationDraft {
             self.custom_tint.enabled = target_tint.enabled;
             changed = true;
         }
-        if !self.tint_guards[0].should_suppress_external_sync(now)
-            && (self.custom_tint.r - target_tint.r).abs() > 1e-4
-        {
-            self.custom_tint.r = target_tint.r;
+        let mut tint_values = [self.custom_tint.r, self.custom_tint.g, self.custom_tint.b];
+        if sync_guarded_channels(
+            &mut tint_values,
+            &[target_tint.r, target_tint.g, target_tint.b],
+            &self.tint_guards,
+            now,
+            |a, b| (a - b).abs() > 1e-4,
+        ) {
+            [self.custom_tint.r, self.custom_tint.g, self.custom_tint.b] = tint_values;
             changed = true;
         }
-        if !self.tint_guards[1].should_suppress_external_sync(now)
-            && (self.custom_tint.g - target_tint.g).abs() > 1e-4
-        {
-            self.custom_tint.g = target_tint.g;
-            changed = true;
-        }
-        if !self.tint_guards[2].should_suppress_external_sync(now)
-            && (self.custom_tint.b - target_tint.b).abs() > 1e-4
-        {
-            self.custom_tint.b = target_tint.b;
-            changed = true;
-        }
-        let target_gain = cfg.map_or(lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN, |c| {
-            c.hardware_rgb_gain.map(|v| v.min(100))
+        let target_gain = cfg.map_or(RgbGainPercent::NEUTRAL, |c| {
+            RgbGainPercent::new(c.hardware_rgb_gain.0)
         });
-        for ch in 0..3 {
-            if !self.gain_guards[ch].should_suppress_external_sync(now)
-                && self.hardware_rgb_gain[ch] != target_gain[ch]
-            {
-                self.hardware_rgb_gain[ch] = target_gain[ch];
-                changed = true;
-            }
+        if sync_guarded_channels(
+            &mut self.hardware_rgb_gain.0,
+            &target_gain.0,
+            &self.gain_guards,
+            now,
+            |a, b| a != b,
+        ) {
+            changed = true;
         }
         changed
     }
@@ -207,8 +222,8 @@ impl MonitorCalibrationDraft {
 
     pub fn on_rgb_gain_change(&mut self, channel: usize, raw: f32, now: Instant) -> u8 {
         let val = snap_rgb_gain_percent(raw);
-        if let Some(slot) = self.hardware_rgb_gain.get_mut(channel) {
-            *slot = val;
+        if let Some(rgb_channel) = RgbChannel::from_index(channel) {
+            self.hardware_rgb_gain.set(rgb_channel, val);
         }
         if let Some(guard) = self.gain_guards.get_mut(channel) {
             guard.on_change(now);
@@ -226,8 +241,8 @@ impl MonitorCalibrationDraft {
         friendly_name: &str,
     ) -> Value {
         let val = snap_rgb_gain_percent(raw);
-        if let Some(slot) = self.hardware_rgb_gain.get_mut(channel) {
-            *slot = val;
+        if let Some(rgb_channel) = RgbChannel::from_index(channel) {
+            self.hardware_rgb_gain.set(rgb_channel, val);
         }
         if let Some(guard) = self.gain_guards.get_mut(channel) {
             guard.on_release(now);
@@ -543,8 +558,9 @@ impl DisplaysTabState {
                         }
                     }
                     for ch in 0..3 {
-                        if entry.draft.hardware_rgb_gain[ch] != prev_gain[ch] {
-                            let val = f32::from(entry.draft.hardware_rgb_gain[ch]);
+                        let channel = RgbChannel::ALL[ch];
+                        if entry.draft.hardware_rgb_gain.get(channel) != prev_gain.get(channel) {
+                            let val = f32::from(entry.draft.hardware_rgb_gain.get(channel));
                             entry.rgb_gain_sliders[ch]
                                 .update(cx, |s, cx| s.set_value(val, window, cx));
                         }
@@ -631,7 +647,7 @@ impl DisplaysTabState {
                 .default_value(draft.custom_tint.b)
         });
         let mut rgb_gain_sliders = Vec::with_capacity(3);
-        for gain_ch in draft.hardware_rgb_gain {
+        for gain_ch in draft.hardware_rgb_gain.0 {
             rgb_gain_sliders.push(cx.new(move |_| {
                 SliderState::new()
                     .min(0.0)
@@ -890,7 +906,7 @@ impl DisplaysTabState {
             return;
         };
         if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
-            entry.draft.hardware_rgb_gain = lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+            entry.draft.hardware_rgb_gain = RgbGainPercent::NEUTRAL;
             entry.draft.reset_guards();
             for slider in &entry.rgb_gain_sliders {
                 slider.update(cx, |s, cx| s.set_value(100.0, window, cx));
@@ -900,10 +916,10 @@ impl DisplaysTabState {
             &cfg,
             monitor_id,
             &friendly_name,
-            lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN,
+            RgbGainPercent::NEUTRAL,
         );
         let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
-        updated.hardware_rgb_gain = lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+        updated.hardware_rgb_gain = RgbGainPercent::NEUTRAL;
         Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
     }
 
@@ -1459,7 +1475,7 @@ impl DisplaysTabState {
         };
         let rgb_gain = entry.draft.hardware_rgb_gain;
         let rgb_gain_caps = mon.rgb_gain_capabilities;
-        let rgb_gain_is_neutral = rgb_gain == lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+        let rgb_gain_is_neutral = rgb_gain == RgbGainPercent::NEUTRAL;
         let rgb_gain_caption = match rgb_gain_caps {
             Some(caps) if caps.any() => {
                 "Panel hardware gain (VCP 0x16/0x18/0x1A); stacks with Custom Tint."
@@ -1467,8 +1483,9 @@ impl DisplaysTabState {
             Some(_) => "No Hardware RGB Gain VCP codes reported by this Monitor.",
             None => "Probing panel capabilities…",
         };
-        let rgb_gain_ch_disabled =
-            |ch: usize| !online || !rgb_gain_caps.is_some_and(|c| c.max_for(ch).is_some());
+        let rgb_gain_ch_disabled = |ch: usize| {
+            !online || !rgb_gain_caps.is_some_and(|c| c.max_for(RgbChannel::ALL[ch]).is_some())
+        };
 
         let mon_id_sync = mon.id.clone();
         let mon_id_reset_k = mon.id.clone();
@@ -2156,21 +2173,21 @@ impl DisplaysTabState {
                     )
                     .child(render_rgb_gain_row(
                         "R",
-                        rgb_gain[0],
+                        rgb_gain.get(RgbChannel::Red),
                         rgb(0xF87171).into(),
                         &entry.rgb_gain_sliders[0],
                         rgb_gain_ch_disabled(0),
                     ))
                     .child(render_rgb_gain_row(
                         "G",
-                        rgb_gain[1],
+                        rgb_gain.get(RgbChannel::Green),
                         rgb(0x4ADE80).into(),
                         &entry.rgb_gain_sliders[1],
                         rgb_gain_ch_disabled(1),
                     ))
                     .child(render_rgb_gain_row(
                         "B",
-                        rgb_gain[2],
+                        rgb_gain.get(RgbChannel::Blue),
                         rgb(0x60A5FA).into(),
                         &entry.rgb_gain_sliders[2],
                         rgb_gain_ch_disabled(2),
@@ -2379,7 +2396,7 @@ mod tests {
                     g: 0.9,
                     b: 0.8,
                 },
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: RgbGainPercent::NEUTRAL,
             },
         );
 

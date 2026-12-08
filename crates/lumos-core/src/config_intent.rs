@@ -405,10 +405,10 @@ pub fn build_monitor_rgb_gain_patch(
     config: &LumosConfig,
     monitor_id: &str,
     friendly_name: &str,
-    rgb_gain: [u8; 3],
+    rgb_gain: crate::color_backend::RgbGainPercent,
 ) -> Value {
     let mut entry = monitor_config_base(config, monitor_id, friendly_name);
-    entry.hardware_rgb_gain = rgb_gain.map(|v| v.min(100));
+    entry.hardware_rgb_gain = crate::color_backend::RgbGainPercent::new(rgb_gain.0);
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
@@ -644,7 +644,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
-                hardware_rgb_gain: [100, 100, 100],
+                hardware_rgb_gain: crate::color_backend::RgbGainPercent::NEUTRAL,
             },
         );
 

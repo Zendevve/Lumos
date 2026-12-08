@@ -766,7 +766,10 @@ fn cli_monitor_list_and_set_configure_sync_offsets_backend_and_tint_end_to_end()
     assert!(!mon_cfg.sync_with_master);
     assert_eq!(mon_cfg.kelvin_offset, -400);
     assert_eq!(mon_cfg.brightness_offset, -12);
-    assert_eq!(mon_cfg.hardware_rgb_gain, [100, 100, 100]);
+    assert_eq!(
+        mon_cfg.hardware_rgb_gain,
+        lumos_core::color_backend::RgbGainPercent::NEUTRAL
+    );
 
     // Unknown monitor ID must fail cleanly.
     let unknown_mon = harness.run_cli(&[

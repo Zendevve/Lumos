@@ -10,6 +10,68 @@ use serde::{Deserialize, Serialize};
 use crate::config::BackendOverride;
 use crate::ipc::ColorBackendKind;
 
+/// One Hardware RGB Gain channel (R/G/B in that order everywhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RgbChannel {
+    Red,
+    Green,
+    Blue,
+}
+
+impl RgbChannel {
+    pub const ALL: [Self; 3] = [Self::Red, Self::Green, Self::Blue];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Red => 0,
+            Self::Green => 1,
+            Self::Blue => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Red),
+            1 => Some(Self::Green),
+            2 => Some(Self::Blue),
+            _ => None,
+        }
+    }
+}
+
+/// Hardware RGB Gain percent per channel (R/G/B), clamped to `0..=100`
+/// at construction. Serializes transparently as a `[u8; 3]` array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RgbGainPercent(pub [u8; 3]);
+
+impl RgbGainPercent {
+    /// Neutral gain (no panel change).
+    pub const NEUTRAL: Self = Self([100, 100, 100]);
+
+    #[must_use]
+    pub fn new(percent: [u8; 3]) -> Self {
+        Self(percent.map(|v| v.min(100)))
+    }
+
+    #[must_use]
+    pub const fn get(&self, channel: RgbChannel) -> u8 {
+        self.0[channel.index()]
+    }
+
+    pub fn set(&mut self, channel: RgbChannel, value: u8) {
+        self.0[channel.index()] = value.min(100);
+    }
+}
+
+impl Default for RgbGainPercent {
+    fn default() -> Self {
+        Self::NEUTRAL
+    }
+}
+
 /// Per-channel Hardware RGB Gain capability reported by a Monitor:
 /// `Some(raw_max)` when the VCP code exists, `None` when absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -25,24 +87,25 @@ impl RgbGainCapabilities {
         self.r.is_some() || self.g.is_some() || self.b.is_some()
     }
 
-    /// Raw maximum for a channel index (0=R, 1=G, 2=B).
+    /// Raw maximum for a channel.
     #[must_use]
-    pub const fn max_for(self, channel: usize) -> Option<u16> {
+    pub const fn max_for(self, channel: RgbChannel) -> Option<u16> {
         match channel {
-            0 => self.r,
-            1 => self.g,
-            _ => self.b,
+            RgbChannel::Red => self.r,
+            RgbChannel::Green => self.g,
+            RgbChannel::Blue => self.b,
         }
     }
 
     /// Converts a percent triple to raw VCP values per channel
     /// (`None` for incapable channels), rounding to nearest.
     #[must_use]
-    pub fn percent_to_raw(self, percent: [u8; 3]) -> [Option<u16>; 3] {
+    pub fn percent_to_raw(self, percent: RgbGainPercent) -> [Option<u16>; 3] {
         let mut out = [None; 3];
         for (idx, chan) in out.iter_mut().enumerate() {
-            if let Some(max) = self.max_for(idx) {
-                let raw = (u32::from(percent[idx].min(100)) * u32::from(max) + 50) / 100;
+            let channel = RgbChannel::ALL[idx];
+            if let Some(max) = self.max_for(channel) {
+                let raw = (u32::from(percent.get(channel)) * u32::from(max) + 50) / 100;
                 *chan = Some(raw.min(u32::from(u16::MAX)) as u16);
             }
         }
@@ -184,10 +247,13 @@ mod tests {
             b: None,
         };
         assert_eq!(
-            caps.percent_to_raw([100, 50, 80]),
+            caps.percent_to_raw(RgbGainPercent::new([100, 50, 80])),
             [Some(255), Some(50), None]
         );
-        assert_eq!(caps.percent_to_raw([0, 0, 0]), [Some(0), Some(0), None]);
+        assert_eq!(
+            caps.percent_to_raw(RgbGainPercent::new([0, 0, 0])),
+            [Some(0), Some(0), None]
+        );
         assert!(caps.any());
         assert!(!RgbGainCapabilities::default().any());
     }
