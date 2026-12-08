@@ -125,3 +125,7 @@ _Avoid_: Toast notification, HUD, popup
 **Hotkey Binding**:
 A configurable global keyboard shortcut mapping a modifier-plus-key combination to a Lumos control action.
 _Avoid_: Keybind, macro, keyboard hook
+
+**Reduced Motion**:
+The user's Windows client-area animation preference, honored by collapsing Lumos interface motion to instant or opacity-only. Lumos has no setting of its own for it.
+_Avoid_: Animation toggle, motion setting
