@@ -36,6 +36,22 @@ pub fn effective_motion_duration(reduced_motion: bool, base: Duration) -> Durati
     if reduced_motion { Duration::ZERO } else { base }
 }
 
+/// Dashboard tab-switch crossfade duration: ~120 ms, opacity-only, keyed by
+/// the active tab in the render layer so rapid switching retargets instead
+/// of queueing (ADR-0008, #23). Collapses to instant under Reduced Motion.
+#[must_use]
+pub fn dashboard_tab_crossfade_duration(reduced_motion: bool) -> Duration {
+    effective_motion_duration(reduced_motion, Duration::from_millis(120))
+}
+
+/// Dashboard window-open fade-in duration: ~150 ms, opacity-only on the
+/// root view at window creation (ADR-0008, #23). Collapses to instant
+/// under Reduced Motion.
+#[must_use]
+pub fn dashboard_window_fade_in_duration(reduced_motion: bool) -> Duration {
+    effective_motion_duration(reduced_motion, Duration::from_millis(150))
+}
+
 /// Selected target in the monitor pill bar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TargetSelection {
@@ -1795,5 +1811,23 @@ mod tests {
             effective_motion_duration(false, Duration::ZERO),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn dashboard_tab_crossfade_is_120ms_and_collapses_under_reduced_motion() {
+        assert_eq!(
+            dashboard_tab_crossfade_duration(false),
+            Duration::from_millis(120)
+        );
+        assert_eq!(dashboard_tab_crossfade_duration(true), Duration::ZERO);
+    }
+
+    #[test]
+    fn dashboard_window_fade_in_is_150ms_and_collapses_under_reduced_motion() {
+        assert_eq!(
+            dashboard_window_fade_in_duration(false),
+            Duration::from_millis(150)
+        );
+        assert_eq!(dashboard_window_fade_in_duration(true), Duration::ZERO);
     }
 }

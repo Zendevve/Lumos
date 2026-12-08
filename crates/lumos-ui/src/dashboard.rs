@@ -13,11 +13,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyWindowHandle, App, AppContext, BorderStyle, Bounds, Context, Corners, DispatchPhase, Edges,
-    Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PathBuilder, Pixels, Point, Render, SharedString, Styled, Subscription, WeakEntity, Window,
-    canvas, div, fill, point, px, quad, size,
+    Animation, AnimationExt, AnyWindowHandle, App, AppContext, BorderStyle, Bounds, Context,
+    Corners, DispatchPhase, Edges, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString, Styled,
+    Subscription, WeakEntity, Window, canvas, div, ease_out_quint, fill, point, px, quad, size,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
@@ -37,9 +37,10 @@ use crate::hotkeys_tab::{
 use crate::ipc_client::{ConnectionState, UiCommand};
 use crate::logic::{
     StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
-    build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
-    format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
-    parse_coordinates, should_show_hdr_setup_banner,
+    build_pause_on_fullscreen_patch, build_schedule_mode_patch, dashboard_tab_crossfade_duration,
+    dashboard_window_fade_in_duration, format_solar_countdown_at, format_solar_phase_label,
+    format_status_pill, is_status_paused, normalize_hhmm, parse_coordinates,
+    should_show_hdr_setup_banner,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
@@ -98,6 +99,19 @@ impl DashboardTab {
             Self::Displays => IconName::Frame,
             Self::ProfilesAndApps => IconName::Palette,
             Self::HotkeysAndSystem => IconName::Settings2,
+        }
+    }
+
+    /// Stable per-tab key for the content crossfade animation (#23): the
+    /// animation element's id changes with the tab, so GPUI starts a fresh
+    /// one-shot fade for the newly selected pane instead of keeping the
+    /// previous pane's completed state.
+    fn crossfade_key(self) -> usize {
+        match self {
+            Self::Schedule => 0,
+            Self::Displays => 1,
+            Self::ProfilesAndApps => 2,
+            Self::HotkeysAndSystem => 3,
         }
     }
 }
@@ -1923,6 +1937,7 @@ impl Render for LumosDashboardView {
             hdr_setup_notice,
             custom_mhc2_notice,
             custom_mhc2_installed,
+            reduced_motion,
         ) = {
             let s = self.shared.read(cx);
             (
@@ -1936,6 +1951,7 @@ impl Render for LumosDashboardView {
                 s.hdr_setup_notice.clone(),
                 s.custom_mhc2_notice.clone(),
                 s.custom_mhc2_installed.clone(),
+                s.reduced_motion,
             )
         };
 
@@ -2058,9 +2074,32 @@ impl Render for LumosDashboardView {
                                     .when(
                                         self.active_tab == DashboardTab::HotkeysAndSystem,
                                         |this| this.child(self.render_hotkeys_tab(window, cx)),
+                                    )
+                                    // Opacity-only tab crossfade (#23, ADR-0008),
+                                    // keyed by the active tab so rapid switching
+                                    // retargets; no translate/scale, no layout shift.
+                                    .with_animation(
+                                        (
+                                            "lumos-dashboard-tab-content",
+                                            self.active_tab.crossfade_key(),
+                                        ),
+                                        Animation::new(dashboard_tab_crossfade_duration(
+                                            reduced_motion,
+                                        ))
+                                        .with_easing(ease_out_quint()),
+                                        |this, delta| this.opacity(delta),
                                     ),
                             ),
                     ),
+            )
+            // Opacity-only window-open fade-in (#23, ADR-0008): static id, so it
+            // runs once at window creation and does not replay when an already
+            // open Dashboard is merely re-focused. No translate/scale.
+            .with_animation(
+                "lumos-dashboard-window-fade-in",
+                Animation::new(dashboard_window_fade_in_duration(reduced_motion))
+                    .with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta),
             )
     }
 }
