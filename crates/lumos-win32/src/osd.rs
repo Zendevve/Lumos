@@ -67,19 +67,22 @@ enum ToastPhase {
 /// (#22). `start` is called on every `show` (including retriggers, so
 /// a retrigger during fade-in, hold, or fade-out resets cleanly with
 /// no stuck alpha); `on_timer` advances one timer tick. Reduced
-/// Motion skips fade-in entirely (full alpha immediately) while hold
-/// and fade-out are otherwise unchanged.
+/// Motion skips fade-in entirely (full alpha immediately) and hides
+/// immediately after the hold — no fade-out steps — collapsing every
+/// Phase-4 duration to instant (spec #18 / ADR-0008).
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct ToastSequencer {
     phase: ToastPhase,
     index: usize,
+    reduced_motion: bool,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl ToastSequencer {
     pub(crate) fn start(&mut self, reduced_motion: bool) -> ToastTimerStep {
         self.index = 0;
+        self.reduced_motion = reduced_motion;
         if reduced_motion {
             self.phase = ToastPhase::Holding;
             ToastTimerStep {
@@ -119,12 +122,22 @@ impl ToastSequencer {
                 }
             }
             ToastPhase::Holding => {
-                self.phase = ToastPhase::FadingOut;
-                self.index = 0;
-                ToastTimerStep {
-                    alpha: TOAST_FADE_OUT_ALPHAS[0],
-                    next_delay_ms: Some(TOAST_FADE_OUT_STEP_MS),
-                    hide: false,
+                if self.reduced_motion {
+                    self.phase = ToastPhase::Done;
+                    self.index = 0;
+                    ToastTimerStep {
+                        alpha: 0,
+                        next_delay_ms: None,
+                        hide: true,
+                    }
+                } else {
+                    self.phase = ToastPhase::FadingOut;
+                    self.index = 0;
+                    ToastTimerStep {
+                        alpha: TOAST_FADE_OUT_ALPHAS[0],
+                        next_delay_ms: Some(TOAST_FADE_OUT_STEP_MS),
+                        hide: false,
+                    }
                 }
             }
             ToastPhase::FadingOut => {
@@ -606,13 +619,11 @@ mod tests {
     }
 
     #[test]
-    fn reduced_motion_starts_at_full_alpha_with_no_fade_in_steps() {
+    fn reduced_motion_starts_at_full_alpha_and_hides_immediately_after_hold() {
         let mut seq = ToastSequencer::default();
         assert_eq!(seq.start(true), step(255, Some(1600)));
-        // Hold and fade-out otherwise unchanged.
-        assert_eq!(seq.on_timer(), step(180, Some(50)));
-        assert_eq!(seq.on_timer(), step(120, Some(50)));
-        assert_eq!(seq.on_timer(), step(60, Some(50)));
+        // Reduced Motion collapses every Phase-4 duration to instant
+        // (spec #18 / ADR-0008): no fade-out steps after the hold.
         assert_eq!(seq.on_timer(), step(0, None));
     }
 

@@ -169,40 +169,38 @@ pub(crate) fn pill_button_variant(
     cx: &App,
 ) -> (ButtonCustomVariant, Hsla) {
     if selected {
-        // Sidebar pattern (#20): hover steps down to `bg_elevated`, press
-        // returns to the selected `bg_active_surface`; the accent border
-        // (and primary foreground) carries selected-vs-hovered.
+        // Sidebar pattern (#20, via `selected_shade_triple`): hover steps
+        // down, press returns to the rest shade; the accent border (and
+        // primary foreground) carries selected-vs-hovered.
+        let (rest, hover, active) = theme::selected_shade_triple();
         let style = ButtonCustomVariant::new(cx)
-            .color(theme::bg_active_surface())
+            .color(rest)
             .foreground(theme::text_primary())
-            .hover(theme::bg_elevated())
-            .active(theme::bg_active_surface());
+            .hover(hover)
+            .active(active);
         (style, border_accent.unwrap_or_else(theme::accent_cool))
     } else {
+        let (rest, hover, active) = theme::resting_shade_triple();
         let style = ButtonCustomVariant::new(cx)
-            .color(theme::bg_elevated())
+            .color(rest)
             .foreground(theme::text_secondary())
-            .hover(theme::bg_active_surface())
-            .active(theme::bg_pressed_surface());
+            .hover(hover)
+            .active(active);
         (style, theme::border_hairline())
     }
 }
 
 pub(crate) fn icon_surface_variant(active: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
-    // Press-shade pair (#20) follows the resting surface: toggled-on buttons
-    // rest on `bg_active_surface` (sidebar pair below), resting buttons sit
-    // on `bg_elevated` and step up through hover to pressed.
-    let (hover_shade, pressed_shade) = if active {
-        (theme::bg_elevated(), theme::bg_active_surface())
+    // Press-shade triple (#20) follows the resting surface: toggled-on
+    // buttons use the selected triple, resting buttons step up through
+    // hover to pressed via the resting triple (see `theme`).
+    let (rest, hover_shade, pressed_shade) = if active {
+        theme::selected_shade_triple()
     } else {
-        (theme::bg_active_surface(), theme::bg_pressed_surface())
+        theme::resting_shade_triple()
     };
     let style = ButtonCustomVariant::new(cx)
-        .color(if active {
-            theme::bg_active_surface()
-        } else {
-            theme::bg_elevated()
-        })
+        .color(rest)
         .foreground(theme::text_primary())
         .hover(hover_shade)
         .active(pressed_shade);
