@@ -17,6 +17,42 @@ pub enum HardwareWriteStatus {
     SkippedByGuard,
 }
 
+/// Shared retry loop for guarded hardware writes: attempts `write_fn` up
+/// to `max_retries + 1` times, warning per failure. Returns the successful
+/// attempt count; callers record the write only on `Ok`.
+fn execute_guarded_write<F>(
+    cfg: &DdcciConfig,
+    operation: &'static str,
+    monitor_id: &MonitorId,
+    target: &str,
+    mut write_fn: F,
+) -> Result<u32, DisplayError>
+where
+    F: FnMut() -> Result<(), DisplayError>,
+{
+    let max_attempts = cfg.max_retries.saturating_add(1);
+    let mut last_err = None;
+    for attempt in 1..=max_attempts {
+        match write_fn() {
+            Ok(()) => return Ok(attempt),
+            Err(err) => {
+                warn!(
+                    monitor_id = %monitor_id.0,
+                    attempt,
+                    max_attempts,
+                    target = %target,
+                    error = %err,
+                    "{operation} write failed"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        DisplayError::BackendFailure(format!("{operation} write failed with no error"))
+    }))
+}
+
 /// Manages per-monitor [`EepromGuardState`] and retry budgets around DDC/CI and WMI writes.
 #[derive(Debug, Clone)]
 pub struct HardwareBrightnessGuard {
@@ -103,32 +139,13 @@ impl HardwareBrightnessGuard {
             return Ok(HardwareWriteStatus::SkippedByGuard);
         }
 
-        let max_attempts = cfg.max_retries.saturating_add(1);
-        let mut last_err = None;
-
-        for attempt in 1..=max_attempts {
-            match write_fn(clamped) {
-                Ok(()) => {
-                    guard.record_write(clamped, now);
-                    return Ok(HardwareWriteStatus::Written { attempts: attempt });
-                }
-                Err(err) => {
-                    warn!(
-                        monitor_id = %monitor_id.0,
-                        attempt,
-                        max_attempts,
-                        target_percent = clamped,
-                        error = %err,
-                        "Hardware brightness write failed"
-                    );
-                    last_err = Some(err);
-                }
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| {
-            DisplayError::BackendFailure("hardware brightness write failed with no error".into())
-        }))
+        let target_str = clamped.to_string();
+        let attempts =
+            execute_guarded_write(cfg, "Hardware brightness", monitor_id, &target_str, || {
+                write_fn(clamped)
+            })?;
+        guard.record_write(clamped, now);
+        Ok(HardwareWriteStatus::Written { attempts })
     }
 }
 
@@ -181,31 +198,13 @@ impl HardwareRgbGainGuard {
             return Ok(HardwareWriteStatus::SkippedByGuard);
         }
 
-        let max_attempts = cfg.max_retries.saturating_add(1);
-        let mut last_err = None;
-        for attempt in 1..=max_attempts {
-            match write_fn(clamped) {
-                Ok(()) => {
-                    guard.record_write(clamped, now);
-                    return Ok(HardwareWriteStatus::Written { attempts: attempt });
-                }
-                Err(err) => {
-                    warn!(
-                        monitor_id = %monitor_id.0,
-                        attempt,
-                        max_attempts,
-                        target = ?clamped,
-                        error = %err,
-                        "Hardware RGB gain write failed"
-                    );
-                    last_err = Some(err);
-                }
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| {
-            DisplayError::BackendFailure("hardware RGB gain write failed with no error".into())
-        }))
+        let target_str = format!("{clamped:?}");
+        let attempts =
+            execute_guarded_write(cfg, "Hardware RGB gain", monitor_id, &target_str, || {
+                write_fn(clamped)
+            })?;
+        guard.record_write(clamped, now);
+        Ok(HardwareWriteStatus::Written { attempts })
     }
 }
 

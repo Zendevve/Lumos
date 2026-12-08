@@ -235,22 +235,30 @@ impl DdcCiWorker {
         })
     }
 
-    pub fn probe_support(&self, device_name: &str, target_index: usize) -> bool {
-        let Some(tx) = &self.tx else {
-            return false;
-        };
+    /// Sends one worker message and awaits its reply payload, mapping
+    /// shutdown/disconnect/no-reply failures to `BackendFailure`.
+    fn call_worker<T>(
+        &self,
+        build: impl FnOnce(SyncSender<T>) -> DdcWorkerMsg,
+    ) -> Result<T, DisplayError> {
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            DisplayError::BackendFailure("DDC/CI worker has already shut down".to_string())
+        })?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if tx
-            .send(DdcWorkerMsg::ProbeSupport {
-                device_name: device_name.to_string(),
-                target_index,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx.recv().unwrap_or(false)
+        tx.send(build(reply_tx))
+            .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| DisplayError::BackendFailure("DDC/CI worker failed to reply".to_string()))
+    }
+
+    pub fn probe_support(&self, device_name: &str, target_index: usize) -> bool {
+        self.call_worker(|reply| DdcWorkerMsg::ProbeSupport {
+            device_name: device_name.to_string(),
+            target_index,
+            reply,
+        })
+        .unwrap_or(false)
     }
 
     pub fn read_brightness(
@@ -258,19 +266,10 @@ impl DdcCiWorker {
         device_name: &str,
         target_index: usize,
     ) -> Result<u8, DisplayError> {
-        let tx = self.tx.as_ref().ok_or_else(|| {
-            DisplayError::BackendFailure("DDC/CI worker has already shut down".to_string())
-        })?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(DdcWorkerMsg::ReadBrightness {
+        self.call_worker(|reply| DdcWorkerMsg::ReadBrightness {
             device_name: device_name.to_string(),
             target_index,
-            reply: reply_tx,
-        })
-        .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
-
-        reply_rx.recv().map_err(|_| {
-            DisplayError::BackendFailure("DDC/CI worker failed to reply".to_string())
+            reply,
         })?
     }
 
@@ -279,19 +278,10 @@ impl DdcCiWorker {
         device_name: &str,
         target_index: usize,
     ) -> Result<String, DisplayError> {
-        let tx = self.tx.as_ref().ok_or_else(|| {
-            DisplayError::BackendFailure("DDC/CI worker has already shut down".to_string())
-        })?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(DdcWorkerMsg::ReadCapabilities {
+        self.call_worker(|reply| DdcWorkerMsg::ReadCapabilities {
             device_name: device_name.to_string(),
             target_index,
-            reply: reply_tx,
-        })
-        .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
-
-        reply_rx.recv().map_err(|_| {
-            DisplayError::BackendFailure("DDC/CI worker failed to reply".to_string())
+            reply,
         })?
     }
 
@@ -301,20 +291,11 @@ impl DdcCiWorker {
         target_index: usize,
         raw_values: [Option<u16>; 3],
     ) -> Result<(), DisplayError> {
-        let tx = self.tx.as_ref().ok_or_else(|| {
-            DisplayError::BackendFailure("DDC/CI worker has already shut down".to_string())
-        })?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(DdcWorkerMsg::SetRgbGain {
+        self.call_worker(|reply| DdcWorkerMsg::SetRgbGain {
             device_name: device_name.to_string(),
             target_index,
             raw_values,
-            reply: reply_tx,
-        })
-        .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
-
-        reply_rx.recv().map_err(|_| {
-            DisplayError::BackendFailure("DDC/CI worker failed to reply".to_string())
+            reply,
         })?
     }
 
@@ -324,20 +305,11 @@ impl DdcCiWorker {
         target_index: usize,
         percent: u8,
     ) -> Result<(), DisplayError> {
-        let tx = self.tx.as_ref().ok_or_else(|| {
-            DisplayError::BackendFailure("DDC/CI worker has already shut down".to_string())
-        })?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(DdcWorkerMsg::SetBrightness {
+        self.call_worker(|reply| DdcWorkerMsg::SetBrightness {
             device_name: device_name.to_string(),
             target_index,
             percent: percent.min(100),
-            reply: reply_tx,
-        })
-        .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
-
-        reply_rx.recv().map_err(|_| {
-            DisplayError::BackendFailure("DDC/CI worker failed to reply".to_string())
+            reply,
         })?
     }
 }

@@ -754,6 +754,17 @@ pub const EEPROM_MIN_INTERVAL_SECS_FLOOR: u64 = 60;
 /// before a DDC/CI write is queued. Single source for coordinator and UI.
 pub const EEPROM_SLIDER_DEBOUNCE_MS_FLOOR: u64 = 250;
 
+/// Effective `(min_delta_percent, min_interval_secs)` floors for a config:
+/// `max(configured, Rule 4 floor)` so no config source can weaken them.
+fn effective_eeprom_floors(cfg: &DdcciConfig) -> (u8, u64) {
+    (
+        cfg.eeprom_min_delta_percent
+            .max(EEPROM_MIN_DELTA_PERCENT_FLOOR),
+        cfg.eeprom_min_interval_secs
+            .max(EEPROM_MIN_INTERVAL_SECS_FLOOR),
+    )
+}
+
 /// Per-monitor EEPROM protection state enforcing minimum brightness delta and cooldown
 /// between scheduled DDC/CI hardware writes.
 #[derive(Debug, Clone, Default)]
@@ -787,12 +798,7 @@ impl EepromGuardState {
         // reject below-floor values: `load_or_default` propagates validation errors to
         // daemon startup, so rejecting would brick startup for existing weak configs
         // instead of degrading gracefully to the floors enforced here.
-        let min_delta = cfg
-            .eeprom_min_delta_percent
-            .max(EEPROM_MIN_DELTA_PERCENT_FLOOR);
-        let min_interval = cfg
-            .eeprom_min_interval_secs
-            .max(EEPROM_MIN_INTERVAL_SECS_FLOOR);
+        let (min_delta, min_interval) = effective_eeprom_floors(cfg);
 
         if let Some(prev) = self.last_written_percent
             && prev.abs_diff(target) < min_delta
@@ -853,12 +859,7 @@ impl RgbGainGuardState {
         if is_interactive_commit {
             return true;
         }
-        let min_delta = cfg
-            .eeprom_min_delta_percent
-            .max(EEPROM_MIN_DELTA_PERCENT_FLOOR);
-        let min_interval = cfg
-            .eeprom_min_interval_secs
-            .max(EEPROM_MIN_INTERVAL_SECS_FLOOR);
+        let (min_delta, min_interval) = effective_eeprom_floors(cfg);
 
         if let Some(prev) = self.last_written {
             let max_delta = prev
