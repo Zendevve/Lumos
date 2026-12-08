@@ -38,6 +38,9 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - When encountering a Win32 API edge case (e.g., HDR active monitor, `SetDeviceGammaRamp` returning `FALSE`), log structured diagnostics via `tracing::warn!` and degrade gracefully—never panic the daemon.
 - At shutdown, apply queued hardware restores before clearing pending queues so teardown restores actually run (Rule 6).
 - Floor safety policy at the point of use: effective EEPROM delta/cooldown/debounce are `max(configured, Rule 4 floor)` so no config source (file, CLI patch, RPC) can weaken them.
+- windows-crate calls: grep `crates/` for an existing call site first, then the windows 0.62 registry source for the exact signature — never guess a signature. Gotchas: `docs/agents/win32-crate-notes.md`.
+- Source edits via the edit tool; scripts only for repo-wide mechanical transforms, with `git diff` review of script output before compiling.
+- Before adding a required field to a widely-constructed struct, grep-count its construction sites first.
 
 ## Agent skills
 
