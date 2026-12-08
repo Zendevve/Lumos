@@ -6,7 +6,8 @@
 | **Phase 1 (MVP)** | `v0.1.0` | Core Engine + Win32 MVP | `lumos-core` pure logic + tests, `lumos-display` GDI/DDC/CI/WMI/Registry HAL, `lumos-win32` hooks/tray/hotkeys/pipe, `lumos-daemon`, `lumos-ui` flyout. |
 | **Phase 2** | `v0.2.0` | Complete Package & HDR | Full `880×580` GPUI Dashboard (`--ui --dashboard`), interactive 24h solar curve graph, per-monitor calibration strip & `Custom Tint`, preset profile + per-app rule CRUD, interactive hotkey binder, Windows 11 HDR/ACM WCS `MHC2` ICC profile backend (`--setup-hdr`), full `lumos cli`. |
 | **Phase 3** | `v0.3.0` | Ecosystem & Polish | Hardware RGB gain VCP (`0x16-1A`), OSD hotkey toast, unsigned portable zip release with prepared Scoop/WinGet manifests (signed installer and store submission deferred — see `packaging/README.md` and issue #17). |
-| **Phase 4** | `v1.0.0` | Cross-Platform | macOS (`CoreDisplay`/IOKit DDC) and Linux (`wlr-gamma-control`/`ddcutil`) backends. |
+| **Phase 4** | `v0.4.0` | UI/UX Polish | Design-engineering pass over the Flyout and Dashboard (Emil Kowalski principles via the `emil-design-eng` skill): micro-interaction feel, motion timing/easing, drag & slider behavior, popover/tooltip detail, and reduced-motion/accessibility consistency. Scoped by a grill-with-docs + audit before implementation. |
+| **Phase 5** | `v1.0.0` | Cross-Platform | macOS (`CoreDisplay`/IOKit DDC) and Linux (`wlr-gamma-control`/`ddcutil`) backends. Moved from Phase 4 (2026-12-08) so UI/UX polish ships first; entry to this phase is wayfinder-shaped (see ask-matt flow). |
 
 ## MVP Sprint Breakdown
 
