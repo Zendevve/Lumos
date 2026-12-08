@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and package (windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -like 'v*') { $version = $tag.TrimStart('v') } else { $version = 'dev' }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip=lumos-$version-windows-x64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build release binary
+        run: cargo build --release -p lumos-bin
+
+      - name: Package portable zip with checksums
+        shell: pwsh
+        env:
+          ZIP_NAME: ${{ steps.ver.outputs.zip }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/lumos.exe dist/lumos.exe
+          Copy-Item LICENSE dist/LICENSE.txt
+          Compress-Archive -Path dist/* -DestinationPath $env:ZIP_NAME
+          $hash = (Get-FileHash $env:ZIP_NAME -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:ZIP_NAME" | Out-File -FilePath checksums.txt -Encoding ascii
+          Get-Content checksums.txt
+
+      - name: Smoke-test packaged binary
+        shell: pwsh
+        run: |
+          Expand-Archive $env:ZIP_NAME -DestinationPath smoke -Force
+          $out = & ./smoke/lumos.exe cli monitors --json
+          if ($LASTEXITCODE -ne 0) { throw "packaged lumos.exe smoke test failed" }
+          $out | Select-Object -First 5
+
+      - name: Upload workflow artifact (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ver.outputs.zip }}
+          path: |
+            ${{ steps.ver.outputs.zip }}
+            checksums.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ steps.ver.outputs.zip }}
+            checksums.txt
+          generate_release_notes: true
