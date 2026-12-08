@@ -17,6 +17,10 @@ impl OsdToast {
     }
 
     pub fn show(&mut self, _text: &str) {}
+
+    pub fn reduced_motion(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -75,6 +79,7 @@ mod win {
     /// dropped on the Win32 message-pump thread that owns its HWND.
     pub struct OsdToast {
         hwnd: HWND,
+        reduced_motion: bool,
     }
 
     impl OsdToast {
@@ -110,7 +115,19 @@ mod win {
                     "CreateWindowExW(OSD toast) returned null HWND".to_string(),
                 ));
             }
-            Ok(Self { hwnd })
+            // The daemon process reads the OS setting itself at construction
+            // (no IPC; ADR-0008). The OSD fade retiming consumes this flag.
+            let reduced_motion = crate::motion::reduced_motion_enabled();
+            Ok(Self {
+                hwnd,
+                reduced_motion,
+            })
+        }
+
+        /// Whether the user disabled Windows client-area animations when
+        /// this toast was constructed.
+        pub fn reduced_motion(&self) -> bool {
+            self.reduced_motion
         }
 
         pub fn show(&mut self, text: &str) {
