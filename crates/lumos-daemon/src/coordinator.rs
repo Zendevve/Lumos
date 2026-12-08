@@ -159,9 +159,6 @@ pub(crate) struct Coordinator {
     hw_runner: HardwareRunner,
     hw_outcome_rx: mpsc::UnboundedReceiver<HwWriteOutcome>,
     rgb_gain_outcome_rx: mpsc::UnboundedReceiver<RgbGainWorkerOutcome>,
-    /// Set by direct user actions (RPC/tray/hotkey) so the next reconcile
-    /// classifies Hardware RGB Gain writes as interactive commits.
-    gain_trigger_interactive: bool,
     next_hw_seq: u64,
     win32_host: Option<Win32HostHandle>,
     win32_rx: mpsc::UnboundedReceiver<Win32Event>,
@@ -224,7 +221,6 @@ impl Coordinator {
             hw_runner,
             hw_outcome_rx,
             rgb_gain_outcome_rx,
-            gain_trigger_interactive: false,
             next_hw_seq: 1,
             win32_host,
             win32_rx,
@@ -555,6 +551,7 @@ impl Coordinator {
             force_reapply_color,
             allow_scheduled_hw,
             InteractiveHwMode::None,
+            false,
         );
     }
 
@@ -563,6 +560,7 @@ impl Coordinator {
         force_reapply_color: bool,
         allow_scheduled_hw: bool,
         interactive: InteractiveHwMode<'_>,
+        gain_interactive: bool,
     ) {
         let now = utc_now();
         let now_inst = Instant::now();
@@ -887,7 +885,7 @@ impl Coordinator {
                         && !pending_matches
                         && self.monitors[idx].in_flight_rgb_gain.is_none()
                     {
-                        let interactive = self.gain_trigger_interactive;
+                        let interactive = gain_interactive;
                         let deadline = interactive.then_some(debounce_deadline);
                         self.monitors[idx].pending_rgb_gain = Some(PendingRgbGain {
                             percent: target_gain,
@@ -910,7 +908,6 @@ impl Coordinator {
             }
         }
 
-        self.gain_trigger_interactive = false;
         if any_started_anim {
             self.last_anim_tick = Instant::now();
         }
@@ -1028,6 +1025,13 @@ impl Coordinator {
                 if existing.info != info {
                     topology_changed = true;
                 }
+                // Panel identity may have changed under the same Monitor ID:
+                // force a capability re-query and gain re-enforcement.
+                existing.rgb_gain_capabilities = None;
+                existing.rgb_gain_caps_in_flight = false;
+                existing.last_applied_rgb_gain = None;
+                existing.pending_rgb_gain = None;
+                existing.in_flight_rgb_gain = None;
                 existing.info = info;
                 updated.push(existing);
             } else {
@@ -1276,7 +1280,7 @@ impl Coordinator {
     }
 
     fn handle_tray_action(&mut self, action: TrayAction) {
-        self.gain_trigger_interactive = true;
+        let mut gain_interactive = false;
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1319,6 +1323,12 @@ impl Coordinator {
                     .set_pause(next_mode, now, &self.last_schedule_eval);
             }
             TrayAction::ReturnToAuto => {
+                gain_interactive = self
+                    .state_machine
+                    .active_profile
+                    .as_deref()
+                    .and_then(|name| self.config.resolve_profile(name))
+                    .is_some_and(|p| p.hardware_rgb_gain.is_some());
                 self.state_machine.return_to_auto();
                 for mon in &mut self.monitors {
                     mon.pending_hw_commit = None;
@@ -1334,7 +1344,7 @@ impl Coordinator {
         // `muda::CheckMenuItem` toggles its native checkmark immediately upon click;
         // clear cached tray state so `sync_tray_and_events()` always pushes authoritative state.
         self.last_tray_state = None;
-        self.reconcile_monitors(false, true);
+        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, gain_interactive);
         self.sync_tray_and_events();
     }
 
@@ -1361,7 +1371,6 @@ impl Coordinator {
     }
 
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
-        self.gain_trigger_interactive = true;
         let osd_before = self.hotkey_osd_snapshot();
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
@@ -1499,32 +1508,17 @@ impl Coordinator {
             }
         }
 
-        self.reconcile_monitors_inner(false, false, interactive);
+        self.reconcile_monitors_inner(false, false, interactive, false);
         self.sync_tray_and_events();
 
         if self.config.general.show_hotkey_osd {
-            let (kelvin_after, percent_after) = self.hotkey_osd_snapshot();
-            let outcome = match action {
-                HotkeyAction::TogglePause => {
-                    if self.state_machine.pause.is_some() {
-                        Some(HotkeyOsdOutcome::Paused)
-                    } else {
-                        Some(HotkeyOsdOutcome::Resumed {
-                            kelvin: kelvin_after,
-                        })
-                    }
-                }
-                HotkeyAction::TempWarmer | HotkeyAction::TempCooler => {
-                    (kelvin_after != osd_before.0).then_some(HotkeyOsdOutcome::Temperature {
-                        kelvin: kelvin_after,
-                    })
-                }
-                HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
-                    (percent_after != osd_before.1).then_some(HotkeyOsdOutcome::Brightness {
-                        percent: percent_after,
-                    })
-                }
-            };
+            let after = self.hotkey_osd_snapshot();
+            let outcome = hotkey_osd_outcome(
+                action,
+                osd_before,
+                after,
+                self.state_machine.pause.is_some(),
+            );
             if let Some(outcome) = outcome
                 && let Some(host) = &self.win32_host
             {
@@ -1536,15 +1530,6 @@ impl Coordinator {
     }
 
     async fn handle_rpc(&mut self, rpc: IncomingRpc) {
-        if matches!(
-            &rpc.command,
-            LumosCommand::UpdateConfig(_)
-                | LumosCommand::ApplyProfile(_)
-                | LumosCommand::SetOverride(_)
-                | LumosCommand::ReturnToAuto
-        ) {
-            self.gain_trigger_interactive = true;
-        }
         let res = match rpc.command {
             LumosCommand::GetStatus => {
                 let backend = Arc::clone(self.hw_runner.backend());
@@ -1627,7 +1612,7 @@ impl Coordinator {
             has_hw_value: params.hw_brightness.is_some(),
             commit_hardware: params.commit_hardware,
         };
-        self.reconcile_monitors_inner(false, false, interactive);
+        self.reconcile_monitors_inner(false, false, interactive, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -1655,23 +1640,31 @@ impl Coordinator {
         } else {
             InteractiveHwMode::None
         };
+        let gain_interactive = prof.hardware_rgb_gain.is_some();
 
-        self.reconcile_monitors_inner(false, false, interactive);
+        self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
     fn rpc_return_to_auto(&mut self) -> Result<Value, RpcError> {
+        let gain_interactive = self
+            .state_machine
+            .active_profile
+            .as_deref()
+            .and_then(|name| self.config.resolve_profile(name))
+            .is_some_and(|p| p.hardware_rgb_gain.is_some());
         self.state_machine.return_to_auto();
         for mon in &mut self.monitors {
             mon.pending_hw_commit = None;
         }
-        self.reconcile_monitors(false, true);
+        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, gain_interactive);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
     fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
+        let gain_interactive = patch_touches_rgb_gain(&params.patch);
         let new_cfg = apply_config_patch(&self.config, &params.patch)?;
         if let Err(err) = new_cfg.save_atomic(&self.options.config_path) {
             return Err(RpcError {
@@ -1729,7 +1722,7 @@ impl Coordinator {
         }
 
         self.config = new_cfg;
-        self.reconcile_monitors(true, true);
+        self.reconcile_monitors_inner(true, true, InteractiveHwMode::None, gain_interactive);
         self.sync_tray_and_events();
 
         Ok(serde_json::json!({
@@ -1879,6 +1872,41 @@ impl Coordinator {
             self.last_broadcast_status = Some(status.clone());
             let _ = self.events_tx.send(DaemonEvent::StateChanged(status));
         }
+    }
+}
+
+/// Pure OSD Toast decision: which outcome (if any) a hotkey action produced,
+/// by comparing primary-monitor snapshots from before/after the action.
+fn hotkey_osd_outcome(
+    action: HotkeyAction,
+    before: (u32, u8),
+    after: (u32, u8),
+    paused_after: bool,
+) -> Option<HotkeyOsdOutcome> {
+    match action {
+        HotkeyAction::TogglePause => Some(if paused_after {
+            HotkeyOsdOutcome::Paused
+        } else {
+            HotkeyOsdOutcome::Resumed { kelvin: after.0 }
+        }),
+        HotkeyAction::TempWarmer | HotkeyAction::TempCooler => {
+            (after.0 != before.0).then_some(HotkeyOsdOutcome::Temperature { kelvin: after.0 })
+        }
+        HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
+            (after.1 != before.1).then_some(HotkeyOsdOutcome::Brightness { percent: after.1 })
+        }
+    }
+}
+
+/// Whether a JSON Merge Patch mentions `hardware_rgb_gain` anywhere
+/// (Monitor or Preset Profile direct sets classify as interactive).
+fn patch_touches_rgb_gain(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, val)| key == "hardware_rgb_gain" || patch_touches_rgb_gain(val)),
+        Value::Array(items) => items.iter().any(patch_touches_rgb_gain),
+        _ => false,
     }
 }
 
@@ -3903,5 +3931,33 @@ mod tests {
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn hotkey_osd_outcome_only_reports_visible_changes() {
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::TempWarmer, (6500, 80), (6300, 80), false),
+            Some(HotkeyOsdOutcome::Temperature { kelvin: 6300 })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::TempWarmer, (1000, 80), (1000, 80), false),
+            None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::BrightnessUp, (6500, 80), (6500, 85), false),
+            Some(HotkeyOsdOutcome::Brightness { percent: 85 })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::BrightnessDown, (6500, 80), (6500, 80), false),
+            None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (6500, 80), true),
+            Some(HotkeyOsdOutcome::Paused)
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (3400, 35), false),
+            Some(HotkeyOsdOutcome::Resumed { kelvin: 3400 })
+        );
     }
 }

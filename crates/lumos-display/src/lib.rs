@@ -199,16 +199,12 @@ pub trait DisplayBackend: Send + Sync {
     fn apply_mhc2_profile(
         &self,
         monitor: &MonitorInfo,
-        _profile_name: &str,
-    ) -> Result<(), DisplayError> {
-        Err(DisplayError::Unsupported(monitor.id.0.clone()))
-    }
+        profile_name: &str,
+    ) -> Result<(), DisplayError>;
 
     /// Disassociates any active Lumos `MHC2` profile on `monitor` and restores the snapshotted
     /// prior default WCS color profile.
-    fn restore_mhc2_profile(&self, _monitor: &MonitorInfo) -> Result<(), DisplayError> {
-        Ok(())
-    }
+    fn restore_mhc2_profile(&self, monitor: &MonitorInfo) -> Result<(), DisplayError>;
 }
 
 /// Creates the native system display backend on Windows.

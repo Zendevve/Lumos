@@ -1,4 +1,4 @@
-//! Transient OSD Toast HUD: a layered, click-through Win32 window showing
+//! Transient OSD Toast: a layered, click-through Win32 window showing
 //! the result of a hotkey action. Created lazily on the message-pump
 //! thread; GDI-rendered text only (no GPUI/DirectX in the daemon).
 
@@ -71,7 +71,7 @@ mod win {
         fade_step: u8,
     }
 
-    /// Layered click-through HUD window. Must be created, shown, and
+    /// Layered click-through toast window. Must be created, shown, and
     /// dropped on the Win32 message-pump thread that owns its HWND.
     pub struct OsdToast {
         hwnd: HWND,
