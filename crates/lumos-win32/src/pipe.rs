@@ -815,6 +815,7 @@ mod tests {
         let evt = DaemonEvent::HdrModeChanged {
             monitor_id: "TEST_MON".to_string(),
             hdr_active: true,
+            acm_active: false,
         };
         events_tx.send(evt.clone()).unwrap();
 
@@ -1016,6 +1017,7 @@ mod tests {
             let _ = events_sender.send(DaemonEvent::HdrModeChanged {
                 monitor_id: "MON_STREAM".to_string(),
                 hdr_active: true,
+                acm_active: true,
             });
             std::thread::sleep(Duration::from_millis(80));
             stop_trigger.stop();

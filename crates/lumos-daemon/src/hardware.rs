@@ -113,14 +113,16 @@ impl HardwareRunner {
                     (colors, mhc2s, watchdogs, st.shutdown)
                 };
 
-                if should_stop {
-                    break;
-                }
-
                 if colors.is_empty() && mhc2s.is_empty() && watchdogs.is_empty() {
+                    if should_stop {
+                        break;
+                    }
                     color_wake.notified().await;
                     continue;
                 }
+
+                // Taken `Restore` ops are processed below even when `should_stop`: breaking
+                // here would silently discard queued WCS restores (e.g. daemon exit).
 
                 if !colors.is_empty() || !mhc2s.is_empty() {
                     let b = Arc::clone(&color_backend);
@@ -199,6 +201,10 @@ impl HardwareRunner {
                     .await
                     .unwrap_or_default();
                     let _ = reply.send(findings);
+                }
+
+                if should_stop {
+                    break;
                 }
             }
         });
@@ -393,14 +399,31 @@ impl HardwareRunner {
 
     /// Stops pending hardware work, waits for any in-flight `apply_color` to finish,
     /// and restores neutral `6500K` GDI gamma ramps if `restore_gamma_on_exit` is `true`.
+    ///
+    /// When `restore_gamma_on_exit` is `false`, `reset_all()` is skipped but pending
+    /// queued `Restore` ops are still executed here (on `spawn_blocking`) so queued
+    /// MHC2/WCS restores enqueued during teardown are never discarded by the shutdown
+    /// clear. Pending `Apply` ops are discarded, as are all ops when the `true` path
+    /// already restores originals via `reset_all` (avoiding a double restore).
     pub async fn shutdown_and_restore(&mut self, restore_gamma_on_exit: bool) {
-        {
+        let pending_restores: Vec<(MonitorId, MonitorInfo)> = {
             let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
             st.shutdown = true;
             st.color_updates.clear();
-            st.mhc2_updates.clear();
+            let taken = std::mem::take(&mut st.mhc2_updates);
             st.watchdog_checks.clear();
-        }
+            if restore_gamma_on_exit {
+                Vec::new()
+            } else {
+                taken
+                    .into_iter()
+                    .filter_map(|(id, op)| match op {
+                        PendingMhc2Op::Restore { monitor } => Some((id, monitor)),
+                        PendingMhc2Op::Apply { .. } => None,
+                    })
+                    .collect()
+            }
+        };
         self.color_notify.notify_one();
 
         {
@@ -427,6 +450,18 @@ impl HardwareRunner {
                 Err(err) => {
                     warn!(error = %err, "Gamma reset task failed during exit");
                 }
+            }
+        } else if !pending_restores.is_empty() {
+            let b = Arc::clone(&self.backend);
+            let restore_task = tokio::task::spawn_blocking(move || {
+                for (id, monitor) in pending_restores {
+                    if let Err(err) = b.restore_mhc2_profile(&monitor) {
+                        warn!(monitor_id = %id.0, error = %err, "Failed restoring WCS MHC2 display profile during exit");
+                    }
+                }
+            });
+            if let Err(err) = restore_task.await {
+                warn!(error = %err, "MHC2 restore task failed during exit");
             }
         }
     }

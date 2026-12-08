@@ -76,6 +76,9 @@ impl DaemonHarness {
         Command::new(env!("CARGO_BIN_EXE_lumos"))
             .args(args)
             .env("LUMOS_IPC_PIPE", &self.pipe_name)
+            // Never trigger a real elevated custom-MHC2 install (UAC) from tests;
+            // the CLI reports the plan as skipped instead of self-spawning.
+            .env("LUMOS_NO_CUSTOM_MHC2_INSTALL", "1")
             .output()
             .expect("execute lumos cli")
     }
@@ -224,6 +227,18 @@ fn cli_help_monitors_and_invalid_modes_work_with_piped_stdio() {
                 .get("hdr_profiles_installed")
                 .is_some_and(serde_json::Value::is_boolean)
         );
+        let setup_recommended = parsed
+            .get("setup_hdr_recommended")
+            .and_then(serde_json::Value::as_bool)
+            .expect("setup_hdr_recommended boolean");
+        let setup_action = parsed
+            .get("setup_hdr_action")
+            .expect("setup_hdr_action present");
+        if setup_recommended {
+            assert_eq!(setup_action.as_str(), Some("lumos --setup-hdr"));
+        } else {
+            assert!(setup_action.is_null());
+        }
         let arr = parsed
             .get("monitors")
             .and_then(serde_json::Value::as_array)
@@ -969,6 +984,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
             .send(DaemonEvent::HdrModeChanged {
                 monitor_id: "MON_EVT_1".to_string(),
                 hdr_active: false,
+                acm_active: true,
             })
             .unwrap();
 
@@ -988,6 +1004,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         assert_eq!(lines[2]["event"], "hdr_mode_changed");
         assert_eq!(lines[2]["data"]["monitor_id"], "MON_EVT_1");
         assert_eq!(lines[2]["data"]["hdr_active"], false);
+        assert_eq!(lines[2]["data"]["acm_active"], true);
 
         // Shut down daemon pipe server -> cli events must exit cleanly with status 0.
         let _ = shutdown_tx.send(true);
@@ -1026,6 +1043,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
             .send(DaemonEvent::HdrModeChanged {
                 monitor_id: "MON_EVT_1".to_string(),
                 hdr_active: true,
+                acm_active: false,
             })
             .unwrap();
 

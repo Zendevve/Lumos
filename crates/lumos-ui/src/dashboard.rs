@@ -43,9 +43,11 @@ use crate::logic::{
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
-    CurveDragTarget, CurveEditLayer, CurveHitQuery, ScheduleCurve24h, ScheduleCurveDragTracker,
+    CurveDragTarget, CurveEditLayer, CurveHitQuery, DayNightLevels, ScheduleCurve24h,
+    ScheduleCurveDragTracker, build_day_night_levels_patch,
     build_schedule_hardware_brightness_patch, build_transition_minutes_patch,
-    parse_transition_minutes, resolve_curve_drag_target, sample_schedule_curve_24h,
+    parse_day_night_levels, parse_transition_minutes, resolve_curve_drag_target,
+    sample_schedule_curve_24h,
 };
 use crate::{icon_surface_variant, pill_button_variant, theme};
 
@@ -119,6 +121,10 @@ pub(crate) struct LumosDashboardView {
     sunrise_input: Entity<InputState>,
     sunset_input: Entity<InputState>,
     transition_input: Entity<InputState>,
+    day_kelvin_input: Entity<InputState>,
+    night_kelvin_input: Entity<InputState>,
+    day_brightness_input: Entity<InputState>,
+    night_brightness_input: Entity<InputState>,
     inputs_hydrated: bool,
     profiles: ProfilesTabState,
 
@@ -170,6 +176,10 @@ impl LumosDashboardView {
         let sunrise_input = cx.new(|cx| InputState::new(window, cx).placeholder("06:30"));
         let sunset_input = cx.new(|cx| InputState::new(window, cx).placeholder("18:00"));
         let transition_input = cx.new(|cx| InputState::new(window, cx).placeholder("45"));
+        let day_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("6500"));
+        let night_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("3400"));
+        let day_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("80"));
+        let night_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("35"));
 
         let mut subscriptions = Vec::new();
         let (profiles, profile_subs) = ProfilesTabState::new(window, cx);
@@ -208,6 +218,23 @@ impl LumosDashboardView {
                 }
             },
         ));
+
+        for levels_input in [
+            &day_kelvin_input,
+            &night_kelvin_input,
+            &day_brightness_input,
+            &night_brightness_input,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                levels_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.on_apply_day_night_levels(window, cx);
+                    }
+                },
+            ));
+        }
 
         subscriptions.push(cx.observe_in(&shared, window, |this, shared, window, cx| {
             this.on_shared_state_updated(shared, window, cx);
@@ -262,6 +289,10 @@ impl LumosDashboardView {
             sunrise_input,
             sunset_input,
             transition_input,
+            day_kelvin_input,
+            night_kelvin_input,
+            day_brightness_input,
+            night_brightness_input,
             inputs_hydrated: false,
             profiles,
             _subscriptions: subscriptions,
@@ -353,6 +384,10 @@ impl LumosDashboardView {
             &self.sunrise_input,
             &self.sunset_input,
             &self.transition_input,
+            &self.day_kelvin_input,
+            &self.night_kelvin_input,
+            &self.day_brightness_input,
+            &self.night_brightness_input,
         ]
         .into_iter()
         .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
@@ -372,6 +407,10 @@ impl LumosDashboardView {
         let sunrise_text = config.schedule.manual_sunrise.clone();
         let sunset_text = config.schedule.manual_sunset.clone();
         let transition_text = config.schedule.transition_minutes.to_string();
+        let day_kelvin_text = config.schedule.day_kelvin.to_string();
+        let night_kelvin_text = config.schedule.night_kelvin.to_string();
+        let day_brightness_text = config.schedule.day_brightness.to_string();
+        let night_brightness_text = config.schedule.night_brightness.to_string();
 
         self.lat_input
             .update(cx, |s, cx| s.set_value(lat_text, window, cx));
@@ -383,6 +422,14 @@ impl LumosDashboardView {
             .update(cx, |s, cx| s.set_value(sunset_text, window, cx));
         self.transition_input
             .update(cx, |s, cx| s.set_value(transition_text, window, cx));
+        self.day_kelvin_input
+            .update(cx, |s, cx| s.set_value(day_kelvin_text, window, cx));
+        self.night_kelvin_input
+            .update(cx, |s, cx| s.set_value(night_kelvin_text, window, cx));
+        self.day_brightness_input
+            .update(cx, |s, cx| s.set_value(day_brightness_text, window, cx));
+        self.night_brightness_input
+            .update(cx, |s, cx| s.set_value(night_brightness_text, window, cx));
     }
 
     fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
@@ -550,6 +597,34 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_transition_minutes_patch(minutes), cx);
+    }
+
+    fn on_apply_day_night_levels(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let levels = parse_day_night_levels(
+            &self.day_kelvin_input.read(cx).value(),
+            &self.night_kelvin_input.read(cx).value(),
+            &self.day_brightness_input.read(cx).value(),
+            &self.night_brightness_input.read(cx).value(),
+        );
+        match levels {
+            Ok(levels) => self.apply_day_night_levels_value(levels, cx),
+            Err(err) => {
+                self.local_feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_day_night_levels_value(&mut self, levels: DayNightLevels, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.day_kelvin = levels.day_kelvin;
+                cfg.schedule.night_kelvin = levels.night_kelvin;
+                cfg.schedule.day_brightness = levels.day_brightness;
+                cfg.schedule.night_brightness = levels.night_brightness;
+            }
+        });
+        self.send_config_patch(build_day_night_levels_patch(&levels), cx);
     }
 
     fn on_toggle_schedule_hardware_brightness(&mut self, checked: bool, cx: &mut Context<Self>) {
@@ -1019,6 +1094,7 @@ impl LumosDashboardView {
         let (apply_style, apply_border) = icon_surface_variant(false, cx);
         let (apply_manual_style, apply_manual_border) = icon_surface_variant(false, cx);
         let (apply_trans_style, apply_trans_border) = icon_surface_variant(false, cx);
+        let (apply_levels_style, apply_levels_border) = icon_surface_variant(false, cx);
 
         let active_drag = self.curve_drag.active_preview();
         let drag_caption = match active_drag {
@@ -1333,6 +1409,45 @@ impl LumosDashboardView {
                                 theme::text_muted()
                             })
                             .child(SharedString::from(drag_caption)),
+                    )
+                    // Numeric Day/Night levels (synced with the curve readouts above;
+                    // one Apply commits a single four-field schedule patch).
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.0))
+                            .child(labeled_input_field(
+                                "Day Kelvin (1000–10000)",
+                                &self.day_kelvin_input,
+                            ))
+                            .child(labeled_input_field(
+                                "Day Brightness (10–100)",
+                                &self.day_brightness_input,
+                            ))
+                            .when(preview_schedule.mode != ScheduleMode::Static, |this| {
+                                this.child(labeled_input_field(
+                                    "Night Kelvin (1000–10000)",
+                                    &self.night_kelvin_input,
+                                ))
+                                .child(labeled_input_field(
+                                    "Night Brightness (10–100)",
+                                    &self.night_brightness_input,
+                                ))
+                            })
+                            .child(
+                                Button::new("dash-apply-day-night-levels")
+                                    .compact()
+                                    .small()
+                                    .custom(apply_levels_style)
+                                    .border_1()
+                                    .border_color(apply_levels_border)
+                                    .label("Apply Levels")
+                                    .disabled(config.is_none())
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.on_apply_day_night_levels(window, cx);
+                                    })),
+                            ),
                     ),
             )
             // 2. Schedule Mode & Coordinates / Manual Times Card

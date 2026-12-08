@@ -784,8 +784,10 @@ mod tests {
         let h_line = crate::cli::format_human_event(&DaemonEvent::HdrModeChanged {
             monitor_id: "MON_A".to_string(),
             hdr_active: true,
+            acm_active: true,
         });
         assert!(h_line.contains("[hdr_mode_changed]"));
         assert!(h_line.contains("hdr_active=true"));
+        assert!(h_line.contains("acm_active=true"));
     }
 }
