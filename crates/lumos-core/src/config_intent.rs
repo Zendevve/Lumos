@@ -158,6 +158,16 @@ pub fn build_pause_on_fullscreen_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.show_hotkey_osd`.
+#[must_use]
+pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "show_hotkey_osd": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.restore_gamma_on_exit`.
 #[must_use]
 pub fn build_restore_gamma_on_exit_patch(enabled: bool) -> Value {

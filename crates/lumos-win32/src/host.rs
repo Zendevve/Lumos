@@ -39,6 +39,7 @@ pub enum Win32Event {
 pub enum Win32Control {
     UpdateTray(TrayStateUpdate),
     UpdateHotkeys(HotkeysConfig),
+    ShowToast(String),
     Shutdown,
 }
 
@@ -218,6 +219,7 @@ mod win {
 
     struct PumpState {
         tray: Option<LumosTray>,
+        osd_toast: Option<crate::osd::OsdToast>,
         hotkeys: Option<LumosHotkeys>,
         hotkeys_enabled: bool,
         hotkey_init_error: Option<String>,
@@ -259,6 +261,19 @@ mod win {
                         let _ = event_tx.send(Win32Event::HotkeyErrors(errors));
                     }
                 }
+                Win32Control::ShowToast(text) => {
+                    if pump_state.osd_toast.is_none() {
+                        match crate::osd::OsdToast::new() {
+                            Ok(toast) => pump_state.osd_toast = Some(toast),
+                            Err(err) => {
+                                warn!(error = %err, "Failed to create OSD toast window");
+                            }
+                        }
+                    }
+                    if let Some(toast) = &mut pump_state.osd_toast {
+                        toast.show(&text);
+                    }
+                }
                 Win32Control::Shutdown => {
                     pump_state.should_quit = true;
                 }
@@ -277,6 +292,7 @@ mod win {
 
         let pump_state = Rc::new(RefCell::new(PumpState {
             tray: None,
+            osd_toast: None,
             hotkeys: None,
             hotkeys_enabled: options.enable_hotkeys,
             hotkey_init_error: None,
@@ -456,6 +472,7 @@ mod win {
         let mut st = pump_state.borrow_mut();
         st.hotkeys = None;
         st.tray = None;
+        st.osd_toast = None;
     }
 }
 
@@ -496,6 +513,24 @@ mod tests {
         host.shutdown_and_join();
         // Should cleanly drain any initial foreground event without panicking
         let _ = rx.try_recv();
+    }
+
+    #[test]
+    fn win32_host_shows_osd_toast_and_shuts_down_cleanly() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let opts = Win32HostOptions {
+            enable_power_window: true,
+            enable_tray: false,
+            enable_hotkeys: false,
+            enable_window_watch: false,
+            ..Win32HostOptions::default()
+        };
+        let mut host = Win32HostHandle::spawn(opts, tx).expect("spawn Win32HostHandle");
+        host.send_control(Win32Control::ShowToast("3200K".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        host.send_control(Win32Control::ShowToast("Paused".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        host.shutdown_and_join();
     }
 
     #[test]

@@ -117,6 +117,8 @@ pub struct GeneralConfig {
     pub restore_gamma_on_exit: bool,
     pub gamma_watchdog_interval_secs: u64,
     pub extended_gamma_acknowledged: bool,
+    /// Show the transient OSD Toast after hotkey-driven state changes.
+    pub show_hotkey_osd: bool,
 }
 
 impl Default for GeneralConfig {
@@ -127,6 +129,7 @@ impl Default for GeneralConfig {
             restore_gamma_on_exit: true,
             gamma_watchdog_interval_secs: 5,
             extended_gamma_acknowledged: false,
+            show_hotkey_osd: true,
         }
     }
 }

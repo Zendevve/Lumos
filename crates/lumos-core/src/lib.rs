@@ -12,6 +12,7 @@ pub mod color_backend;
 pub mod config;
 pub mod config_intent;
 pub mod ipc;
+pub mod osd;
 pub mod schedule;
 pub mod solar;
 pub mod state;

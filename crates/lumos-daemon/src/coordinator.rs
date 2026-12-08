@@ -14,6 +14,7 @@ use lumos_core::ipc::{
     PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
     UpdateConfigParams,
 };
+use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::state::{
     DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, ResolvedMonitorState,
@@ -1337,8 +1338,31 @@ impl Coordinator {
         self.sync_tray_and_events();
     }
 
+    /// Primary Monitor (kelvin, brightness percent) snapshot for OSD change detection.
+    fn hotkey_osd_snapshot(&self) -> (u32, u8) {
+        let Some(mon) = self
+            .monitors
+            .iter()
+            .find(|m| m.info.is_primary)
+            .or_else(|| self.monitors.first())
+        else {
+            return (6500, 100);
+        };
+        let kelvin = mon
+            .resolved
+            .target
+            .kelvin
+            .round()
+            .clamp(MIN_KELVIN, MAX_KELVIN) as u32;
+        let percent = mon.resolved.target.hw_brightness.unwrap_or_else(|| {
+            (mon.resolved.target.sw_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
+        });
+        (kelvin, percent.min(100))
+    }
+
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
         self.gain_trigger_interactive = true;
+        let osd_before = self.hotkey_osd_snapshot();
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1477,6 +1501,38 @@ impl Coordinator {
 
         self.reconcile_monitors_inner(false, false, interactive);
         self.sync_tray_and_events();
+
+        if self.config.general.show_hotkey_osd {
+            let (kelvin_after, percent_after) = self.hotkey_osd_snapshot();
+            let outcome = match action {
+                HotkeyAction::TogglePause => {
+                    if self.state_machine.pause.is_some() {
+                        Some(HotkeyOsdOutcome::Paused)
+                    } else {
+                        Some(HotkeyOsdOutcome::Resumed {
+                            kelvin: kelvin_after,
+                        })
+                    }
+                }
+                HotkeyAction::TempWarmer | HotkeyAction::TempCooler => {
+                    (kelvin_after != osd_before.0).then_some(HotkeyOsdOutcome::Temperature {
+                        kelvin: kelvin_after,
+                    })
+                }
+                HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
+                    (percent_after != osd_before.1).then_some(HotkeyOsdOutcome::Brightness {
+                        percent: percent_after,
+                    })
+                }
+            };
+            if let Some(outcome) = outcome
+                && let Some(host) = &self.win32_host
+            {
+                let text = format_hotkey_osd_text(outcome);
+                debug!(%text, "Showing OSD toast for hotkey action");
+                host.send_control(Win32Control::ShowToast(text));
+            }
+        }
     }
 
     async fn handle_rpc(&mut self, rpc: IncomingRpc) {

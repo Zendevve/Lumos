@@ -407,6 +407,7 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_clear_slot: fn(&mut V, HotkeySlot, &mut Window, &mut Context<V>),
     pub on_reset_hotkeys: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_toggle_autostart: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_toggle_hotkey_osd: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_fullscreen: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_restore_gamma: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_set_watchdog_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
@@ -441,6 +442,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     };
 
     let autostart = config.is_some_and(|c| c.general.autostart);
+    let show_hotkey_osd = config.is_some_and(|c| c.general.show_hotkey_osd);
     let pause_fullscreen = config.is_some_and(|c| c.automation.pause_on_fullscreen);
     let restore_gamma = config.is_some_and(|c| c.general.restore_gamma_on_exit);
     let watchdog_secs = config.map_or(5, |c| c.general.gamma_watchdog_interval_secs);
@@ -672,6 +674,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
 
     let on_reset_hotkeys = cb.on_reset_hotkeys;
     let on_toggle_autostart = cb.on_toggle_autostart;
+    let on_toggle_hotkey_osd = cb.on_toggle_hotkey_osd;
     let on_toggle_fullscreen = cb.on_toggle_fullscreen;
     let on_toggle_restore_gamma = cb.on_toggle_restore_gamma;
     let on_set_watchdog_interval = cb.on_set_watchdog_interval;
@@ -916,6 +919,44 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_autostart(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // OSD Toast after hotkey actions
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Hotkey OSD Toast"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Briefly show the resulting state on screen after a hotkey action"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("dash-sys-hotkey-osd")
+                                .checked(show_hotkey_osd)
+                                .disabled(config.is_none())
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle_hotkey_osd(this, *checked, window, cx);
                                 })),
                         ),
                 )

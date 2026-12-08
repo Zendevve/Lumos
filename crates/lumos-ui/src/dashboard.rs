@@ -1763,6 +1763,24 @@ impl LumosDashboardView {
         self.send_config_patch(build_autostart_patch(checked), cx);
     }
 
+    fn on_toggle_hotkey_osd(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.show_hotkey_osd = checked;
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_show_hotkey_osd_patch(checked),
+            cx,
+        );
+    }
+
     fn on_toggle_fullscreen(
         &mut self,
         checked: bool,
@@ -1879,6 +1897,7 @@ impl LumosDashboardView {
                 on_clear_slot: Self::on_clear_hotkey_slot,
                 on_reset_hotkeys: Self::on_reset_hotkeys_defaults,
                 on_toggle_autostart: Self::on_toggle_autostart,
+                on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
                 on_toggle_fullscreen: Self::on_toggle_fullscreen,
                 on_toggle_restore_gamma: Self::on_toggle_restore_gamma,
                 on_set_watchdog_interval: Self::on_set_watchdog_interval,

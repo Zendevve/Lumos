@@ -10,6 +10,7 @@ pub mod autostart;
 pub mod flyout;
 pub mod host;
 pub mod hotkey;
+pub mod osd;
 pub mod pipe;
 pub mod power_events;
 pub mod tray;
