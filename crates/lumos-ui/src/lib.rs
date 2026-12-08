@@ -1222,6 +1222,7 @@ impl LumosFlyoutView {
                             .border_1()
                             .border_color(dash_border)
                             .icon(IconName::LayoutDashboard)
+                            .tooltip("Open Dashboard")
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 let shared = this.shared.clone();
                                 open_or_focus_dashboard(&shared, cx);
@@ -1238,6 +1239,11 @@ impl LumosFlyoutView {
                                 IconName::ChevronLeft
                             } else {
                                 IconName::Settings
+                            })
+                            .tooltip(if self.settings_open {
+                                "Close Settings"
+                            } else {
+                                "Open Settings"
                             })
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 if this.settings_open {
