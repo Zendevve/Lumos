@@ -12,5 +12,5 @@
 
 1. **Sprint 1 (`lumos-core`):** `color.rs`, `solar.rs`, `schedule.rs`, `state.rs`, `config.rs`, `ipc.rs` with 100% deterministic unit tests.
 2. **Sprint 2 (`lumos-display`):** `QueryDisplayConfig` topology & HDR detection, worker-threaded GDI gamma + readback, `dxva2` DDC/CI with `EepromGuard`, WMI laptop brightness, `GdiIcmGammaRange` unlock helper.
-3. **Sprint 3 (`lumos-win32` + `lumos-daemon`):** Message-only HWND power/display events, `SetWinEventHook` fullscreen/app detector, Named Pipe JSON-RPC server, tray icon + hotkeys, 5 s gamma watchdog, clean neutral restore on exit.
+3. **Sprint 3 (`lumos-win32` + `lumos-daemon`):** Hidden top-level tool window (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, no taskbar presence) for power/display/session events — a top-level HWND is required for `WTSRegisterSessionNotification` and the `TaskbarCreated` broadcast — `SetWinEventHook` fullscreen/app detector, Named Pipe JSON-RPC server, tray icon + hotkeys, 5 s gamma watchdog, clean neutral restore on exit.
 4. **Sprint 4 (`lumos-ui`):** Frameless DPI-scaled GPUI tray flyout, Named Pipe live sync, monitor tabs, live Kelvin & debounced DDC sliders, settings drawer, 15 s idle teardown.
