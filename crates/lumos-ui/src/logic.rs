@@ -27,6 +27,15 @@ pub const HARDWARE_DEBOUNCE_MS: u64 = lumos_core::state::EEPROM_SLIDER_DEBOUNCE_
 pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
 pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
 
+/// Collapses a Phase 4 motion duration to instant (`0 ms`) when Reduced
+/// Motion is on, otherwise returns the base duration unchanged (ADR-0008).
+/// The flag comes from the Windows client-area animation setting, read once
+/// at UI startup; there is no Lumos config toggle for it.
+#[must_use]
+pub fn effective_motion_duration(reduced_motion: bool, base: Duration) -> Duration {
+    if reduced_motion { Duration::ZERO } else { base }
+}
+
 /// Selected target in the monitor pill bar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TargetSelection {
@@ -1761,6 +1770,30 @@ mod tests {
                 &TargetSelection::Monitor("m_hdr".into())
             )
             .enabled
+        );
+    }
+
+    #[test]
+    fn reduced_motion_collapses_duration_to_instant() {
+        assert_eq!(
+            effective_motion_duration(true, Duration::from_millis(120)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            effective_motion_duration(true, Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn without_reduced_motion_duration_passes_through() {
+        assert_eq!(
+            effective_motion_duration(false, Duration::from_millis(120)),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            effective_motion_duration(false, Duration::ZERO),
+            Duration::ZERO
         );
     }
 }

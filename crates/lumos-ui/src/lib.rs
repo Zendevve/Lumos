@@ -119,6 +119,13 @@ pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::err
             let (ipc_bridge, mut ipc_rx) = IpcBridge::spawn();
             let shared = cx.new(|_| UiSharedState::new(ui_guard, ipc_bridge, target));
 
+            // GPUI honors this for one-shot `with_animation` calls (renders
+            // the end state immediately); Phase 4 durations additionally
+            // collapse through `logic::effective_motion_duration`.
+            let reduced_motion = shared.read(cx).reduced_motion;
+            cx.set_reduce_motion(reduced_motion);
+            info!(reduced_motion, "Reduced Motion read from Windows setting");
+
             let shared_ipc = shared.clone();
             cx.spawn(async move |cx| {
                 while let Some(ev) = ipc_rx.next().await {
