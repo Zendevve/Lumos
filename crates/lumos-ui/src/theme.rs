@@ -30,6 +30,14 @@ pub fn bg_active_surface() -> Hsla {
     rgb(0x23232C).into()
 }
 
+/// `#32323D` — pressed shade one step above [`bg_active_surface`] for buttons
+/// resting on [`bg_elevated`] (their hover shade is `bg_active_surface`, so
+/// the pressed shade must sit one step higher again). Same hex as
+/// [`border_strong`]: the next existing step of the palette, not a new color.
+pub fn bg_pressed_surface() -> Hsla {
+    rgb(0x32323D).into()
+}
+
 /// `#24242B` — subtle 1px hairline border.
 pub fn border_hairline() -> Hsla {
     rgb(0x24242B).into()
@@ -58,6 +66,29 @@ pub fn text_muted() -> Hsla {
 /// `#F5A623` — warm amber accent (strictly for warm temperature & sunset indicators).
 pub fn accent_warm() -> Hsla {
     rgb(0xF5A623).into()
+}
+
+/// `accent_warm` lightened one step — hover shade for the warm-accent unlock
+/// button, whose base is already the saturated accent (no neutral ladder step
+/// applies). Pressed shade is [`accent_warm_active`], one further step up.
+pub fn accent_warm_hover() -> Hsla {
+    lighten(accent_warm(), 0.07)
+}
+
+/// `accent_warm` lightened two steps — pressed (`active`) shade for the
+/// warm-accent unlock button. Strictly lighter than [`accent_warm_hover`]
+/// so press never paints the hover color (#20).
+pub fn accent_warm_active() -> Hsla {
+    lighten(accent_warm(), 0.14)
+}
+
+fn lighten(color: Hsla, delta: f32) -> Hsla {
+    Hsla {
+        h: color.h,
+        s: color.s,
+        l: (color.l + delta).min(0.85),
+        a: color.a,
+    }
 }
 
 /// `#7CC4FA` — cool sky accent (strictly for cool temperature & daylight/auto indicators).
@@ -126,4 +157,29 @@ pub fn apply_lumos_theme(cx: &mut App) {
         let tokens = theme.semantic_tokens();
         theme.apply_semantic_tokens(&tokens);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Press-shade ordering lock (#20): on every neutral variant the pressed
+    /// (`active`) shade sits strictly one step above the `hover` shade on the
+    /// surface ladder below, so press can never collapse back to hover.
+    /// The sidebar pairs are (`bg_elevated`, `bg_active_surface`); variants
+    /// resting on `bg_elevated` use (`bg_active_surface`, `bg_pressed_surface`)
+    /// so their hover still lightens from rest.
+    #[test]
+    fn neutral_surface_ladder_steps_hover_to_active() {
+        assert!(bg_canvas().l < bg_card().l);
+        assert!(bg_card().l < bg_elevated().l);
+        assert!(bg_elevated().l < bg_active_surface().l);
+        assert!(bg_active_surface().l < bg_pressed_surface().l);
+    }
+
+    #[test]
+    fn accent_warm_press_shades_step_above_base() {
+        assert!(accent_warm().l < accent_warm_hover().l);
+        assert!(accent_warm_hover().l < accent_warm_active().l);
+    }
 }
