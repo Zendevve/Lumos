@@ -101,19 +101,6 @@ impl DashboardTab {
             Self::HotkeysAndSystem => IconName::Settings2,
         }
     }
-
-    /// Stable per-tab key for the content crossfade animation (#23): the
-    /// animation element's id changes with the tab, so GPUI starts a fresh
-    /// one-shot fade for the newly selected pane instead of keeping the
-    /// previous pane's completed state.
-    fn crossfade_key(self) -> usize {
-        match self {
-            Self::Schedule => 0,
-            Self::Displays => 1,
-            Self::ProfilesAndApps => 2,
-            Self::HotkeysAndSystem => 3,
-        }
-    }
 }
 
 pub(crate) struct LumosDashboardView {
@@ -2079,10 +2066,7 @@ impl Render for LumosDashboardView {
                                     // keyed by the active tab so rapid switching
                                     // retargets; no translate/scale, no layout shift.
                                     .with_animation(
-                                        (
-                                            "lumos-dashboard-tab-content",
-                                            self.active_tab.crossfade_key(),
-                                        ),
+                                        self.active_tab.id(),
                                         Animation::new(dashboard_tab_crossfade_duration(
                                             reduced_motion,
                                         ))
