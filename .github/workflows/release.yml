@@ -49,6 +49,8 @@ jobs:
 
       - name: Smoke-test packaged binary
         shell: pwsh
+        env:
+          ZIP_NAME: ${{ steps.ver.outputs.zip }}
         run: |
           Expand-Archive $env:ZIP_NAME -DestinationPath smoke -Force
           $out = & ./smoke/lumos.exe cli monitors --json
