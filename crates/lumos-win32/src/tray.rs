@@ -9,6 +9,7 @@ use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem}
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::Win32Error;
+use crate::ui_instance::UiWakeTarget;
 
 const OPEN_UI_DEBOUNCE: Duration = Duration::from_millis(500);
 const MAX_TRAY_TOOLTIP_CHARS: usize = 120;
@@ -171,6 +172,7 @@ fn is_taskbar_present() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenUi,
+    OpenDashboard,
     Pause15m,
     Pause1h,
     PauseUntilSunrise,
@@ -253,11 +255,30 @@ pub fn create_default_tray_icon() -> Result<Icon, Win32Error> {
         .map_err(|e| Win32Error::Platform(format!("failed to create tray icon: {e}")))
 }
 
+/// Returns the CLI flags passed when launching the `--ui` process for `target`.
+#[must_use]
+pub fn ui_launch_args(target: UiWakeTarget) -> &'static [&'static str] {
+    match target {
+        UiWakeTarget::Flyout => &["--ui"],
+        UiWakeTarget::Dashboard => &["--ui", "--dashboard"],
+    }
+}
+
 /// Spawns `lumos.exe --ui` as a detached child process when left-clicking the tray or choosing Open Lumos,
 /// or wakes an already-running hidden `--ui` process inside its 15 s idle grace window.
 pub fn launch_ui_process() -> Result<(), Win32Error> {
+    launch_ui_surface(UiWakeTarget::Flyout)
+}
+
+/// Spawns `lumos.exe --ui --dashboard` as a detached child process when choosing Open Dashboard,
+/// or signals an already-running `--ui` process to open and focus its Dashboard window.
+pub fn launch_dashboard_process() -> Result<(), Win32Error> {
+    launch_ui_surface(UiWakeTarget::Dashboard)
+}
+
+fn launch_ui_surface(target: UiWakeTarget) -> Result<(), Win32Error> {
     crate::flyout::allow_ui_foreground_activation(None);
-    if crate::ui_instance::try_signal_existing_ui() {
+    if crate::ui_instance::try_signal_existing_ui_for(target) {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| {
@@ -266,7 +287,7 @@ pub fn launch_ui_process() -> Result<(), Win32Error> {
         ))
     })?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--ui")
+    cmd.args(ui_launch_args(target))
         .env("LUMOS_NO_ATTACH_CONSOLE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -288,6 +309,7 @@ pub fn launch_ui_process() -> Result<(), Win32Error> {
 pub struct LumosTray {
     tray: TrayIcon,
     open_id: MenuId,
+    dashboard_id: MenuId,
     pause_15m: CheckMenuItem,
     pause_1h: CheckMenuItem,
     pause_sunrise: CheckMenuItem,
@@ -295,6 +317,7 @@ pub struct LumosTray {
     return_to_auto: MenuItem,
     exit_id: MenuId,
     last_open_ui: Cell<Option<Instant>>,
+    last_open_dashboard: Cell<Option<Instant>>,
     tooltip_sync: RefCell<TooltipSyncState>,
 }
 
@@ -303,6 +326,8 @@ impl LumosTray {
     pub fn new(initial: &TrayStateUpdate) -> Result<Self, Win32Error> {
         let menu = Menu::new();
         let open_item = MenuItem::with_id("lumos_open_ui", "Open Lumos", true, None);
+        let dashboard_item =
+            MenuItem::with_id("lumos_open_dashboard", "Open Dashboard", true, None);
         let pause_15m = CheckMenuItem::with_id("lumos_pause_15m", "Pause 15m", true, false, None);
         let pause_1h = CheckMenuItem::with_id("lumos_pause_1h", "Pause 1h", true, false, None);
         let pause_sunrise = CheckMenuItem::with_id(
@@ -323,6 +348,7 @@ impl LumosTray {
 
         menu.append_items(&[
             &open_item,
+            &dashboard_item,
             &sep1,
             &pause_15m,
             &pause_1h,
@@ -335,6 +361,7 @@ impl LumosTray {
         .map_err(|e| Win32Error::Platform(format!("failed to construct tray menu: {e}")))?;
 
         let open_id = open_item.id().clone();
+        let dashboard_id = dashboard_item.id().clone();
         let exit_id = exit_item.id().clone();
         let icon = create_default_tray_icon()?;
         let initial_tooltip = format_tray_tooltip(&initial.tooltip);
@@ -356,6 +383,7 @@ impl LumosTray {
         let this = Self {
             tray,
             open_id,
+            dashboard_id,
             pause_15m,
             pause_1h,
             pause_sunrise,
@@ -363,21 +391,38 @@ impl LumosTray {
             return_to_auto,
             exit_id,
             last_open_ui: Cell::new(None),
+            last_open_dashboard: Cell::new(None),
             tooltip_sync: RefCell::new(TooltipSyncState::new(initial_tooltip, taskbar_present)),
         };
         this.apply_menu_state(initial);
         Ok(this)
     }
 
-    fn record_open_ui(&self, actions: &mut Vec<TrayAction>) {
+    fn record_debounced(
+        slot: &Cell<Option<Instant>>,
+        action: TrayAction,
+        actions: &mut Vec<TrayAction>,
+    ) {
         let now = Instant::now();
-        if let Some(prev) = self.last_open_ui.get()
+        if let Some(prev) = slot.get()
             && now.duration_since(prev) < OPEN_UI_DEBOUNCE
         {
             return;
         }
-        self.last_open_ui.set(Some(now));
-        actions.push(TrayAction::OpenUi);
+        slot.set(Some(now));
+        actions.push(action);
+    }
+
+    fn record_open_ui(&self, actions: &mut Vec<TrayAction>) {
+        Self::record_debounced(&self.last_open_ui, TrayAction::OpenUi, actions);
+    }
+
+    fn record_open_dashboard(&self, actions: &mut Vec<TrayAction>) {
+        Self::record_debounced(
+            &self.last_open_dashboard,
+            TrayAction::OpenDashboard,
+            actions,
+        );
     }
 
     fn apply_menu_state(&self, update: &TrayStateUpdate) {
@@ -542,6 +587,8 @@ impl LumosTray {
             let id = evt.id();
             if id == &self.open_id {
                 self.record_open_ui(&mut actions);
+            } else if id == &self.dashboard_id {
+                self.record_open_dashboard(&mut actions);
             } else if id == self.pause_15m.id() {
                 actions.push(TrayAction::Pause15m);
             } else if id == self.pause_1h.id() {
@@ -752,5 +799,25 @@ mod tests {
             "startup tray creation and state sync must not emit warning logs: {:?}",
             *warnings.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn ui_launch_args_route_flyout_and_dashboard() {
+        assert_eq!(ui_launch_args(UiWakeTarget::Flyout), &["--ui"]);
+        assert_eq!(
+            ui_launch_args(UiWakeTarget::Dashboard),
+            &["--ui", "--dashboard"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_dashboard_tray_debounce_is_independent_from_open_ui() {
+        let tray = LumosTray::new(&TrayStateUpdate::default()).expect("create tray");
+        let mut actions = Vec::new();
+        tray.record_open_ui(&mut actions);
+        tray.record_open_dashboard(&mut actions);
+        tray.record_open_dashboard(&mut actions);
+        assert_eq!(actions, vec![TrayAction::OpenUi, TrayAction::OpenDashboard]);
     }
 }

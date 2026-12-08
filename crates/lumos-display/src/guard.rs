@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use lumos_core::config::DdcciConfig;
-use lumos_core::state::EepromGuardState;
+use lumos_core::state::{EepromGuardState, RgbGainGuardState};
 use tracing::warn;
 
 use crate::{DisplayError, MonitorId};
@@ -128,6 +128,83 @@ impl HardwareBrightnessGuard {
 
         Err(last_err.unwrap_or_else(|| {
             DisplayError::BackendFailure("hardware brightness write failed with no error".into())
+        }))
+    }
+}
+
+/// Manages per-monitor [`RgbGainGuardState`] and retry budgets around
+/// Hardware RGB Gain writes, mirroring [`HardwareBrightnessGuard`] with its
+/// own cooldown clock (ADR-0007).
+#[derive(Debug, Clone)]
+pub struct HardwareRgbGainGuard {
+    config: DdcciConfig,
+    per_monitor: BTreeMap<MonitorId, RgbGainGuardState>,
+}
+
+impl Default for HardwareRgbGainGuard {
+    fn default() -> Self {
+        Self::new(DdcciConfig::default())
+    }
+}
+
+impl HardwareRgbGainGuard {
+    pub fn new(config: DdcciConfig) -> Self {
+        Self {
+            config,
+            per_monitor: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_config(&mut self, config: DdcciConfig) {
+        self.config = config;
+    }
+
+    /// Executes `write_fn` with `[u8; 3]` percent only if the gain guard
+    /// permits, retrying transient failures and recording only on success.
+    pub fn write_guarded_with_config<F>(
+        &mut self,
+        monitor_id: &MonitorId,
+        target_percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+        mut write_fn: F,
+    ) -> Result<HardwareWriteStatus, DisplayError>
+    where
+        F: FnMut([u8; 3]) -> Result<(), DisplayError>,
+    {
+        let cfg = config_override.unwrap_or(&self.config);
+        let clamped = target_percent.map(|v| v.min(100));
+        let guard = self.per_monitor.entry(monitor_id.clone()).or_default();
+
+        if !guard.should_write(clamped, now, is_interactive_commit, cfg) {
+            return Ok(HardwareWriteStatus::SkippedByGuard);
+        }
+
+        let max_attempts = cfg.max_retries.saturating_add(1);
+        let mut last_err = None;
+        for attempt in 1..=max_attempts {
+            match write_fn(clamped) {
+                Ok(()) => {
+                    guard.record_write(clamped, now);
+                    return Ok(HardwareWriteStatus::Written { attempts: attempt });
+                }
+                Err(err) => {
+                    warn!(
+                        monitor_id = %monitor_id.0,
+                        attempt,
+                        max_attempts,
+                        target = ?clamped,
+                        error = %err,
+                        "Hardware RGB gain write failed"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            DisplayError::BackendFailure("hardware RGB gain write failed with no error".into())
         }))
     }
 }

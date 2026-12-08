@@ -27,8 +27,78 @@ pub enum PipeMessage {
     Event(DaemonEvent),
 }
 
+/// Outcome of streaming daemon events via [`stream_events_sync`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventStreamOutcome {
+    /// Stopped via [`PipeStopHandle::stop`] or callback returning `Ok(false)`.
+    Stopped,
+    /// Daemon closed the Named Pipe cleanly (`EOF` or `BrokenPipe`).
+    Disconnected,
+    /// Daemon rejected `subscribe_events` with a JSON-RPC error.
+    SubscribeRejected(RpcError),
+}
+
+/// Thread-safe handle used to cancel an active [`stream_events_sync`] loop (for example from `Ctrl+C`).
+#[derive(Debug, Clone)]
+pub struct PipeStopHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl PipeStopHandle {
+    /// Signals the paired [`PipeStopSignal`] to exit promptly.
+    pub fn stop(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+/// Receiver paired with [`PipeStopHandle`] for [`stream_events_sync`].
+#[derive(Debug)]
+pub struct PipeStopSignal {
+    rx: watch::Receiver<bool>,
+}
+
+/// Creates a paired stop handle and signal for [`stream_events_sync`].
+#[must_use]
+pub fn event_stream_stop_pair() -> (PipeStopHandle, PipeStopSignal) {
+    let (tx, rx) = watch::channel(false);
+    (PipeStopHandle { tx }, PipeStopSignal { rx })
+}
+
 #[cfg(windows)]
-pub use win::{PipeClient, PipeServer, send_command_sync};
+pub use win::{PipeClient, PipeServer, SyncPipeClient, send_command_sync, stream_events_sync};
+
+#[cfg(not(windows))]
+pub struct SyncPipeClient;
+
+#[cfg(not(windows))]
+impl SyncPipeClient {
+    pub fn connect(_pipe_name: &str, _timeout: Duration) -> Result<Self, Win32Error> {
+        Err(Win32Error::Ipc(
+            "Windows Named Pipes are only supported on Windows".to_string(),
+        ))
+    }
+
+    pub fn call(&mut self, _cmd: LumosCommand) -> Result<JsonRpcResponse, Win32Error> {
+        Err(Win32Error::Ipc(
+            "Windows Named Pipes are only supported on Windows".to_string(),
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn stream_events_sync<F>(
+    _pipe_name: &str,
+    _connect_timeout: Duration,
+    _stop: PipeStopSignal,
+    _on_event: F,
+) -> Result<EventStreamOutcome, Win32Error>
+where
+    F: FnMut(DaemonEvent) -> Result<bool, Win32Error>,
+{
+    Err(Win32Error::Ipc(
+        "Windows Named Pipes are only supported on Windows".to_string(),
+    ))
+}
 
 #[cfg(not(windows))]
 pub struct PipeServer;
@@ -392,13 +462,27 @@ mod win {
         is_shutdown
     }
 
+    fn is_pipe_disconnect(err: &io::Error) -> bool {
+        const ERROR_BROKEN_PIPE: i32 = 109;
+        const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+        err.kind() == io::ErrorKind::BrokenPipe
+            || matches!(
+                err.raw_os_error(),
+                Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+            )
+    }
+
     async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         reader: &mut R,
         out: &mut String,
     ) -> io::Result<usize> {
         let mut raw = Vec::new();
         let mut limited = reader.take((MAX_IPC_LINE_BYTES + 1) as u64);
-        let n = limited.read_until(b'\n', &mut raw).await?;
+        let n = match limited.read_until(b'\n', &mut raw).await {
+            Ok(n) => n,
+            Err(err) if raw.is_empty() && is_pipe_disconnect(&err) => return Ok(0),
+            Err(err) => return Err(err),
+        };
         if n == 0 {
             return Ok(0);
         }
@@ -522,6 +606,46 @@ mod win {
         }
     }
 
+    /// Synchronous Named Pipe JSON-RPC 2.0 session reusing a single connection and
+    /// minimal `current_thread` Tokio runtime across one or more sequential RPCs.
+    pub struct SyncPipeClient {
+        rt: tokio::runtime::Runtime,
+        client: PipeClient,
+        timeout: Duration,
+    }
+
+    impl SyncPipeClient {
+        /// Connects to `pipe_name` within `timeout`.
+        pub fn connect(pipe_name: &str, timeout: Duration) -> Result<Self, Win32Error> {
+            let rt = build_ipc_runtime()?;
+            let client = rt.block_on(async {
+                tokio::time::timeout(timeout, PipeClient::connect(pipe_name))
+                    .await
+                    .map_err(|_| timeout_err(pipe_name, timeout))?
+            })?;
+            Ok(Self {
+                rt,
+                client,
+                timeout,
+            })
+        }
+
+        /// Executes a single RPC command over the connected session within the configured timeout.
+        pub fn call(&mut self, cmd: LumosCommand) -> Result<JsonRpcResponse, Win32Error> {
+            let timeout = self.timeout;
+            self.rt.block_on(async {
+                tokio::time::timeout(timeout, self.client.call(cmd))
+                    .await
+                    .map_err(|_| {
+                        Win32Error::Timeout(format!(
+                            "IPC request timed out after {} ms",
+                            timeout.as_millis()
+                        ))
+                    })?
+            })
+        }
+    }
+
     /// Sends a single JSON-RPC command synchronously using a minimal `current_thread` Tokio runtime
     /// (designed for sub-5 ms `lumos cli` invocations).
     pub fn send_command_sync(
@@ -529,25 +653,91 @@ mod win {
         cmd: LumosCommand,
         timeout: Duration,
     ) -> Result<JsonRpcResponse, Win32Error> {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let mut session = SyncPipeClient::connect(pipe_name, timeout)?;
+        session.call(cmd)
+    }
+
+    /// Subscribes to `subscribe_events` and delivers live [`DaemonEvent`]s until `stop` triggers,
+    /// `on_event` returns `Ok(false)`, or the daemon pipe disconnects cleanly.
+    pub fn stream_events_sync<F>(
+        pipe_name: &str,
+        connect_timeout: Duration,
+        mut stop: PipeStopSignal,
+        mut on_event: F,
+    ) -> Result<EventStreamOutcome, Win32Error>
+    where
+        F: FnMut(DaemonEvent) -> Result<bool, Win32Error>,
+    {
+        let rt = build_ipc_runtime()?;
+        rt.block_on(async move {
+            if *stop.rx.borrow() {
+                return Ok(EventStreamOutcome::Stopped);
+            }
+
+            let mut client = tokio::select! {
+                biased;
+                _ = wait_stop(&mut stop.rx) => return Ok(EventStreamOutcome::Stopped),
+                res = tokio::time::timeout(connect_timeout, PipeClient::connect(pipe_name)) => {
+                    res.map_err(|_| timeout_err(pipe_name, connect_timeout))??
+                }
+            };
+
+            let sub_resp = tokio::select! {
+                biased;
+                _ = wait_stop(&mut stop.rx) => return Ok(EventStreamOutcome::Stopped),
+                res = tokio::time::timeout(connect_timeout, client.call(LumosCommand::SubscribeEvents)) => {
+                    res.map_err(|_| timeout_err(pipe_name, connect_timeout))??
+                }
+            };
+
+            if let Some(err) = sub_resp.error {
+                return Ok(EventStreamOutcome::SubscribeRejected(err));
+            }
+
+            loop {
+                if *stop.rx.borrow() {
+                    return Ok(EventStreamOutcome::Stopped);
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_stop(&mut stop.rx) => return Ok(EventStreamOutcome::Stopped),
+                    msg = client.read_message() => {
+                        match msg? {
+                            Some(PipeMessage::Event(evt)) => {
+                                if !on_event(evt)? {
+                                    return Ok(EventStreamOutcome::Stopped);
+                                }
+                            }
+                            Some(PipeMessage::Response(_)) => {}
+                            None => return Ok(EventStreamOutcome::Disconnected),
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn build_ipc_runtime() -> Result<tokio::runtime::Runtime, Win32Error> {
+        tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()
-            .map_err(|e| Win32Error::Ipc(format!("failed to create Tokio IPC runtime: {e}")))?;
+            .map_err(|e| Win32Error::Ipc(format!("failed to create Tokio IPC runtime: {e}")))
+    }
 
-        rt.block_on(async move {
-            tokio::time::timeout(timeout, async {
-                let mut client = PipeClient::connect(pipe_name).await?;
-                client.call(cmd).await
-            })
-            .await
-            .map_err(|_| {
-                Win32Error::Timeout(format!(
-                    "IPC call to '{pipe_name}' timed out after {} ms",
-                    timeout.as_millis()
-                ))
-            })?
-        })
+    fn timeout_err(pipe_name: &str, timeout: Duration) -> Win32Error {
+        Win32Error::Timeout(format!(
+            "IPC call to '{pipe_name}' timed out after {} ms",
+            timeout.as_millis()
+        ))
+    }
+
+    async fn wait_stop(stop_rx: &mut watch::Receiver<bool>) {
+        while !*stop_rx.borrow() {
+            if stop_rx.changed().await.is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -625,6 +815,7 @@ mod tests {
         let evt = DaemonEvent::HdrModeChanged {
             monitor_id: "TEST_MON".to_string(),
             hdr_active: true,
+            acm_active: false,
         };
         events_tx.send(evt.clone()).unwrap();
 
@@ -763,5 +954,106 @@ mod tests {
         let _ = shutdown_tx.send(true);
         coord_handle.await.unwrap();
         srv_handle.await.unwrap();
+    }
+
+    #[test]
+    fn sync_pipe_client_and_event_stream_handle_events_stop_and_disconnect() {
+        let pipe_name = unique_pipe_name("stream_sync");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (events_tx, _) = broadcast::channel::<DaemonEvent>(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (rpc_tx, mut rpc_rx) = mpsc::channel::<IncomingRpc>(16);
+
+        let server = rt.block_on(async { PipeServer::bind(&pipe_name).expect("bind pipe") });
+        let srv_events = events_tx.clone();
+        let server_thread = std::thread::spawn(move || {
+            rt.block_on(async move {
+                let coord = tokio::spawn(async move {
+                    while let Some(req) = rpc_rx.recv().await {
+                        match req.command {
+                            LumosCommand::GetStatus => {
+                                let _ = req.reply.send(Ok(serde_json::json!({ "step": 1 })));
+                            }
+                            LumosCommand::GetConfig => {
+                                let _ = req.reply.send(Ok(serde_json::json!({ "step": 2 })));
+                            }
+                            _ => {
+                                let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                            }
+                        }
+                    }
+                });
+                server.run(rpc_tx, srv_events, shutdown_rx).await.unwrap();
+                drop(coord);
+            });
+        });
+
+        // 1. SyncPipeClient reuses one connection across multiple RPC calls.
+        let mut sync_client =
+            SyncPipeClient::connect(&pipe_name, Duration::from_secs(2)).expect("sync connect");
+        assert_eq!(
+            sync_client.call(LumosCommand::GetStatus).unwrap().result,
+            Some(serde_json::json!({ "step": 1 }))
+        );
+        assert_eq!(
+            sync_client.call(LumosCommand::GetConfig).unwrap().result,
+            Some(serde_json::json!({ "step": 2 }))
+        );
+        drop(sync_client);
+
+        // 2. stream_events_sync delivers live events and stops promptly on PipeStopHandle::stop().
+        let (stop_tx, stop_rx) = event_stream_stop_pair();
+        let stop_trigger = stop_tx.clone();
+        let events_sender = events_tx.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = std::sync::Arc::clone(&seen);
+
+        let emitter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = events_sender.send(DaemonEvent::HdrModeChanged {
+                monitor_id: "MON_STREAM".to_string(),
+                hdr_active: true,
+                acm_active: true,
+            });
+            std::thread::sleep(Duration::from_millis(80));
+            stop_trigger.stop();
+        });
+
+        let outcome = stream_events_sync(&pipe_name, Duration::from_secs(2), stop_rx, move |evt| {
+            seen_cb.lock().unwrap().push(evt);
+            Ok(true)
+        })
+        .expect("stream_events_sync should stop cleanly");
+        assert_eq!(outcome, EventStreamOutcome::Stopped);
+        emitter.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // 3. stream_events_sync exits cleanly with Disconnected when server shuts down.
+        let (_stop_tx2, stop_rx2) = event_stream_stop_pair();
+        let shutdown_trigger = shutdown_tx.clone();
+        let events_sender2 = events_tx.clone();
+        let disconnect_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = events_sender2.send(DaemonEvent::TopologyChanged { monitors: vec![] });
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = shutdown_trigger.send(true);
+        });
+
+        let mut seen2 = Vec::new();
+        let outcome2 = stream_events_sync(&pipe_name, Duration::from_secs(2), stop_rx2, |evt| {
+            seen2.push(evt);
+            Ok(true)
+        })
+        .expect("stream_events_sync should exit cleanly on disconnect");
+        assert_eq!(outcome2, EventStreamOutcome::Disconnected);
+        assert_eq!(seen2.len(), 1);
+
+        disconnect_thread.join().unwrap();
+        drop(events_tx);
+        server_thread.join().unwrap();
     }
 }

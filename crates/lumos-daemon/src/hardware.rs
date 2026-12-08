@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use lumos_core::color::GammaRamp;
 use lumos_core::config::DdcciConfig;
+use lumos_display::RgbGainCapabilities;
 use lumos_display::guard::HardwareWriteStatus;
 use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -34,16 +35,40 @@ struct PendingWatchdogCheck {
     reply: oneshot::Sender<Vec<WatchdogFinding>>,
 }
 
+#[derive(Debug, Clone)]
+enum PendingMhc2Op {
+    Apply {
+        monitor: MonitorInfo,
+        profile_name: String,
+    },
+    Restore {
+        monitor: MonitorInfo,
+    },
+}
+
 #[derive(Debug, Default)]
 struct PendingColorState {
     color_updates: BTreeMap<MonitorId, (MonitorInfo, DisplayCommand)>,
+    mhc2_updates: BTreeMap<MonitorId, PendingMhc2Op>,
     watchdog_checks: Vec<PendingWatchdogCheck>,
     shutdown: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRgbGainWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    percent: [u8; 3],
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
 }
 
 #[derive(Debug, Default)]
 struct PendingHwState {
     hw_writes: BTreeMap<MonitorId, PendingHwWrite>,
+    rgb_gain_writes: BTreeMap<MonitorId, PendingRgbGainWrite>,
+    rgb_gain_capability_queries: BTreeMap<MonitorId, MonitorInfo>,
     shutdown: bool,
 }
 
@@ -54,6 +79,21 @@ pub struct HwWriteOutcome {
     pub monitor_id: MonitorId,
     pub requested_percent: u8,
     pub result: Result<HardwareWriteStatus, DisplayError>,
+}
+
+/// Outcome of a Hardware RGB Gain worker operation reported to the coordinator.
+#[derive(Debug)]
+pub enum RgbGainWorkerOutcome {
+    Capabilities {
+        monitor_id: MonitorId,
+        capabilities: RgbGainCapabilities,
+    },
+    Write {
+        seq: u64,
+        monitor_id: MonitorId,
+        requested: [u8; 3],
+        result: Result<HardwareWriteStatus, DisplayError>,
+    },
 }
 
 /// Outcome of reading back a monitor's GDI gamma LUT during the watchdog pass.
@@ -82,6 +122,7 @@ impl HardwareRunner {
     pub fn spawn(
         backend: Arc<dyn DisplayBackend>,
         outcome_tx: mpsc::UnboundedSender<HwWriteOutcome>,
+        rgb_gain_outcome_tx: mpsc::UnboundedSender<RgbGainWorkerOutcome>,
     ) -> Self {
         let pending_color = Arc::new(Mutex::new(PendingColorState::default()));
         let color_notify = Arc::new(Notify::new());
@@ -93,25 +134,43 @@ impl HardwareRunner {
         let color_wake = Arc::clone(&color_notify);
         let color_handle = tokio::spawn(async move {
             loop {
-                let (colors, watchdogs, should_stop) = {
+                let (colors, mhc2s, watchdogs, should_stop) = {
                     let mut st = color_state.lock().unwrap_or_else(|p| p.into_inner());
                     let colors = std::mem::take(&mut st.color_updates);
+                    let mhc2s = std::mem::take(&mut st.mhc2_updates);
                     let watchdogs = std::mem::take(&mut st.watchdog_checks);
-                    (colors, watchdogs, st.shutdown)
+                    (colors, mhc2s, watchdogs, st.shutdown)
                 };
 
-                if should_stop {
-                    break;
-                }
-
-                if colors.is_empty() && watchdogs.is_empty() {
+                if colors.is_empty() && mhc2s.is_empty() && watchdogs.is_empty() {
+                    if should_stop {
+                        break;
+                    }
                     color_wake.notified().await;
                     continue;
                 }
 
-                if !colors.is_empty() {
+                // Taken `Restore` ops are processed below even when `should_stop`: breaking
+                // here would silently discard queued WCS restores (e.g. daemon exit).
+
+                if !colors.is_empty() || !mhc2s.is_empty() {
                     let b = Arc::clone(&color_backend);
                     let _ = tokio::task::spawn_blocking(move || {
+                        let mut applies = Vec::new();
+                        for (id, op) in mhc2s {
+                            match op {
+                                PendingMhc2Op::Restore { monitor } => {
+                                    if let Err(err) = b.restore_mhc2_profile(&monitor) {
+                                        warn!(monitor_id = %id.0, error = %err, "Failed restoring WCS MHC2 display profile");
+                                    }
+                                }
+                                PendingMhc2Op::Apply {
+                                    monitor,
+                                    profile_name,
+                                } => applies.push((id, monitor, profile_name)),
+                            }
+                        }
+
                         for (id, (mon, cmd)) in colors {
                             match b.apply_color(&mon, &cmd) {
                                 Ok(()) => {}
@@ -120,6 +179,18 @@ impl HardwareRunner {
                                 }
                                 Err(err) => {
                                     warn!(monitor_id = %id.0, error = %err, "Failed applying GDI color ramp");
+                                }
+                            }
+                        }
+
+                        for (id, mon, profile_name) in applies {
+                            match b.apply_mhc2_profile(&mon, &profile_name) {
+                                Ok(()) => {}
+                                Err(DisplayError::Unsupported(_)) => {
+                                    debug!(monitor_id = %id.0, profile = %profile_name, "Skipped apply_mhc2_profile on unsupported monitor");
+                                }
+                                Err(err) => {
+                                    warn!(monitor_id = %id.0, profile = %profile_name, error = %err, "Failed applying WCS MHC2 display profile");
                                 }
                             }
                         }
@@ -160,6 +231,10 @@ impl HardwareRunner {
                     .unwrap_or_default();
                     let _ = reply.send(findings);
                 }
+
+                if should_stop {
+                    break;
+                }
             }
         });
 
@@ -168,24 +243,34 @@ impl HardwareRunner {
         let hw_wake = Arc::clone(&hw_notify);
         let hw_handle = tokio::spawn(async move {
             loop {
-                let (hw_writes, should_stop) = {
+                let (hw_writes, rgb_gain_writes, caps_queries, should_stop) = {
                     let mut st = hw_state.lock().unwrap_or_else(|p| p.into_inner());
                     let writes = std::mem::take(&mut st.hw_writes);
-                    (writes, st.shutdown)
+                    let gains = std::mem::take(&mut st.rgb_gain_writes);
+                    let caps = std::mem::take(&mut st.rgb_gain_capability_queries);
+                    (writes, gains, caps, st.shutdown)
                 };
 
                 if should_stop {
                     break;
                 }
 
-                if hw_writes.is_empty() {
+                if hw_writes.is_empty() && rgb_gain_writes.is_empty() && caps_queries.is_empty() {
                     hw_wake.notified().await;
                     continue;
                 }
 
                 let b = Arc::clone(&hw_backend);
                 let tx = outcome_tx.clone();
+                let gain_tx = rgb_gain_outcome_tx.clone();
                 let _ = tokio::task::spawn_blocking(move || {
+                    for (id, mon) in caps_queries {
+                        let capabilities = b.rgb_gain_capabilities(&mon);
+                        let _ = gain_tx.send(RgbGainWorkerOutcome::Capabilities {
+                            monitor_id: id,
+                            capabilities,
+                        });
+                    }
                     for (id, req) in hw_writes {
                         let res = b.set_hardware_brightness_with_policy(
                             &req.monitor,
@@ -198,6 +283,21 @@ impl HardwareRunner {
                             seq: req.seq,
                             monitor_id: id,
                             requested_percent: req.percent,
+                            result: res,
+                        });
+                    }
+                    for (id, req) in rgb_gain_writes {
+                        let res = b.set_rgb_gain_with_policy(
+                            &req.monitor,
+                            req.percent,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = gain_tx.send(RgbGainWorkerOutcome::Write {
+                            seq: req.seq,
+                            monitor_id: id,
+                            requested: req.percent,
                             result: res,
                         });
                     }
@@ -228,6 +328,33 @@ impl HardwareRunner {
             return;
         }
         st.color_updates.insert(monitor.id.clone(), (monitor, cmd));
+        self.color_notify.notify_one();
+    }
+
+    /// Enqueues a quantized or custom `MHC2` WCS profile association for `monitor.id`.
+    pub fn queue_mhc2_apply(&self, monitor: MonitorInfo, profile_name: String) {
+        let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.mhc2_updates.insert(
+            monitor.id.clone(),
+            PendingMhc2Op::Apply {
+                monitor,
+                profile_name,
+            },
+        );
+        self.color_notify.notify_one();
+    }
+
+    /// Enqueues restoring the snapshotted prior default WCS profile for `monitor.id`.
+    pub fn queue_mhc2_restore(&self, monitor: MonitorInfo) {
+        let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.mhc2_updates
+            .insert(monitor.id.clone(), PendingMhc2Op::Restore { monitor });
         self.color_notify.notify_one();
     }
 
@@ -263,6 +390,54 @@ impl HardwareRunner {
                 ddcci_config,
             },
         );
+        self.hw_notify.notify_one();
+    }
+
+    /// Enqueues a Hardware RGB Gain write, coalescing pending updates for
+    /// `monitor.id` without downgrading an already-queued interactive commit
+    /// to scheduled when the percent triple matches.
+    pub fn queue_rgb_gain(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let clamped = percent.map(|v| v.min(100));
+        let preserve_interactive = st
+            .rgb_gain_writes
+            .get(&monitor.id)
+            .is_some_and(|prev| prev.is_interactive_commit && prev.percent == clamped);
+
+        st.rgb_gain_writes.insert(
+            monitor.id.clone(),
+            PendingRgbGainWrite {
+                seq,
+                monitor,
+                percent: clamped,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
+    /// Enqueues an MCCS capabilities query for `monitor` (deduplicated while pending).
+    pub fn queue_rgb_gain_capabilities_query(&self, monitor: MonitorInfo) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.rgb_gain_capability_queries
+            .entry(monitor.id.clone())
+            .or_insert(monitor);
         self.hw_notify.notify_one();
     }
 
@@ -326,13 +501,31 @@ impl HardwareRunner {
 
     /// Stops pending hardware work, waits for any in-flight `apply_color` to finish,
     /// and restores neutral `6500K` GDI gamma ramps if `restore_gamma_on_exit` is `true`.
+    ///
+    /// When `restore_gamma_on_exit` is `false`, `reset_all()` is skipped but pending
+    /// queued `Restore` ops are still executed here (on `spawn_blocking`) so queued
+    /// MHC2/WCS restores enqueued during teardown are never discarded by the shutdown
+    /// clear. Pending `Apply` ops are discarded, as are all ops when the `true` path
+    /// already restores originals via `reset_all` (avoiding a double restore).
     pub async fn shutdown_and_restore(&mut self, restore_gamma_on_exit: bool) {
-        {
+        let pending_restores: Vec<(MonitorId, MonitorInfo)> = {
             let mut st = self.pending_color.lock().unwrap_or_else(|p| p.into_inner());
             st.shutdown = true;
             st.color_updates.clear();
+            let taken = std::mem::take(&mut st.mhc2_updates);
             st.watchdog_checks.clear();
-        }
+            if restore_gamma_on_exit {
+                Vec::new()
+            } else {
+                taken
+                    .into_iter()
+                    .filter_map(|(id, op)| match op {
+                        PendingMhc2Op::Restore { monitor } => Some((id, monitor)),
+                        PendingMhc2Op::Apply { .. } => None,
+                    })
+                    .collect()
+            }
+        };
         self.color_notify.notify_one();
 
         {
@@ -359,6 +552,18 @@ impl HardwareRunner {
                 Err(err) => {
                     warn!(error = %err, "Gamma reset task failed during exit");
                 }
+            }
+        } else if !pending_restores.is_empty() {
+            let b = Arc::clone(&self.backend);
+            let restore_task = tokio::task::spawn_blocking(move || {
+                for (id, monitor) in pending_restores {
+                    if let Err(err) = b.restore_mhc2_profile(&monitor) {
+                        warn!(monitor_id = %id.0, error = %err, "Failed restoring WCS MHC2 display profile during exit");
+                    }
+                }
+            });
+            if let Err(err) = restore_task.await {
+                warn!(error = %err, "MHC2 restore task failed during exit");
             }
         }
     }

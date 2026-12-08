@@ -4,18 +4,18 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+mod cli;
+
 use std::process::ExitCode;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use lumos_core::ipc::{
-    ApplyProfileParams, DaemonStatus, IPC_PIPE_NAME, LumosCommand, PauseMode, SetOverrideParams,
-    SetPauseParams,
+use lumos_display::mhc2::{
+    CustomMhc2InstallOutcome, CustomMhc2Key, HdrSetupOutcome, install_custom_mhc2_key,
+    setup_hdr_profiles,
 };
-use lumos_display::registry::{
-    GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
-};
-use lumos_win32::pipe::send_command_sync;
+use lumos_display::registry::{UnlockOutcome, unlock_extended_gamma_range};
+
+use cli::{CliAction, handle_cli};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,6 +32,10 @@ struct CliArgs {
     #[arg(long)]
     ui: bool,
 
+    /// Open the persistent Dashboard window inside the `--ui` process (requires `--ui`).
+    #[arg(long, requires = "ui")]
+    dashboard: bool,
+
     /// Run elevated GdiIcmGammaRange registry unlock helper.
     #[arg(long)]
     unlock_gamma: bool,
@@ -39,6 +43,26 @@ struct CliArgs {
     /// Internal flag set when re-invoked elevated by `--unlock-gamma`.
     #[arg(long, hide = true, requires = "unlock_gamma")]
     unlock_gamma_elevated: bool,
+
+    /// Install quantized MHC2 ICC color profiles for HDR and ACM displays.
+    #[arg(long)]
+    setup_hdr: bool,
+
+    /// Uninstall Lumos MHC2 ICC color profiles (requires `--setup-hdr`).
+    #[arg(long, requires = "setup_hdr")]
+    uninstall: bool,
+
+    /// Internal flag set when re-invoked elevated by `--setup-hdr`.
+    #[arg(long, hide = true, requires = "setup_hdr")]
+    setup_hdr_elevated: bool,
+
+    /// Install a single custom non-bank MHC2 ICC profile (`r_milli,g_milli,b_milli,brightness_pct`).
+    #[arg(long, hide = true, value_name = "R,G,B,PCT")]
+    install_custom_mhc2: Option<String>,
+
+    /// Internal flag set when re-invoked elevated by `--install-custom-mhc2`.
+    #[arg(long, hide = true, requires = "install_custom_mhc2")]
+    install_custom_mhc2_elevated: bool,
 
     #[command(subcommand)]
     command: Option<TopSubcommand>,
@@ -50,60 +74,6 @@ enum TopSubcommand {
     Cli {
         #[command(subcommand)]
         action: CliAction,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum CliAction {
-    /// Query daemon status.
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Enumerate detected displays and hardware capabilities.
-    Monitors {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Pause color shifting for a duration, until sunrise, or indefinitely.
-    Pause {
-        #[arg(long, conflicts_with = "until_sunrise", value_parser = clap::value_parser!(u32).range(1..))]
-        minutes: Option<u32>,
-        #[arg(long)]
-        until_sunrise: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Return to scheduled circadian curve.
-    Auto {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Override color temperature and/or brightness on all synced monitors or a specific monitor.
-    Set {
-        #[arg(long)]
-        monitor: Option<String>,
-        #[arg(long)]
-        kelvin: Option<u32>,
-        #[arg(long)]
-        sw_brightness: Option<f32>,
-        #[arg(long)]
-        hw_brightness: Option<u8>,
-        #[arg(long)]
-        commit_hardware: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Apply a configured or built-in preset profile (e.g. reading, darkroom, movie, neutral).
-    Profile {
-        name: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Gracefully shut down the running Lumos daemon.
-    Shutdown {
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -145,14 +115,23 @@ fn main() -> ExitCode {
     let mode_count = usize::from(args.daemon)
         + usize::from(args.ui)
         + usize::from(args.unlock_gamma)
+        + usize::from(args.setup_hdr)
+        + usize::from(args.install_custom_mhc2.is_some())
         + usize::from(args.command.is_some());
     if mode_count > 1 {
-        eprintln!("Error: --daemon, --ui, --unlock-gamma, and `cli` are mutually exclusive.");
+        eprintln!(
+            "Error: --daemon, --ui, --unlock-gamma, --setup-hdr, and `cli` are mutually exclusive."
+        );
         return ExitCode::from(2);
     }
 
     if args.ui {
-        if let Err(err) = lumos_ui::run_ui() {
+        let target = if args.dashboard {
+            lumos_ui::UiLaunchTarget::Dashboard
+        } else {
+            lumos_ui::UiLaunchTarget::Flyout
+        };
+        if let Err(err) = lumos_ui::run_ui_with_target(target) {
             tracing::error!("Lumos UI failed: {err}");
             std::process::exit(1);
         }
@@ -161,6 +140,14 @@ fn main() -> ExitCode {
 
     if args.unlock_gamma {
         return handle_unlock_gamma(args.unlock_gamma_elevated);
+    }
+
+    if args.setup_hdr {
+        return handle_setup_hdr(args.uninstall, args.setup_hdr_elevated);
+    }
+
+    if let Some(spec) = args.install_custom_mhc2 {
+        return handle_install_custom_mhc2(&spec, args.install_custom_mhc2_elevated);
     }
 
     if let Some(TopSubcommand::Cli { action }) = args.command {
@@ -207,278 +194,83 @@ fn handle_unlock_gamma(elevated_attempt: bool) -> ExitCode {
     }
 }
 
-fn handle_cli(action: CliAction) -> ExitCode {
-    if let CliAction::Monitors { json } = action {
-        return handle_cli_monitors(json);
-    }
-
-    let (cmd, json, is_shutdown) = match action {
-        CliAction::Status { json } => (LumosCommand::GetStatus, json, false),
-        CliAction::Monitors { .. } => unreachable!(),
-        CliAction::Pause {
-            minutes,
-            until_sunrise,
-            json,
-        } => {
-            let mode = if until_sunrise {
-                PauseMode::UntilSunrise
-            } else if let Some(m) = minutes {
-                PauseMode::Minutes(m)
-            } else {
-                PauseMode::Indefinite
-            };
-            (LumosCommand::SetPause(SetPauseParams { mode }), json, false)
+fn handle_setup_hdr(uninstall: bool, elevated_attempt: bool) -> ExitCode {
+    match setup_hdr_profiles(uninstall, elevated_attempt) {
+        Ok(HdrSetupOutcome::AlreadyInstalled { count }) => {
+            println!("Lumos MHC2 HDR color profiles ({count} profiles) are already installed.");
+            ExitCode::SUCCESS
         }
-        CliAction::Auto { json } => (LumosCommand::ReturnToAuto, json, false),
-        CliAction::Set {
-            monitor,
-            kelvin,
-            sw_brightness,
-            hw_brightness,
-            commit_hardware,
-            json,
-        } => {
-            if kelvin.is_none() && sw_brightness.is_none() && hw_brightness.is_none() {
-                eprintln!(
-                    "Error: `lumos cli set` requires at least one of --kelvin, --sw-brightness, or --hw-brightness."
-                );
-                return ExitCode::from(2);
-            }
-            (
-                LumosCommand::SetOverride(SetOverrideParams {
-                    monitor_id: monitor,
-                    kelvin,
-                    sw_brightness,
-                    hw_brightness,
-                    commit_hardware,
-                }),
-                json,
-                false,
-            )
+        Ok(HdrSetupOutcome::InstalledDirect { count })
+        | Ok(HdrSetupOutcome::InstalledElevated { count }) => {
+            println!("Installed {count} Lumos MHC2 HDR color profiles.");
+            ExitCode::SUCCESS
         }
-        CliAction::Profile { name, json } => (
-            LumosCommand::ApplyProfile(ApplyProfileParams { name }),
-            json,
-            false,
-        ),
-        CliAction::Shutdown { json } => (LumosCommand::Shutdown, json, true),
-    };
-
-    const IPC_TIMEOUT: Duration = Duration::from_secs(3);
-    let resp = match send_command_sync(IPC_PIPE_NAME, cmd, IPC_TIMEOUT) {
-        Ok(r) => r,
+        Ok(HdrSetupOutcome::AlreadyUninstalled) => {
+            println!("No Lumos MHC2 HDR color profiles are installed.");
+            ExitCode::SUCCESS
+        }
+        Ok(HdrSetupOutcome::UninstalledDirect { removed })
+        | Ok(HdrSetupOutcome::UninstalledElevated { removed }) => {
+            println!("Removed {removed} Lumos MHC2 HDR color profiles.");
+            ExitCode::SUCCESS
+        }
         Err(err) => {
-            eprintln!("Failed to communicate with Lumos daemon on {IPC_PIPE_NAME}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if let Some(err) = resp.error {
-        if json {
-            let payload =
-                serde_json::to_string_pretty(&err).unwrap_or_else(|_| err.message.clone());
-            println!("{payload}");
-        } else {
-            eprintln!("Daemon RPC error ({}): {}", err.code, err.message);
-        }
-        return ExitCode::FAILURE;
-    }
-
-    let result = resp.result.unwrap_or(serde_json::Value::Null);
-    if json {
-        match serde_json::to_string_pretty(&result) {
-            Ok(text) => println!("{text}"),
-            Err(err) => {
-                eprintln!("Failed to serialize response: {err}");
-                return ExitCode::FAILURE;
-            }
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    if is_shutdown {
-        println!("Lumos daemon is shutting down.");
-        return ExitCode::SUCCESS;
-    }
-
-    match serde_json::from_value::<DaemonStatus>(result.clone()) {
-        Ok(status) => print_human_status(&status),
-        Err(_) => {
-            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
-            println!("{text}");
+            eprintln!("Failed to configure Lumos MHC2 HDR color profiles: {err}");
+            ExitCode::FAILURE
         }
     }
-
-    ExitCode::SUCCESS
 }
 
-fn print_human_status(status: &DaemonStatus) {
-    let pause_str = status
-        .pause_remaining_secs
-        .map_or_else(String::new, |s| format!(" | pause_remaining={}s", s));
-    let next_str = status.next_event.as_ref().map_or_else(
-        || "none".to_string(),
-        |ev| {
-            format!(
-                "{:?}@{} ({}K)",
-                ev.kind,
-                ev.at.format("%H:%M UTC"),
-                ev.target_kelvin
-            )
-        },
-    );
-    println!(
-        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={}{}",
-        status.version,
-        status.active_source,
-        status.solar_phase,
-        next_str,
-        status.extended_gamma_unlocked,
-        pause_str,
-    );
-    if status.monitors.is_empty() {
-        println!("  (no active displays reported)");
-    } else {
-        for m in &status.monitors {
-            let primary = if m.is_primary { " [primary]" } else { "" };
-            let hdr = if m.hdr_active { "HDR" } else { "SDR" };
-            let hw = m
-                .hardware_brightness
-                .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
+fn handle_install_custom_mhc2(spec: &str, elevated_attempt: bool) -> ExitCode {
+    let key = match CustomMhc2Key::parse_cli_spec(spec) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("Invalid custom MHC2 profile specification: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match install_custom_mhc2_key(key, elevated_attempt) {
+        Ok(CustomMhc2InstallOutcome::AlreadyInstalled) => {
             println!(
-                "  - {} ({}){} | {} | {}K | sw={:.0}% | hw={} | {}",
-                m.id,
-                m.friendly_name,
-                primary,
-                hdr,
-                m.current_kelvin,
-                m.software_brightness * 100.0,
-                hw,
-                m.override_source,
+                "Custom Lumos MHC2 profile {} is already installed.",
+                key.filename()
             );
+            ExitCode::SUCCESS
         }
-    }
-}
-
-fn handle_cli_monitors(json: bool) -> ExitCode {
-    lumos_win32::enable_per_monitor_dpi_awareness();
-    let backend = match lumos_display::create_system_backend() {
-        Ok(b) => b,
+        Ok(
+            CustomMhc2InstallOutcome::InstalledDirect | CustomMhc2InstallOutcome::InstalledElevated,
+        ) => {
+            println!("Installed custom Lumos MHC2 profile {}.", key.filename());
+            ExitCode::SUCCESS
+        }
         Err(err) => {
-            eprintln!("Failed to initialize display backend: {err}");
-            return ExitCode::FAILURE;
+            eprintln!("Failed to install custom Lumos MHC2 profile: {err}");
+            ExitCode::FAILURE
         }
-    };
-
-    let monitors = match backend.enumerate_monitors() {
-        Ok(m) => m,
-        Err(err) => {
-            eprintln!("Failed to enumerate monitors: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let gamma_status = read_gdi_icm_gamma_range_status();
-    let entries: Vec<_> = monitors
-        .into_iter()
-        .map(|mon| {
-            let hw_brightness = if mon.supports_ddcci || mon.supports_wmi_brightness {
-                backend.read_hardware_brightness(&mon).ok()
-            } else {
-                None
-            };
-            (mon, hw_brightness)
-        })
-        .collect();
-
-    if json {
-        let json_monitors: Vec<_> = entries
-            .iter()
-            .map(|(mon, hw)| {
-                serde_json::json!({
-                    "id": mon.id,
-                    "device_name": mon.device_name,
-                    "friendly_name": mon.friendly_name,
-                    "is_primary": mon.is_primary,
-                    "is_internal_panel": mon.is_internal_panel,
-                    "hdr_active": mon.hdr_active,
-                    "supports_gdi_gamma": mon.supports_gdi_gamma,
-                    "supports_ddcci": mon.supports_ddcci,
-                    "supports_wmi_brightness": mon.supports_wmi_brightness,
-                    "hardware_brightness": hw,
-                    "bounds": mon.bounds,
-                })
-            })
-            .collect();
-        let payload = serde_json::json!({
-            "extended_gamma_unlocked": gamma_status.is_unlocked(),
-            "gdi_icm_gamma_range": gamma_status,
-            "monitors": json_monitors,
-        });
-        match serde_json::to_string_pretty(&payload) {
-            Ok(text) => {
-                println!("{text}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("Failed to serialize monitor report: {err}");
-                ExitCode::FAILURE
-            }
-        }
-    } else {
-        let gamma_label = match gamma_status {
-            GammaRangeStatus::Unlocked => "unlocked (256)".to_string(),
-            GammaRangeStatus::Locked {
-                current_value: Some(v),
-            } => format!("locked ({v})"),
-            GammaRangeStatus::Locked {
-                current_value: None,
-            } => "locked (default)".to_string(),
-        };
-        println!("GdiIcmGammaRange: {gamma_label}");
-        if entries.is_empty() {
-            println!("No active monitors detected.");
-        } else {
-            for (mon, hw) in &entries {
-                let primary_tag = if mon.is_primary { " [primary]" } else { "" };
-                let panel_tag = if mon.is_internal_panel {
-                    "internal"
-                } else {
-                    "external"
-                };
-                let hdr_tag = if mon.hdr_active { "HDR" } else { "SDR" };
-                let hw_str = hw.map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
-                println!(
-                    "- {} ({}){} | {} | {} | gdi={} ddcci={} wmi={} | hw_brightness={} | {}x{}+{}+{}",
-                    mon.id.0,
-                    mon.friendly_name,
-                    primary_tag,
-                    panel_tag,
-                    hdr_tag,
-                    mon.supports_gdi_gamma,
-                    mon.supports_ddcci,
-                    mon.supports_wmi_brightness,
-                    hw_str,
-                    mon.bounds.right - mon.bounds.left,
-                    mon.bounds.bottom - mon.bounds.top,
-                    mon.bounds.left,
-                    mon.bounds.top,
-                );
-            }
-        }
-        ExitCode::SUCCESS
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{
+        BackendArg, ConfigAction, HotkeyActionArg, HotkeyActionSub, MonitorAction, ProfilesAction,
+        RuleAction, RuleActionArg, resolve_ipc_pipe_name_from,
+    };
+    use lumos_core::ipc::{IPC_PIPE_NAME, MonitorColorMode};
+    use lumos_core::state::OverrideSource;
 
     #[test]
     fn cli_args_parse_modes_and_subcommands() {
         let ui = CliArgs::try_parse_from(["lumos", "--ui"]).unwrap();
         assert!(ui.ui);
+        assert!(!ui.dashboard);
         assert!(!ui.daemon);
+
+        let dash = CliArgs::try_parse_from(["lumos", "--ui", "--dashboard"]).unwrap();
+        assert!(dash.ui);
+        assert!(dash.dashboard);
+        assert!(CliArgs::try_parse_from(["lumos", "--dashboard"]).is_err());
 
         let unlock =
             CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
@@ -545,11 +337,320 @@ mod tests {
             })
         ));
 
+        let setup_hdr = CliArgs::try_parse_from([
+            "lumos",
+            "--setup-hdr",
+            "--uninstall",
+            "--setup-hdr-elevated",
+        ])
+        .unwrap();
+        assert!(setup_hdr.setup_hdr);
+        assert!(setup_hdr.uninstall);
+        assert!(setup_hdr.setup_hdr_elevated);
+        assert!(CliArgs::try_parse_from(["lumos", "--uninstall"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumos", "--setup-hdr-elevated"]).is_err());
+
+        let custom_mhc2 = CliArgs::try_parse_from([
+            "lumos",
+            "--install-custom-mhc2",
+            "1000,120,50,60",
+            "--install-custom-mhc2-elevated",
+        ])
+        .unwrap();
+        assert_eq!(
+            custom_mhc2.install_custom_mhc2.as_deref(),
+            Some("1000,120,50,60")
+        );
+        assert!(custom_mhc2.install_custom_mhc2_elevated);
+        assert!(CliArgs::try_parse_from(["lumos", "--install-custom-mhc2-elevated"]).is_err());
+
+        assert_eq!(MonitorColorMode::from_flags(false, false).label(), "SDR");
+        assert_eq!(MonitorColorMode::from_flags(false, true).label(), "ACM");
+        assert_eq!(MonitorColorMode::from_flags(true, false).label(), "HDR");
+
         let prof = CliArgs::try_parse_from(["lumos", "cli", "profile", "darkroom"]).unwrap();
         assert!(matches!(
             prof.command,
             Some(TopSubcommand::Cli {
                 action: CliAction::Profile { .. }
+            })
+        ));
+
+        let cfg_get = CliArgs::try_parse_from(["lumos", "cli", "config", "get", "--json"]).unwrap();
+        assert!(matches!(
+            cfg_get.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Config {
+                    action: ConfigAction::Get { json: true }
+                }
+            })
+        ));
+
+        assert!(CliArgs::try_parse_from(["lumos", "cli", "config", "patch"]).is_err());
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "config",
+                "patch",
+                "--json",
+                "{}",
+                "--file",
+                "patch.json"
+            ])
+            .is_err()
+        );
+        let cfg_patch = CliArgs::try_parse_from([
+            "lumos",
+            "cli",
+            "config",
+            "patch",
+            "--json",
+            r#"{"schedule":{"night_kelvin":2700}}"#,
+            "--output-json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cfg_patch.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Config {
+                    action: ConfigAction::Patch {
+                        output_json: true,
+                        ..
+                    }
+                }
+            })
+        ));
+
+        assert_eq!(resolve_ipc_pipe_name_from(None), IPC_PIPE_NAME);
+        assert_eq!(
+            resolve_ipc_pipe_name_from(Some(std::ffi::OsStr::new("   "))),
+            IPC_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_ipc_pipe_name_from(Some(std::ffi::OsStr::new(r"\\.\pipe\test_lumos"))),
+            r"\\.\pipe\test_lumos"
+        );
+
+        let prof_list =
+            CliArgs::try_parse_from(["lumos", "cli", "profiles", "list", "--json"]).unwrap();
+        assert!(matches!(
+            prof_list.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Profiles {
+                    action: ProfilesAction::List { json: true }
+                }
+            })
+        ));
+
+        let prof_set = CliArgs::try_parse_from([
+            "lumos",
+            "cli",
+            "profiles",
+            "set",
+            "focus_warm",
+            "--kelvin",
+            "3600",
+            "--sw-brightness",
+            "85",
+            "--hw-brightness",
+            "65",
+            "--tint-rgb",
+            "1.0,0.85,0.7",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            prof_set.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Profiles {
+                    action: ProfilesAction::Set {
+                        kelvin: Some(3600),
+                        sw_brightness: Some(85),
+                        hw_brightness: Some(65),
+                        clear_hw_brightness: false,
+                        clear_tint: false,
+                        json: true,
+                        ..
+                    }
+                }
+            })
+        ));
+
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "profiles",
+                "set",
+                "focus_warm",
+                "--hw-brightness",
+                "50",
+                "--clear-hw-brightness",
+            ])
+            .is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "profiles",
+                "set",
+                "focus_warm",
+                "--tint-rgb",
+                "1,0.5,0.5",
+                "--clear-tint",
+            ])
+            .is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "profiles",
+                "set",
+                "focus_warm",
+                "--kelvin",
+                "500",
+            ])
+            .is_err()
+        );
+
+        let rule_set = CliArgs::try_parse_from([
+            "lumos",
+            "cli",
+            "rule",
+            "set",
+            "Code",
+            "--action",
+            "profile",
+            "--profile",
+            "darkroom",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rule_set.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Rule {
+                    action: RuleAction::Set {
+                        action: RuleActionArg::Profile,
+                        json: true,
+                        ..
+                    }
+                }
+            })
+        ));
+        assert!(
+            CliArgs::try_parse_from(
+                ["lumos", "cli", "rule", "set", "Code", "--action", "profile",]
+            )
+            .is_err()
+        );
+
+        let mon_set = CliArgs::try_parse_from([
+            "lumos",
+            "cli",
+            "monitor",
+            "set",
+            "MOCK_SDR_1",
+            "--sync-with-master",
+            "false",
+            "--kelvin-offset",
+            "-350",
+            "--brightness-offset",
+            "-15",
+            "--backend",
+            "mhc2",
+            "--custom-tint-enabled",
+            "true",
+            "--custom-tint",
+            "1.0,0.9,0.8",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mon_set.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Monitor {
+                    action: MonitorAction::Set {
+                        sync_with_master: Some(false),
+                        kelvin_offset: Some(-350),
+                        brightness_offset: Some(-15),
+                        backend: Some(BackendArg::Mhc2),
+                        custom_tint_enabled: Some(true),
+                        json: true,
+                        ..
+                    }
+                }
+            })
+        ));
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "monitor",
+                "set",
+                "MOCK_SDR_1",
+                "--kelvin-offset",
+                "-2001",
+            ])
+            .is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "monitor",
+                "set",
+                "MOCK_SDR_1",
+                "--brightness-offset",
+                "51",
+            ])
+            .is_err()
+        );
+
+        let hk_set = CliArgs::try_parse_from([
+            "lumos",
+            "cli",
+            "hotkey",
+            "set",
+            "toggle-pause",
+            "Win + Alt + P",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            hk_set.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Hotkey {
+                    action: HotkeyActionSub::Set {
+                        action: HotkeyActionArg::TogglePause,
+                        json: true,
+                        ..
+                    }
+                }
+            })
+        ));
+        let hk_clear =
+            CliArgs::try_parse_from(["lumos", "cli", "hotkey", "clear", "brightness_up"]).unwrap();
+        assert!(matches!(
+            hk_clear.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Hotkey {
+                    action: HotkeyActionSub::Clear {
+                        action: HotkeyActionArg::BrightnessUp,
+                        json: false,
+                    }
+                }
+            })
+        ));
+
+        let events_json = CliArgs::try_parse_from(["lumos", "cli", "events", "--json"]).unwrap();
+        assert!(matches!(
+            events_json.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Events { json: true }
             })
         ));
     }
@@ -560,10 +661,17 @@ mod tests {
             usize::from(args.daemon)
                 + usize::from(args.ui)
                 + usize::from(args.unlock_gamma)
+                + usize::from(args.setup_hdr)
                 + usize::from(args.command.is_some())
         };
         let both = CliArgs::try_parse_from(["lumos", "--ui", "--daemon"]).unwrap();
         assert_eq!(count_modes(&both), 2);
+
+        let ui_dash = CliArgs::try_parse_from(["lumos", "--ui", "--dashboard"]).unwrap();
+        assert_eq!(count_modes(&ui_dash), 1);
+        let dash_conflict =
+            CliArgs::try_parse_from(["lumos", "--daemon", "--ui", "--dashboard"]).unwrap();
+        assert_eq!(count_modes(&dash_conflict), 2);
 
         let elevated =
             CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
@@ -584,6 +692,18 @@ mod tests {
             ["lumos", "--ui"],
             Some(OsStr::new("1"))
         ));
+        assert!(!should_attach_parent_console_for(
+            ["lumos", "--ui", "--dashboard"],
+            Some(OsStr::new("1"))
+        ));
+        assert!(should_attach_parent_console_for(
+            ["lumos", "--ui", "--dashboard"],
+            None
+        ));
+        assert!(should_attach_parent_console_for(
+            ["lumos", "--ui", "--dashboard", "--help"],
+            Some(OsStr::new("1"))
+        ));
         assert!(should_attach_parent_console_for(
             ["lumos", "--ui", "--help"],
             Some(OsStr::new("1"))
@@ -596,5 +716,80 @@ mod tests {
             ["lumos", "cli", "status"],
             Some(OsStr::new("1"))
         ));
+    }
+
+    #[test]
+    fn rgb_triplet_parser_and_human_event_formatter_handle_valid_and_invalid_inputs() {
+        use lumos_core::ipc::{ColorBackendKind, DaemonEvent, DaemonStatus, MonitorStatus};
+        use lumos_core::schedule::SolarPhase;
+        use std::collections::BTreeMap;
+
+        let parsed = crate::cli::parse_rgb_triplet(" 1.0, 0.5 , 0.25 ").expect("valid rgb");
+        assert!((parsed[0] - 1.0).abs() < 1e-6);
+        assert!((parsed[1] - 0.5).abs() < 1e-6);
+        assert!((parsed[2] - 0.25).abs() < 1e-6);
+
+        for bad in [
+            "1.0,0.5",
+            "1.0,0.5,0.2,0.1",
+            "-0.1,0.5,0.5",
+            "1.0,1.2,0.5",
+            "NaN,0.5,0.5",
+            "inf,0.5,0.5",
+            "abc,0.5,0.5",
+        ] {
+            assert!(
+                crate::cli::parse_rgb_triplet(bad).is_err(),
+                "expected RGB triplet '{bad}' to fail"
+            );
+        }
+
+        let mut hk_errors = BTreeMap::new();
+        hk_errors.insert("toggle_pause".to_string(), "conflict".to_string());
+        let st = DaemonStatus {
+            version: "0.2.0".to_string(),
+            active_source: OverrideSource::Scheduled,
+            solar_phase: SolarPhase::SunsetTransition,
+            next_event: None,
+            pause_remaining_secs: None,
+            extended_gamma_unlocked: false,
+            hdr_profiles_installed: true,
+            hotkey_errors: hk_errors,
+            monitors: vec![MonitorStatus {
+                id: "MON_A".to_string(),
+                friendly_name: "Monitor A".to_string(),
+                is_primary: true,
+                hdr_active: false,
+                acm_active: false,
+                supports_ddcci: true,
+                supports_wmi_brightness: false,
+                current_kelvin: 3800,
+                software_brightness: 1.0,
+                hardware_brightness: Some(80),
+                override_source: OverrideSource::Scheduled,
+                rgb_gain_capabilities: None,
+                active_backend: ColorBackendKind::Gdi,
+            }],
+        };
+
+        let s_line = crate::cli::format_human_event(&DaemonEvent::StateChanged(st.clone()));
+        assert!(s_line.contains("[state_changed]"));
+        assert!(s_line.contains("MON_A=3800K(gdi)"));
+        assert!(s_line.contains("hotkey_errors=1"));
+
+        let t_line = crate::cli::format_human_event(&DaemonEvent::TopologyChanged {
+            monitors: st.monitors,
+        });
+        assert!(t_line.contains("[topology_changed]"));
+        assert!(t_line.contains("MON_A"));
+
+        let h_line = crate::cli::format_human_event(&DaemonEvent::HdrModeChanged {
+            monitor_id: "MON_A".to_string(),
+            hdr_active: true,
+            acm_active: true,
+        });
+        assert!(h_line.contains("[hdr_mode_changed]"));
+        assert!(h_line.contains("hdr_active=true"));
+        assert!(h_line.contains("acm_active=true"));
     }
 }

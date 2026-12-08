@@ -18,7 +18,7 @@ Lumos ships as a single binary (`lumos.exe`) with strict process boundaries:
 |         |                    |                     |                  |
 |         v                    v                     v                  |
 |  Display Hardware Abstraction Layer (lumos-display)                   |
-|  - GdiGammaBackend / DdcCiBackend / WmiBacklightBackend / HdrOverlay  |
+|  - GdiGammaBackend / DdcCiBackend / WmiBacklightBackend / WcsMhc2Backend |
 |                                ^                                      |
 |                                | Named Pipe JSON-RPC 2.0              |
 |                                | \\.\pipe\lumos-ipc-v1                |
@@ -48,11 +48,11 @@ Lumos ships as a single binary (`lumos.exe`) with strict process boundaries:
   - `state.rs` — 5-tier deterministic priority override stack, smooth transition interpolator, and DDC/CI EEPROM guard state.
   - `config.rs` — Versioned TOML schema (`schema_version = 1`), validation, and atomic file persistence.
   - `ipc.rs` — Shared JSON-RPC 2.0 protocol types and `IPC_PIPE_NAME`.
-- `crates/lumos-display`: `DisplayBackend` trait, `MonitorId`, `MonitorInfo`, and Windows HAL implementations (GDI gamma worker, `dxva2` DDC/CI with EEPROM guard, WMI backlight, `DisplayConfig` topology/HDR detection, `GdiIcmGammaRange` registry helper).
-- `crates/lumos-win32`: Tray icon (`tray-icon` + `muda`), `global-hotkey`, `SetWinEventHook` foreground/fullscreen watcher, hidden power/display message window, autostart, and async Named Pipe IPC transport.
+- `crates/lumos-display`: `DisplayBackend` trait, `MonitorId`, `MonitorInfo`, and Windows HAL implementations (GDI gamma worker, `dxva2` DDC/CI with EEPROM guard, WMI backlight, `DisplayConfig` topology + HDR/ACM detection, WCS `MHC2` ICC profile builder/association, `GdiIcmGammaRange` registry helper).
+- `crates/lumos-win32`: Tray icon (`tray-icon` + `muda`), `global-hotkey`, `SetWinEventHook` foreground/fullscreen watcher, hidden power/display message window, autostart, multi-window `--ui` wake events, and async Named Pipe IPC transport.
 - `crates/lumos-daemon`: `#![forbid(unsafe_code)]` coordinator event loop uniting scheduler, hooks, display HAL, and IPC server.
-- `crates/lumos-ui`: Isolated `gpui-kit` frontend (tray flyout popover + settings dashboard).
-- `crates/lumos-bin`: Single binary entrypoint (`--daemon`, `--ui`, `--unlock-gamma`, `cli ...`).
+- `crates/lumos-ui`: Isolated `gpui-kit` frontend (tray `Flyout` popover + persistent `Dashboard` window).
+- `crates/lumos-bin`: Single binary entrypoint (`--daemon`, `--ui`, `--ui --dashboard`, `--unlock-gamma`, `--setup-hdr`, `cli ...`).
 
 ## 4. Pinned Core Dependencies
 

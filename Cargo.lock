@@ -3935,7 +3935,9 @@ dependencies = [
  "lumos-display",
  "lumos-ui",
  "lumos-win32",
+ "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

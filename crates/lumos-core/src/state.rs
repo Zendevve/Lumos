@@ -7,7 +7,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{MAX_KELVIN, MIN_KELVIN, NEUTRAL_KELVIN, kelvin_to_rgb};
-use crate::config::{AppRuleAction, BackendOverride, DdcciConfig, LumosConfig, MonitorConfig};
+use crate::config::{
+    AppRuleAction, BackendOverride, DdcciConfig, LumosConfig, MonitorConfig,
+    NEUTRAL_HARDWARE_RGB_GAIN, clamp_brightness_offset, clamp_kelvin_offset,
+};
 use crate::ipc::PauseMode;
 use crate::schedule::{ScheduleEvaluation, evaluate_schedule, smooth_cosine};
 
@@ -20,6 +23,8 @@ pub struct TargetDisplayState {
     pub rgb_multiplier: [f32; 3],
     pub sw_brightness: f32,
     pub hw_brightness: Option<u8>,
+    /// Hardware RGB Gain percent per channel resolved for this Monitor.
+    pub rgb_gain: [u8; 3],
 }
 
 impl TargetDisplayState {
@@ -29,6 +34,7 @@ impl TargetDisplayState {
             rgb_multiplier: [1.0, 1.0, 1.0],
             sw_brightness: 1.0,
             hw_brightness: None,
+            rgb_gain: NEUTRAL_HARDWARE_RGB_GAIN,
         }
     }
 
@@ -48,6 +54,7 @@ impl TargetDisplayState {
             rgb_multiplier: kelvin_to_rgb(clamped_k),
             sw_brightness: sw,
             hw_brightness: hw_brightness.map(|b| b.min(100)),
+            rgb_gain: NEUTRAL_HARDWARE_RGB_GAIN,
         }
     }
 
@@ -57,6 +64,7 @@ impl TargetDisplayState {
             && (self.rgb_multiplier[2] - other.rgb_multiplier[2]).abs() <= epsilon
             && (self.sw_brightness - other.sw_brightness).abs() <= epsilon
             && self.hw_brightness == other.hw_brightness
+            && self.rgb_gain == other.rgb_gain
     }
 }
 
@@ -275,7 +283,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::MonitorDisabled,
-                    target: TargetDisplayState::neutral(),
+                    target: neutral_target_with_gain(mon_cfg),
                     transition_ms: 0,
                 },
             );
@@ -287,7 +295,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::SystemExit,
-                    target: TargetDisplayState::neutral(),
+                    target: neutral_target_with_gain(mon_cfg),
                     transition_ms: 0,
                 },
             );
@@ -299,7 +307,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::ManualPause,
-                    target: TargetDisplayState::neutral(),
+                    target: neutral_target_with_gain(mon_cfg),
                     transition_ms: config.automation.transition_on_pause_ms,
                 },
             );
@@ -322,14 +330,15 @@ impl StateMachine {
                                     process_name: proc_exe.to_string(),
                                     profile_name: None,
                                 },
-                                target: TargetDisplayState::neutral(),
+                                target: neutral_target_with_gain(mon_cfg),
                                 transition_ms: config.automation.transition_on_pause_ms,
                             },
                         );
                     }
                     AppRuleAction::Profile => {
                         if let Some(profile_name) = &rule.profile_name
-                            && let Some(target) = resolve_profile_target(config, profile_name)
+                            && let Some((target, has_tint, profile_gain)) =
+                                resolve_profile_target(config, profile_name)
                         {
                             return (
                                 schedule_eval,
@@ -338,7 +347,15 @@ impl StateMachine {
                                         process_name: proc_exe.to_string(),
                                         profile_name: Some(profile_name.clone()),
                                     },
-                                    target: apply_monitor_tint(target, mon_cfg),
+                                    target: with_rgb_gain(
+                                        apply_monitor_tint(
+                                            apply_profile_calibration_offsets(
+                                                target, has_tint, mon_cfg,
+                                            ),
+                                            mon_cfg,
+                                        ),
+                                        effective_rgb_gain(mon_cfg, profile_gain),
+                                    ),
                                     transition_ms: config.automation.transition_on_pause_ms,
                                 },
                             );
@@ -360,7 +377,7 @@ impl StateMachine {
                         source: OverrideSource::FullscreenPause {
                             process_name: proc_exe.to_string(),
                         },
-                        target: TargetDisplayState::neutral(),
+                        target: neutral_target_with_gain(mon_cfg),
                         transition_ms: config.automation.transition_on_pause_ms,
                     },
                 );
@@ -384,20 +401,30 @@ impl StateMachine {
             let kelvin = match mon_ov.kelvin {
                 Some(k) => f64::from(k),
                 None => {
-                    let offset = f64::from(mon_cfg.map(|m| m.kelvin_offset).unwrap_or(0));
+                    let offset =
+                        f64::from(mon_cfg.map_or(0, |m| clamp_kelvin_offset(m.kelvin_offset)));
                     (schedule_eval.kelvin + offset).clamp(MIN_KELVIN, MAX_KELVIN)
                 }
             };
-            let sw = mon_ov.sw_brightness.unwrap_or(1.0);
+            // Explicit per-monitor sw wins (mirroring explicit kelvin above); otherwise the
+            // brightness Calibration Offset shifts Software Brightness in percentage points.
+            let sw = match mon_ov.sw_brightness {
+                Some(v) => v,
+                None => offset_software_brightness(1.0, mon_cfg.map_or(0, |m| m.brightness_offset)),
+            };
             let hw = match mon_ov.hw_brightness {
                 Some(h) => Some(h.min(100)),
                 None => baseline_hw.map(|b| {
-                    let offset = mon_cfg.map(|m| m.brightness_offset).unwrap_or(0);
+                    let offset =
+                        mon_cfg.map_or(0, |m| clamp_brightness_offset(m.brightness_offset));
                     apply_brightness_offset(b, offset)
                 }),
             };
             let base = TargetDisplayState::from_kelvin(kelvin, sw, hw);
-            let target = apply_monitor_tint(base, mon_cfg);
+            let target = apply_monitor_tint(
+                with_rgb_gain(base, effective_rgb_gain(mon_cfg, None)),
+                mon_cfg,
+            );
             return (
                 schedule_eval,
                 ResolvedMonitorState {
@@ -410,7 +437,8 @@ impl StateMachine {
 
         // Tier 4b: Master manual profile
         if let Some(profile_name) = &self.active_profile
-            && let Some(target) = resolve_profile_target(config, profile_name)
+            && let Some((target, has_tint, profile_gain)) =
+                resolve_profile_target(config, profile_name)
         {
             return (
                 schedule_eval,
@@ -418,7 +446,13 @@ impl StateMachine {
                     source: OverrideSource::ManualProfile {
                         name: profile_name.clone(),
                     },
-                    target: apply_monitor_tint(target, mon_cfg),
+                    target: with_rgb_gain(
+                        apply_monitor_tint(
+                            apply_profile_calibration_offsets(target, has_tint, mon_cfg),
+                            mon_cfg,
+                        ),
+                        effective_rgb_gain(mon_cfg, profile_gain),
+                    ),
                     transition_ms: 400,
                 },
             );
@@ -455,11 +489,18 @@ impl StateMachine {
     }
 }
 
-fn resolve_profile_target(config: &LumosConfig, name: &str) -> Option<TargetDisplayState> {
+/// Resolves a Preset Profile to its target state plus whether `tint_rgb` replaced the
+/// Kelvin-derived color (needed so Calibration Offsets only re-derive Kelvin color for
+/// tint-less profiles).
+fn resolve_profile_target(
+    config: &LumosConfig,
+    name: &str,
+) -> Option<(TargetDisplayState, bool, Option<[u8; 3]>)> {
     let prof = config.resolve_profile(name)?;
     let sw = (f32::from(prof.software_brightness) / 100.0).clamp(0.1, 1.0);
     let mut state =
         TargetDisplayState::from_kelvin(f64::from(prof.kelvin), sw, prof.hardware_brightness);
+    let has_tint = prof.tint_rgb.is_some();
     if let Some(rgb) = prof.tint_rgb {
         state.rgb_multiplier = [
             sanitize_channel(rgb[0]),
@@ -467,11 +508,59 @@ fn resolve_profile_target(config: &LumosConfig, name: &str) -> Option<TargetDisp
             sanitize_channel(rgb[2]),
         ];
     }
-    Some(state)
+    Some((state, has_tint, prof.hardware_rgb_gain))
+}
+
+/// Shifts Software Brightness by a Calibration Offset in percentage points
+/// (`sw' = clamp(sw + offset/100, 0.10, 1.0)`).
+fn offset_software_brightness(base_sw_brightness: f32, brightness_offset: i32) -> f32 {
+    let base = if base_sw_brightness.is_finite() {
+        base_sw_brightness
+    } else {
+        1.0
+    };
+    (base + clamp_brightness_offset(brightness_offset) as f32 / 100.0).clamp(0.10, 1.0)
+}
+
+/// Applies per-monitor Calibration Offsets to an already-resolved target, without the
+/// multiplicative Monitor Custom Tint (callers apply [`apply_monitor_tint`] afterwards).
+///
+/// `include_kelvin_offset` is `false` for Preset Profiles with `tint_rgb`: their RGB is the
+/// tint verbatim and must not be re-derived from a shifted Kelvin.
+fn apply_calibration_offsets(
+    mut state: TargetDisplayState,
+    mon_cfg: Option<&MonitorConfig>,
+    include_kelvin_offset: bool,
+) -> TargetDisplayState {
+    let Some(cfg) = mon_cfg else {
+        return state;
+    };
+    if include_kelvin_offset {
+        state.kelvin = (state.kelvin + f64::from(clamp_kelvin_offset(cfg.kelvin_offset)))
+            .clamp(MIN_KELVIN, MAX_KELVIN);
+        state.rgb_multiplier = kelvin_to_rgb(state.kelvin);
+    }
+    state.sw_brightness = offset_software_brightness(state.sw_brightness, cfg.brightness_offset);
+    state.hw_brightness = state
+        .hw_brightness
+        .map(|b| apply_brightness_offset(b, cfg.brightness_offset));
+    state
+}
+
+/// Applies Calibration Offsets to a resolved Preset Profile target (offsets `0` are a no-op
+/// apart from the Kelvin->RGB recomputation for tint-less profiles, which is identity there).
+fn apply_profile_calibration_offsets(
+    state: TargetDisplayState,
+    profile_has_tint_rgb: bool,
+    mon_cfg: Option<&MonitorConfig>,
+) -> TargetDisplayState {
+    apply_calibration_offsets(state, mon_cfg, !profile_has_tint_rgb)
 }
 
 fn apply_brightness_offset(base: u8, offset: i32) -> u8 {
-    i32::from(base).saturating_add(offset).clamp(0, 100) as u8
+    i32::from(base)
+        .saturating_add(clamp_brightness_offset(offset))
+        .clamp(0, 100) as u8
 }
 
 fn sanitize_channel(val: f32) -> f32 {
@@ -496,10 +585,34 @@ fn apply_monitor_offsets(
         );
     };
 
-    let k = (master_kelvin + f64::from(cfg.kelvin_offset)).clamp(MIN_KELVIN, MAX_KELVIN);
-    let hw = master_hw_brightness.map(|b| apply_brightness_offset(b, cfg.brightness_offset));
-    let state = TargetDisplayState::from_kelvin(k, master_sw_brightness, hw);
-    apply_monitor_tint(state, Some(cfg))
+    // Shared with the profile tiers via `apply_calibration_offsets`: brightness_offset
+    // shifts BOTH Software Brightness (percentage points, clamped 0.10..=1.0) and
+    // Hardware Brightness when present; kelvin_offset shifts Kelvin and recomputes RGB.
+    let base =
+        TargetDisplayState::from_kelvin(master_kelvin, master_sw_brightness, master_hw_brightness);
+    let state = apply_calibration_offsets(base, Some(cfg), true);
+    apply_monitor_tint(with_rgb_gain(state, cfg.hardware_rgb_gain), Some(cfg))
+}
+
+/// Effective Hardware RGB Gain: an explicit Preset Profile gain wins,
+/// otherwise the Monitor's saved gain (neutral when unsaved).
+fn effective_rgb_gain(mon_cfg: Option<&MonitorConfig>, profile_gain: Option<[u8; 3]>) -> [u8; 3] {
+    profile_gain
+        .unwrap_or_else(|| mon_cfg.map_or(NEUTRAL_HARDWARE_RGB_GAIN, |m| m.hardware_rgb_gain))
+}
+
+fn with_rgb_gain(mut state: TargetDisplayState, gain: [u8; 3]) -> TargetDisplayState {
+    state.rgb_gain = gain;
+    state
+}
+
+/// Neutral software target carrying the Monitor's saved Hardware RGB Gain,
+/// so Pause/exit tiers never rewrite panel gains.
+fn neutral_target_with_gain(mon_cfg: Option<&MonitorConfig>) -> TargetDisplayState {
+    with_rgb_gain(
+        TargetDisplayState::neutral(),
+        effective_rgb_gain(mon_cfg, None),
+    )
 }
 
 fn apply_monitor_tint(
@@ -616,6 +729,8 @@ impl DisplayTransitionState {
             ],
             sw_brightness: lerp_f32(a.sw_brightness, b.sw_brightness, eased_f32),
             hw_brightness: b.hw_brightness,
+            // Hardware gains are discrete panel writes, not animated software state.
+            rgb_gain: b.rgb_gain,
         };
 
         if self.current.approx_eq(&self.target, CONVERGENCE_EPSILON) {
@@ -630,6 +745,14 @@ impl DisplayTransitionState {
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
+
+/// AGENTS.md Rule 4 hardware floor: scheduled DDC/CI writes require at least this delta.
+pub const EEPROM_MIN_DELTA_PERCENT_FLOOR: u8 = 2;
+/// AGENTS.md Rule 4 hardware floor: scheduled DDC/CI writes require at least this cooldown.
+pub const EEPROM_MIN_INTERVAL_SECS_FLOOR: u64 = 60;
+/// AGENTS.md Rule 4 hardware floor: interactive drags debounce at least this long
+/// before a DDC/CI write is queued. Single source for coordinator and UI.
+pub const EEPROM_SLIDER_DEBOUNCE_MS_FLOOR: u64 = 250;
 
 /// Per-monitor EEPROM protection state enforcing minimum brightness delta and cooldown
 /// between scheduled DDC/CI hardware writes.
@@ -658,8 +781,21 @@ impl EepromGuardState {
             return true;
         }
 
+        // AGENTS.md Rule 4 floors are enforced here as effective minimums so no config
+        // source (including a generic `cli config patch` via `patch.rs`) can weaken them
+        // below delta >= 2% / cooldown >= 60s for scheduled writes. `validate()` does not
+        // reject below-floor values: `load_or_default` propagates validation errors to
+        // daemon startup, so rejecting would brick startup for existing weak configs
+        // instead of degrading gracefully to the floors enforced here.
+        let min_delta = cfg
+            .eeprom_min_delta_percent
+            .max(EEPROM_MIN_DELTA_PERCENT_FLOOR);
+        let min_interval = cfg
+            .eeprom_min_interval_secs
+            .max(EEPROM_MIN_INTERVAL_SECS_FLOOR);
+
         if let Some(prev) = self.last_written_percent
-            && prev.abs_diff(target) < cfg.eeprom_min_delta_percent
+            && prev.abs_diff(target) < min_delta
         {
             return false;
         }
@@ -671,7 +807,7 @@ impl EepromGuardState {
                 prev_at - now
             };
             let elapsed_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
-            if elapsed_secs < cfg.eeprom_min_interval_secs {
+            if elapsed_secs < min_interval {
                 return false;
             }
         }
@@ -686,6 +822,78 @@ impl EepromGuardState {
 
     pub fn invalidate(&mut self) {
         self.last_written_percent = None;
+        self.last_written_at = None;
+    }
+}
+
+/// Per-monitor Hardware RGB Gain protection state, mirroring
+/// [`EepromGuardState`] with its own cooldown clock: one gain write does
+/// not consume the brightness cooldown window and vice versa (ADR-0007).
+#[derive(Debug, Clone, Default)]
+pub struct RgbGainGuardState {
+    last_written: Option<[u8; 3]>,
+    last_written_at: Option<DateTime<Utc>>,
+}
+
+impl RgbGainGuardState {
+    pub fn should_write(
+        &self,
+        target_percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        cfg: &DdcciConfig,
+    ) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        let clamped = target_percent.map(|v| v.min(100));
+        if self.last_written == Some(clamped) {
+            return false;
+        }
+        if is_interactive_commit {
+            return true;
+        }
+        let min_delta = cfg
+            .eeprom_min_delta_percent
+            .max(EEPROM_MIN_DELTA_PERCENT_FLOOR);
+        let min_interval = cfg
+            .eeprom_min_interval_secs
+            .max(EEPROM_MIN_INTERVAL_SECS_FLOOR);
+
+        if let Some(prev) = self.last_written {
+            let max_delta = prev
+                .iter()
+                .zip(clamped.iter())
+                .map(|(p, t)| p.abs_diff(*t))
+                .max()
+                .unwrap_or(0);
+            if max_delta < min_delta {
+                return false;
+            }
+        }
+
+        if let Some(prev_at) = self.last_written_at {
+            let elapsed = if now >= prev_at {
+                now - prev_at
+            } else {
+                prev_at - now
+            };
+            let elapsed_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
+            if elapsed_secs < min_interval {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    pub fn record_write(&mut self, percent: [u8; 3], now: DateTime<Utc>) {
+        self.last_written = Some(percent.map(|v| v.min(100)));
+        self.last_written_at = Some(now);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_written = None;
         self.last_written_at = None;
     }
 }
@@ -733,6 +941,7 @@ mod tests {
                 brightness_offset: 10,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
+                hardware_rgb_gain: [100, 100, 100],
             },
         );
         cfg
@@ -759,7 +968,10 @@ mod tests {
                 name: "darkroom".to_string(),
             }
         );
-        assert_eq!(r_prof.target.hw_brightness, Some(15));
+        // Profile tiers now apply Calibration Offsets: darkroom hw 15% + MON_2 +10% -> 25%,
+        // sw 60% + 10 points -> 0.70 (kelvin/rgb stay tint_rgb-driven, see tint test below).
+        assert_eq!(r_prof.target.hw_brightness, Some(25));
+        assert!((r_prof.target.sw_brightness - 0.70).abs() < 1e-6);
 
         // 3a. App rule profile overrides manual profile
         sm.foreground = ForegroundContext {
@@ -895,6 +1107,148 @@ mod tests {
     }
 
     #[test]
+    fn eeprom_guard_enforces_floors_when_config_weakens_delta_and_cooldown() {
+        // AGENTS Rule 4 floors (delta >= 2%, cooldown >= 60s) must hold even when a
+        // config source (generic `cli config patch`) sets weaker ddcci values.
+        let weak_cfg = DdcciConfig {
+            eeprom_min_delta_percent: 1,
+            eeprom_min_interval_secs: 5,
+            ..DdcciConfig::default()
+        };
+        let mut guard = EepromGuardState::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+        guard.record_write(80, t0);
+
+        // 1% delta blocked by the 2% floor despite cfg delta=1, even after cooldown.
+        assert!(!guard.should_write(79, t0 + Duration::seconds(120), false, &weak_cfg));
+        // >=2% delta inside 60s blocked by the cooldown floor despite cfg interval=5s.
+        assert!(!guard.should_write(78, t0 + Duration::seconds(30), false, &weak_cfg));
+        assert!(!guard.should_write(78, t0 + Duration::seconds(59), false, &weak_cfg));
+        // Both floors satisfied -> allowed.
+        assert!(guard.should_write(78, t0 + Duration::seconds(60), false, &weak_cfg));
+    }
+
+    #[test]
+    fn profile_tiers_apply_calibration_offsets_and_software_brightness_offset() {
+        use crate::config::ProfileConfig;
+
+        let mut cfg = test_config();
+        cfg.profiles.insert(
+            "plain_prof".to_string(),
+            ProfileConfig {
+                kelvin: 4000,
+                software_brightness: 80,
+                hardware_brightness: Some(50),
+                tint_rgb: None,
+                hardware_rgb_gain: None,
+            },
+        );
+        cfg.profiles.insert(
+            "tinted_prof".to_string(),
+            ProfileConfig {
+                kelvin: 4000,
+                software_brightness: 80,
+                hardware_brightness: Some(50),
+                tint_rgb: Some([1.0, 0.5, 0.25]),
+                hardware_rgb_gain: None,
+            },
+        );
+        cfg.app_rules.push(AppRule {
+            process_name: "TintApp.exe".to_string(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("plain_prof".to_string()),
+        });
+        // MON_2 from test_config(): kelvin_offset -300, brightness_offset +10, tint disabled.
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+
+        // Tier 4b ManualProfile WITHOUT tint_rgb: kelvin offset shifts + recomputes rgb,
+        // brightness offset shifts both Software (points) and Hardware.
+        let mut sm = StateMachine::new();
+        sm.apply_profile("plain_prof");
+        let (_, plain) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(
+            plain.source,
+            OverrideSource::ManualProfile {
+                name: "plain_prof".to_string()
+            }
+        );
+        assert!((plain.target.kelvin - 3700.0).abs() < 1e-6);
+        assert_eq!(plain.target.rgb_multiplier, kelvin_to_rgb(3700.0));
+        assert!((plain.target.sw_brightness - 0.90).abs() < 1e-6);
+        assert_eq!(plain.target.hw_brightness, Some(60));
+
+        // Tier 4b ManualProfile WITH tint_rgb: rgb is the tint verbatim (kelvin offset must
+        // NOT recompute it), sw/hw offsets still apply.
+        let mut sm_tinted = StateMachine::new();
+        sm_tinted.apply_profile("tinted_prof");
+        let (_, tinted) = sm_tinted.resolve_monitor("MON_2", &cfg, night, 0);
+        assert!((tinted.target.kelvin - 4000.0).abs() < 1e-6);
+        assert_eq!(tinted.target.rgb_multiplier, [1.0, 0.5, 0.25]);
+        assert!((tinted.target.sw_brightness - 0.90).abs() < 1e-6);
+        assert_eq!(tinted.target.hw_brightness, Some(60));
+
+        // Tier 3 AppRule-Profile applies the same offsets as Tier 4b.
+        let mut sm_app = StateMachine::new();
+        sm_app.foreground = ForegroundContext {
+            process_name: Some("TintApp.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, app_plain) = sm_app.resolve_monitor("MON_2", &cfg, night, 0);
+        assert!(matches!(
+            app_plain.source,
+            OverrideSource::AppRule {
+                profile_name: Some(ref p),
+                ..
+            } if p == "plain_prof"
+        ));
+        assert!((app_plain.target.kelvin - 3700.0).abs() < 1e-6);
+        assert_eq!(app_plain.target.rgb_multiplier, kelvin_to_rgb(3700.0));
+        assert!((app_plain.target.sw_brightness - 0.90).abs() < 1e-6);
+        assert_eq!(app_plain.target.hw_brightness, Some(60));
+    }
+
+    #[test]
+    fn brightness_offset_shifts_software_brightness_without_hardware_baseline() {
+        let mut cfg = test_config();
+        cfg.schedule.schedule_hardware_brightness = false;
+        cfg.monitors.insert(
+            "MON_SW_ONLY".to_string(),
+            MonitorConfig {
+                friendly_name: "Software Only".to_string(),
+                sync_with_master: false,
+                kelvin_offset: 0,
+                brightness_offset: -20,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig::default(),
+                hardware_rgb_gain: [100, 100, 100],
+            },
+        );
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+
+        // Tier 5 scheduled, no HW baseline (HDR/software path): -20 points shifts sw 1.0 -> 0.80.
+        let mut sm = StateMachine::new();
+        let (_, sched) = sm.resolve_monitor("MON_SW_ONLY", &cfg, night, 0);
+        assert_eq!(sched.source, OverrideSource::Scheduled);
+        assert!((sched.target.sw_brightness - 0.80).abs() < 1e-6);
+        assert_eq!(sched.target.hw_brightness, None);
+
+        // Tier 4a independent override without explicit sw: offset shifts the 1.0 default.
+        let mut sm_indep = StateMachine::new();
+        sm_indep.set_override(Some("MON_SW_ONLY"), Some(5000), None, None, None);
+        let (_, indep) = sm_indep.resolve_monitor("MON_SW_ONLY", &cfg, night, 0);
+        assert_eq!(indep.source, OverrideSource::MonitorIndependent);
+        assert!((indep.target.sw_brightness - 0.80).abs() < 1e-6);
+        assert_eq!(indep.target.hw_brightness, None);
+
+        // Tier 4a with explicit sw: explicit value wins, offset must not shift it
+        // (mirrors explicit kelvin-wins in the same tier).
+        let mut sm_explicit = StateMachine::new();
+        sm_explicit.set_override(Some("MON_SW_ONLY"), Some(5000), Some(0.60), None, None);
+        let (_, expl) = sm_explicit.resolve_monitor("MON_SW_ONLY", &cfg, night, 0);
+        assert!((expl.target.sw_brightness - 0.60).abs() < 1e-6);
+    }
+
+    #[test]
     fn independent_monitor_keeps_override_while_synced_monitor_follows_profile() {
         let mut cfg = test_config();
         cfg.monitors.insert(
@@ -1006,9 +1360,13 @@ mod tests {
             },
         );
         let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
         let mut sm = StateMachine::new();
         let (_, resolved) = sm.resolve_monitor("MON_EXTREME", &cfg, night, 0);
-        assert_eq!(resolved.target.hw_brightness, Some(100));
+        // `i32::MAX` clamps to `+50` (`35 + 50 = 85` at night; `80 + 50 -> 100` saturated in day).
+        assert_eq!(resolved.target.hw_brightness, Some(85));
+        let (_, resolved_day) = sm.resolve_monitor("MON_EXTREME", &cfg, day, 0);
+        assert_eq!(resolved_day.target.hw_brightness, Some(100));
 
         let ddc_cfg = DdcciConfig::default();
         let mut guard = EepromGuardState::default();
@@ -1041,5 +1399,151 @@ mod tests {
         for ch in nan_resolved.target.rgb_multiplier {
             assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
         }
+    }
+
+    #[test]
+    fn calibration_offsets_clamp_to_bounds_and_compose_custom_tint_with_sync_independence() {
+        let mut cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+
+        cfg.monitors.insert(
+            "MON_CLAMP_HI".to_string(),
+            MonitorConfig {
+                friendly_name: "Hi Clamp".to_string(),
+                sync_with_master: true,
+                kelvin_offset: 5000,
+                brightness_offset: 120,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: 1.4,
+                    g: 0.8,
+                    b: -0.2,
+                },
+                hardware_rgb_gain: [100, 100, 100],
+            },
+        );
+        cfg.monitors.insert(
+            "MON_CLAMP_LO".to_string(),
+            MonitorConfig {
+                friendly_name: "Lo Clamp".to_string(),
+                sync_with_master: false,
+                kelvin_offset: -5000,
+                brightness_offset: -120,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig {
+                    enabled: true,
+                    r: 0.9,
+                    g: 0.5,
+                    b: 0.25,
+                },
+                hardware_rgb_gain: [100, 100, 100],
+            },
+        );
+
+        let mut sm = StateMachine::new();
+        // Scheduled night (3200K, 35%): +5000K clamps to +2000K -> 5200K, +120% clamps to +50% -> 85%
+        let (_, hi_night) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert!((hi_night.target.kelvin - 5200.0).abs() < 1e-6);
+        assert_eq!(hi_night.target.hw_brightness, Some(85));
+        let expected_hi_rgb = kelvin_to_rgb(5200.0);
+        assert!((hi_night.target.rgb_multiplier[0] - expected_hi_rgb[0] * 1.0).abs() < 1e-5);
+        assert!((hi_night.target.rgb_multiplier[1] - expected_hi_rgb[1] * 0.8).abs() < 1e-5);
+        assert!((hi_night.target.rgb_multiplier[2] - 0.0).abs() < 1e-5);
+
+        // Scheduled day (6500K, 80%): -5000K clamps to -2000K -> 4500K, -120% clamps to -50% -> 30%
+        let (_, lo_day) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert!((lo_day.target.kelvin - 4500.0).abs() < 1e-6);
+        assert_eq!(lo_day.target.hw_brightness, Some(30));
+
+        // Partial independent override (kelvin only) still clamps brightness_offset to -50
+        sm.set_override(Some("MON_CLAMP_LO"), Some(5000), None, None, None);
+        let (_, lo_partial) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert_eq!(lo_partial.source, OverrideSource::MonitorIndependent);
+        assert!((lo_partial.target.kelvin - 5000.0).abs() < 1e-6);
+        assert_eq!(lo_partial.target.hw_brightness, Some(30));
+
+        // Master interactive override affects synced MON_CLAMP_HI (+2000K, +50%) but NOT unsynced MON_CLAMP_LO
+        sm.set_override(None, Some(4000), Some(0.9), Some(40), None);
+        let (_, hi_master) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert_eq!(hi_master.source, OverrideSource::ManualInteractive);
+        assert!((hi_master.target.kelvin - 6000.0).abs() < 1e-6);
+        assert_eq!(hi_master.target.hw_brightness, Some(90));
+        let (_, lo_still_indep) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert_eq!(lo_still_indep.source, OverrideSource::MonitorIndependent);
+        assert!((lo_still_indep.target.kelvin - 5000.0).abs() < 1e-6);
+
+        // ManualProfile (`darkroom` has tint_rgb=[1.0, 0.12, 0.05]) composes multiplicatively with custom_tint on synced monitor
+        sm.apply_profile("darkroom");
+        let (_, hi_darkroom) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert_eq!(
+            hi_darkroom.source,
+            OverrideSource::ManualProfile {
+                name: "darkroom".to_string()
+            }
+        );
+        assert!((hi_darkroom.target.rgb_multiplier[0] - 1.0).abs() < 1e-5);
+        assert!((hi_darkroom.target.rgb_multiplier[1] - (0.12 * 0.8)).abs() < 1e-5);
+        assert!((hi_darkroom.target.rgb_multiplier[2] - 0.0).abs() < 1e-5);
+
+        // Unsynced MON_CLAMP_LO with MonitorIndependent override stays independent over ManualProfile
+        let (_, lo_over_prof) = sm.resolve_monitor("MON_CLAMP_LO", &cfg, day, 0);
+        assert_eq!(lo_over_prof.source, OverrideSource::MonitorIndependent);
+
+        // Pause restores neutral ignoring custom_tint
+        let (eval, _) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        sm.set_pause(PauseMode::Indefinite, night, &eval);
+        let (_, hi_paused) = sm.resolve_monitor("MON_CLAMP_HI", &cfg, night, 0);
+        assert_eq!(hi_paused.target, TargetDisplayState::neutral());
+    }
+
+    #[test]
+    fn rgb_gain_profile_overrides_monitor_and_persists_through_pause() {
+        let mut cfg = test_config();
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2")
+            .hardware_rgb_gain = [80, 90, 100];
+        cfg.profiles.insert(
+            "gain_prof".to_string(),
+            crate::config::ProfileConfig {
+                kelvin: 3000,
+                software_brightness: 80,
+                hardware_brightness: None,
+                tint_rgb: None,
+                hardware_rgb_gain: Some([70, 60, 50]),
+            },
+        );
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        let (_, sched) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(sched.target.rgb_gain, [80, 90, 100]);
+
+        sm.apply_profile("gain_prof");
+        let (_, prof) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(prof.target.rgb_gain, [70, 60, 50]);
+
+        sm.return_to_auto();
+        let (eval, _) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        sm.set_pause(PauseMode::Indefinite, night, &eval);
+        let (_, paused) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(paused.target.rgb_gain, [80, 90, 100]);
+        assert!((paused.target.kelvin - NEUTRAL_KELVIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rgb_gain_guard_floors_and_interactive_bypass() {
+        let cfg = DdcciConfig::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut guard = RgbGainGuardState::default();
+        assert!(guard.should_write([80, 80, 80], t0, false, &cfg));
+        guard.record_write([80, 80, 80], t0);
+        assert!(!guard.should_write([80, 80, 80], t0 + Duration::hours(1), true, &cfg));
+        assert!(!guard.should_write([79, 80, 80], t0 + Duration::hours(1), false, &cfg));
+        assert!(!guard.should_write([70, 80, 80], t0 + Duration::seconds(30), false, &cfg));
+        assert!(guard.should_write([70, 80, 80], t0 + Duration::seconds(61), false, &cfg));
+        assert!(guard.should_write([81, 80, 80], t0 + Duration::seconds(10), true, &cfg));
     }
 }

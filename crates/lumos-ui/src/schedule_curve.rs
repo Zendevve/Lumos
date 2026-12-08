@@ -1,0 +1,930 @@
+//! Pure 24-hour circadian curve sampling, Solar Phase transition bands, and vertical
+//! drag-to-release config patch logic for the Dashboard Schedule tab.
+
+use chrono::{DateTime, Duration, NaiveTime, Timelike, Utc};
+use lumos_core::config::{ScheduleConfig, ScheduleMode};
+use lumos_core::schedule::{SolarPhase, evaluate_schedule};
+use lumos_core::solar::calculate_solar_times;
+use serde_json::Value;
+
+use crate::logic::{MAX_KELVIN, MIN_KELVIN};
+
+pub const MINUTES_PER_DAY: f32 = 1440.0;
+pub const MAX_TRANSITION_MINUTES: u32 = lumos_core::config_intent::MAX_TRANSITION_MINUTES;
+
+/// Which metric clicks outside a handle's radius default to when dragging vertically on a plateau.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurveEditLayer {
+    #[default]
+    Temperature,
+    Brightness,
+}
+
+/// Interactive handle target on the 24h circadian schedule plot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurveDragTarget {
+    DayKelvin,
+    NightKelvin,
+    DayBrightness,
+    NightBrightness,
+}
+
+impl CurveDragTarget {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DayKelvin => "Day Temp",
+            Self::NightKelvin => "Night Temp",
+            Self::DayBrightness => "Day Brightness",
+            Self::NightBrightness => "Night Brightness",
+        }
+    }
+
+    #[must_use]
+    pub fn is_kelvin(self) -> bool {
+        matches!(self, Self::DayKelvin | Self::NightKelvin)
+    }
+
+    #[must_use]
+    pub fn is_day(self) -> bool {
+        matches!(self, Self::DayKelvin | Self::DayBrightness)
+    }
+}
+
+/// One sampled point along the 00:00–24:00 circadian curve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurveSamplePoint {
+    pub minute: f32,
+    pub x_frac: f32,
+    pub kelvin: f32,
+    pub brightness: f32,
+    /// Top-down normalized Y coordinate (`0.0` = `10000K`, `1.0` = `1000K`).
+    pub kelvin_y_frac: f32,
+    /// Top-down normalized Y coordinate (`0.0` = `100%`, `1.0` = `0%`).
+    pub brightness_y_frac: f32,
+    pub phase: SolarPhase,
+}
+
+/// Contiguous solar phase interval along the 24-hour axis used for background transition shading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurvePhaseBand {
+    pub phase: SolarPhase,
+    pub start_minute: f32,
+    pub end_minute: f32,
+    pub start_x_frac: f32,
+    pub end_x_frac: f32,
+}
+
+/// Positioned drag handle for Day/Night Kelvin or Brightness levels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurveHandlePosition {
+    pub target: CurveDragTarget,
+    pub minute: f32,
+    pub x_frac: f32,
+    /// Top-down normalized Y coordinate in `0.0..=1.0`.
+    pub y_frac: f32,
+}
+
+/// Complete 24h schedule plot snapshot ready for canvas painting and pointer hit-testing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleCurve24h {
+    pub samples: Vec<CurveSamplePoint>,
+    pub phase_bands: Vec<CurvePhaseBand>,
+    pub now_minute: f32,
+    pub now_x_frac: f32,
+    pub now_kelvin: f32,
+    pub now_brightness: f32,
+    pub now_phase: SolarPhase,
+    pub handles: Vec<CurveHandlePosition>,
+    pub sunrise_label: Option<String>,
+    pub sunset_label: Option<String>,
+    pub used_manual_fallback: bool,
+}
+
+/// Converts a color temperature (`1000K..=10000K`) into a top-down Y fraction (`0.0` top, `1.0` bottom).
+#[must_use]
+pub fn kelvin_to_y_frac(kelvin: u32) -> f32 {
+    kelvin_f32_to_y_frac(kelvin as f32)
+}
+
+#[must_use]
+pub fn kelvin_f32_to_y_frac(kelvin: f32) -> f32 {
+    let min_k = f32::from(MIN_KELVIN);
+    let max_k = f32::from(MAX_KELVIN);
+    let clamped = kelvin.clamp(min_k, max_k);
+    1.0 - ((clamped - min_k) / (max_k - min_k))
+}
+
+/// Converts a top-down Y fraction (`0.0` top, `1.0` bottom) into a `50K`-snapped Kelvin (`1000..=10000`).
+#[must_use]
+pub fn y_frac_to_kelvin(y_frac: f32) -> u32 {
+    let min_k = f32::from(MIN_KELVIN);
+    let max_k = f32::from(MAX_KELVIN);
+    let clamped = y_frac.clamp(0.0, 1.0);
+    let raw = max_k - clamped * (max_k - min_k);
+    ((raw / 50.0).round() as i32 * 50).clamp(i32::from(MIN_KELVIN), i32::from(MAX_KELVIN)) as u32
+}
+
+/// Converts brightness percentage (`0..=100`) into a top-down Y fraction (`0.0` top, `1.0` bottom).
+#[must_use]
+pub fn brightness_to_y_frac(brightness: u8) -> f32 {
+    brightness_f32_to_y_frac(f32::from(brightness))
+}
+
+#[must_use]
+pub fn brightness_f32_to_y_frac(brightness: f32) -> f32 {
+    1.0 - (brightness.clamp(0.0, 100.0) / 100.0)
+}
+
+/// Converts a top-down Y fraction (`0.0` top, `1.0` bottom) into an integer brightness percentage (`0..=100`).
+#[must_use]
+pub fn y_frac_to_brightness(y_frac: f32) -> u8 {
+    let clamped = y_frac.clamp(0.0, 1.0);
+    ((1.0 - clamped) * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// Samples a `ScheduleConfig` across `00:00..=24:00` local time for `now`'s local calendar day.
+#[must_use]
+pub fn sample_schedule_curve_24h(
+    config: &ScheduleConfig,
+    now: DateTime<Utc>,
+    utc_offset_seconds: i32,
+    step_minutes: u16,
+) -> ScheduleCurve24h {
+    let clamped_offset = utc_offset_seconds.clamp(-86_400, 86_400);
+    let offset_dur = Duration::seconds(i64::from(clamped_offset));
+    let local_now = now + offset_dur;
+    let local_date = local_now.date_naive();
+    let local_midnight_utc = (local_date.and_time(NaiveTime::MIN) - offset_dur).and_utc();
+
+    let step = i64::from(step_minutes.clamp(1, 60));
+    let mut sample_minutes = Vec::new();
+    let mut m = 0i64;
+    while m < 1440 {
+        sample_minutes.push(m);
+        m += step;
+    }
+    sample_minutes.push(1440);
+
+    let mut samples = Vec::with_capacity(sample_minutes.len());
+    for minute_i64 in &sample_minutes {
+        let ts = local_midnight_utc + Duration::minutes(*minute_i64);
+        let eval = evaluate_schedule(config, ts, clamped_offset);
+        let minute = *minute_i64 as f32;
+        let kelvin = eval.kelvin as f32;
+        let brightness = eval.brightness as f32;
+        samples.push(CurveSamplePoint {
+            minute,
+            x_frac: (minute / MINUTES_PER_DAY).clamp(0.0, 1.0),
+            kelvin,
+            brightness,
+            kelvin_y_frac: kelvin_f32_to_y_frac(kelvin),
+            brightness_y_frac: brightness_f32_to_y_frac(brightness),
+            phase: eval.phase,
+        });
+    }
+
+    let mut phase_bands: Vec<CurvePhaseBand> = Vec::new();
+    for pair in sample_minutes.windows(2) {
+        let start_min = pair[0] as f32;
+        let end_min = pair[1] as f32;
+        let mid_secs = (pair[0] + pair[1]) * 30;
+        let mid_ts = local_midnight_utc + Duration::seconds(mid_secs);
+        let mid_phase = evaluate_schedule(config, mid_ts, clamped_offset).phase;
+        if let Some(last) = phase_bands.last_mut()
+            && last.phase == mid_phase
+        {
+            last.end_minute = end_min;
+            last.end_x_frac = (end_min / MINUTES_PER_DAY).clamp(0.0, 1.0);
+        } else {
+            phase_bands.push(CurvePhaseBand {
+                phase: mid_phase,
+                start_minute: start_min,
+                end_minute: end_min,
+                start_x_frac: (start_min / MINUTES_PER_DAY).clamp(0.0, 1.0),
+                end_x_frac: (end_min / MINUTES_PER_DAY).clamp(0.0, 1.0),
+            });
+        }
+    }
+
+    let now_minute = (f32::from(local_now.hour() as u16 * 60 + local_now.minute() as u16)
+        + (local_now.second() as f32 / 60.0))
+        .clamp(0.0, MINUTES_PER_DAY);
+    let now_x_frac = (now_minute / MINUTES_PER_DAY).clamp(0.0, 1.0);
+    let now_eval = evaluate_schedule(config, now, clamped_offset);
+
+    let (sunrise_label, sunset_label) = match config.mode {
+        ScheduleMode::Static => (None, None),
+        ScheduleMode::Solar => match (config.latitude, config.longitude) {
+            (Some(lat), Some(lon)) => {
+                let times = calculate_solar_times(local_date, clamped_offset, lat, lon);
+                (
+                    times
+                        .sunrise
+                        .map(|dt| (dt + offset_dur).format("%H:%M").to_string()),
+                    times
+                        .sunset
+                        .map(|dt| (dt + offset_dur).format("%H:%M").to_string()),
+                )
+            }
+            _ => (
+                config
+                    .parsed_manual_sunrise()
+                    .ok()
+                    .map(|t| t.format("%H:%M").to_string()),
+                config
+                    .parsed_manual_sunset()
+                    .ok()
+                    .map(|t| t.format("%H:%M").to_string()),
+            ),
+        },
+        ScheduleMode::Manual => (
+            config
+                .parsed_manual_sunrise()
+                .ok()
+                .map(|t| t.format("%H:%M").to_string()),
+            config
+                .parsed_manual_sunset()
+                .ok()
+                .map(|t| t.format("%H:%M").to_string()),
+        ),
+    };
+
+    let handles = compute_curve_handles(config, &phase_bands);
+
+    ScheduleCurve24h {
+        samples,
+        phase_bands,
+        now_minute,
+        now_x_frac,
+        now_kelvin: now_eval.kelvin as f32,
+        now_brightness: now_eval.brightness as f32,
+        now_phase: now_eval.phase,
+        handles,
+        sunrise_label,
+        sunset_label,
+        used_manual_fallback: now_eval.used_manual_fallback,
+    }
+}
+
+fn longest_plateau_span(
+    bands: &[CurvePhaseBand],
+    is_match: impl Fn(SolarPhase) -> bool,
+) -> Option<(f32, f32)> {
+    bands
+        .iter()
+        .filter(|b| is_match(b.phase))
+        .max_by(|a, b| {
+            (a.end_minute - a.start_minute)
+                .partial_cmp(&(b.end_minute - b.start_minute))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|b| (b.start_minute, b.end_minute))
+}
+
+fn compute_curve_handles(
+    config: &ScheduleConfig,
+    phase_bands: &[CurvePhaseBand],
+) -> Vec<CurveHandlePosition> {
+    if config.mode == ScheduleMode::Static {
+        let day_k_min = 600.0_f32;
+        let day_b_min = 840.0_f32;
+        return vec![
+            CurveHandlePosition {
+                target: CurveDragTarget::DayKelvin,
+                minute: day_k_min,
+                x_frac: day_k_min / MINUTES_PER_DAY,
+                y_frac: kelvin_to_y_frac(config.day_kelvin),
+            },
+            CurveHandlePosition {
+                target: CurveDragTarget::DayBrightness,
+                minute: day_b_min,
+                x_frac: day_b_min / MINUTES_PER_DAY,
+                y_frac: brightness_to_y_frac(config.day_brightness),
+            },
+        ];
+    }
+
+    let (day_start, day_end) = longest_plateau_span(phase_bands, |p| {
+        matches!(
+            p,
+            SolarPhase::Day | SolarPhase::PolarDay | SolarPhase::Static
+        )
+    })
+    .unwrap_or((480.0, 960.0));
+    let day_mid = (day_start + day_end) * 0.5;
+    let day_spread = ((day_end - day_start) * 0.18).clamp(24.0, 65.0);
+    let day_k_min = (day_mid - day_spread).clamp(36.0, MINUTES_PER_DAY - 36.0);
+    let day_b_min = (day_mid + day_spread).clamp(36.0, MINUTES_PER_DAY - 36.0);
+
+    let (night_start, night_end) = longest_plateau_span(phase_bands, |p| {
+        matches!(p, SolarPhase::Night | SolarPhase::PolarNight)
+    })
+    .unwrap_or((0.0, 300.0));
+    let night_mid = (night_start + night_end) * 0.5;
+    let night_spread = ((night_end - night_start) * 0.18).clamp(24.0, 55.0);
+    let night_k_min = (night_mid - night_spread).clamp(36.0, MINUTES_PER_DAY - 36.0);
+    let night_b_min = (night_mid + night_spread).clamp(36.0, MINUTES_PER_DAY - 36.0);
+
+    vec![
+        CurveHandlePosition {
+            target: CurveDragTarget::DayKelvin,
+            minute: day_k_min,
+            x_frac: day_k_min / MINUTES_PER_DAY,
+            y_frac: kelvin_to_y_frac(config.day_kelvin),
+        },
+        CurveHandlePosition {
+            target: CurveDragTarget::DayBrightness,
+            minute: day_b_min,
+            x_frac: day_b_min / MINUTES_PER_DAY,
+            y_frac: brightness_to_y_frac(config.day_brightness),
+        },
+        CurveHandlePosition {
+            target: CurveDragTarget::NightKelvin,
+            minute: night_k_min,
+            x_frac: night_k_min / MINUTES_PER_DAY,
+            y_frac: kelvin_to_y_frac(config.night_kelvin),
+        },
+        CurveHandlePosition {
+            target: CurveDragTarget::NightBrightness,
+            minute: night_b_min,
+            x_frac: night_b_min / MINUTES_PER_DAY,
+            y_frac: brightness_to_y_frac(config.night_brightness),
+        },
+    ]
+}
+
+/// Returns the nearest handle within `hit_radius_px` on a `(plot_width_px × plot_height_px)` plot.
+#[must_use]
+pub fn hit_test_curve_handle(
+    handles: &[CurveHandlePosition],
+    x_px: f32,
+    y_px: f32,
+    plot_width_px: f32,
+    plot_height_px: f32,
+    hit_radius_px: f32,
+) -> Option<CurveDragTarget> {
+    if plot_width_px <= 0.0 || plot_height_px <= 0.0 || hit_radius_px <= 0.0 {
+        return None;
+    }
+    let radius_sq = hit_radius_px * hit_radius_px;
+    let mut best: Option<(f32, CurveDragTarget)> = None;
+    for handle in handles {
+        let hx = handle.x_frac * plot_width_px;
+        let hy = handle.y_frac * plot_height_px;
+        let dx = x_px - hx;
+        let dy = y_px - hy;
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq <= radius_sq && best.is_none_or(|(best_d, _)| dist_sq < best_d) {
+            best = Some((dist_sq, handle.target));
+        }
+    }
+    best.map(|(_, target)| target)
+}
+
+/// Pointer hit-test geometry for the 24h schedule plot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurveHitQuery {
+    pub x_px: f32,
+    pub y_px: f32,
+    pub plot_width_px: f32,
+    pub plot_height_px: f32,
+    pub hit_radius_px: f32,
+}
+
+/// Resolves which curve handle should drag on pointer-down: exact handle hit first,
+/// otherwise falling back to the Day or Night target of `active_layer` for the phase under `x_px`.
+#[must_use]
+pub fn resolve_curve_drag_target(
+    curve: &ScheduleCurve24h,
+    mode: ScheduleMode,
+    active_layer: CurveEditLayer,
+    query: CurveHitQuery,
+) -> Option<CurveDragTarget> {
+    if let Some(hit) = hit_test_curve_handle(
+        &curve.handles,
+        query.x_px,
+        query.y_px,
+        query.plot_width_px,
+        query.plot_height_px,
+        query.hit_radius_px,
+    ) {
+        return Some(hit);
+    }
+    if query.plot_width_px <= 0.0 || query.plot_height_px <= 0.0 {
+        return None;
+    }
+    if mode == ScheduleMode::Static {
+        return Some(match active_layer {
+            CurveEditLayer::Temperature => CurveDragTarget::DayKelvin,
+            CurveEditLayer::Brightness => CurveDragTarget::DayBrightness,
+        });
+    }
+    let minute = ((query.x_px / query.plot_width_px).clamp(0.0, 1.0)) * MINUTES_PER_DAY;
+    let phase = curve
+        .phase_bands
+        .iter()
+        .find(|b| minute >= b.start_minute && minute <= b.end_minute)
+        .map_or(SolarPhase::Day, |b| b.phase);
+    let is_night = matches!(
+        phase,
+        SolarPhase::Night | SolarPhase::PolarNight | SolarPhase::SunsetTransition
+    );
+    Some(match (active_layer, is_night) {
+        (CurveEditLayer::Temperature, false) => CurveDragTarget::DayKelvin,
+        (CurveEditLayer::Temperature, true) => CurveDragTarget::NightKelvin,
+        (CurveEditLayer::Brightness, false) => CurveDragTarget::DayBrightness,
+        (CurveEditLayer::Brightness, true) => CurveDragTarget::NightBrightness,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveCurveDrag {
+    target: CurveDragTarget,
+    baseline_value: u32,
+    preview_value: u32,
+}
+
+/// Holds live vertical drag preview state and emits a JSON Merge Patch ONLY on release.
+#[derive(Debug, Default, Clone)]
+pub struct ScheduleCurveDragTracker {
+    active: Option<ActiveCurveDrag>,
+}
+
+impl ScheduleCurveDragTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    #[must_use]
+    pub fn active_target(&self) -> Option<CurveDragTarget> {
+        self.active.map(|d| d.target)
+    }
+
+    #[must_use]
+    pub fn active_preview(&self) -> Option<(CurveDragTarget, u32)> {
+        self.active.map(|d| (d.target, d.preview_value))
+    }
+
+    pub fn begin_drag(&mut self, target: CurveDragTarget, baseline: &ScheduleConfig) {
+        let value = match target {
+            CurveDragTarget::DayKelvin => baseline.day_kelvin,
+            CurveDragTarget::NightKelvin => baseline.night_kelvin,
+            CurveDragTarget::DayBrightness => u32::from(baseline.day_brightness),
+            CurveDragTarget::NightBrightness => u32::from(baseline.night_brightness),
+        };
+        self.active = Some(ActiveCurveDrag {
+            target,
+            baseline_value: value,
+            preview_value: value,
+        });
+    }
+
+    pub fn update_y_frac(&mut self, y_frac: f32) {
+        let Some(drag) = &mut self.active else {
+            return;
+        };
+        drag.preview_value = if drag.target.is_kelvin() {
+            y_frac_to_kelvin(y_frac)
+        } else {
+            u32::from(y_frac_to_brightness(y_frac))
+        };
+    }
+
+    /// Returns a cloned [`ScheduleConfig`] reflecting the live drag preview without mutating saved state.
+    #[must_use]
+    pub fn apply_preview(&self, base: &ScheduleConfig) -> ScheduleConfig {
+        let mut next = base.clone();
+        if let Some(drag) = self.active {
+            match drag.target {
+                CurveDragTarget::DayKelvin => next.day_kelvin = drag.preview_value,
+                CurveDragTarget::NightKelvin => next.night_kelvin = drag.preview_value,
+                CurveDragTarget::DayBrightness => {
+                    next.day_brightness = drag.preview_value.min(100) as u8;
+                }
+                CurveDragTarget::NightBrightness => {
+                    next.night_brightness = drag.preview_value.min(100) as u8;
+                }
+            }
+        }
+        next
+    }
+
+    /// Finalizes the drag and returns a JSON Merge Patch ONLY if the level changed from baseline.
+    pub fn release(&mut self) -> Option<Value> {
+        let drag = self.active.take()?;
+        if drag.preview_value == drag.baseline_value {
+            None
+        } else {
+            Some(build_schedule_level_patch(drag.target, drag.preview_value))
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = None;
+    }
+}
+
+/// Parses and validates `schedule.transition_minutes` (`0..=180`).
+pub fn parse_transition_minutes(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let value: u32 = trimmed
+        .parse()
+        .map_err(|_| "Transition minutes must be a whole number (0–180)".to_owned())?;
+    if value > MAX_TRANSITION_MINUTES {
+        return Err(format!(
+            "Transition minutes must be between 0 and {MAX_TRANSITION_MINUTES}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Builds a JSON Merge Patch updating one dragged Day/Night Kelvin or Brightness field.
+#[must_use]
+pub fn build_schedule_level_patch(target: CurveDragTarget, value: u32) -> Value {
+    let field = match target {
+        CurveDragTarget::DayKelvin => lumos_core::config_intent::ScheduleLevelField::DayKelvin,
+        CurveDragTarget::NightKelvin => lumos_core::config_intent::ScheduleLevelField::NightKelvin,
+        CurveDragTarget::DayBrightness => {
+            lumos_core::config_intent::ScheduleLevelField::DayBrightness
+        }
+        CurveDragTarget::NightBrightness => {
+            lumos_core::config_intent::ScheduleLevelField::NightBrightness
+        }
+    };
+    lumos_core::config_intent::build_schedule_level_patch(field, value)
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_minutes`.
+#[must_use]
+pub fn build_transition_minutes_patch(minutes: u32) -> Value {
+    lumos_core::config_intent::build_transition_minutes_patch(minutes)
+}
+
+/// Builds a JSON Merge Patch updating `schedule.schedule_hardware_brightness`.
+#[must_use]
+pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
+    lumos_core::config_intent::build_schedule_hardware_brightness_patch(enabled)
+}
+
+/// Validated Day/Night Kelvin + Brightness levels from the Schedule tab numeric inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayNightLevels {
+    pub day_kelvin: u32,
+    pub night_kelvin: u32,
+    pub day_brightness: u8,
+    pub night_brightness: u8,
+}
+
+fn parse_kelvin_field(label: &str, raw: &str) -> Result<u32, String> {
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number (1000–10000)"))?;
+    if !(u32::from(MIN_KELVIN)..=u32::from(MAX_KELVIN)).contains(&value) {
+        return Err(format!(
+            "{label} must be between {MIN_KELVIN} and {MAX_KELVIN}"
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_brightness_field(label: &str, raw: &str) -> Result<u8, String> {
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number (10–100)"))?;
+    if !(10..=100).contains(&value) {
+        return Err(format!("{label} must be between 10 and 100"));
+    }
+    Ok(value as u8)
+}
+
+/// Parses and validates the four Schedule Day/Night numeric inputs
+/// (Kelvin `1000..=10000`, Brightness `10..=100`).
+pub fn parse_day_night_levels(
+    day_kelvin: &str,
+    night_kelvin: &str,
+    day_brightness: &str,
+    night_brightness: &str,
+) -> Result<DayNightLevels, String> {
+    Ok(DayNightLevels {
+        day_kelvin: parse_kelvin_field("Day Kelvin", day_kelvin)?,
+        night_kelvin: parse_kelvin_field("Night Kelvin", night_kelvin)?,
+        day_brightness: parse_brightness_field("Day Brightness", day_brightness)?,
+        night_brightness: parse_brightness_field("Night Brightness", night_brightness)?,
+    })
+}
+
+/// Builds one JSON Merge Patch updating all four schedule Day/Night level fields.
+#[must_use]
+pub fn build_day_night_levels_patch(levels: &DayNightLevels) -> Value {
+    lumos_core::config_intent::build_day_night_levels_patch(
+        levels.day_kelvin,
+        levels.night_kelvin,
+        levels.day_brightness,
+        levels.night_brightness,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use lumos_core::config::{ScheduleConfig, ScheduleMode};
+    use lumos_core::schedule::SolarPhase;
+
+    use super::*;
+
+    fn sample_manual_schedule() -> ScheduleConfig {
+        ScheduleConfig {
+            mode: ScheduleMode::Manual,
+            latitude: None,
+            longitude: None,
+            manual_sunrise: "06:30".to_string(),
+            manual_sunset: "18:00".to_string(),
+            transition_minutes: 60,
+            day_kelvin: 6500,
+            night_kelvin: 3200,
+            day_brightness: 80,
+            night_brightness: 35,
+            schedule_hardware_brightness: true,
+        }
+    }
+
+    #[test]
+    fn curve_samples_24h_with_solar_phase_bands_and_live_now_marker() {
+        let cfg = sample_manual_schedule();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+        let curve = sample_schedule_curve_24h(&cfg, now, 0, 15);
+
+        // Covers full 00:00..=24:00 range.
+        assert_eq!(curve.samples.first().map(|s| s.minute), Some(0.0));
+        assert_eq!(curve.samples.last().map(|s| s.minute), Some(1440.0));
+        assert!((curve.now_minute - 1080.0).abs() < 1e-3);
+        assert!((curve.now_x_frac - 0.75).abs() < 1e-4);
+        assert_eq!(curve.now_phase, SolarPhase::SunsetTransition);
+        assert!((curve.now_kelvin - 4850.0).abs() < 1.0);
+        assert!((curve.now_brightness - 57.5).abs() < 0.1);
+
+        // Transition bands capture Night -> SunriseTransition -> Day -> SunsetTransition -> Night.
+        let band_phases: Vec<SolarPhase> = curve.phase_bands.iter().map(|b| b.phase).collect();
+        assert_eq!(
+            band_phases,
+            vec![
+                SolarPhase::Night,
+                SolarPhase::SunriseTransition,
+                SolarPhase::Day,
+                SolarPhase::SunsetTransition,
+                SolarPhase::Night,
+            ]
+        );
+        assert_eq!(curve.sunrise_label.as_deref(), Some("06:30"));
+        assert_eq!(curve.sunset_label.as_deref(), Some("18:00"));
+
+        // All 4 handles exist in Manual/Solar mode and have distinct X coordinates on Day/Night plateaus.
+        assert_eq!(curve.handles.len(), 4);
+    }
+
+    #[test]
+    fn static_mode_produces_flat_curve_and_only_day_handles() {
+        let mut cfg = sample_manual_schedule();
+        cfg.mode = ScheduleMode::Static;
+        cfg.day_kelvin = 5000;
+        cfg.day_brightness = 70;
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 2, 15, 0).unwrap();
+
+        let curve = sample_schedule_curve_24h(&cfg, now, 0, 30);
+        assert_eq!(curve.phase_bands.len(), 1);
+        assert_eq!(curve.phase_bands[0].phase, SolarPhase::Static);
+        assert!(
+            curve
+                .samples
+                .iter()
+                .all(|s| (s.kelvin - 5000.0).abs() < 1e-3 && (s.brightness - 70.0).abs() < 1e-3)
+        );
+        assert_eq!(curve.handles.len(), 2);
+        assert!(curve.handles.iter().all(|h| matches!(
+            h.target,
+            CurveDragTarget::DayKelvin | CurveDragTarget::DayBrightness
+        )));
+    }
+
+    #[test]
+    fn vertical_drag_updates_preview_only_and_emits_patch_only_on_release() {
+        let cfg = sample_manual_schedule();
+        let mut drag = ScheduleCurveDragTracker::new();
+        assert!(!drag.is_active());
+
+        // Start dragging Night Kelvin, move multiple times -> ZERO patches emitted until release.
+        drag.begin_drag(CurveDragTarget::NightKelvin, &cfg);
+        assert!(drag.is_active());
+
+        drag.update_y_frac(1.0); // Bottom -> 1000K
+        assert_eq!(drag.apply_preview(&cfg).night_kelvin, 1000);
+
+        drag.update_y_frac(0.5); // Midpoint -> 5500K
+        assert_eq!(drag.apply_preview(&cfg).night_kelvin, 5500);
+
+        drag.update_y_frac(0.8); // 10000 - 0.8*9000 = 2800K
+        assert_eq!(drag.apply_preview(&cfg).night_kelvin, 2800);
+
+        // Release emits ONE minimal JSON Merge Patch with the final level.
+        let patch = drag
+            .release()
+            .expect("changed value must emit patch on release");
+        assert!(!drag.is_active());
+        assert_eq!(patch["schedule"]["night_kelvin"], 2800);
+        assert!(patch["schedule"].get("day_kelvin").is_none());
+
+        // Dragging and releasing back on the original baseline value emits NO patch.
+        drag.begin_drag(CurveDragTarget::DayBrightness, &cfg);
+        drag.update_y_frac(brightness_to_y_frac(cfg.day_brightness));
+        assert_eq!(drag.release(), None);
+
+        // Canceling clears drag without emitting a patch.
+        drag.begin_drag(CurveDragTarget::DayKelvin, &cfg);
+        drag.update_y_frac(0.0);
+        drag.cancel();
+        assert!(!drag.is_active());
+        assert_eq!(drag.release(), None);
+    }
+
+    #[test]
+    fn coordinate_mapping_hit_testing_and_schedule_input_patches_validate_cleanly() {
+        assert_eq!(y_frac_to_kelvin(0.0), 10_000);
+        assert_eq!(y_frac_to_kelvin(1.0), 1_000);
+        assert_eq!(y_frac_to_kelvin(-0.5), 10_000);
+        assert_eq!(y_frac_to_kelvin(1.5), 1_000);
+
+        assert_eq!(y_frac_to_brightness(0.0), 100);
+        assert_eq!(y_frac_to_brightness(1.0), 0);
+        assert!((kelvin_to_y_frac(5500) - 0.5).abs() < 1e-4);
+        assert!((brightness_to_y_frac(50) - 0.5).abs() < 1e-4);
+
+        let cfg = sample_manual_schedule();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let curve = sample_schedule_curve_24h(&cfg, now, 0, 15);
+        let day_k = curve
+            .handles
+            .iter()
+            .find(|h| h.target == CurveDragTarget::DayKelvin)
+            .expect("day kelvin handle");
+        let hit = hit_test_curve_handle(
+            &curve.handles,
+            day_k.x_frac * 600.0 + 2.0,
+            day_k.y_frac * 200.0 - 2.0,
+            600.0,
+            200.0,
+            14.0,
+        );
+        assert_eq!(hit, Some(CurveDragTarget::DayKelvin));
+
+        assert_eq!(parse_transition_minutes("45"), Ok(45));
+        assert_eq!(parse_transition_minutes(" 180 "), Ok(180));
+        assert!(parse_transition_minutes("181").is_err());
+        assert!(parse_transition_minutes("-5").is_err());
+        assert!(parse_transition_minutes("abc").is_err());
+
+        let trans_patch = build_transition_minutes_patch(60);
+        assert_eq!(trans_patch["schedule"]["transition_minutes"], 60);
+
+        let hw_patch = build_schedule_hardware_brightness_patch(false);
+        assert_eq!(hw_patch["schedule"]["schedule_hardware_brightness"], false);
+    }
+
+    #[test]
+    fn resolve_curve_drag_target_falls_back_to_plateaus_and_samples_solar_mode() {
+        let mut solar_cfg = sample_manual_schedule();
+        solar_cfg.mode = ScheduleMode::Solar;
+        solar_cfg.latitude = Some(40.7128);
+        solar_cfg.longitude = Some(-74.0060);
+        // UTC 16:00 on 2026-06-15 in UTC-4 (EDT) is 12:00 local noon.
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 16, 0, 0).unwrap();
+        let solar_curve = sample_schedule_curve_24h(&solar_cfg, now, -4 * 3600, 15);
+        assert_eq!(solar_curve.now_phase, SolarPhase::Day);
+        assert!(
+            solar_curve
+                .phase_bands
+                .iter()
+                .any(|band| band.phase == SolarPhase::Night)
+        );
+        assert!(
+            solar_curve
+                .phase_bands
+                .iter()
+                .any(|band| matches!(band.phase, SolarPhase::SunriseTransition))
+        );
+
+        // Far vertically from handles (y_px = 190 / 200) resolves via phase band plateau.
+        let day_temp = resolve_curve_drag_target(
+            &solar_curve,
+            ScheduleMode::Solar,
+            CurveEditLayer::Temperature,
+            CurveHitQuery {
+                x_px: 300.0,
+                y_px: 190.0,
+                plot_width_px: 600.0,
+                plot_height_px: 200.0,
+                hit_radius_px: 14.0,
+            },
+        );
+        assert_eq!(day_temp, Some(CurveDragTarget::DayKelvin));
+
+        let night_temp = resolve_curve_drag_target(
+            &solar_curve,
+            ScheduleMode::Solar,
+            CurveEditLayer::Temperature,
+            CurveHitQuery {
+                x_px: 20.0,
+                y_px: 190.0,
+                plot_width_px: 600.0,
+                plot_height_px: 200.0,
+                hit_radius_px: 14.0,
+            },
+        );
+        assert_eq!(night_temp, Some(CurveDragTarget::NightKelvin));
+
+        let night_bright = resolve_curve_drag_target(
+            &solar_curve,
+            ScheduleMode::Solar,
+            CurveEditLayer::Brightness,
+            CurveHitQuery {
+                x_px: 20.0,
+                y_px: 190.0,
+                plot_width_px: 600.0,
+                plot_height_px: 200.0,
+                hit_radius_px: 14.0,
+            },
+        );
+        assert_eq!(night_bright, Some(CurveDragTarget::NightBrightness));
+
+        // Static mode always resolves to Day target for the active layer.
+        assert_eq!(
+            resolve_curve_drag_target(
+                &solar_curve,
+                ScheduleMode::Static,
+                CurveEditLayer::Brightness,
+                CurveHitQuery {
+                    x_px: 20.0,
+                    y_px: 190.0,
+                    plot_width_px: 600.0,
+                    plot_height_px: 200.0,
+                    hit_radius_px: 14.0,
+                },
+            ),
+            Some(CurveDragTarget::DayBrightness)
+        );
+    }
+
+    #[test]
+    fn day_night_numeric_levels_parse_and_build_single_patch() {
+        let levels =
+            parse_day_night_levels("6500", "3400", "80", "35").expect("valid day/night levels");
+        assert_eq!(
+            levels,
+            DayNightLevels {
+                day_kelvin: 6500,
+                night_kelvin: 3400,
+                day_brightness: 80,
+                night_brightness: 35,
+            }
+        );
+
+        let patch = build_day_night_levels_patch(&levels);
+        assert_eq!(patch["schedule"]["day_kelvin"], 6500);
+        assert_eq!(patch["schedule"]["night_kelvin"], 3400);
+        assert_eq!(patch["schedule"]["day_brightness"], 80);
+        assert_eq!(patch["schedule"]["night_brightness"], 35);
+
+        // Boundary values are accepted.
+        assert!(parse_day_night_levels("1000", "10000", "10", "100").is_ok());
+        assert!(parse_day_night_levels(" 4500 ", " 3200 ", " 50 ", " 25 ").is_ok());
+    }
+
+    #[test]
+    fn day_night_numeric_levels_reject_out_of_range_and_non_numeric() {
+        for (dk, nk, db, nb) in [
+            ("999", "3400", "80", "35"),      // kelvin below range
+            ("10001", "3400", "80", "35"),    // kelvin above range
+            ("6500", "500", "80", "35"),      // night kelvin below range
+            ("6500", "3400", "9", "35"),      // brightness below range
+            ("6500", "3400", "80", "101"),    // brightness above range
+            ("warm", "3400", "80", "35"),     // non-numeric kelvin
+            ("6500", "3400", "bright", "35"), // non-numeric brightness
+            ("", "3400", "80", "35"),         // empty
+            ("6500.5", "3400", "80", "35"),   // fractional
+            ("6500", "3400", "80", "-5"),     // negative
+        ] {
+            assert!(
+                parse_day_night_levels(dk, nk, db, nb).is_err(),
+                "must reject ({dk}, {nk}, {db}, {nb})"
+            );
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! Global keyboard shortcuts via `global-hotkey` (`HotkeysConfig`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use global_hotkey::hotkey::HotKey;
@@ -20,6 +20,54 @@ pub enum HotkeyAction {
     BrightnessDown,
 }
 
+impl HotkeyAction {
+    /// Canonical list of all hotkey slots in configuration order.
+    pub const ALL: [Self; 5] = [
+        Self::TogglePause,
+        Self::TempWarmer,
+        Self::TempCooler,
+        Self::BrightnessUp,
+        Self::BrightnessDown,
+    ];
+
+    /// Corresponding field name on [`HotkeysConfig`] and key in `DaemonStatus.hotkey_errors`.
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::TogglePause => "toggle_pause",
+            Self::TempWarmer => "temp_warmer",
+            Self::TempCooler => "temp_cooler",
+            Self::BrightnessUp => "brightness_up",
+            Self::BrightnessDown => "brightness_down",
+        }
+    }
+
+    /// Resolves a [`HotkeysConfig`] field name back into [`HotkeyAction`].
+    #[must_use]
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        match key {
+            "toggle_pause" => Some(Self::TogglePause),
+            "temp_warmer" => Some(Self::TempWarmer),
+            "temp_cooler" => Some(Self::TempCooler),
+            "brightness_up" => Some(Self::BrightnessUp),
+            "brightness_down" => Some(Self::BrightnessDown),
+            _ => None,
+        }
+    }
+
+    /// Borrows the raw configured shortcut string for this action from `cfg`.
+    #[must_use]
+    pub fn binding_in(self, cfg: &HotkeysConfig) -> &str {
+        match self {
+            Self::TogglePause => cfg.toggle_pause.as_str(),
+            Self::TempWarmer => cfg.temp_warmer.as_str(),
+            Self::TempCooler => cfg.temp_cooler.as_str(),
+            Self::BrightnessUp => cfg.brightness_up.as_str(),
+            Self::BrightnessDown => cfg.brightness_down.as_str(),
+        }
+    }
+}
+
 /// Normalizes user-friendly modifier aliases (e.g. `Win` -> `Meta`) before parsing with `global-hotkey`.
 pub fn normalize_hotkey_string(raw: &str) -> String {
     raw.split('+')
@@ -35,26 +83,73 @@ pub fn normalize_hotkey_string(raw: &str) -> String {
         .join("+")
 }
 
-/// Parses all configured hotkey bindings from [`HotkeysConfig`].
-pub fn parse_hotkeys_config(cfg: &HotkeysConfig) -> Vec<(HotkeyAction, Result<HotKey, String>)> {
-    let entries = [
-        (HotkeyAction::TogglePause, cfg.toggle_pause.as_str()),
-        (HotkeyAction::TempWarmer, cfg.temp_warmer.as_str()),
-        (HotkeyAction::TempCooler, cfg.temp_cooler.as_str()),
-        (HotkeyAction::BrightnessUp, cfg.brightness_up.as_str()),
-        (HotkeyAction::BrightnessDown, cfg.brightness_down.as_str()),
-    ];
+/// Modifier tokens a [`HotkeyAction`] binding must contain (matched case-insensitively).
+const HOTKEY_MODIFIER_TOKENS: [&str; 7] =
+    ["ctrl", "control", "alt", "shift", "meta", "win", "windows"];
 
-    entries
+/// Parses a single configured shortcut string after normalizing modifier aliases.
+///
+/// Bare single keys (e.g. `F5`) are rejected here, not only in UI capture, so
+/// CLI/config patch paths cannot register modifier-less global hotkeys. Callers
+/// keep handling the empty-string unbind case before invoking this parser.
+pub fn parse_hotkey_binding(raw: &str) -> Result<HotKey, String> {
+    let tokens: Vec<&str> = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_modifier = |tok: &str| {
+        HOTKEY_MODIFIER_TOKENS
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(tok))
+    };
+    if !tokens.iter().any(|t| is_modifier(t)) {
+        return Err(format!(
+            "invalid hotkey '{raw}': requires a modifier (e.g. Ctrl+Alt+P)"
+        ));
+    }
+    if !tokens.iter().any(|t| !is_modifier(t)) {
+        return Err(format!(
+            "invalid hotkey '{raw}': requires a modifier and a key (e.g. Ctrl+Alt+P)"
+        ));
+    }
+    let normalized = normalize_hotkey_string(raw);
+    HotKey::from_str(&normalized).map_err(|e| format!("invalid hotkey '{raw}': {e}"))
+}
+
+/// Parses all configured non-empty hotkey bindings from [`HotkeysConfig`].
+pub fn parse_hotkeys_config(cfg: &HotkeysConfig) -> Vec<(HotkeyAction, Result<HotKey, String>)> {
+    HotkeyAction::ALL
         .into_iter()
-        .filter(|(_, text)| !text.trim().is_empty())
-        .map(|(action, text)| {
-            let normalized = normalize_hotkey_string(text);
-            let parsed =
-                HotKey::from_str(&normalized).map_err(|e| format!("invalid hotkey '{text}': {e}"));
-            (action, parsed)
+        .filter_map(|action| {
+            let text = action.binding_in(cfg);
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some((action, parse_hotkey_binding(text)))
+            }
         })
         .collect()
+}
+
+/// Builds per-slot diagnostics when `GlobalHotKeyManager` itself could not be created.
+pub fn hotkey_manager_unavailable_errors(
+    cfg: &HotkeysConfig,
+    reason: &str,
+) -> BTreeMap<String, String> {
+    let mut errors = BTreeMap::new();
+    for action in HotkeyAction::ALL {
+        let raw = action.binding_in(cfg).trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let msg = match parse_hotkey_binding(raw) {
+            Ok(_) => format!("global hotkey manager unavailable: {reason}"),
+            Err(parse_err) => parse_err,
+        };
+        errors.insert(action.config_key().to_string(), msg);
+    }
+    errors
 }
 
 /// Thread-bound global hotkey manager owning `GlobalHotKeyManager` on the Win32 message-pump thread.
@@ -65,8 +160,9 @@ pub struct LumosHotkeys {
 }
 
 impl LumosHotkeys {
-    /// Creates the hotkey manager on the current thread and registers bindings from `cfg`.
-    pub fn new(cfg: &HotkeysConfig) -> Result<Self, Win32Error> {
+    /// Creates the hotkey manager on the current thread and registers bindings from `cfg`,
+    /// returning per-action parse or registration errors keyed by [`HotkeyAction::config_key`].
+    pub fn new(cfg: &HotkeysConfig) -> Result<(Self, BTreeMap<String, String>), Win32Error> {
         let manager = GlobalHotKeyManager::new().map_err(|e| {
             Win32Error::Platform(format!("failed to create GlobalHotKeyManager: {e}"))
         })?;
@@ -75,13 +171,14 @@ impl LumosHotkeys {
             registered: Vec::new(),
             id_to_action: HashMap::new(),
         };
-        this.apply_config(cfg);
-        Ok(this)
+        let errors = this.apply_config(cfg);
+        Ok((this, errors))
     }
 
     /// Unregisters existing hotkeys and registers the updated [`HotkeysConfig`] bindings.
-    /// Individual parse or conflict errors are logged via `tracing::warn!` without failing.
-    pub fn apply_config(&mut self, cfg: &HotkeysConfig) {
+    /// Individual parse or conflict errors are logged via `tracing::warn!` and returned
+    /// keyed by [`HotkeyAction::config_key`] without aborting other valid bindings.
+    pub fn apply_config(&mut self, cfg: &HotkeysConfig) -> BTreeMap<String, String> {
         for (_, hk) in self.registered.drain(..) {
             if let Err(err) = self.manager.unregister(hk) {
                 debug!(hotkey_id = hk.id(), error = %err, "Failed to unregister previous hotkey");
@@ -89,28 +186,59 @@ impl LumosHotkeys {
         }
         self.id_to_action.clear();
 
-        for (action, parsed) in parse_hotkeys_config(cfg) {
-            match parsed {
-                Ok(hk) => match self.manager.register(hk) {
-                    Ok(()) => {
-                        debug!(?action, hotkey = %hk, id = hk.id(), "Registered global hotkey");
-                        self.id_to_action.insert(hk.id(), action);
-                        self.registered.push((action, hk));
-                    }
-                    Err(err) => {
-                        warn!(
-                            ?action,
-                            hotkey = %hk,
-                            error = %err,
-                            "Could not register global hotkey (may already be claimed by another app)"
+        let mut errors = BTreeMap::new();
+        for action in HotkeyAction::ALL {
+            let raw = action.binding_in(cfg).trim();
+            if raw.is_empty() {
+                continue;
+            }
+            match parse_hotkey_binding(raw) {
+                Ok(hk) => {
+                    if let Some(existing) = self.id_to_action.get(&hk.id()) {
+                        let msg = format!(
+                            "Shortcut '{raw}' conflicts with '{}'",
+                            existing.config_key()
                         );
+                        warn!(?action, conflicting = ?existing, hotkey = %hk, "{msg}");
+                        errors.insert(action.config_key().to_string(), msg);
+                        continue;
                     }
-                },
+                    match self.manager.register(hk) {
+                        Ok(()) => {
+                            debug!(?action, hotkey = %hk, id = hk.id(), "Registered global hotkey");
+                            self.id_to_action.insert(hk.id(), action);
+                            self.registered.push((action, hk));
+                        }
+                        Err(err) => {
+                            let msg = match &err {
+                                global_hotkey::Error::AlreadyRegistered(_) => format!(
+                                    "Shortcut '{raw}' is already claimed by another application ({err})"
+                                ),
+                                _ => format!("Could not register shortcut '{raw}': {err}"),
+                            };
+                            warn!(
+                                ?action,
+                                hotkey = %hk,
+                                error = %err,
+                                "Could not register global hotkey"
+                            );
+                            errors.insert(action.config_key().to_string(), msg);
+                        }
+                    }
+                }
                 Err(err) => {
                     warn!(?action, error = %err, "Skipping invalid global hotkey configuration");
+                    errors.insert(action.config_key().to_string(), err);
                 }
             }
         }
+        errors
+    }
+
+    /// Returns `true` if `action` is currently registered with the OS hotkey manager.
+    #[must_use]
+    pub fn is_action_registered(&self, action: HotkeyAction) -> bool {
+        self.registered.iter().any(|(a, _)| *a == action)
     }
 
     /// Drains pending `GlobalHotKeyEvent` items, emitting [`HotkeyAction`] on key press.
@@ -175,5 +303,83 @@ mod tests {
                 .iter()
                 .any(|(a, r)| *a == HotkeyAction::TempCooler && r.is_ok())
         );
+    }
+
+    #[test]
+    fn parse_hotkey_binding_rejects_bare_keys_without_modifier() {
+        for bare in ["F5", "Ctrl", "P", "f5"] {
+            let err = match parse_hotkey_binding(bare) {
+                Ok(hk) => panic!("bare binding '{bare}' must be rejected, parsed as {hk}"),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains("requires a modifier"),
+                "bare binding '{bare}' error must mention modifier requirement, got: {err}"
+            );
+        }
+        for combo in [
+            "Ctrl+F5",
+            "Win+L",
+            "Alt+F4",
+            "Shift+F5",
+            "Meta+P",
+            "Control+P",
+        ] {
+            assert!(
+                parse_hotkey_binding(combo).is_ok(),
+                "modifier combo '{combo}' must parse"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_config_reports_parse_duplicate_and_os_conflict_errors_without_breaking_valid_bindings()
+    {
+        let external_mgr = GlobalHotKeyManager::new().expect("external GlobalHotKeyManager");
+        let conflict_hk: HotKey = "Ctrl+Alt+Shift+F19".parse().expect("parse conflict key");
+        external_mgr
+            .register(conflict_hk)
+            .expect("claim external conflict key");
+
+        let cfg = HotkeysConfig {
+            toggle_pause: "Ctrl+Alt+Shift+F18".to_string(),
+            temp_warmer: "NotARealKeyCombo".to_string(),
+            temp_cooler: "Ctrl+Alt+Shift+F19".to_string(),
+            brightness_up: "Ctrl+Alt+Shift+F18".to_string(),
+            brightness_down: "".to_string(),
+        };
+
+        let (mut hotkeys, errors) = LumosHotkeys::new(&cfg).expect("LumosHotkeys::new");
+        assert!(!errors.contains_key(HotkeyAction::TogglePause.config_key()));
+        assert!(errors.contains_key(HotkeyAction::TempWarmer.config_key()));
+        assert!(errors.contains_key(HotkeyAction::TempCooler.config_key()));
+        assert!(errors.contains_key(HotkeyAction::BrightnessUp.config_key()));
+        assert!(!errors.contains_key(HotkeyAction::BrightnessDown.config_key()));
+        assert!(hotkeys.is_action_registered(HotkeyAction::TogglePause));
+        assert!(!hotkeys.is_action_registered(HotkeyAction::TempWarmer));
+        assert!(!hotkeys.is_action_registered(HotkeyAction::TempCooler));
+        assert!(!hotkeys.is_action_registered(HotkeyAction::BrightnessUp));
+        assert!(!hotkeys.is_action_registered(HotkeyAction::BrightnessDown));
+
+        external_mgr
+            .unregister(conflict_hk)
+            .expect("release external conflict key");
+
+        let clean_cfg = HotkeysConfig {
+            toggle_pause: "Ctrl+Alt+Shift+F18".to_string(),
+            temp_warmer: "".to_string(),
+            temp_cooler: "Ctrl+Alt+Shift+F19".to_string(),
+            brightness_up: "Ctrl+Alt+Shift+F20".to_string(),
+            brightness_down: "".to_string(),
+        };
+        let cleared_errors = hotkeys.apply_config(&clean_cfg);
+        assert!(
+            cleared_errors.is_empty(),
+            "expected errors cleared: {cleared_errors:?}"
+        );
+        assert!(hotkeys.is_action_registered(HotkeyAction::TogglePause));
+        assert!(!hotkeys.is_action_registered(HotkeyAction::TempWarmer));
+        assert!(hotkeys.is_action_registered(HotkeyAction::TempCooler));
+        assert!(hotkeys.is_action_registered(HotkeyAction::BrightnessUp));
     }
 }

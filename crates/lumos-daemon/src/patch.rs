@@ -116,4 +116,80 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad_kelvin.code, RPC_INVALID_PARAMS);
     }
+
+    #[test]
+    fn merge_patch_rejects_deleting_referenced_profile_and_allows_atomic_rename_or_null_clears() {
+        let mut base = LumosConfig::default();
+        base.profiles.insert(
+            "focus_warm".to_string(),
+            lumos_core::config::ProfileConfig {
+                kelvin: 3600,
+                software_brightness: 85,
+                hardware_brightness: Some(70),
+                tint_rgb: Some([1.0, 0.85, 0.7]),
+                hardware_rgb_gain: None,
+            },
+        );
+        base.app_rules.push(lumos_core::config::AppRule {
+            process_name: "Code.exe".to_string(),
+            action: lumos_core::config::AppRuleAction::Profile,
+            profile_name: Some("focus_warm".to_string()),
+        });
+
+        let err = apply_config_patch(
+            &base,
+            &serde_json::json!({
+                "profiles": {
+                    "focus_warm": null
+                }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+
+        // Atomic rename updating `app_rules` and removing old key in one patch succeeds.
+        let renamed = apply_config_patch(
+            &base,
+            &serde_json::json!({
+                "profiles": {
+                    "focus_warm": null,
+                    "focus_coding": {
+                        "kelvin": 3500,
+                        "software_brightness": 88,
+                        "hardware_brightness": null,
+                        "tint_rgb": null
+                    }
+                },
+                "app_rules": [
+                    {
+                        "process_name": "Code.exe",
+                        "action": "profile",
+                        "profile_name": "focus_coding"
+                    }
+                ]
+            }),
+        )
+        .expect("atomic rename should pass");
+        assert!(!renamed.profiles.contains_key("focus_warm"));
+        assert_eq!(renamed.profiles["focus_coding"].kelvin, 3500);
+        assert_eq!(renamed.profiles["focus_coding"].hardware_brightness, None);
+        assert_eq!(renamed.profiles["focus_coding"].tint_rgb, None);
+        assert_eq!(
+            renamed.app_rules[0].profile_name.as_deref(),
+            Some("focus_coding")
+        );
+
+        // Clearing `app_rules` then deleting custom profile succeeds cleanly.
+        let cleared = apply_config_patch(
+            &renamed,
+            &serde_json::json!({
+                "app_rules": [],
+                "profiles": {
+                    "focus_coding": null
+                }
+            }),
+        )
+        .expect("unreferenced delete should pass");
+        assert!(!cleared.profiles.contains_key("focus_coding"));
+    }
 }

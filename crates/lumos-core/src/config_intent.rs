@@ -1,0 +1,714 @@
+//! Config-intent patch building: the single home for intent → validated
+//! JSON Merge Patch construction.
+//!
+//! UI tabs, the Flyout drawer, and the CLI are adapters that supply intent
+//! (a Preset Profile save, a Calibration Offset change, a Hotkey Binding…)
+//! and send the returned patch over the IPC seam. The daemon re-validates
+//! the applied result, so a stale adapter config cannot corrupt state.
+
+use serde_json::{Map, Value, json};
+
+use crate::config::{
+    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, HotkeysConfig, LumosConfig,
+    MonitorConfig, ProfileConfig, ScheduleMode, canonical_builtin_profile_name,
+    clamp_brightness_offset, clamp_kelvin_offset,
+};
+use crate::state::{EEPROM_MIN_DELTA_PERCENT_FLOOR, EEPROM_MIN_INTERVAL_SECS_FLOOR};
+
+/// Upper bound for `schedule.transition_minutes`.
+pub const MAX_TRANSITION_MINUTES: u32 = 180;
+
+fn clamp_tint_channel(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schedule intents
+// ---------------------------------------------------------------------------
+
+/// Which schedule level field a drag targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleLevelField {
+    DayKelvin,
+    NightKelvin,
+    DayBrightness,
+    NightBrightness,
+}
+
+impl ScheduleLevelField {
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::DayKelvin => "day_kelvin",
+            Self::NightKelvin => "night_kelvin",
+            Self::DayBrightness => "day_brightness",
+            Self::NightBrightness => "night_brightness",
+        }
+    }
+}
+
+/// Builds a JSON Merge Patch updating `schedule.mode`.
+#[must_use]
+pub fn build_schedule_mode_patch(mode: ScheduleMode) -> Value {
+    json!({
+        "schedule": {
+            "mode": mode
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.latitude` and `schedule.longitude`.
+#[must_use]
+pub fn build_coordinates_patch(lat: f64, lon: f64) -> Value {
+    json!({
+        "schedule": {
+            "mode": ScheduleMode::Solar,
+            "latitude": lat,
+            "longitude": lon
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating manual sunrise and sunset times.
+#[must_use]
+pub fn build_manual_times_patch(sunrise: &str, sunset: &str) -> Value {
+    json!({
+        "schedule": {
+            "mode": ScheduleMode::Manual,
+            "manual_sunrise": sunrise,
+            "manual_sunset": sunset
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating one Day/Night Kelvin or Brightness field.
+#[must_use]
+pub fn build_schedule_level_patch(field: ScheduleLevelField, value: u32) -> Value {
+    json!({
+        "schedule": {
+            field.key(): value
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_minutes`.
+#[must_use]
+pub fn build_transition_minutes_patch(minutes: u32) -> Value {
+    json!({
+        "schedule": {
+            "transition_minutes": minutes.min(MAX_TRANSITION_MINUTES)
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.schedule_hardware_brightness`.
+#[must_use]
+pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
+    json!({
+        "schedule": {
+            "schedule_hardware_brightness": enabled
+        }
+    })
+}
+
+/// Builds one JSON Merge Patch updating all four schedule Day/Night level fields.
+#[must_use]
+pub fn build_day_night_levels_patch(
+    day_kelvin: u32,
+    night_kelvin: u32,
+    day_brightness: u8,
+    night_brightness: u8,
+) -> Value {
+    use crate::color::{MAX_KELVIN, MIN_KELVIN};
+    json!({
+        "schedule": {
+            "day_kelvin": day_kelvin.clamp(MIN_KELVIN as u32, MAX_KELVIN as u32),
+            "night_kelvin": night_kelvin.clamp(MIN_KELVIN as u32, MAX_KELVIN as u32),
+            "day_brightness": day_brightness.clamp(10, 100),
+            "night_brightness": night_brightness.clamp(10, 100),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// General / automation / hotkey / DDC intents
+// ---------------------------------------------------------------------------
+
+/// Builds a JSON Merge Patch updating `general.autostart`.
+#[must_use]
+pub fn build_autostart_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "autostart": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `automation.pause_on_fullscreen`.
+#[must_use]
+pub fn build_pause_on_fullscreen_patch(enabled: bool) -> Value {
+    json!({
+        "automation": {
+            "pause_on_fullscreen": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.show_hotkey_osd`.
+#[must_use]
+pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "show_hotkey_osd": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.restore_gamma_on_exit`.
+#[must_use]
+pub fn build_restore_gamma_on_exit_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "restore_gamma_on_exit": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.gamma_watchdog_interval_secs`.
+#[must_use]
+pub fn build_gamma_watchdog_interval_patch(interval_secs: u64) -> Value {
+    json!({
+        "general": {
+            "gamma_watchdog_interval_secs": interval_secs
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `ddcci.enabled`.
+#[must_use]
+pub fn build_ddcci_enabled_patch(enabled: bool) -> Value {
+    json!({
+        "ddcci": {
+            "enabled": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating the EEPROM Guard minimum delta,
+/// floored at [`EEPROM_MIN_DELTA_PERCENT_FLOOR`] (ADR-0005).
+#[must_use]
+pub fn build_ddcci_eeprom_delta_patch(min_delta_percent: u8) -> Value {
+    json!({
+        "ddcci": {
+            "eeprom_min_delta_percent": min_delta_percent.clamp(EEPROM_MIN_DELTA_PERCENT_FLOOR, 100)
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating the EEPROM Guard minimum interval,
+/// floored at [`EEPROM_MIN_INTERVAL_SECS_FLOOR`] (ADR-0005).
+#[must_use]
+pub fn build_ddcci_eeprom_interval_patch(min_interval_secs: u64) -> Value {
+    json!({
+        "ddcci": {
+            "eeprom_min_interval_secs": min_interval_secs.max(EEPROM_MIN_INTERVAL_SECS_FLOOR)
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch setting one Hotkey Binding by its config key.
+#[must_use]
+pub fn build_hotkey_patch(config_key: &str, binding: &str) -> Value {
+    json!({
+        "hotkeys": {
+            config_key: binding
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch resetting all Hotkey Bindings to defaults.
+#[must_use]
+pub fn build_hotkey_reset_defaults_patch() -> Value {
+    json!({
+        "hotkeys": HotkeysConfig::default()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// App Rule intents
+// ---------------------------------------------------------------------------
+
+/// Builds a JSON Merge Patch replacing `app_rules`.
+#[must_use]
+pub fn build_app_rules_patch(rules: &[AppRule]) -> Value {
+    json!({ "app_rules": rules })
+}
+
+/// Inserts or updates an App Rule in a copy of the configured rules.
+///
+/// `profile_name` is the Preset Profile for `AppRuleAction::Profile`;
+/// an existing rule keeps its profile when none is supplied, and a new
+/// rule defaults to `"neutral"`.
+#[must_use]
+pub fn upsert_app_rule(
+    rules: &[AppRule],
+    exe_input: &str,
+    action: AppRuleAction,
+    profile_name: Option<&str>,
+) -> Option<Vec<AppRule>> {
+    let process_name = crate::config::normalize_executable_name(exe_input)?;
+    let supplied = profile_name.map(ToOwned::to_owned);
+    let mut updated = rules.to_vec();
+    if let Some(existing) = updated
+        .iter_mut()
+        .find(|rule| rule.process_name.eq_ignore_ascii_case(&process_name))
+    {
+        existing.action = action;
+        existing.profile_name = match action {
+            AppRuleAction::Pause => None,
+            AppRuleAction::Profile => existing
+                .profile_name
+                .clone()
+                .or(supplied)
+                .or_else(|| Some("neutral".to_owned())),
+        };
+    } else {
+        updated.push(AppRule {
+            process_name,
+            action,
+            profile_name: match action {
+                AppRuleAction::Pause => None,
+                AppRuleAction::Profile => supplied.or_else(|| Some("neutral".to_owned())),
+            },
+        });
+    }
+    Some(updated)
+}
+
+/// Removes App Rules matching `process_name` (case-insensitive).
+#[must_use]
+pub fn remove_app_rule(rules: &[AppRule], process_name: &str) -> Vec<AppRule> {
+    rules
+        .iter()
+        .filter(|rule| !rule.process_name.eq_ignore_ascii_case(process_name))
+        .cloned()
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Per-Monitor intents (Calibration Offset, Color Backend, Custom Tint, sync)
+// ---------------------------------------------------------------------------
+
+/// Clamps each Custom Tint channel into `0.0..=1.0` (non-finite → `1.0`).
+#[must_use]
+pub fn sanitize_custom_tint(tint: CustomTintConfig) -> CustomTintConfig {
+    CustomTintConfig {
+        enabled: tint.enabled,
+        r: clamp_tint_channel(tint.r),
+        g: clamp_tint_channel(tint.g),
+        b: clamp_tint_channel(tint.b),
+    }
+}
+
+/// Returns the saved Monitor entry for `monitor_id`, or a fresh entry named
+/// `friendly_name` when none is saved yet.
+#[must_use]
+pub fn monitor_config_base(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+) -> MonitorConfig {
+    let mut entry = config
+        .monitors
+        .get(monitor_id)
+        .cloned()
+        .unwrap_or_else(|| MonitorConfig {
+            friendly_name: friendly_name.to_owned(),
+            ..MonitorConfig::default()
+        });
+    if entry.friendly_name.trim().is_empty() && !friendly_name.trim().is_empty() {
+        entry.friendly_name = friendly_name.to_owned();
+    }
+    entry
+}
+
+/// Builds a JSON Merge Patch replacing one saved Monitor entry.
+#[must_use]
+pub fn build_monitor_entry_patch(monitor_id: &str, entry: &MonitorConfig) -> Value {
+    json!({
+        "monitors": {
+            monitor_id: entry
+        }
+    })
+}
+
+/// Builds a patch setting a Monitor's Calibration Offset (Kelvin), clamped.
+#[must_use]
+pub fn build_monitor_kelvin_offset_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    kelvin_offset: i32,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.kelvin_offset = clamp_kelvin_offset(kelvin_offset);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's Calibration Offset (brightness), clamped.
+#[must_use]
+pub fn build_monitor_brightness_offset_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    brightness_offset: i32,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.brightness_offset = clamp_brightness_offset(brightness_offset);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's BackendOverride.
+#[must_use]
+pub fn build_monitor_backend_override_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    backend_override: BackendOverride,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.backend_override = backend_override;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's Custom Tint, sanitized.
+#[must_use]
+pub fn build_monitor_custom_tint_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    custom_tint: CustomTintConfig,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.custom_tint = sanitize_custom_tint(custom_tint);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's Hardware RGB Gain percent triple,
+/// clamped to `0..=100` per channel.
+#[must_use]
+pub fn build_monitor_rgb_gain_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    rgb_gain: [u8; 3],
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_rgb_gain = rgb_gain.map(|v| v.min(100));
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch toggling a Monitor's Sync with Master.
+#[must_use]
+pub fn build_monitor_sync_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    sync: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.sync_with_master = sync;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+// ---------------------------------------------------------------------------
+// Preset Profile intents
+// ---------------------------------------------------------------------------
+
+/// Builds a JSON Merge Patch creating, updating, or atomically renaming a Preset Profile.
+///
+/// Renames null the prior key and repoint any matching `app_rules` entries in the same patch
+/// so referential integrity remains satisfied atomically.
+#[must_use]
+pub fn build_save_profile_patch(
+    config: &LumosConfig,
+    original_name: Option<&str>,
+    target_name: &str,
+    profile: &ProfileConfig,
+) -> Value {
+    let mut profiles_patch = Map::new();
+    let mut root = Map::new();
+
+    if let Some(orig) = original_name {
+        let orig_trimmed = orig.trim();
+        if orig_trimmed != target_name {
+            for k in config.profiles.keys() {
+                if k.trim().eq_ignore_ascii_case(orig_trimmed) && k != target_name {
+                    profiles_patch.insert(k.clone(), Value::Null);
+                }
+            }
+            if !orig_trimmed.is_empty() && !profiles_patch.contains_key(orig_trimmed) {
+                profiles_patch.insert(orig_trimmed.to_owned(), Value::Null);
+            }
+
+            let mut rules_changed = false;
+            let updated_rules: Vec<AppRule> = config
+                .app_rules
+                .iter()
+                .map(|rule| {
+                    if rule.action == AppRuleAction::Profile
+                        && rule
+                            .profile_name
+                            .as_deref()
+                            .is_some_and(|p| p.trim().eq_ignore_ascii_case(orig_trimmed))
+                    {
+                        rules_changed = true;
+                        AppRule {
+                            process_name: rule.process_name.clone(),
+                            action: AppRuleAction::Profile,
+                            profile_name: Some(target_name.to_owned()),
+                        }
+                    } else {
+                        rule.clone()
+                    }
+                })
+                .collect();
+            if rules_changed {
+                root.insert(
+                    "app_rules".to_owned(),
+                    serde_json::to_value(updated_rules).unwrap_or(Value::Null),
+                );
+            }
+        }
+    }
+
+    if let Some(canon) = canonical_builtin_profile_name(target_name) {
+        for k in config.profiles.keys() {
+            if canonical_builtin_profile_name(k) == Some(canon) && k != target_name {
+                profiles_patch.insert(k.clone(), Value::Null);
+            }
+        }
+    } else {
+        for k in config.profiles.keys() {
+            if k.trim().eq_ignore_ascii_case(target_name) && k != target_name {
+                profiles_patch.insert(k.clone(), Value::Null);
+            }
+        }
+    }
+
+    let prof_val = serde_json::to_value(profile).unwrap_or_else(|_| json!({}));
+    profiles_patch.insert(target_name.to_owned(), prof_val);
+    root.insert("profiles".to_owned(), Value::Object(profiles_patch));
+    Value::Object(root)
+}
+
+/// Builds a JSON Merge Patch deleting custom profile `name`, blocking if built-in or still referenced by any `AppRule`.
+pub fn build_delete_profile_patch(config: &LumosConfig, name: &str) -> Result<Value, String> {
+    let trimmed = name.trim();
+    if canonical_builtin_profile_name(trimmed).is_some() {
+        return Err("Built-in presets cannot be deleted; use Restore default instead.".to_owned());
+    }
+    let refs = config.referencing_apps_for_profile(trimmed);
+    if !refs.is_empty() {
+        return Err(format!(
+            "Cannot delete '{trimmed}': referenced by App Rule(s) for {}. Reassign or remove those rules first.",
+            refs.join(", ")
+        ));
+    }
+
+    let mut profiles_patch = Map::new();
+    for k in config.profiles.keys() {
+        if k.trim().eq_ignore_ascii_case(trimmed) {
+            profiles_patch.insert(k.clone(), Value::Null);
+        }
+    }
+    if profiles_patch.is_empty() && !trimmed.is_empty() {
+        profiles_patch.insert(trimmed.to_owned(), Value::Null);
+    }
+
+    Ok(json!({ "profiles": profiles_patch }))
+}
+
+/// Builds a JSON Merge Patch restoring one built-in preset to its canonical default (or `None` if already default).
+#[must_use]
+pub fn build_restore_builtin_profile_patch(
+    config: &LumosConfig,
+    builtin_name: &str,
+) -> Option<Value> {
+    let canon = canonical_builtin_profile_name(builtin_name)?;
+    if !config.is_builtin_profile_overridden(canon) {
+        return None;
+    }
+    let mut profiles_patch = Map::new();
+    for k in config.profiles.keys() {
+        if canonical_builtin_profile_name(k) == Some(canon) {
+            profiles_patch.insert(k.clone(), Value::Null);
+        }
+    }
+    if profiles_patch.is_empty() {
+        None
+    } else {
+        Some(json!({ "profiles": profiles_patch }))
+    }
+}
+
+/// Builds a JSON Merge Patch restoring all overridden built-in presets while leaving custom profiles intact.
+#[must_use]
+pub fn build_restore_all_builtins_patch(config: &LumosConfig) -> Option<Value> {
+    let mut profiles_patch = Map::new();
+    for k in config.profiles.keys() {
+        if let Some(canon) = canonical_builtin_profile_name(k)
+            && config.is_builtin_profile_overridden(canon)
+        {
+            profiles_patch.insert(k.clone(), Value::Null);
+        }
+    }
+    if profiles_patch.is_empty() {
+        None
+    } else {
+        Some(json!({ "profiles": profiles_patch }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProfileConfig;
+
+    fn profile(kelvin: u32) -> ProfileConfig {
+        ProfileConfig {
+            kelvin,
+            software_brightness: 80,
+            hardware_brightness: None,
+            tint_rgb: None,
+            hardware_rgb_gain: None,
+        }
+    }
+
+    #[test]
+    fn save_profile_rename_nulls_old_key_and_repoints_rules() {
+        let mut cfg = LumosConfig::default();
+        cfg.profiles.insert("warm".to_owned(), profile(2900));
+        cfg.profiles.insert("focus_warm".to_owned(), profile(3400));
+        cfg.app_rules.push(AppRule {
+            process_name: "code.exe".to_owned(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("focus_warm".to_owned()),
+        });
+
+        let patch = build_save_profile_patch(&cfg, Some("focus_warm"), "deep_work", &profile(3600));
+        assert_eq!(patch["profiles"]["focus_warm"], Value::Null);
+        assert_eq!(patch["profiles"]["deep_work"]["kelvin"], 3600);
+        assert_eq!(patch["app_rules"][0]["profile_name"], "deep_work");
+    }
+
+    #[test]
+    fn delete_profile_blocks_builtin_and_referenced() {
+        let mut cfg = LumosConfig::default();
+        cfg.profiles.insert("focus_warm".to_owned(), profile(3400));
+        cfg.app_rules.push(AppRule {
+            process_name: "code.exe".to_owned(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("focus_warm".to_owned()),
+        });
+
+        assert!(build_delete_profile_patch(&cfg, "warm").is_err());
+        assert!(build_delete_profile_patch(&cfg, "focus_warm").is_err());
+        cfg.app_rules.clear();
+        let patch = build_delete_profile_patch(&cfg, "focus_warm").expect("deletable");
+        assert_eq!(patch["profiles"]["focus_warm"], Value::Null);
+    }
+
+    #[test]
+    fn restore_builtin_patch_nulls_override_only_when_overridden() {
+        let mut cfg = LumosConfig::default();
+        assert_eq!(build_restore_builtin_profile_patch(&cfg, "warm"), None);
+        cfg.profiles.insert("warm".to_owned(), profile(2900));
+        let patch = build_restore_builtin_profile_patch(&cfg, "warm").expect("overridden");
+        assert_eq!(patch["profiles"]["warm"], Value::Null);
+    }
+
+    #[test]
+    fn monitor_offset_patches_clamp_and_preserve_entry() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                kelvin_offset: 0,
+                brightness_offset: 0,
+                backend_override: BackendOverride::Auto,
+                custom_tint: CustomTintConfig::default(),
+                hardware_rgb_gain: [100, 100, 100],
+            },
+        );
+
+        let patch = build_monitor_kelvin_offset_patch(&cfg, "M1", "Primary", 99_999);
+        let entry = &patch["monitors"]["M1"];
+        assert_eq!(entry["sync_with_master"], false);
+        assert!(entry["kelvin_offset"].as_i64().expect("offset") > 0);
+
+        let tint_patch = build_monitor_custom_tint_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            CustomTintConfig {
+                enabled: true,
+                r: 2.0,
+                g: f32::NAN,
+                b: -1.0,
+            },
+        );
+        assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["r"], 1.0);
+        assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["g"], 1.0);
+        assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["b"], 0.0);
+    }
+
+    #[test]
+    fn eeprom_patches_enforce_floors() {
+        assert_eq!(
+            build_ddcci_eeprom_delta_patch(1)["ddcci"]["eeprom_min_delta_percent"],
+            2
+        );
+        assert_eq!(
+            build_ddcci_eeprom_interval_patch(15)["ddcci"]["eeprom_min_interval_secs"],
+            60
+        );
+    }
+
+    #[test]
+    fn app_rule_upsert_and_remove() {
+        let rules = vec![AppRule {
+            process_name: "code.exe".to_owned(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("reading".to_owned()),
+        }];
+        let updated =
+            upsert_app_rule(&rules, "Code", AppRuleAction::Profile, None).expect("upsert");
+        assert_eq!(updated[0].profile_name.as_deref(), Some("reading"));
+
+        let removed = remove_app_rule(&updated, "CODE.EXE");
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn schedule_and_hotkey_patches_have_expected_shape() {
+        assert_eq!(
+            build_schedule_level_patch(ScheduleLevelField::NightKelvin, 3200)["schedule"]["night_kelvin"],
+            3200
+        );
+        assert_eq!(
+            build_transition_minutes_patch(999)["schedule"]["transition_minutes"],
+            MAX_TRANSITION_MINUTES
+        );
+        assert_eq!(
+            build_hotkey_patch("toggle_pause", "Ctrl+Alt+P")["hotkeys"]["toggle_pause"],
+            "Ctrl+Alt+P"
+        );
+    }
+}

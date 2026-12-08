@@ -10,6 +10,7 @@ pub mod autostart;
 pub mod flyout;
 pub mod host;
 pub mod hotkey;
+pub mod osd;
 pub mod pipe;
 pub mod power_events;
 pub mod tray;
@@ -151,6 +152,20 @@ pub fn install_console_ctrl_handler(
     }
 }
 
+/// Sends a console `CTRL_BREAK_EVENT` interrupt to `process_group_id` (for child processes
+/// spawned with `CREATE_NEW_PROCESS_GROUP`).
+pub fn send_console_break(process_group_id: u32) -> Result<(), Win32Error> {
+    #[cfg(windows)]
+    {
+        win::send_console_break(process_group_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = process_group_id;
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
@@ -162,9 +177,9 @@ mod win {
     };
     use windows::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
-        CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleProcessList, GetStdHandle,
-        STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
-        SetStdHandle,
+        CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GenerateConsoleCtrlEvent, GetConsoleProcessList,
+        GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        SetConsoleCtrlHandler, SetStdHandle,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
@@ -348,6 +363,15 @@ mod win {
                 }
             }
         }
+    }
+
+    pub fn send_console_break(process_group_id: u32) -> Result<(), Win32Error> {
+        // SAFETY: Delivers a Win32 console break signal to the target process group ID.
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_group_id) }.map_err(|e| {
+            Win32Error::Platform(format!(
+                "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, {process_group_id}) failed: {e}"
+            ))
+        })
     }
 
     type CtrlCallback = Arc<dyn Fn(ConsoleCtrlEvent) + Send + Sync>;
@@ -756,15 +780,21 @@ mod win {
                 }
                 "ctrl_parent" => {
                     use std::io::{BufRead, BufReader};
+                    use std::os::windows::process::CommandExt as _;
                     use std::process::Stdio;
-                    use windows::Win32::System::Console::GenerateConsoleCtrlEvent;
+                    use windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
-                    // Install an ignoring handler (NOT NULL!) so `CTRL_C_EVENT` remains enabled
-                    // in child processes while keeping this isolated `CREATE_NO_WINDOW` parent alive.
+                    // Install an ignoring handler (NOT NULL!) so console ctrl events remain
+                    // enabled in child processes while keeping this isolated
+                    // `CREATE_NO_WINDOW` parent alive.
                     let _parent_guard = crate::install_console_ctrl_handler(|_| {})
                         .expect("install parent ctrl handler");
 
                     let exe = std::env::current_exe().expect("current test exe");
+                    // `CREATE_NEW_PROCESS_GROUP` gives the grandchild its own process group
+                    // (id == pid) so the parent can target it with `CTRL_BREAK_EVENT` via
+                    // `send_console_break`; `CTRL_C_EVENT` to group 0 is unreliable under
+                    // console-less agent harnesses.
                     let mut child = Command::new(&exe)
                         .args([
                             "--exact",
@@ -773,6 +803,7 @@ mod win {
                             "--nocapture",
                         ])
                         .env("LUMOS_CONSOLE_TEST_MODE", "ctrl_grandchild")
+                        .creation_flags(CREATE_NEW_PROCESS_GROUP.0)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
@@ -799,11 +830,11 @@ mod win {
                         "did not observe LUMOS_CTRL_READY from grandchild"
                     );
 
-                    // SAFETY: Sends `CTRL_C_EVENT` within this isolated `CREATE_NO_WINDOW` console.
-                    unsafe {
-                        GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
-                            .expect("GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)");
-                    }
+                    // `CTRL_BREAK_EVENT` maps to `ConsoleCtrlEvent::Interrupt` in
+                    // `console_ctrl_proc`, exactly like `CTRL_C_EVENT`, but can be targeted
+                    // at the grandchild's own process group (created above).
+                    crate::send_console_break(child.id())
+                        .expect("send CTRL_BREAK to ctrl grandchild process group");
 
                     let mut saw_ctrl_ok = false;
                     let mut all_out = String::new();
@@ -862,7 +893,7 @@ mod win {
                     }
                     assert!(
                         got_ctrl.load(Ordering::SeqCst),
-                        "redirected child did not receive CTRL_C_EVENT after attach_parent_console()"
+                        "redirected child did not receive CTRL_BREAK_EVENT (Interrupt) after attach_parent_console()"
                     );
                     println!("LUMOS_CTRL_C_OK");
                     std::io::stdout().flush().expect("flush CTRL_C_OK");

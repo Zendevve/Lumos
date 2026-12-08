@@ -265,6 +265,7 @@ mod tests {
             is_primary: true,
             is_internal_panel: false,
             hdr_active: false,
+            acm_active: false,
             supports_gdi_gamma: true,
             supports_ddcci: true,
             supports_wmi_brightness: false,

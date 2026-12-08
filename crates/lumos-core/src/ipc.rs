@@ -1,8 +1,11 @@
 //! Shared JSON-RPC 2.0 IPC protocol types for `--daemon`, `--ui`, and `cli`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::schedule::{NextSolarEvent, SolarPhase};
+use crate::state::OverrideSource;
 
 /// Windows Named Pipe endpoint shared between daemon, UI, and CLI.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\lumos-ipc-v1";
@@ -243,28 +246,140 @@ fn invalid_params(msg: String) -> RpcError {
     }
 }
 
+/// Active Windows display color management pipeline mode for a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorColorMode {
+    Sdr,
+    Acm,
+    Hdr,
+}
+
+impl MonitorColorMode {
+    #[must_use]
+    pub fn from_flags(hdr_active: bool, acm_active: bool) -> Self {
+        if hdr_active {
+            Self::Hdr
+        } else if acm_active {
+            Self::Acm
+        } else {
+            Self::Sdr
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Acm => "ACM",
+            Self::Hdr => "HDR",
+        }
+    }
+
+    #[must_use]
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Sdr => None,
+            Self::Acm => Some("ACM"),
+            Self::Hdr => Some("HDR"),
+        }
+    }
+
+    #[must_use]
+    pub fn is_advanced(self) -> bool {
+        !matches!(self, Self::Sdr)
+    }
+}
+
+/// Active color transformation backend driving a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorBackendKind {
+    Gdi,
+    Mhc2,
+    Disabled,
+    SkippedHdr,
+    SkippedAcm,
+    #[default]
+    #[serde(other)]
+    None,
+}
+
+impl ColorBackendKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Gdi => "gdi",
+            Self::Mhc2 => "mhc2",
+            Self::Disabled => "disabled",
+            Self::SkippedHdr => "skipped_hdr",
+            Self::SkippedAcm => "skipped_acm",
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Gdi => "GDI",
+            Self::Mhc2 => "MHC2",
+            Self::Disabled => "Disabled",
+            Self::SkippedHdr => "Skipped (HDR)",
+            Self::SkippedAcm => "Skipped (ACM)",
+        }
+    }
+
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Gdi | Self::Mhc2)
+    }
+
+    #[must_use]
+    pub fn is_mhc2(self) -> bool {
+        matches!(self, Self::Mhc2)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorStatus {
     pub id: String,
     pub friendly_name: String,
     pub is_primary: bool,
     pub hdr_active: bool,
+    #[serde(default)]
+    pub acm_active: bool,
     pub supports_ddcci: bool,
     pub supports_wmi_brightness: bool,
     pub current_kelvin: u32,
     pub software_brightness: f32,
     pub hardware_brightness: Option<u8>,
-    pub override_source: String,
+    pub override_source: OverrideSource,
+    /// Hardware RGB Gain capabilities when known for this Monitor.
+    #[serde(default)]
+    pub rgb_gain_capabilities: Option<crate::color_backend::RgbGainCapabilities>,
+    #[serde(default)]
+    pub active_backend: ColorBackendKind,
+}
+
+impl MonitorStatus {
+    #[must_use]
+    pub fn color_mode(&self) -> MonitorColorMode {
+        MonitorColorMode::from_flags(self.hdr_active, self.acm_active)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub version: String,
-    pub active_source: String,
+    pub active_source: OverrideSource,
     pub solar_phase: SolarPhase,
     pub next_event: Option<NextSolarEvent>,
     pub pause_remaining_secs: Option<u64>,
     pub extended_gamma_unlocked: bool,
+    #[serde(default)]
+    pub hdr_profiles_installed: bool,
+    #[serde(default)]
+    pub hotkey_errors: BTreeMap<String, String>,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -278,6 +393,8 @@ pub enum DaemonEvent {
     HdrModeChanged {
         monitor_id: String,
         hdr_active: bool,
+        #[serde(default)]
+        acm_active: bool,
     },
 }
 
@@ -350,9 +467,166 @@ mod tests {
         let evt = DaemonEvent::HdrModeChanged {
             monitor_id: "LG_123".to_string(),
             hdr_active: true,
+            acm_active: false,
         };
         let json = serde_json::to_string(&evt).unwrap();
         let decoded: DaemonEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, evt);
+    }
+
+    #[test]
+    fn hdr_mode_changed_defaults_acm_active_from_v1_json() {
+        // v1 payloads predate `acm_active`; they must decode with acm_active=false.
+        let v1_json = serde_json::json!({
+            "event": "hdr_mode_changed",
+            "data": { "monitor_id": "LG_123", "hdr_active": true }
+        });
+        let decoded: DaemonEvent =
+            serde_json::from_value(v1_json).expect("decode v1 HdrModeChanged");
+        match decoded {
+            DaemonEvent::HdrModeChanged {
+                monitor_id,
+                hdr_active,
+                acm_active,
+            } => {
+                assert_eq!(monitor_id, "LG_123");
+                assert!(hdr_active);
+                assert!(!acm_active);
+            }
+            other => panic!("expected HdrModeChanged, got {other:?}"),
+        }
+
+        // New payloads carry acm_active and round-trip it.
+        let with_acm = DaemonEvent::HdrModeChanged {
+            monitor_id: "LG_123".to_string(),
+            hdr_active: false,
+            acm_active: true,
+        };
+        let encoded = serde_json::to_value(&with_acm).unwrap();
+        assert_eq!(encoded["data"]["acm_active"], true);
+        let roundtrip: DaemonEvent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtrip, with_acm);
+    }
+
+    #[test]
+    fn status_types_default_acm_active_and_hdr_profiles_installed_from_v1_json() {
+        let v1_json = serde_json::json!({
+            "version": "0.1.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "monitors": [{
+                "id": "MON_1",
+                "friendly_name": "Test Display",
+                "is_primary": true,
+                "hdr_active": false,
+                "supports_ddcci": false,
+                "supports_wmi_brightness": false,
+                "current_kelvin": 6500,
+                "software_brightness": 1.0,
+                "hardware_brightness": null,
+                "override_source": "scheduled"
+            }]
+        });
+        let status: DaemonStatus = serde_json::from_value(v1_json).expect("decode v1 status");
+        assert!(!status.hdr_profiles_installed);
+        assert!(!status.monitors[0].acm_active);
+
+        let updated = DaemonStatus {
+            hdr_profiles_installed: true,
+            monitors: vec![MonitorStatus {
+                acm_active: true,
+                ..status.monitors[0].clone()
+            }],
+            ..status
+        };
+        let encoded = serde_json::to_value(&updated).expect("encode updated status");
+        assert_eq!(encoded["hdr_profiles_installed"], true);
+        assert_eq!(encoded["monitors"][0]["acm_active"], true);
+    }
+
+    #[test]
+    fn daemon_status_hotkey_errors_defaults_empty_and_round_trips() {
+        let prior_json = serde_json::json!({
+            "version": "0.1.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "hdr_profiles_installed": false,
+            "monitors": []
+        });
+        let decoded: DaemonStatus =
+            serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
+        assert!(decoded.hotkey_errors.is_empty());
+
+        let mut errors = std::collections::BTreeMap::new();
+        errors.insert(
+            "toggle_pause".to_string(),
+            "Shortcut 'Ctrl+Alt+P' is already claimed by another application".to_string(),
+        );
+        let with_errors = DaemonStatus {
+            hotkey_errors: errors.clone(),
+            ..decoded
+        };
+        let roundtrip: DaemonStatus =
+            serde_json::from_value(serde_json::to_value(&with_errors).unwrap()).unwrap();
+        assert_eq!(roundtrip.hotkey_errors, errors);
+    }
+
+    #[test]
+    fn monitor_status_active_backend_serializes_snake_case_and_defaults_safely() {
+        let v1_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": true,
+            "supports_ddcci": false,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "scheduled"
+        });
+        let decoded: MonitorStatus = serde_json::from_value(v1_json).expect("decode v1 monitor");
+        assert_eq!(decoded.active_backend, ColorBackendKind::None);
+
+        let unknown_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": true,
+            "supports_ddcci": false,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "scheduled",
+            "active_backend": "future_backend_v9"
+        });
+        let unknown_decoded: MonitorStatus =
+            serde_json::from_value(unknown_json).expect("unknown active_backend falls back");
+        assert_eq!(unknown_decoded.active_backend, ColorBackendKind::None);
+
+        for (kind, expected_json) in [
+            (ColorBackendKind::None, "none"),
+            (ColorBackendKind::Gdi, "gdi"),
+            (ColorBackendKind::Mhc2, "mhc2"),
+            (ColorBackendKind::Disabled, "disabled"),
+            (ColorBackendKind::SkippedHdr, "skipped_hdr"),
+            (ColorBackendKind::SkippedAcm, "skipped_acm"),
+        ] {
+            let mon = MonitorStatus {
+                active_backend: kind,
+                ..decoded.clone()
+            };
+            let val = serde_json::to_value(&mon).expect("serialize monitor");
+            assert_eq!(val["active_backend"], expected_json);
+            let roundtrip: MonitorStatus = serde_json::from_value(val).expect("roundtrip monitor");
+            assert_eq!(roundtrip.active_backend, kind);
+        }
     }
 }

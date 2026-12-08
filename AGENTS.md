@@ -30,11 +30,17 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - Pure Core Tests: `cargo test -p lumos-core`
 - Full Workspace Build (Windows): `cargo build --workspace`
 - Dry-Run Hardware Check: `cargo run -p lumos-bin -- cli monitors --json`
+- PowerShell harness: single-quote `gh --jq` expressions (double quotes expand `$...`); cargo writes progress to stderr—judge success by `$LASTEXITCODE`, not the error stream. GUI-subsystem binary output: see README, "PowerShell Note … | Out-Host".
 
 ## Implementation Discipline
 - Build vertically: Core -> Display HAL -> Daemon/IPC -> GPUI UI.
 - Keep commits/PRs atomic per sprint task.
 - When encountering a Win32 API edge case (e.g., HDR active monitor, `SetDeviceGammaRamp` returning `FALSE`), log structured diagnostics via `tracing::warn!` and degrade gracefully—never panic the daemon.
+- At shutdown, apply queued hardware restores before clearing pending queues so teardown restores actually run (Rule 6).
+- Floor safety policy at the point of use: effective EEPROM delta/cooldown/debounce are `max(configured, Rule 4 floor)` so no config source (file, CLI patch, RPC) can weaken them.
+- windows-crate calls: grep `crates/` for an existing call site first, then the windows 0.62 registry source for the exact signature — never guess a signature. Gotchas: `docs/agents/win32-crate-notes.md`.
+- Source edits via the edit tool; scripts only for repo-wide mechanical transforms, with `git diff` review of script output before compiling.
+- Before adding a required field to a widely-constructed struct, grep-count its construction sites first.
 
 ## Agent skills
 

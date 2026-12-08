@@ -53,7 +53,7 @@ friendly_name = "Dell U2723QE"
 sync_with_master = true
 kelvin_offset = 200
 brightness_offset = 0
-backend_override = "auto"          # "auto" | "gdi" | "overlay" | "disabled"
+backend_override = "auto"          # "auto" | "gdi" | "mhc2" | "disabled" ("overlay" accepted as alias)
 custom_tint = { enabled = false, r = 1.0, g = 0.95, b = 0.85 }
 
 [profiles.darkroom]
@@ -78,7 +78,7 @@ At each evaluation tick, each monitor's `TargetDisplayState` is resolved strictl
 2. **Manual Pause Override:** Active while user pause (`Indefinite`, `Until(ts)`, `UntilSunrise`) is non-expired -> Neutral (`6500K`, `1.0` software brightness).
 3. **Foreground App Rule / Fullscreen Override:** Active if foreground process matches `app_rules` (`Pause` or `Profile`) or `pause_on_fullscreen` triggers outside `fullscreen_ignore_list`.
 4. **Manual Profile / Interactive Override:** Active when a profile is selected or interactive slider values are adjusted (persists until next solar transition or `return_to_auto`).
-5. **Scheduled Curve Baseline:** Continuous cosine-eased evaluation from `schedule.rs` + per-monitor calibration offsets (`kelvin_offset`, `brightness_offset`, `custom_tint`, or independent override when `sync_with_master = false`).
+5. **Scheduled Curve Baseline:** Continuous cosine-eased evaluation from `schedule.rs` + per-monitor calibration offsets (`kelvin_offset`, `brightness_offset` applied to both Software Brightness — percentage points clamped to `10%..=100%` — and Hardware Brightness when present, `custom_tint`, or independent override when `sync_with_master = false`). The same offsets also layer onto Preset Profile tiers (App Rule profile and manual profile), except `kelvin_offset` is skipped when the profile's `tint_rgb` replaces the Kelvin-derived color.
 
 ### Smooth Interpolation & DDC/CI Guard
 
@@ -106,11 +106,22 @@ Defined in `crates/lumos-display/src/lib.rs`:
 - `read_hardware_brightness(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError>`
 - `set_hardware_brightness(&self, monitor: &MonitorInfo, percent: u8) -> Result<(), DisplayError>`
 - `reset_all(&self) -> Result<(), DisplayError>`
+- `read_gamma_ramp(&self, monitor: &MonitorInfo) -> Result<GammaRamp, DisplayError>`
+- `last_applied_gamma_ramp(&self, monitor: &MonitorInfo) -> Option<GammaRamp>`
+- `set_hardware_brightness_with_policy(&self, monitor: &MonitorInfo, percent: u8, now: DateTime<Utc>, is_interactive_commit: bool, config_override: Option<&DdcciConfig>) -> Result<HardwareWriteStatus, DisplayError>`
+- `update_ddcci_config(&self, config: DdcciConfig)`
+- `is_extended_gamma_unlocked(&self) -> bool`
+- `are_hdr_profiles_installed(&self) -> bool`
+- `refresh_hdr_profiles_installed(&self) -> bool`
+- `is_mhc2_profile_installed(&self, profile_name: &str) -> bool`
+- `apply_mhc2_profile(&self, monitor: &MonitorInfo, profile_name: &str) -> Result<(), DisplayError>`
+- `restore_mhc2_profile(&self, monitor: &MonitorInfo) -> Result<(), DisplayError>`
 
 ## 6. Named Pipe IPC (`\\.\pipe\lumos-ipc-v1`)
 
 Newline-delimited JSON-RPC 2.0 requests:
 - `get_status`
+- `get_config`
 - `set_override { monitor_id, kelvin, sw_brightness, hw_brightness, commit_hardware }`
 - `set_pause { mode: "none" | "indefinite" | "until_sunrise" | { "minutes": u32 } }`
 - `apply_profile { name }`

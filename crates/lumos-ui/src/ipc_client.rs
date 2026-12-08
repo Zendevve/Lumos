@@ -61,6 +61,7 @@ pub enum UiBridgeEvent {
     HdrModeChanged {
         monitor_id: String,
         hdr_active: bool,
+        acm_active: bool,
     },
     RpcError(String),
 }
@@ -473,10 +474,12 @@ fn forward_daemon_event(event: DaemonEvent, event_tx: &UnboundedSender<UiBridgeE
         DaemonEvent::HdrModeChanged {
             monitor_id,
             hdr_active,
+            acm_active,
         } => {
             let _ = event_tx.unbounded_send(UiBridgeEvent::HdrModeChanged {
                 monitor_id,
                 hdr_active,
+                acm_active,
             });
         }
     }
@@ -565,22 +568,27 @@ mod tests {
                         LumosCommand::GetStatus => {
                             let status = DaemonStatus {
                                 version: "0.1.0".to_owned(),
-                                active_source: OverrideSource::Scheduled.label(),
+                                active_source: OverrideSource::Scheduled,
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
                                 extended_gamma_unlocked: true,
+                                hdr_profiles_installed: false,
+                                hotkey_errors: Default::default(),
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
                                     friendly_name: "Test Display".to_owned(),
                                     is_primary: true,
                                     hdr_active: false,
+                                    acm_active: false,
                                     supports_ddcci: true,
                                     supports_wmi_brightness: false,
                                     current_kelvin: 6500,
                                     software_brightness: 1.0,
                                     hardware_brightness: Some(80),
-                                    override_source: OverrideSource::Scheduled.label(),
+                                    override_source: OverrideSource::Scheduled,
+                                    active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
+                                    rgb_gain_capabilities: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -613,6 +621,7 @@ mod tests {
                     let _ = events_broadcast.send(DaemonEvent::HdrModeChanged {
                         monitor_id: "mon-1".to_owned(),
                         hdr_active: true,
+                        acm_active: true,
                     });
                     sent_broadcast = true;
                 }
@@ -636,9 +645,11 @@ mod tests {
                         UiBridgeEvent::HdrModeChanged {
                             monitor_id,
                             hdr_active,
+                            acm_active,
                         } => {
                             assert_eq!(monitor_id, "mon-1");
                             assert!(hdr_active);
+                            assert!(acm_active);
                             saw_hdr_event = true;
                             break;
                         }
@@ -707,11 +718,13 @@ mod tests {
                         LumosCommand::GetStatus => {
                             let status = DaemonStatus {
                                 version: "0.1.0".to_owned(),
-                                active_source: OverrideSource::Scheduled.label(),
+                                active_source: OverrideSource::Scheduled,
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
                                 extended_gamma_unlocked: false,
+                                hdr_profiles_installed: false,
+                                hotkey_errors: Default::default(),
                                 monitors: vec![],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -728,22 +741,27 @@ mod tests {
                         LumosCommand::SetOverride(p) => {
                             let status = DaemonStatus {
                                 version: "0.1.0".to_owned(),
-                                active_source: OverrideSource::ManualInteractive.label(),
+                                active_source: OverrideSource::ManualInteractive,
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
                                 extended_gamma_unlocked: false,
+                                hdr_profiles_installed: false,
+                                hotkey_errors: Default::default(),
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),
                                     friendly_name: "Disp".to_owned(),
                                     is_primary: true,
                                     hdr_active: false,
+                                    acm_active: false,
                                     supports_ddcci: false,
                                     supports_wmi_brightness: false,
                                     current_kelvin: p.kelvin.unwrap_or(6500),
                                     software_brightness: 1.0,
                                     hardware_brightness: None,
-                                    override_source: OverrideSource::ManualInteractive.label(),
+                                    override_source: OverrideSource::ManualInteractive,
+                                    active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
+                                    rgb_gain_capabilities: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())

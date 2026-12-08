@@ -70,6 +70,12 @@ pub fn unlock_extended_gamma_range(
     }
 }
 
+/// Launches an elevated copy of the current executable with `params` via `ShellExecuteExW("runas")`.
+#[cfg(windows)]
+pub(crate) fn elevate_self(params: &str) -> Result<(), DisplayError> {
+    win::elevate_and_apply(params)
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
@@ -171,7 +177,7 @@ mod win {
                         "access denied writing GdiIcmGammaRange even in elevated mode".to_string(),
                     ));
                 }
-                elevate_and_apply()?;
+                elevate_and_apply("--unlock-gamma --unlock-gamma-elevated")?;
                 if read_icm_gamma_range().is_unlocked() {
                     Ok(UnlockOutcome::UnlockedElevated {
                         reboot_required: true,
@@ -187,7 +193,7 @@ mod win {
         }
     }
 
-    fn elevate_and_apply() -> Result<(), DisplayError> {
+    pub(super) fn elevate_and_apply(params: &str) -> Result<(), DisplayError> {
         let exe = std::env::current_exe().map_err(|e| {
             DisplayError::BackendFailure(format!("failed to resolve current executable path: {e}"))
         })?;
@@ -197,7 +203,7 @@ mod win {
             .chain(std::iter::once(0))
             .collect();
         let verb_w = to_wide_null("runas");
-        let params_w = to_wide_null("--unlock-gamma --unlock-gamma-elevated");
+        let params_w = to_wide_null(params);
 
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,

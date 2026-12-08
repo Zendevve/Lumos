@@ -1,13 +1,17 @@
 //! On-demand GPUI control flyout and settings dashboard powered by `gpui-kit`.
 #![forbid(unsafe_code)]
 
+mod app_state;
+mod dashboard;
+pub mod displays_tab;
+pub mod hotkeys_tab;
 pub mod ipc_client;
 pub mod logic;
+pub mod profiles_tab;
+pub mod schedule_curve;
 mod settings;
 pub mod theme;
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -22,30 +26,28 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, ClickEvent, Context, DisplayId, Entity, FocusHandle,
-    Focusable, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, QuitMode,
-    Render, SharedString, Styled, Subscription, Window, WindowBounds, WindowKind, WindowOptions,
-    application, div, point, px, size,
+    AnyWindowHandle, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, QuitMode, Render,
+    SharedString, Styled, Subscription, Window, application, div, px,
 };
 use lumos_core::config::{AppRuleAction, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{
-    ApplyProfileParams, DaemonStatus, MonitorStatus, PauseMode, SetOverrideParams, SetPauseParams,
-    UpdateConfigParams,
+    ApplyProfileParams, ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
+    SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::schedule::SolarPhase;
-use lumos_display::registry::{
-    GammaRangeStatus, UnlockOutcome, read_gdi_icm_gamma_range_status, unlock_extended_gamma_range,
-};
-use lumos_win32::apps::enumerate_running_apps;
 use lumos_win32::flyout::{
     FlyoutPlacement, apply_flyout_hwnd_bounds, hide_flyout_hwnd, resolve_tray_flyout_placement,
     show_and_activate_flyout_hwnd,
 };
-use lumos_win32::ui_instance::{UiInstanceGuard, UiStartupRole, acquire_ui_instance_or_signal};
+use lumos_win32::ui_instance::{UiStartupRole, acquire_ui_instance_or_signal_for};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{info, warn};
 
-use crate::ipc_client::{ConnectionState, IpcBridge, UiBridgeEvent, UiCommand};
+use crate::app_state::{
+    UacReactivateTarget, UiSharedState, handle_wake_target, open_or_focus_dashboard,
+};
+use crate::ipc_client::{ConnectionState, IpcBridge, UiCommand};
 use crate::logic::{
     BrightnessControlState, BrightnessMethod, HardwareDebounceTracker, MAX_KELVIN, MIN_KELVIN,
     SliderSyncGuard, StatusTone, TargetSelection, active_preset_key, apply_optimistic_monitor_sync,
@@ -53,25 +55,37 @@ use crate::logic::{
     build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
     format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
-    parse_coordinates, remove_app_rule, resolve_brightness_for_target,
-    resolve_kelvin_for_target_with_config, resolve_override_dispatch, upsert_app_rule,
+    parse_coordinates, remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
+    resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
+    upsert_app_rule,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
+
+pub use lumos_win32::ui_instance::UiWakeTarget as UiLaunchTarget;
 
 /// Flyout logical dimensions (`360x440` logical px per PRD / spec).
 pub const FLYOUT_LOGICAL_WIDTH: f32 = 360.0;
 pub const FLYOUT_LOGICAL_HEIGHT: f32 = 440.0;
 
-/// Grace duration after hiding on focus loss before full GPUI/DirectX process teardown.
+/// Grace duration after all UI windows are closed or hidden before full GPUI/DirectX teardown.
 pub const IDLE_EXIT_GRACE: Duration = Duration::from_secs(15);
 
 /// Launches the on-demand GPUI flyout UI (`lumos.exe --ui`).
 pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
+    run_ui_with_target(UiLaunchTarget::Flyout)
+}
+
+/// Launches the on-demand GPUI UI process targeting either `Flyout` (`--ui`)
+/// or `Dashboard` (`--ui --dashboard`).
+pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::error::Error>> {
     lumos_win32::enable_per_monitor_dpi_awareness();
 
-    let mut ui_guard = match acquire_ui_instance_or_signal() {
+    let mut ui_guard = match acquire_ui_instance_or_signal_for(target) {
         Ok(UiStartupRole::SignaledExisting) => {
-            info!("Woke existing Lumos UI instance; launcher exiting cleanly");
+            info!(
+                ?target,
+                "Woke existing Lumos UI instance; launcher exiting cleanly"
+            );
             return Ok(());
         }
         Ok(UiStartupRole::Primary(guard)) => guard,
@@ -81,17 +95,15 @@ pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let (show_wake_tx, show_wake_rx) = unbounded::<()>();
-    if let Err(err) = ui_guard.spawn_show_listener(move || {
-        let _ = show_wake_tx.unbounded_send(());
+    let (wake_tx, wake_rx) = unbounded::<UiLaunchTarget>();
+    if let Err(err) = ui_guard.spawn_wake_listener(move |wake_target| {
+        let _ = wake_tx.unbounded_send(wake_target);
     }) {
         warn!("Failed to start UI wake listener: {err}");
     }
 
-    let initial_placement =
-        resolve_tray_flyout_placement(FLYOUT_LOGICAL_WIDTH, FLYOUT_LOGICAL_HEIGHT);
-    let shared_guard = Rc::new(RefCell::new(Some(ui_guard)));
-    let show_wake_rx_cell = RefCell::new(Some(show_wake_rx));
+    let guard_cell = std::cell::RefCell::new(Some(ui_guard));
+    let wake_rx_cell = std::cell::RefCell::new(Some(wake_rx));
 
     application()
         .with_assets(Assets)
@@ -100,94 +112,42 @@ pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
             gpui_kit::init(cx);
             theme::apply_lumos_theme(cx);
 
-            let bounds = Bounds::new(
-                point(
-                    px(initial_placement.logical_x),
-                    px(initial_placement.logical_y),
-                ),
-                size(
-                    px(initial_placement.logical_width),
-                    px(initial_placement.logical_height),
-                ),
-            );
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: None,
-                focus: true,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                display_id: Some(DisplayId::new(initial_placement.display_id)),
-                ..Default::default()
-            };
-
-            let shared_guard = Rc::clone(&shared_guard);
-            let show_wake_rx = show_wake_rx_cell.borrow_mut().take();
-
-            let open_res = gpui_kit::open_window(options, cx, |window, cx| {
-                let hwnd = extract_hwnd(window);
-                let window_handle = window.window_handle_any();
-
-                // Defer Win32 SetWindowPos / ShowWindow outside `Application::run`'s `&mut App`
-                // borrow so synchronous WM_MOVE/WM_SIZE callbacks never collide with RefCell<App>.
-                let mut async_cx = cx.to_async();
-                let ui_fg = cx.foreground_executor().clone();
-                cx.foreground_executor()
-                    .spawn(async move {
-                        if let Some(hwnd) = hwnd {
-                            apply_flyout_hwnd_bounds(hwnd, &initial_placement);
-                        }
-                        let _ = async_cx.update_window(window_handle, |_, window, _| {
-                            window.activate_window();
-                        });
-                        // `WindowsWindow::activate()` queues `SetWindowPlacement` on
-                        // `foreground_executor`; queue our DPI-exact `SetWindowPos` & activation
-                        // behind it so stale placement rects never overwrite the flyout anchor.
-                        ui_fg
-                            .spawn(async move {
-                                if let Some(hwnd) = hwnd {
-                                    apply_flyout_hwnd_bounds(hwnd, &initial_placement);
-                                    let _ = show_and_activate_flyout_hwnd(hwnd, &initial_placement);
-                                }
-                            })
-                            .detach();
-                    })
-                    .detach();
-
-                cx.new(|cx| {
-                    LumosFlyoutView::new(
-                        window,
-                        window_handle,
-                        hwnd,
-                        initial_placement,
-                        shared_guard,
-                        show_wake_rx,
-                        cx,
-                    )
-                })
-            });
-
-            if let Err(err) = open_res {
-                warn!("Failed to open Lumos flyout window: {err}");
+            let Some(ui_guard) = guard_cell.borrow_mut().take() else {
                 cx.quit();
+                return;
+            };
+            let (ipc_bridge, mut ipc_rx) = IpcBridge::spawn();
+            let shared = cx.new(|_| UiSharedState::new(ui_guard, ipc_bridge, target));
+
+            let shared_ipc = shared.clone();
+            cx.spawn(async move |cx| {
+                while let Some(ev) = ipc_rx.next().await {
+                    cx.update(|cx| {
+                        shared_ipc.update(cx, |state, cx| state.handle_ipc_event(ev, cx));
+                    });
+                }
+            })
+            .detach();
+
+            if let Some(mut rx) = wake_rx_cell.borrow_mut().take() {
+                let shared_wake = shared.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(wake_target) = rx.next().await {
+                        cx.update(|cx| {
+                            handle_wake_target(wake_target, &shared_wake, cx);
+                        });
+                    }
+                })
+                .detach();
             }
+
+            handle_wake_target(target, &shared, cx);
         });
 
     Ok(())
 }
 
-trait WindowAnyHandleExt {
-    fn window_handle_any(&self) -> AnyWindowHandle;
-}
-
-impl WindowAnyHandleExt for Window {
-    fn window_handle_any(&self) -> AnyWindowHandle {
-        self.window_handle()
-    }
-}
-
-fn extract_hwnd(window: &Window) -> Option<isize> {
+pub(crate) fn extract_hwnd(window: &Window) -> Option<isize> {
     HasWindowHandle::window_handle(window)
         .ok()
         .and_then(|handle| match handle.as_raw() {
@@ -196,7 +156,7 @@ fn extract_hwnd(window: &Window) -> Option<isize> {
         })
 }
 
-fn pill_button_variant(
+pub(crate) fn pill_button_variant(
     selected: bool,
     border_accent: Option<Hsla>,
     cx: &App,
@@ -218,7 +178,7 @@ fn pill_button_variant(
     }
 }
 
-fn icon_surface_variant(active: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
+pub(crate) fn icon_surface_variant(active: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
     let style = ButtonCustomVariant::new(cx)
         .color(if active {
             theme::bg_active_surface()
@@ -236,17 +196,13 @@ fn icon_surface_variant(active: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
     (style, border)
 }
 
-struct LumosFlyoutView {
+pub(crate) struct LumosFlyoutView {
     focus_handle: FocusHandle,
     window_handle: AnyWindowHandle,
     hwnd: Option<isize>,
     placement: FlyoutPlacement,
-    ui_guard: Rc<RefCell<Option<UiInstanceGuard>>>,
+    shared: Entity<UiSharedState>,
 
-    ipc: Rc<RefCell<Option<IpcBridge>>>,
-    connection: ConnectionState,
-    status: Option<DaemonStatus>,
-    config: Option<LumosConfig>,
     target: TargetSelection,
     settings_open: bool,
 
@@ -267,19 +223,15 @@ struct LumosFlyoutView {
     sunset_input: Entity<InputState>,
     app_rule_input: Entity<InputState>,
     inputs_hydrated_from_config: bool,
+    seen_config_revision: u64,
+    seen_saved_revision: u64,
     pending_rule_action: AppRuleAction,
-    running_apps: Vec<String>,
-    gamma_status: GammaRangeStatus,
-    uac_in_progress: bool,
-    gamma_notice: Option<String>,
-    settings_feedback: Option<(String, bool)>,
+    local_settings_feedback: Option<(String, bool)>,
 
-    // Visibility & 15s idle teardown lifecycle
+    // Visibility & focus-loss tracking
     visible: bool,
     ever_activated: bool,
     last_shown_at: Instant,
-    hide_generation: u64,
-    tearing_down: bool,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -291,13 +243,12 @@ impl Focusable for LumosFlyoutView {
 }
 
 impl LumosFlyoutView {
-    fn new(
+    pub(crate) fn new(
         window: &mut Window,
         window_handle: AnyWindowHandle,
         hwnd: Option<isize>,
         placement: FlyoutPlacement,
-        ui_guard: Rc<RefCell<Option<UiInstanceGuard>>>,
-        show_wake_rx: Option<futures::channel::mpsc::UnboundedReceiver<()>>,
+        shared: Entity<UiSharedState>,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -323,9 +274,6 @@ impl LumosFlyoutView {
         let sunrise_input = cx.new(|cx| InputState::new(window, cx).placeholder("06:30"));
         let sunset_input = cx.new(|cx| InputState::new(window, cx).placeholder("18:30"));
         let app_rule_input = cx.new(|cx| InputState::new(window, cx).placeholder("app.exe"));
-
-        let (ipc_bridge, mut ipc_rx) = IpcBridge::spawn();
-        let ipc = Rc::new(RefCell::new(Some(ipc_bridge)));
 
         let mut subscriptions = Vec::new();
 
@@ -389,11 +337,16 @@ impl LumosFlyoutView {
             },
         ));
 
+        subscriptions.push(cx.observe_in(&shared, window, |this, shared, window, cx| {
+            this.on_shared_state_updated(shared, window, cx);
+        }));
+
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            let uac_in_progress = this.shared.read(cx).uac_in_progress;
             if window.is_window_active() {
                 this.ever_activated = true;
             } else if this.visible
-                && !this.uac_in_progress
+                && !uac_in_progress
                 && (this.ever_activated
                     || this.last_shown_at.elapsed() > Duration::from_millis(600))
             {
@@ -401,31 +354,14 @@ impl LumosFlyoutView {
             }
         }));
 
-        let guard_close = Rc::clone(&ui_guard);
-        let ipc_close = Rc::clone(&ipc);
+        let shared_close = shared.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            release_resources(&guard_close, &ipc_close);
+            shared_close.update(cx, |state, cx| {
+                state.on_flyout_hidden_or_closed(true, cx);
+            });
             window.remove_window();
-            cx.quit();
-            true
+            false
         });
-
-        let wh_for_ipc = window_handle;
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = ipc_rx.next().await {
-                let alive = cx
-                    .update_window(wh_for_ipc, |_, window, cx| {
-                        let _ = this.update(cx, |this, cx| {
-                            this.handle_ipc_event(ev, window, cx);
-                        });
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -444,38 +380,21 @@ impl LumosFlyoutView {
         })
         .detach();
 
-        if let Some(mut wake_rx) = show_wake_rx {
-            let wh_for_wake = window_handle;
-            cx.spawn(async move |this, cx| {
-                while let Some(()) = wake_rx.next().await {
-                    let updated = cx
-                        .update_window(wh_for_wake, |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                this.show_from_wake(window, cx);
-                            });
-                        })
-                        .is_ok();
-                    if !updated {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        let (initial_cfg, cfg_rev, saved_rev) = {
+            let s = shared.read(cx);
+            (
+                s.config.clone(),
+                s.last_config_revision,
+                s.last_saved_revision,
+            )
+        };
 
-        let running_apps = enumerate_running_apps();
-        let gamma_status = read_gdi_icm_gamma_range_status();
-
-        Self {
+        let mut view = Self {
             focus_handle,
             window_handle,
             hwnd,
             placement,
-            ui_guard,
-            ipc,
-            connection: ConnectionState::Connecting,
-            status: None,
-            config: None,
+            shared,
             target: TargetSelection::All,
             settings_open: false,
             kelvin_slider,
@@ -497,95 +416,74 @@ impl LumosFlyoutView {
             sunset_input,
             app_rule_input,
             inputs_hydrated_from_config: false,
+            seen_config_revision: cfg_rev,
+            seen_saved_revision: saved_rev,
             pending_rule_action: AppRuleAction::Pause,
-            running_apps,
-            gamma_status,
-            uac_in_progress: false,
-            gamma_notice: None,
-            settings_feedback: None,
+            local_settings_feedback: None,
             visible: true,
             ever_activated: false,
             last_shown_at: Instant::now(),
-            hide_generation: 0,
-            tearing_down: false,
             _subscriptions: subscriptions,
+        };
+
+        if let Some(cfg) = &initial_cfg {
+            view.hydrate_settings_inputs(cfg, window, cx);
+            view.inputs_hydrated_from_config = true;
         }
+        view.reconcile_and_sync_sliders(window, cx);
+        view
     }
 
-    fn send_ipc(&self, cmd: UiCommand) {
-        if let Some(bridge) = self.ipc.borrow().as_ref() {
-            bridge.send(cmd);
-        }
+    fn send_ipc(&self, cmd: UiCommand, cx: &App) {
+        self.shared.read(cx).send_ipc(cmd);
     }
 
-    fn handle_ipc_event(&mut self, ev: UiBridgeEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match ev {
-            UiBridgeEvent::ConnectionChanged(state) => {
-                self.connection = state;
-                if matches!(self.connection, ConnectionState::Connected) {
-                    self.settings_feedback = None;
-                }
-                cx.notify();
-            }
-            UiBridgeEvent::Status(status) => {
-                self.apply_daemon_status(status, window, cx);
-            }
-            UiBridgeEvent::Config(config) => {
-                if !self.settings_open {
-                    self.inputs_hydrated_from_config = false;
-                }
-                self.apply_config(config, window, cx);
-            }
-            UiBridgeEvent::ConfigAndStatus { config, status } => {
-                self.inputs_hydrated_from_config = false;
-                self.apply_config(config, window, cx);
-                self.apply_daemon_status(status, window, cx);
-                self.settings_feedback = Some(("Saved settings".to_owned(), false));
-                cx.notify();
-            }
-            UiBridgeEvent::TopologyChanged { monitors } => {
-                if let Some(status) = self.status.as_mut() {
-                    status.monitors = monitors;
-                }
-                self.reconcile_and_sync_sliders(window, cx);
-                cx.notify();
-            }
-            UiBridgeEvent::HdrModeChanged {
-                monitor_id,
-                hdr_active,
-            } => {
-                if let Some(status) = self.status.as_mut()
-                    && let Some(mon) = status.monitors.iter_mut().find(|m| m.id == monitor_id)
-                {
-                    mon.hdr_active = hdr_active;
-                }
-                self.reconcile_and_sync_sliders(window, cx);
-                cx.notify();
-            }
-            UiBridgeEvent::RpcError(err) => {
-                self.settings_feedback = Some((err, true));
-                cx.notify();
-            }
-        }
-    }
-
-    fn apply_daemon_status(
+    fn on_shared_state_updated(
         &mut self,
-        status: DaemonStatus,
+        shared: Entity<UiSharedState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.status = Some(status);
-        self.reconcile_and_sync_sliders(window, cx);
-        cx.notify();
-    }
+        let (cfg, cfg_rev, saved_rev, conn_connected, shared_fb) = {
+            let s = shared.read(cx);
+            (
+                s.config.clone(),
+                s.last_config_revision,
+                s.last_saved_revision,
+                matches!(s.connection, ConnectionState::Connected),
+                s.settings_feedback.clone(),
+            )
+        };
 
-    fn apply_config(&mut self, config: LumosConfig, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.inputs_hydrated_from_config {
-            self.hydrate_settings_inputs(&config, window, cx);
+        if saved_rev != self.seen_saved_revision {
+            self.seen_saved_revision = saved_rev;
+            self.inputs_hydrated_from_config = false;
+            self.local_settings_feedback = Some(("Saved settings".to_owned(), false));
+        } else if let Some((msg, true)) = shared_fb {
+            self.local_settings_feedback = Some((msg, true));
+        } else if conn_connected
+            && self
+                .local_settings_feedback
+                .as_ref()
+                .is_some_and(|(_, err)| *err)
+        {
+            self.local_settings_feedback = None;
+        }
+
+        if cfg_rev != self.seen_config_revision {
+            self.seen_config_revision = cfg_rev;
+            if !self.settings_open {
+                self.inputs_hydrated_from_config = false;
+            }
+        }
+
+        if !self.inputs_hydrated_from_config
+            && let Some(config) = &cfg
+        {
+            self.hydrate_settings_inputs(config, window, cx);
             self.inputs_hydrated_from_config = true;
         }
-        self.config = Some(config);
+
         self.reconcile_and_sync_sliders(window, cx);
         cx.notify();
     }
@@ -620,15 +518,19 @@ impl LumosFlyoutView {
     }
 
     fn reconcile_and_sync_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(status) = &self.status else {
-            return;
+        let (status, config) = {
+            let s = self.shared.read(cx);
+            let Some(status) = s.status.clone() else {
+                return;
+            };
+            (status, s.config.clone())
         };
         self.target = self.target.reconcile(&status.monitors);
         let now = Instant::now();
 
         if !self.kelvin_sync_guard.should_suppress_external_sync(now) {
             let kelvin =
-                resolve_kelvin_for_target_with_config(status, self.config.as_ref(), &self.target);
+                resolve_kelvin_for_target_with_config(&status, config.as_ref(), &self.target);
             if kelvin != self.preview_kelvin {
                 self.preview_kelvin = kelvin;
                 self.kelvin_slider
@@ -636,7 +538,7 @@ impl LumosFlyoutView {
             }
         }
 
-        let ctrl = resolve_brightness_for_target(status, self.config.as_ref(), &self.target);
+        let ctrl = resolve_brightness_for_target(&status, config.as_ref(), &self.target);
         self.brightness_control = ctrl.clone();
 
         let suppress_brightness = if ctrl.method.is_hardware() {
@@ -651,22 +553,29 @@ impl LumosFlyoutView {
         }
     }
 
-    fn dispatch_slider_override(&mut self, mut params: SetOverrideParams) {
-        let plan =
-            resolve_override_dispatch(self.status.as_ref(), self.config.as_ref(), &self.target);
+    fn dispatch_slider_override(&mut self, mut params: SetOverrideParams, cx: &mut Context<Self>) {
+        let plan = {
+            let s = self.shared.read(cx);
+            resolve_override_dispatch(s.status.as_ref(), s.config.as_ref(), &self.target)
+        };
         if let Some(unlink) = plan.unlink_sync_patch {
-            apply_optimistic_monitor_sync(
-                &mut self.config,
-                &unlink.monitor_id,
-                &unlink.friendly_name,
-                false,
+            self.shared.update(cx, |s, _| {
+                apply_optimistic_monitor_sync(
+                    &mut s.config,
+                    &unlink.monitor_id,
+                    &unlink.friendly_name,
+                    false,
+                );
+            });
+            self.send_ipc(
+                UiCommand::UpdateConfig(UpdateConfigParams {
+                    patch: unlink.patch,
+                }),
+                cx,
             );
-            self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-                patch: unlink.patch,
-            }));
         }
         params.monitor_id = plan.monitor_id;
-        self.send_ipc(UiCommand::SetOverride(params));
+        self.send_ipc(UiCommand::SetOverride(params), cx);
     }
 
     fn on_kelvin_slider_change(
@@ -685,13 +594,16 @@ impl LumosFlyoutView {
         }
         if clamped != self.preview_kelvin || is_release {
             self.preview_kelvin = clamped;
-            self.dispatch_slider_override(SetOverrideParams {
-                monitor_id: self.target.monitor_id().map(ToOwned::to_owned),
-                kelvin: Some(u32::from(clamped)),
-                sw_brightness: None,
-                hw_brightness: None,
-                commit_hardware: false,
-            });
+            self.dispatch_slider_override(
+                SetOverrideParams {
+                    monitor_id: self.target.monitor_id().map(ToOwned::to_owned),
+                    kelvin: Some(u32::from(clamped)),
+                    sw_brightness: None,
+                    hw_brightness: None,
+                    commit_hardware: false,
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -715,12 +627,10 @@ impl LumosFlyoutView {
                 return;
             }
             self.preview_brightness = val;
-            self.dispatch_slider_override(build_brightness_override(
-                &self.target,
-                BrightnessMethod::Software,
-                val,
-                false,
-            ));
+            self.dispatch_slider_override(
+                build_brightness_override(&self.target, BrightnessMethod::Software, val, false),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -735,21 +645,22 @@ impl LumosFlyoutView {
 
         if self.brightness_control.method.is_hardware() {
             if let Some(dispatch) = self.hw_debounce.on_release(val, now) {
-                self.dispatch_slider_override(build_brightness_override(
-                    &self.target,
-                    self.brightness_control.method,
-                    dispatch.value,
-                    dispatch.commit_hardware,
-                ));
+                self.dispatch_slider_override(
+                    build_brightness_override(
+                        &self.target,
+                        self.brightness_control.method,
+                        dispatch.value,
+                        dispatch.commit_hardware,
+                    ),
+                    cx,
+                );
             }
         } else {
             self.sw_sync_guard.on_release(now);
-            self.dispatch_slider_override(build_brightness_override(
-                &self.target,
-                BrightnessMethod::Software,
-                val,
-                false,
-            ));
+            self.dispatch_slider_override(
+                build_brightness_override(&self.target, BrightnessMethod::Software, val, false),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -759,12 +670,15 @@ impl LumosFlyoutView {
             return;
         }
         if let Some(dispatch) = self.hw_debounce.poll(Instant::now()) {
-            self.dispatch_slider_override(build_brightness_override(
-                &self.target,
-                self.brightness_control.method,
-                dispatch.value,
-                dispatch.commit_hardware,
-            ));
+            self.dispatch_slider_override(
+                build_brightness_override(
+                    &self.target,
+                    self.brightness_control.method,
+                    dispatch.value,
+                    dispatch.commit_hardware,
+                ),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -792,13 +706,18 @@ impl LumosFlyoutView {
         self.hw_debounce.reset();
         self.sw_sync_guard.reset();
         self.kelvin_sync_guard.reset();
-        let paused = self.status.as_ref().is_some_and(is_status_paused);
+        let paused = self
+            .shared
+            .read(cx)
+            .status
+            .as_ref()
+            .is_some_and(is_status_paused);
         let mode = if paused {
             PauseMode::None
         } else {
             PauseMode::Indefinite
         };
-        self.send_ipc(UiCommand::SetPause(SetPauseParams { mode }));
+        self.send_ipc(UiCommand::SetPause(SetPauseParams { mode }), cx);
         cx.notify();
     }
 
@@ -806,7 +725,7 @@ impl LumosFlyoutView {
         self.hw_debounce.reset();
         self.sw_sync_guard.reset();
         self.kelvin_sync_guard.reset();
-        self.send_ipc(UiCommand::SetPause(SetPauseParams { mode }));
+        self.send_ipc(UiCommand::SetPause(SetPauseParams { mode }), cx);
         cx.notify();
     }
 
@@ -815,45 +734,52 @@ impl LumosFlyoutView {
         self.sw_sync_guard.reset();
         self.kelvin_sync_guard.reset();
         if preset == "auto" {
-            self.send_ipc(UiCommand::ReturnToAuto);
+            self.send_ipc(UiCommand::ReturnToAuto, cx);
         } else {
-            self.send_ipc(UiCommand::ApplyProfile(ApplyProfileParams {
-                name: preset.to_owned(),
-            }));
+            self.send_ipc(
+                UiCommand::ApplyProfile(ApplyProfileParams {
+                    name: preset.to_owned(),
+                }),
+                cx,
+            );
         }
         cx.notify();
     }
 
-    fn selected_monitor_status(&self) -> Option<&MonitorStatus> {
+    fn selected_monitor_status(&self, cx: &App) -> Option<MonitorStatus> {
         let TargetSelection::Monitor(id) = &self.target else {
             return None;
         };
-        self.status
+        self.shared
+            .read(cx)
+            .status
             .as_ref()
-            .and_then(|s| s.monitors.iter().find(|m| &m.id == id))
+            .and_then(|s| s.monitors.iter().find(|m| &m.id == id).cloned())
     }
 
     fn hide_to_idle_grace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.visible || self.tearing_down {
+        let tearing_down = self.shared.read(cx).lifecycle.tearing_down();
+        if !self.visible || tearing_down {
             return;
         }
         let now = Instant::now();
         if self.hw_debounce.is_dragging()
             && let Some(dispatch) = self.hw_debounce.on_release(self.preview_brightness, now)
         {
-            self.dispatch_slider_override(build_brightness_override(
-                &self.target,
-                self.brightness_control.method,
-                dispatch.value,
-                true,
-            ));
+            self.dispatch_slider_override(
+                build_brightness_override(
+                    &self.target,
+                    self.brightness_control.method,
+                    dispatch.value,
+                    true,
+                ),
+                cx,
+            );
         }
 
         self.visible = false;
         self.kelvin_sync_guard.on_release(now);
         self.sw_sync_guard.on_release(now);
-        self.hide_generation = self.hide_generation.wrapping_add(1);
-        let hide_gen = self.hide_generation;
 
         if let Some(hwnd) = self.hwnd {
             cx.foreground_executor()
@@ -863,54 +789,19 @@ impl LumosFlyoutView {
                 .detach();
         }
 
-        let wh = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(IDLE_EXIT_GRACE).await;
-            let _ = cx.update_window(wh, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.complete_idle_teardown(hide_gen, window, cx);
-                });
-            });
-        })
-        .detach();
+        self.shared.update(cx, |state, cx| {
+            state.on_flyout_hidden_or_closed(false, cx);
+        });
         cx.notify();
     }
 
-    fn complete_idle_teardown(
-        &mut self,
-        hide_gen: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.visible || self.hide_generation != hide_gen || self.tearing_down {
+    pub(crate) fn show_from_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shared.read(cx).lifecycle.tearing_down() {
             return;
         }
-
-        let wake_aborted_teardown = self
-            .ui_guard
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(UiInstanceGuard::abort_shutdown_if_pending_show);
-        if wake_aborted_teardown {
-            self.show_from_wake(window, cx);
-            return;
+        if let Some(guard) = self.shared.read(cx).ui_guard.as_ref() {
+            let _ = guard.take_pending_wakes();
         }
-
-        self.tearing_down = true;
-        info!("15s idle grace elapsed; tearing down lumos-ui cleanly to 0 MB VRAM");
-        release_resources(&self.ui_guard, &self.ipc);
-        window.remove_window();
-        cx.quit();
-    }
-
-    fn show_from_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tearing_down {
-            return;
-        }
-        if let Some(guard) = self.ui_guard.borrow().as_ref() {
-            let _ = guard.take_pending_show();
-        }
-        self.hide_generation = self.hide_generation.wrapping_add(1);
         self.visible = true;
         self.ever_activated = false;
         self.last_shown_at = Instant::now();
@@ -931,19 +822,18 @@ impl LumosFlyoutView {
                 .detach();
         }
 
-        self.gamma_status = read_gdi_icm_gamma_range_status();
-        self.running_apps = enumerate_running_apps();
-        if let Some(bridge) = self.ipc.borrow().as_ref() {
-            bridge.reconnect_now();
-        }
+        self.shared.update(cx, |state, cx| {
+            state.on_flyout_shown(cx);
+        });
         cx.notify();
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = true;
-        self.settings_feedback = None;
-        self.gamma_status = read_gdi_icm_gamma_range_status();
-        self.running_apps = enumerate_running_apps();
+        self.local_settings_feedback = None;
+        self.shared.update(cx, |state, cx| {
+            state.refresh_local_system_state(cx);
+        });
         cx.notify();
     }
 
@@ -955,10 +845,13 @@ impl LumosFlyoutView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_feedback = None;
-        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-            patch: build_schedule_mode_patch(mode),
-        }));
+        self.local_settings_feedback = None;
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: build_schedule_mode_patch(mode),
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -967,13 +860,16 @@ impl LumosFlyoutView {
         let lon = self.lon_input.read(cx).value();
         match parse_coordinates(&lat, &lon) {
             Ok((lat_val, lon_val)) => {
-                self.settings_feedback = None;
-                self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-                    patch: build_coordinates_patch(lat_val, lon_val),
-                }));
+                self.local_settings_feedback = None;
+                self.send_ipc(
+                    UiCommand::UpdateConfig(UpdateConfigParams {
+                        patch: build_coordinates_patch(lat_val, lon_val),
+                    }),
+                    cx,
+                );
             }
             Err(err) => {
-                self.settings_feedback = Some((err, true));
+                self.local_settings_feedback = Some((err, true));
             }
         }
         cx.notify();
@@ -985,7 +881,7 @@ impl LumosFlyoutView {
         let sr = match normalize_hhmm(&sunrise, "Sunrise") {
             Ok(v) => v,
             Err(err) => {
-                self.settings_feedback = Some((err, true));
+                self.local_settings_feedback = Some((err, true));
                 cx.notify();
                 return;
             }
@@ -993,15 +889,18 @@ impl LumosFlyoutView {
         let ss = match normalize_hhmm(&sunset, "Sunset") {
             Ok(v) => v,
             Err(err) => {
-                self.settings_feedback = Some((err, true));
+                self.local_settings_feedback = Some((err, true));
                 cx.notify();
                 return;
             }
         };
-        self.settings_feedback = None;
-        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-            patch: build_manual_times_patch(&sr, &ss),
-        }));
+        self.local_settings_feedback = None;
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: build_manual_times_patch(&sr, &ss),
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1011,16 +910,22 @@ impl LumosFlyoutView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-            patch: build_pause_on_fullscreen_patch(checked),
-        }));
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: build_pause_on_fullscreen_patch(checked),
+            }),
+            cx,
+        );
         cx.notify();
     }
 
     fn on_toggle_autostart(&mut self, checked: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-            patch: build_autostart_patch(checked),
-        }));
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: build_autostart_patch(checked),
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1036,39 +941,53 @@ impl LumosFlyoutView {
 
     fn on_add_rule_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.app_rule_input.read(cx).value().to_string();
-        let Some(cfg) = &self.config else {
-            return;
+        let next_rules = {
+            let s = self.shared.read(cx);
+            let Some(cfg) = &s.config else {
+                return;
+            };
+            upsert_app_rule(&cfg.app_rules, &raw, self.pending_rule_action, None)
         };
-        let Some(next_rules) = upsert_app_rule(&cfg.app_rules, &raw, self.pending_rule_action)
-        else {
-            self.settings_feedback =
+        let Some(next_rules) = next_rules else {
+            self.local_settings_feedback =
                 Some(("Enter an executable name such as vlc.exe".to_owned(), true));
             cx.notify();
             return;
         };
         self.app_rule_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.settings_feedback = None;
-        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-            patch: build_app_rules_patch(&next_rules),
-        }));
+        self.local_settings_feedback = None;
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: build_app_rules_patch(&next_rules),
+            }),
+            cx,
+        );
         cx.notify();
     }
 
     fn on_add_running_app(&mut self, exe: String, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cfg) = &self.config else {
-            return;
+        let next_rules = {
+            let s = self.shared.read(cx);
+            let Some(cfg) = &s.config else {
+                return;
+            };
+            upsert_app_rule(&cfg.app_rules, &exe, self.pending_rule_action, None)
         };
-        if let Some(next_rules) = upsert_app_rule(&cfg.app_rules, &exe, self.pending_rule_action) {
-            self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-                patch: build_app_rules_patch(&next_rules),
-            }));
+        if let Some(next_rules) = next_rules {
+            self.send_ipc(
+                UiCommand::UpdateConfig(UpdateConfigParams {
+                    patch: build_app_rules_patch(&next_rules),
+                }),
+                cx,
+            );
             cx.notify();
         }
     }
 
     fn on_refresh_apps(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.running_apps = enumerate_running_apps();
+        self.shared
+            .update(cx, |s, cx| s.refresh_local_system_state(cx));
         cx.notify();
     }
 
@@ -1078,118 +997,93 @@ impl LumosFlyoutView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(cfg) = &self.config else {
-            return;
+        let next_rules = {
+            let s = self.shared.read(cx);
+            let Some(cfg) = &s.config else {
+                return;
+            };
+            let current = cfg
+                .app_rules
+                .iter()
+                .find(|r| r.process_name.eq_ignore_ascii_case(&exe))
+                .map_or(AppRuleAction::Pause, |r| r.action);
+            let next = match current {
+                AppRuleAction::Pause => AppRuleAction::Profile,
+                AppRuleAction::Profile => AppRuleAction::Pause,
+            };
+            upsert_app_rule(&cfg.app_rules, &exe, next, None)
         };
-        let current = cfg
-            .app_rules
-            .iter()
-            .find(|r| r.process_name.eq_ignore_ascii_case(&exe))
-            .map_or(AppRuleAction::Pause, |r| r.action);
-        let next = match current {
-            AppRuleAction::Pause => AppRuleAction::Profile,
-            AppRuleAction::Profile => AppRuleAction::Pause,
-        };
-        if let Some(next_rules) = upsert_app_rule(&cfg.app_rules, &exe, next) {
-            self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-                patch: build_app_rules_patch(&next_rules),
-            }));
+        if let Some(next_rules) = next_rules {
+            self.send_ipc(
+                UiCommand::UpdateConfig(UpdateConfigParams {
+                    patch: build_app_rules_patch(&next_rules),
+                }),
+                cx,
+            );
             cx.notify();
         }
     }
 
     fn on_remove_rule(&mut self, exe: String, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cfg) = &self.config else {
-            return;
+        let next_rules = {
+            let s = self.shared.read(cx);
+            let Some(cfg) = &s.config else {
+                return;
+            };
+            remove_app_rule(&cfg.app_rules, &exe)
         };
-        let next_rules = remove_app_rule(&cfg.app_rules, &exe);
-        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
-            patch: build_app_rules_patch(&next_rules),
-        }));
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: build_app_rules_patch(&next_rules),
+            }),
+            cx,
+        );
         cx.notify();
+    }
+
+    fn prepare_uac_reactivation(&mut self, cx: &App) -> Option<(FlyoutPlacement, FocusHandle)> {
+        if self.visible && !self.shared.read(cx).lifecycle.tearing_down() {
+            self.ever_activated = false;
+            self.last_shown_at = Instant::now();
+            Some((self.placement, self.focus_handle.clone()))
+        } else {
+            None
+        }
     }
 
     fn on_unlock_gamma(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.uac_in_progress {
-            return;
-        }
-        self.uac_in_progress = true;
-        self.gamma_notice = Some("Waiting for Administrator UAC authorization...".to_owned());
-        cx.notify();
-
-        let (tx, rx) = futures::channel::oneshot::channel::<Result<UnlockOutcome, String>>();
-        std::thread::Builder::new()
-            .name("lumos-uac-unlock".to_owned())
-            .spawn(move || {
-                let res = unlock_extended_gamma_range(false).map_err(|e| e.to_string());
-                let _ = tx.send(res);
-            })
-            .ok();
-
-        let wh = self.window_handle;
-        let hwnd = self.hwnd;
-        cx.spawn(async move |this, cx| {
-            let outcome = rx.await;
-            let _ = cx.update_window(wh, |_, window, cx| {
-                let mut re_activate: Option<(FlyoutPlacement, FocusHandle)> = None;
-                let _ = this.update(cx, |this, cx| {
-                    this.uac_in_progress = false;
-                    this.gamma_status = read_gdi_icm_gamma_range_status();
-                    match outcome {
-                        Ok(Ok(
-                            UnlockOutcome::UnlockedDirect { reboot_required }
-                            | UnlockOutcome::UnlockedElevated { reboot_required },
-                        )) => {
-                            this.gamma_notice = Some(if reboot_required {
-                                "Registry unlocked! Please sign out or reboot Windows to activate < 2700K ramps."
-                                    .to_owned()
-                            } else {
-                                "Extended gamma range unlocked and ready.".to_owned()
-                            });
-                            this.send_ipc(UiCommand::RefreshAll);
-                        }
-                        Ok(Ok(UnlockOutcome::AlreadyUnlocked)) => {
-                            this.gamma_notice = Some(
-                                "GdiIcmGammaRange is already unlocked (reboot required only if changed this session)."
-                                    .to_owned(),
-                            );
-                            this.send_ipc(UiCommand::RefreshAll);
-                        }
-                        Ok(Err(err)) => {
-                            this.gamma_notice = Some(format!("Unlock canceled or failed: {err}"));
-                        }
-                        Err(_) => {
-                            this.gamma_notice =
-                                Some("Unlock helper channel closed unexpectedly.".to_owned());
-                        }
-                    }
-                    if this.visible && !this.tearing_down {
-                        this.ever_activated = false;
-                        this.last_shown_at = Instant::now();
-                        re_activate = Some((this.placement, this.focus_handle.clone()));
-                    }
-                    cx.notify();
-                });
-
-                if let Some((placement, focus)) = re_activate {
-                    window.activate_window();
-                    window.focus(&focus, cx);
-                    if let Some(hwnd) = hwnd {
-                        cx.foreground_executor()
-                            .spawn(async move {
-                                apply_flyout_hwnd_bounds(hwnd, &placement);
-                                let _ = show_and_activate_flyout_hwnd(hwnd, &placement);
-                            })
-                            .detach();
-                    }
-                }
+        let reactivate = self
+            .prepare_uac_reactivation(cx)
+            .map(|r| UacReactivateTarget {
+                window_handle: self.window_handle,
+                hwnd: self.hwnd,
+                flyout: Some(r),
             });
-        })
-        .detach();
+        self.shared.update(cx, |s, cx| {
+            s.trigger_unlock_gamma(reactivate, cx);
+        });
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (pill_text, tone) = match (&self.connection, &self.status) {
+    fn on_setup_hdr(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let reactivate = self
+            .prepare_uac_reactivation(cx)
+            .map(|r| UacReactivateTarget {
+                window_handle: self.window_handle,
+                hwnd: self.hwnd,
+                flyout: Some(r),
+            });
+        self.shared.update(cx, |s, cx| {
+            s.trigger_setup_hdr(reactivate, cx);
+        });
+    }
+
+    fn render_header(
+        &self,
+        connection: &ConnectionState,
+        status: Option<&DaemonStatus>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (pill_text, tone) = match (connection, status) {
             (ConnectionState::Disconnected(_), None) => {
                 ("Daemon Offline".to_owned(), StatusTone::Paused)
             }
@@ -1207,14 +1101,15 @@ impl LumosFlyoutView {
             StatusTone::Paused => theme::status_alert(),
         };
 
-        let paused = self.status.as_ref().is_some_and(is_status_paused);
-        let phase_label = self.status.as_ref().map_or("Waiting for daemon", |s| {
+        let paused = status.is_some_and(is_status_paused);
+        let phase_label = status.map_or("Waiting for daemon", |s| {
             format_solar_phase_label(s.solar_phase)
         });
         let kelvin_color = theme::kelvin_indicator_color(self.preview_kelvin);
 
         let (retry_style, retry_border) = icon_surface_variant(false, cx);
         let (pause_style, pause_border) = icon_surface_variant(paused, cx);
+        let (dash_style, dash_border) = icon_surface_variant(false, cx);
         let (settings_style, settings_border) = icon_surface_variant(self.settings_open, cx);
 
         div()
@@ -1279,7 +1174,7 @@ impl LumosFlyoutView {
                     .items_center()
                     .gap(px(4.0))
                     .when(
-                        matches!(self.connection, ConnectionState::Disconnected(_)),
+                        matches!(connection, ConnectionState::Disconnected(_)),
                         |this| {
                             this.child(
                                 Button::new("retry-connect")
@@ -1290,9 +1185,7 @@ impl LumosFlyoutView {
                                     .border_color(retry_border)
                                     .label("Retry")
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        if let Some(bridge) = this.ipc.borrow().as_ref() {
-                                            bridge.reconnect_now();
-                                        }
+                                        this.shared.read(cx).reconnect_now();
                                         cx.notify();
                                     })),
                             )
@@ -1311,8 +1204,21 @@ impl LumosFlyoutView {
                                 IconName::Pause
                             })
                             .label(if paused { "Resume" } else { "Pause" })
-                            .disabled(self.status.is_none())
+                            .disabled(status.is_none())
                             .on_click(cx.listener(Self::toggle_pause_quick)),
+                    )
+                    .child(
+                        Button::new("header-open-dashboard")
+                            .compact()
+                            .xsmall()
+                            .custom(dash_style)
+                            .border_1()
+                            .border_color(dash_border)
+                            .icon(IconName::LayoutDashboard)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                let shared = this.shared.clone();
+                                open_or_focus_dashboard(&shared, cx);
+                            })),
                     )
                     .child(
                         Button::new("header-settings-toggle")
@@ -1329,7 +1235,7 @@ impl LumosFlyoutView {
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 if this.settings_open {
                                     this.settings_open = false;
-                                    this.settings_feedback = None;
+                                    this.local_settings_feedback = None;
                                     cx.notify();
                                 } else {
                                     this.open_settings(cx);
@@ -1339,14 +1245,15 @@ impl LumosFlyoutView {
             )
     }
 
-    fn render_monitor_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let monitors = self
-            .status
-            .as_ref()
-            .map(|s| s.monitors.as_slice())
-            .unwrap_or(&[]);
+    fn render_monitor_switcher(
+        &self,
+        status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let monitors = status.map(|s| s.monitors.as_slice()).unwrap_or(&[]);
         let is_all = matches!(self.target, TargetSelection::All);
-        let selected_mon = self.selected_monitor_status().cloned();
+        let selected_mon = self.selected_monitor_status(cx);
         let (all_style, all_border) = pill_button_variant(is_all, None, cx);
 
         let monitor_pills: Vec<_> = monitors
@@ -1357,11 +1264,8 @@ impl LumosFlyoutView {
                     matches!(&self.target, TargetSelection::Monitor(id) if id == &mon.id);
                 let mon_id = mon.id.clone();
                 let short_name = truncate_display_name(&mon.friendly_name, idx + 1);
-                let accent = if mon.hdr_active {
-                    Some(theme::status_alert())
-                } else {
-                    None
-                };
+                let color_mode = mon.color_mode();
+                let accent = color_mode_accent(color_mode);
                 let (mon_style, mon_border) = pill_button_variant(selected, accent, cx);
                 Button::new(("mon-pill", idx))
                     .compact()
@@ -1381,8 +1285,14 @@ impl LumosFlyoutView {
                             .when(!mon.supports_ddcci && mon.supports_wmi_brightness, |this| {
                                 this.child(cap_badge("WMI", theme::accent_cool()))
                             })
-                            .when(mon.hdr_active, |this| {
-                                this.child(cap_badge("HDR", theme::status_alert()))
+                            .when_some(color_mode.badge().zip(accent), |this, (badge, color)| {
+                                this.child(cap_badge(badge, color))
+                            })
+                            .when(mon.active_backend == ColorBackendKind::Mhc2, |this| {
+                                this.child(cap_badge("MHC2", theme::accent_cool()))
+                            })
+                            .when(mon.active_backend == ColorBackendKind::Disabled, |this| {
+                                this.child(cap_badge("OFF", theme::text_muted()))
                             }),
                     )
                     .on_click(cx.listener(move |this, _ev, window, cx| {
@@ -1421,9 +1331,7 @@ impl LumosFlyoutView {
             .when_some(selected_mon.filter(|_| monitors.len() > 1), |this, mon| {
                 let mon_id = mon.id.clone();
                 let friendly = mon.friendly_name.clone();
-                let sync = self
-                    .config
-                    .as_ref()
+                let sync = config
                     .and_then(|c| c.monitors.get(&mon.id))
                     .is_none_or(|m| m.sync_with_master);
                 this.child(
@@ -1446,27 +1354,34 @@ impl LumosFlyoutView {
                         .child(
                             Switch::new("mon-sync-toggle")
                                 .checked(sync)
-                                .disabled(self.config.is_none())
+                                .disabled(config.is_none())
                                 .with_size(Size::Small)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(
                                     move |this, checked: &bool, _window, cx| {
-                                        let Some(patch) = this.config.as_ref().map(|cfg| {
-                                            build_monitor_sync_patch(
-                                                cfg, &mon_id, &friendly, *checked,
-                                            )
-                                        }) else {
+                                        let patch = {
+                                            let s = this.shared.read(cx);
+                                            s.config.as_ref().map(|cfg| {
+                                                build_monitor_sync_patch(
+                                                    cfg, &mon_id, &friendly, *checked,
+                                                )
+                                            })
+                                        };
+                                        let Some(patch) = patch else {
                                             return;
                                         };
-                                        apply_optimistic_monitor_sync(
-                                            &mut this.config,
-                                            &mon_id,
-                                            &friendly,
-                                            *checked,
+                                        this.shared.update(cx, |s, _| {
+                                            apply_optimistic_monitor_sync(
+                                                &mut s.config,
+                                                &mon_id,
+                                                &friendly,
+                                                *checked,
+                                            );
+                                        });
+                                        this.send_ipc(
+                                            UiCommand::UpdateConfig(UpdateConfigParams { patch }),
+                                            cx,
                                         );
-                                        this.send_ipc(UiCommand::UpdateConfig(
-                                            UpdateConfigParams { patch },
-                                        ));
                                         cx.notify();
                                     },
                                 )),
@@ -1475,27 +1390,89 @@ impl LumosFlyoutView {
             })
     }
 
-    fn render_sliders_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_hdr_setup_banner(
+        &self,
+        hdr_setup_notice: Option<&str>,
+        uac_in_progress: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let message = hdr_setup_notice
+            .unwrap_or("HDR/ACM active: install MHC2 color profiles.")
+            .to_owned();
+        let (btn_style, btn_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
+
+        div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(12.0))
+                            .text_color(theme::accent_warm()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .truncate()
+                            .child(SharedString::from(message)),
+                    ),
+            )
+            .child(
+                Button::new("hdr-setup-btn")
+                    .compact()
+                    .xsmall()
+                    .custom(btn_style)
+                    .border_1()
+                    .border_color(btn_border)
+                    .label(if uac_in_progress {
+                        "Authorizing..."
+                    } else {
+                        "Setup HDR"
+                    })
+                    .disabled(uac_in_progress)
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.on_setup_hdr(window, cx);
+                    })),
+            )
+    }
+
+    fn render_sliders_section(
+        &self,
+        status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
+        gamma_unlocked_local: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let kelvin_color = theme::kelvin_indicator_color(self.preview_kelvin);
-        let online = self.status.is_some();
+        let online = status.is_some();
+        let color_temp_ctrl = status.map_or_else(
+            || crate::logic::ColorTempControlState {
+                enabled: false,
+                backend_label: "None",
+                show_gdi_clamp_warning: false,
+                hint: None,
+            },
+            |s| resolve_color_temp_control(s, config, &self.target),
+        );
 
-        let selected_hdr_only = match &self.target {
-            TargetSelection::Monitor(id) => self
-                .status
-                .as_ref()
-                .and_then(|s| s.monitors.iter().find(|m| &m.id == id))
-                .is_some_and(|m| m.hdr_active),
-            TargetSelection::All => self
-                .status
-                .as_ref()
-                .is_some_and(|s| !s.monitors.is_empty() && s.monitors.iter().all(|m| m.hdr_active)),
-        };
-
-        let clamped_warning = !self.gamma_status.is_unlocked()
-            && self
-                .status
-                .as_ref()
-                .is_some_and(|s| !s.extended_gamma_unlocked && self.preview_kelvin < 2700);
+        let clamped_warning = !gamma_unlocked_local
+            && color_temp_ctrl.show_gdi_clamp_warning
+            && status.is_some_and(|s| !s.extended_gamma_unlocked && self.preview_kelvin < 2700);
 
         let brightness_method_label = self.brightness_control.method.label();
         let brightness_enabled = online && self.brightness_control.enabled;
@@ -1540,6 +1517,18 @@ impl LumosFlyoutView {
                                             .font_medium()
                                             .text_color(theme::text_primary())
                                             .child("Color Temperature"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(color_temp_ctrl.backend_label),
                                     ),
                             )
                             .child(
@@ -1553,7 +1542,7 @@ impl LumosFlyoutView {
                     .child(
                         Slider::new(&self.kelvin_slider)
                             .horizontal()
-                            .disabled(!online || selected_hdr_only)
+                            .disabled(!online || !color_temp_ctrl.enabled)
                             .bg(kelvin_color)
                             .text_color(theme::text_primary()),
                     )
@@ -1568,15 +1557,15 @@ impl LumosFlyoutView {
                             .child("6500K")
                             .child("10000K Cool"),
                     )
-                    .when(selected_hdr_only, |this| {
+                    .when_some(color_temp_ctrl.hint, |this, hint| {
                         this.child(
                             div()
                                 .text_xs()
                                 .text_color(theme::status_alert())
-                                .child("HDR active: Windows skips GDI color temperature ramps."),
+                                .child(hint),
                         )
                     })
-                    .when(clamped_warning && !selected_hdr_only, |this| {
+                    .when(clamped_warning, |this| {
                         this.child(
                             div()
                                 .flex()
@@ -1669,9 +1658,13 @@ impl LumosFlyoutView {
             )
     }
 
-    fn render_presets_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.status.as_ref().and_then(active_preset_key);
-        let online = self.status.is_some();
+    fn render_presets_row(
+        &self,
+        status: Option<&DaemonStatus>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = status.and_then(active_preset_key);
+        let online = status.is_some();
 
         let presets: [(&'static str, &'static str, Option<Hsla>); 4] = [
             ("auto", "Auto", Some(theme::accent_cool())),
@@ -1707,13 +1700,19 @@ impl LumosFlyoutView {
             .children(preset_buttons)
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let online = self.status.is_some();
-        let mode = self.config.as_ref().map(|c| c.schedule.mode);
+    fn render_footer(
+        &self,
+        connection: &ConnectionState,
+        status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let online = status.is_some();
+        let mode = config.map(|c| c.schedule.mode);
         let now = Utc::now();
-        let countdown = match &self.status {
+        let countdown = match status {
             Some(status) => format_solar_countdown_at(status.next_event.as_ref(), mode, now),
-            None => match &self.connection {
+            None => match connection {
                 ConnectionState::Disconnected(err) => err.clone(),
                 _ => "Waiting for Lumos daemon...".to_owned(),
             },
@@ -1741,7 +1740,7 @@ impl LumosFlyoutView {
                     .child(
                         Icon::new(
                             if matches!(
-                                self.status.as_ref().map(|s| s.solar_phase),
+                                status.map(|s| s.solar_phase),
                                 Some(SolarPhase::Night | SolarPhase::SunsetTransition)
                             ) {
                                 IconName::Moon
@@ -1810,6 +1809,29 @@ impl LumosFlyoutView {
 
 impl Render for LumosFlyoutView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (
+            connection,
+            status,
+            config,
+            running_apps,
+            gamma_status,
+            uac_in_progress,
+            gamma_notice,
+            hdr_setup_notice,
+        ) = {
+            let s = self.shared.read(cx);
+            (
+                s.connection.clone(),
+                s.status.clone(),
+                s.config.clone(),
+                s.running_apps.clone(),
+                s.gamma_status,
+                s.uac_in_progress,
+                s.gamma_notice.clone(),
+                s.hdr_setup_notice.clone(),
+            )
+        };
+
         div()
             .id("lumos-flyout-root")
             .track_focus(&self.focus_handle)
@@ -1833,20 +1855,19 @@ impl Render for LumosFlyoutView {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(self.render_header(cx))
+            .child(self.render_header(&connection, status.as_ref(), cx))
             .when(self.settings_open, |this| {
                 let props = SettingsViewProps {
-                    config: self.config.as_ref(),
-                    running_apps: &self.running_apps,
+                    config: config.as_ref(),
+                    running_apps: &running_apps,
                     pending_rule_action: self.pending_rule_action,
-                    gamma_status: self.gamma_status,
-                    gamma_status_unlocked_by_daemon: self
-                        .status
+                    gamma_status,
+                    gamma_status_unlocked_by_daemon: status
                         .as_ref()
                         .is_some_and(|s| s.extended_gamma_unlocked),
-                    uac_in_progress: self.uac_in_progress,
-                    gamma_notice: self.gamma_notice.as_deref(),
-                    settings_feedback: self.settings_feedback.as_ref(),
+                    uac_in_progress,
+                    gamma_notice: gamma_notice.as_deref(),
+                    settings_feedback: self.local_settings_feedback.as_ref(),
                     lat_input: &self.lat_input,
                     lon_input: &self.lon_input,
                     sunrise_input: &self.sunrise_input,
@@ -1870,6 +1891,7 @@ impl Render for LumosFlyoutView {
                 this.child(render_settings_drawer(props, window, cx, callbacks))
             })
             .when(!self.settings_open, |this| {
+                let needs_hdr_setup = status.as_ref().is_some_and(should_show_hdr_setup_banner);
                 this.child(
                     div()
                         .flex_1()
@@ -1884,29 +1906,66 @@ impl Render for LumosFlyoutView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))
-                                .child(self.render_monitor_switcher(cx))
-                                .child(self.render_sliders_section(cx))
-                                .child(self.render_presets_row(cx)),
+                                .child(self.render_monitor_switcher(
+                                    status.as_ref(),
+                                    config.as_ref(),
+                                    cx,
+                                ))
+                                .when(needs_hdr_setup, |this| {
+                                    this.child(self.render_hdr_setup_banner(
+                                        hdr_setup_notice.as_deref(),
+                                        uac_in_progress,
+                                        cx,
+                                    ))
+                                })
+                                .child(self.render_sliders_section(
+                                    status.as_ref(),
+                                    config.as_ref(),
+                                    gamma_status.is_unlocked(),
+                                    cx,
+                                ))
+                                .child(self.render_presets_row(status.as_ref(), cx)),
                         )
-                        .child(self.render_footer(cx)),
+                        .child(self.render_footer(
+                            &connection,
+                            status.as_ref(),
+                            config.as_ref(),
+                            cx,
+                        )),
                 )
             })
     }
 }
 
-fn release_resources(
-    guard: &Rc<RefCell<Option<UiInstanceGuard>>>,
-    ipc: &Rc<RefCell<Option<IpcBridge>>>,
-) {
-    if let Some(guard) = guard.borrow_mut().take() {
-        guard.release_for_shutdown();
-    }
-    if let Some(bridge) = ipc.borrow_mut().take() {
-        bridge.shutdown();
+pub(crate) fn color_mode_accent(mode: MonitorColorMode) -> Option<Hsla> {
+    match mode {
+        MonitorColorMode::Hdr => Some(theme::status_alert()),
+        MonitorColorMode::Acm => Some(theme::accent_warm()),
+        MonitorColorMode::Sdr => None,
     }
 }
 
-fn cap_badge(text: &'static str, color: Hsla) -> impl IntoElement {
+pub(crate) fn complete_uac_reactivation(
+    re_activate: Option<(FlyoutPlacement, FocusHandle)>,
+    hwnd: Option<isize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some((placement, focus)) = re_activate {
+        window.activate_window();
+        window.focus(&focus, cx);
+        if let Some(hwnd) = hwnd {
+            cx.foreground_executor()
+                .spawn(async move {
+                    apply_flyout_hwnd_bounds(hwnd, &placement);
+                    let _ = show_and_activate_flyout_hwnd(hwnd, &placement);
+                })
+                .detach();
+        }
+    }
+}
+
+pub(crate) fn cap_badge(text: &'static str, color: Hsla) -> impl IntoElement {
     div()
         .px(px(3.0))
         .rounded(px(3.0))
