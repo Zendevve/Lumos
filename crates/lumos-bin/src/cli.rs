@@ -252,6 +252,12 @@ pub(crate) enum MonitorAction {
         /// Custom RGB tint gains (`R,G,B` in `0.0..=1.0`). Enables custom tint unless `--custom-tint-enabled false` is given.
         #[arg(long, value_name = "R,G,B")]
         custom_tint: Option<String>,
+        /// Hardware RGB Gain percent (`R,G,B` in `0..=100`), applied in the panel scaler via DDC/CI.
+        #[arg(long, value_name = "R,G,B", conflicts_with = "clear_rgb_gain")]
+        rgb_gain: Option<String>,
+        /// Reset Hardware RGB Gain to neutral (`100,100,100`).
+        #[arg(long)]
+        clear_rgb_gain: bool,
         #[arg(long)]
         json: bool,
     },
@@ -517,6 +523,30 @@ pub(crate) fn parse_rgb_triplet(raw: &str) -> Result<[f32; 3], String> {
         rgb[idx] = v;
     }
     Ok(rgb)
+}
+
+pub(crate) fn parse_rgb_gain_percent(raw: &str) -> Result<[u8; 3], String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "expected 3 comma-separated RGB gain percents in 0..=100 (got '{raw}')"
+        ));
+    }
+    let mut out = [0u8; 3];
+    for (idx, part) in parts.iter().enumerate() {
+        let v: u32 = part
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid RGB gain percent '{}' in '{raw}'", part.trim()))?;
+        if v > 100 {
+            return Err(format!(
+                "RGB gain percent '{}' in '{raw}' must be within 0..=100",
+                part.trim()
+            ));
+        }
+        out[idx] = v as u8;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -958,6 +988,7 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                     software_brightness: 100,
                     hardware_brightness: None,
                     tint_rgb: None,
+                    hardware_rgb_gain: None,
                 }
             };
 
@@ -1325,6 +1356,7 @@ struct MergedMonitorView<'a> {
     brightness_offset: i32,
     backend_override: BackendOverride,
     custom_tint: CustomTintConfig,
+    hardware_rgb_gain: [u8; 3],
 }
 
 #[derive(Debug, Serialize)]
@@ -1423,6 +1455,7 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         brightness_offset: mc.brightness_offset,
                         backend_override: mc.backend_override,
                         custom_tint: mc.custom_tint.clone(),
+                        hardware_rgb_gain: mc.hardware_rgb_gain,
                     }
                 })
                 .collect();
@@ -1464,7 +1497,7 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         "off".to_string()
                     };
                     println!(
-                        "  - {} ({}){} | mode={} hdr={} acm={} | active_backend={} override={} | sync={} | offsets=({:+}K,{:+}%) | tint={} | {}K sw={:.0}% hw={} | {}",
+                        "  - {} ({}){} | mode={} hdr={} acm={} | active_backend={} override={} | sync={} | offsets=({:+}K,{:+}%) | tint={} | rgb_gain=({},{},{}) | {}K sw={:.0}% hw={} | {}",
                         m.id,
                         m.friendly_name,
                         primary,
@@ -1477,6 +1510,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         m.kelvin_offset,
                         m.brightness_offset,
                         tint,
+                        m.hardware_rgb_gain[0],
+                        m.hardware_rgb_gain[1],
+                        m.hardware_rgb_gain[2],
                         m.current_kelvin,
                         m.software_brightness * 100.0,
                         hw,
@@ -1508,6 +1544,8 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             backend,
             custom_tint_enabled,
             custom_tint,
+            rgb_gain,
+            clear_rgb_gain,
             json,
         } => {
             let trimmed_id = monitor_id.trim();
@@ -1521,15 +1559,24 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 },
                 None => None,
             };
+            let parsed_gain = match rgb_gain {
+                Some(raw) => match parse_rgb_gain_percent(&raw) {
+                    Ok(gain) => Some(gain),
+                    Err(msg) => return fail_cli_error(msg, json, ExitCode::from(2)),
+                },
+                None => None,
+            };
             let any_change = sync_with_master.is_some()
                 || kelvin_offset.is_some()
                 || brightness_offset.is_some()
                 || backend.is_some()
                 || custom_tint_enabled.is_some()
-                || parsed_tint.is_some();
+                || parsed_tint.is_some()
+                || parsed_gain.is_some()
+                || clear_rgb_gain;
             if !any_change {
                 return fail_cli_error(
-                    "Specify at least one setting (--sync-with-master, --kelvin-offset, --brightness-offset, --backend, --custom-tint-enabled, or --custom-tint).",
+                    "Specify at least one setting (--sync-with-master, --kelvin-offset, --brightness-offset, --backend, --custom-tint-enabled, --custom-tint, --rgb-gain, or --clear-rgb-gain).",
                     json,
                     ExitCode::from(2),
                 );
@@ -1586,6 +1633,11 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.custom_tint.enabled = custom_tint_enabled.unwrap_or(true);
             } else if let Some(enabled) = custom_tint_enabled {
                 entry.custom_tint.enabled = enabled;
+            }
+            if clear_rgb_gain {
+                entry.hardware_rgb_gain = lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+            } else if let Some(gain) = parsed_gain {
+                entry.hardware_rgb_gain = gain;
             }
 
             let patch = lumos_core::config_intent::build_monitor_entry_patch(trimmed_id, &entry);
@@ -1648,7 +1700,7 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             }
 
             println!(
-                "Updated monitor '{}' ({}): sync={}, backend={}, offsets=({:+}K,{:+}%), custom_tint={}({:.2},{:.2},{:.2}).",
+                "Updated monitor '{}' ({}): sync={}, backend={}, offsets=({:+}K,{:+}%), custom_tint={}({:.2},{:.2},{:.2}), rgb_gain=({},{},{}).",
                 trimmed_id,
                 entry.friendly_name,
                 entry.sync_with_master,
@@ -1659,6 +1711,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.custom_tint.r,
                 entry.custom_tint.g,
                 entry.custom_tint.b,
+                entry.hardware_rgb_gain[0],
+                entry.hardware_rgb_gain[1],
+                entry.hardware_rgb_gain[2],
             );
             if let (Some(plan), Some(CliCustomMhc2InstallOutcome::Installed)) =
                 (&install_plan, &install_outcome)
@@ -2231,6 +2286,7 @@ mod tests {
             software_brightness: 0.90,
             hardware_brightness: None,
             override_source: OverrideSource::Scheduled,
+            rgb_gain_capabilities: None,
             active_backend: ColorBackendKind::Mhc2,
         }
     }
@@ -2246,6 +2302,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Auto,
                 custom_tint: tint,
+                hardware_rgb_gain: [100, 100, 100],
             },
         );
         cfg
@@ -2334,6 +2391,7 @@ mod tests {
             software_brightness: 85,
             hardware_brightness: None,
             tint_rgb: Some([1.0, 0.85, 0.70]),
+            hardware_rgb_gain: None,
         };
 
         let plan = plan_custom_mhc2_install_for_profile(Some(&status), &cfg, &profile, |_| false)

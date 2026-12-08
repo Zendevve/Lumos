@@ -13,12 +13,16 @@ use tracing::{debug, warn};
 use windows::Win32::Foundation::LUID;
 
 use crate::ddcci::DdcCiWorker;
+use crate::ddcci::parse_rgb_gain_capabilities;
 use crate::gdi_gamma::GdiGammaWorker;
-use crate::guard::{HardwareBrightnessGuard, HardwareWriteStatus, utc_now};
+use crate::guard::{HardwareBrightnessGuard, HardwareRgbGainGuard, HardwareWriteStatus, utc_now};
 use crate::registry::is_extended_gamma_unlocked;
 use crate::topology::enumerate_display_topology;
 use crate::wmi::{WmiBacklightWorker, matches_wmi_instance};
-use crate::{DisplayBackend, DisplayCommand, DisplayError, Mhc2ColorMode, MonitorId, MonitorInfo};
+use crate::{
+    DisplayBackend, DisplayCommand, DisplayError, Mhc2ColorMode, MonitorId, MonitorInfo,
+    RgbGainCapabilities,
+};
 
 #[derive(Debug, Clone)]
 struct CachedMonitorMeta {
@@ -45,6 +49,8 @@ pub struct WindowsDisplayBackend {
     ddc_worker: DdcCiWorker,
     wmi_worker: WmiBacklightWorker,
     guard: Mutex<HardwareBrightnessGuard>,
+    rgb_gain_guard: Mutex<HardwareRgbGainGuard>,
+    rgb_gain_caps: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
     cache: Mutex<BTreeMap<MonitorId, CachedMonitorMeta>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     wcs_snapshots: Mutex<BTreeMap<MonitorId, ActiveWcsProfileState>>,
@@ -66,7 +72,9 @@ impl WindowsDisplayBackend {
             gdi_worker,
             ddc_worker,
             wmi_worker,
-            guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config)),
+            guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config.clone())),
+            rgb_gain_guard: Mutex::new(HardwareRgbGainGuard::new(ddcci_config)),
+            rgb_gain_caps: Mutex::new(BTreeMap::new()),
             cache: Mutex::new(BTreeMap::new()),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
             wcs_snapshots: Mutex::new(BTreeMap::new()),
@@ -77,7 +85,95 @@ impl WindowsDisplayBackend {
 
     pub fn update_ddcci_config(&self, config: DdcciConfig) {
         let mut guard = self.guard.lock().expect("hardware guard mutex poisoned");
-        guard.set_config(config);
+        guard.set_config(config.clone());
+        drop(guard);
+        let mut rgb_guard = self
+            .rgb_gain_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        rgb_guard.set_config(config);
+    }
+
+    /// Returns cached Hardware RGB Gain capabilities for `monitor`, reading
+    /// and parsing the MCCS capabilities string on first use. Must only be
+    /// called off the UI/message-pump thread (DDC/CI I2C can block).
+    pub fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities {
+        if let Some(cached) = self
+            .rgb_gain_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&monitor.id)
+            .copied()
+        {
+            return cached;
+        }
+        let caps = if monitor.supports_ddcci {
+            match self.resolve_meta(monitor) {
+                Ok(meta) if meta.info.supports_ddcci => {
+                    match self
+                        .ddc_worker
+                        .read_capabilities_string(&meta.info.device_name, meta.target_index_on_gdi)
+                    {
+                        Ok(caps_str) => parse_rgb_gain_capabilities(&caps_str),
+                        Err(err) => {
+                            warn!(
+                                monitor_id = %monitor.id.0,
+                                error = %err,
+                                "Failed to read DDC capabilities for RGB gain; treating as unsupported"
+                            );
+                            RgbGainCapabilities::default()
+                        }
+                    }
+                }
+                _ => RgbGainCapabilities::default(),
+            }
+        } else {
+            RgbGainCapabilities::default()
+        };
+        self.rgb_gain_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(monitor.id.clone(), caps);
+        caps
+    }
+
+    /// Applies Hardware RGB Gain through its own EEPROM guard (ADR-0007).
+    pub fn set_rgb_gain_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let meta = self.resolve_meta(monitor)?;
+        if !meta.info.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let caps = self.rgb_gain_capabilities(&meta.info);
+        if !caps.any() {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self
+            .rgb_gain_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.write_guarded_with_config(
+            &monitor.id,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+            |pct| {
+                let raw = caps.percent_to_raw(pct);
+                self.ddc_worker
+                    .set_rgb_gain(&meta.info.device_name, meta.target_index_on_gdi, raw)
+            },
+        )
     }
 
     /// Reads back the active 16-bit GDI gamma LUT for `monitor` on the GDI worker thread.
@@ -183,6 +279,11 @@ impl WindowsDisplayBackend {
             existing.adapter_id = found_entry.adapter_id;
             existing.source_id = found_entry.source_id;
         }
+        // Panel identity may have changed under the same Monitor ID.
+        self.rgb_gain_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
         Some(found)
     }
 
@@ -484,6 +585,28 @@ impl DisplayBackend for WindowsDisplayBackend {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError> {
         WindowsDisplayBackend::set_hardware_brightness_with_policy(
+            self,
+            monitor,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+        )
+    }
+
+    fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities {
+        WindowsDisplayBackend::rgb_gain_capabilities(self, monitor)
+    }
+
+    fn set_rgb_gain_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        WindowsDisplayBackend::set_rgb_gain_with_policy(
             self,
             monitor,
             percent,

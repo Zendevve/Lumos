@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, kelvin_to_rgb};
-use lumos_core::color_backend::{ColorBackendFacts, select_color_backend, skipped_color_backend};
-use lumos_core::config::{BackendOverride, LumosConfig};
+use lumos_core::color_backend::{
+    ColorBackendFacts, RgbGainCapabilities, select_color_backend, skipped_color_backend,
+};
+use lumos_core::config::{BackendOverride, LumosConfig, NEUTRAL_HARDWARE_RGB_GAIN};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus,
     PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
@@ -30,7 +32,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use crate::DaemonOptions;
-use crate::hardware::{HardwareRunner, HwWriteOutcome, WatchdogFinding};
+use crate::hardware::{HardwareRunner, HwWriteOutcome, RgbGainWorkerOutcome, WatchdogFinding};
 use crate::patch::apply_config_patch;
 
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
@@ -78,6 +80,15 @@ struct PendingHwCommit {
     deadline: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct PendingRgbGain {
+    percent: [u8; 3],
+    is_interactive: bool,
+    /// Interactive writes debounce; scheduled writes have no deadline and
+    /// retry on the next reconcile tick when the guard defers them.
+    deadline: Option<Instant>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum InteractiveHwMode<'a> {
     None,
@@ -105,6 +116,11 @@ struct MonitorRuntime {
     pending_mhc2: Option<PendingMhc2Update>,
     mhc2_active: bool,
     active_backend: ColorBackendKind,
+    rgb_gain_capabilities: Option<RgbGainCapabilities>,
+    rgb_gain_caps_in_flight: bool,
+    last_applied_rgb_gain: Option<[u8; 3]>,
+    pending_rgb_gain: Option<PendingRgbGain>,
+    in_flight_rgb_gain: Option<(u64, [u8; 3])>,
 }
 
 impl MonitorRuntime {
@@ -124,6 +140,11 @@ impl MonitorRuntime {
             pending_mhc2: None,
             mhc2_active: false,
             active_backend: ColorBackendKind::None,
+            rgb_gain_capabilities: None,
+            rgb_gain_caps_in_flight: false,
+            last_applied_rgb_gain: None,
+            pending_rgb_gain: None,
+            in_flight_rgb_gain: None,
         }
     }
 }
@@ -136,6 +157,10 @@ pub(crate) struct Coordinator {
     last_schedule_eval: ScheduleEvaluation,
     hw_runner: HardwareRunner,
     hw_outcome_rx: mpsc::UnboundedReceiver<HwWriteOutcome>,
+    rgb_gain_outcome_rx: mpsc::UnboundedReceiver<RgbGainWorkerOutcome>,
+    /// Set by direct user actions (RPC/tray/hotkey) so the next reconcile
+    /// classifies Hardware RGB Gain writes as interactive commits.
+    gain_trigger_interactive: bool,
     next_hw_seq: u64,
     win32_host: Option<Win32HostHandle>,
     win32_rx: mpsc::UnboundedReceiver<Win32Event>,
@@ -166,7 +191,8 @@ impl Coordinator {
         shutdown_notify: Arc<Notify>,
     ) -> Self {
         let (hw_outcome_tx, hw_outcome_rx) = mpsc::unbounded_channel();
-        let hw_runner = HardwareRunner::spawn(backend, hw_outcome_tx);
+        let (rgb_gain_outcome_tx, rgb_gain_outcome_rx) = mpsc::unbounded_channel();
+        let hw_runner = HardwareRunner::spawn(backend, hw_outcome_tx, rgb_gain_outcome_tx);
 
         let now = utc_now();
         let utc_offset = (options.utc_offset_fn)();
@@ -196,6 +222,8 @@ impl Coordinator {
             last_schedule_eval: initial_schedule_eval,
             hw_runner,
             hw_outcome_rx,
+            rgb_gain_outcome_rx,
+            gain_trigger_interactive: false,
             next_hw_seq: 1,
             win32_host,
             win32_rx,
@@ -258,6 +286,9 @@ impl Coordinator {
                 Some(outcome) = self.hw_outcome_rx.recv() => {
                     self.handle_hw_write_outcome(outcome);
                 }
+                Some(outcome) = self.rgb_gain_outcome_rx.recv() => {
+                    self.handle_rgb_gain_outcome(outcome);
+                }
                 Some(ev) = self.win32_rx.recv() => {
                     self.handle_win32_event(ev).await;
                 }
@@ -285,6 +316,7 @@ impl Coordinator {
         for mon in &mut self.monitors {
             mon.pending_hw_commit = None;
             mon.pending_mhc2 = None;
+            mon.pending_rgb_gain = None;
         }
     }
 
@@ -329,10 +361,17 @@ impl Coordinator {
     }
 
     fn next_hw_debounce_deadline(&self) -> Option<Instant> {
-        self.monitors
+        let hw = self
+            .monitors
             .iter()
             .filter_map(|m| m.pending_hw_commit.as_ref().map(|p| p.deadline))
-            .min()
+            .min();
+        let gain = self
+            .monitors
+            .iter()
+            .filter_map(|m| m.pending_rgb_gain.as_ref().and_then(|p| p.deadline))
+            .min();
+        hw.into_iter().chain(gain).min()
     }
 
     fn next_mhc2_deadline(&self) -> Option<Instant> {
@@ -463,6 +502,51 @@ impl Coordinator {
                 );
             }
         }
+        self.flush_mature_rgb_gains();
+    }
+
+    fn flush_mature_rgb_gains(&mut self) {
+        let indices: Vec<usize> = (0..self.monitors.len())
+            .filter(|&idx| {
+                self.monitors[idx]
+                    .pending_rgb_gain
+                    .as_ref()
+                    .and_then(|p| p.deadline)
+                    .is_some_and(|d| Instant::now() >= d)
+            })
+            .collect();
+        for idx in indices {
+            self.try_queue_pending_rgb_gain(idx);
+        }
+    }
+
+    /// Queues a matured pending Hardware RGB Gain write for monitor `idx`.
+    fn try_queue_pending_rgb_gain(&mut self, idx: usize) {
+        let Some(pending) = self.monitors[idx].pending_rgb_gain.take() else {
+            return;
+        };
+        if pending.deadline.is_some_and(|d| Instant::now() < d) {
+            self.monitors[idx].pending_rgb_gain = Some(pending);
+            return;
+        }
+        if self.monitors[idx].in_flight_rgb_gain.is_some() {
+            self.monitors[idx].pending_rgb_gain = Some(pending);
+            return;
+        }
+        if !self.monitors[idx].info.supports_ddcci {
+            return;
+        }
+        let seq = self.alloc_hw_seq();
+        let mon = &mut self.monitors[idx];
+        mon.in_flight_rgb_gain = Some((seq, pending.percent));
+        self.hw_runner.queue_rgb_gain(
+            seq,
+            mon.info.clone(),
+            pending.percent,
+            utc_now(),
+            pending.is_interactive,
+            self.config.ddcci.clone(),
+        );
     }
 
     fn reconcile_monitors(&mut self, force_reapply_color: bool, allow_scheduled_hw: bool) {
@@ -769,8 +853,63 @@ impl Coordinator {
                     );
                 }
             }
+
+            // Hardware RGB Gain: capability-gated, config-driven. Direct
+            // triggers debounce like brightness; automated (scheduled-class)
+            // writes retry once per reconcile tick when the guard defers them.
+            if !self.exiting {
+                if self.monitors[idx].rgb_gain_capabilities.is_none()
+                    && !self.monitors[idx].rgb_gain_caps_in_flight
+                    && self.monitors[idx].info.supports_ddcci
+                {
+                    self.monitors[idx].rgb_gain_caps_in_flight = true;
+                    self.hw_runner
+                        .queue_rgb_gain_capabilities_query(self.monitors[idx].info.clone());
+                }
+                if resolved.source != OverrideSource::MonitorDisabled
+                    && self.monitors[idx]
+                        .rgb_gain_capabilities
+                        .is_some_and(|c| c.any())
+                {
+                    if self.monitors[idx].last_applied_rgb_gain.is_none()
+                        && resolved.target.rgb_gain == NEUTRAL_HARDWARE_RGB_GAIN
+                    {
+                        self.monitors[idx].last_applied_rgb_gain = Some(resolved.target.rgb_gain);
+                    }
+                    let target_gain = resolved.target.rgb_gain;
+                    let needs_write = self.monitors[idx].last_applied_rgb_gain != Some(target_gain);
+                    let pending_matches = self.monitors[idx]
+                        .pending_rgb_gain
+                        .as_ref()
+                        .is_some_and(|p| p.percent == target_gain);
+                    if needs_write
+                        && !pending_matches
+                        && self.monitors[idx].in_flight_rgb_gain.is_none()
+                    {
+                        let interactive = self.gain_trigger_interactive;
+                        let deadline = interactive.then_some(debounce_deadline);
+                        self.monitors[idx].pending_rgb_gain = Some(PendingRgbGain {
+                            percent: target_gain,
+                            is_interactive: interactive,
+                            deadline,
+                        });
+                        if !interactive {
+                            self.try_queue_pending_rgb_gain(idx);
+                        }
+                    } else if pending_matches
+                        && self.monitors[idx].in_flight_rgb_gain.is_none()
+                        && self.monitors[idx]
+                            .pending_rgb_gain
+                            .as_ref()
+                            .is_some_and(|p| p.deadline.is_none())
+                    {
+                        self.try_queue_pending_rgb_gain(idx);
+                    }
+                }
+            }
         }
 
+        self.gain_trigger_interactive = false;
         if any_started_anim {
             self.last_anim_tick = Instant::now();
         }
@@ -971,6 +1110,111 @@ impl Coordinator {
         }
     }
 
+    fn handle_rgb_gain_outcome(&mut self, outcome: RgbGainWorkerOutcome) {
+        match outcome {
+            RgbGainWorkerOutcome::Capabilities {
+                monitor_id,
+                capabilities,
+            } => {
+                let Some(idx) = self.monitors.iter().position(|m| m.info.id == monitor_id) else {
+                    return;
+                };
+                self.monitors[idx].rgb_gain_capabilities = Some(capabilities);
+                self.monitors[idx].rgb_gain_caps_in_flight = false;
+                // Enforcement must not wait for the next 10s reconcile tick
+                // once capabilities land: queue any already-resolved gain now.
+                if capabilities.any()
+                    && self.monitors[idx].resolved.source != OverrideSource::MonitorDisabled
+                {
+                    let target_gain = self.monitors[idx].resolved.target.rgb_gain;
+                    if self.monitors[idx].last_applied_rgb_gain.is_none()
+                        && target_gain == NEUTRAL_HARDWARE_RGB_GAIN
+                    {
+                        self.monitors[idx].last_applied_rgb_gain = Some(target_gain);
+                    }
+                    if self.monitors[idx].last_applied_rgb_gain != Some(target_gain)
+                        && self.monitors[idx].pending_rgb_gain.is_none()
+                        && self.monitors[idx].in_flight_rgb_gain.is_none()
+                    {
+                        self.monitors[idx].pending_rgb_gain = Some(PendingRgbGain {
+                            percent: target_gain,
+                            is_interactive: false,
+                            deadline: None,
+                        });
+                        self.try_queue_pending_rgb_gain(idx);
+                    }
+                }
+            }
+            RgbGainWorkerOutcome::Write {
+                seq,
+                monitor_id,
+                requested,
+                result,
+            } => {
+                let Some(idx) = self.monitors.iter().position(|m| m.info.id == monitor_id) else {
+                    return;
+                };
+                if self.monitors[idx]
+                    .in_flight_rgb_gain
+                    .is_some_and(|(s, _)| s == seq)
+                {
+                    self.monitors[idx].in_flight_rgb_gain = None;
+                }
+                match result {
+                    Ok(HardwareWriteStatus::Written { attempts }) => {
+                        debug!(
+                            monitor_id = %monitor_id.0,
+                            requested = ?requested,
+                            attempts,
+                            "Committed Hardware RGB Gain"
+                        );
+                        self.monitors[idx].last_applied_rgb_gain = Some(requested);
+                        if self.monitors[idx]
+                            .pending_rgb_gain
+                            .as_ref()
+                            .is_some_and(|p| p.percent == requested)
+                        {
+                            self.monitors[idx].pending_rgb_gain = None;
+                        }
+                    }
+                    Ok(HardwareWriteStatus::SkippedByGuard) => {
+                        debug!(
+                            monitor_id = %monitor_id.0,
+                            requested = ?requested,
+                            "Hardware RGB Gain write deferred by EEPROM guard"
+                        );
+                        let interactive = self.monitors[idx]
+                            .pending_rgb_gain
+                            .as_ref()
+                            .is_some_and(|p| p.is_interactive);
+                        if interactive {
+                            // Interactive writes are only skipped on same-value;
+                            // treat the panel as already at the requested gain.
+                            self.monitors[idx].last_applied_rgb_gain = Some(requested);
+                            self.monitors[idx].pending_rgb_gain = None;
+                        }
+                        // Scheduled-class pendings retry on the next reconcile tick.
+                    }
+                    Err(err) => {
+                        warn!(
+                            monitor_id = %monitor_id.0,
+                            requested = ?requested,
+                            error = %err,
+                            "Hardware RGB Gain write failed"
+                        );
+                        if self.monitors[idx]
+                            .pending_rgb_gain
+                            .as_ref()
+                            .is_some_and(|p| p.percent == requested)
+                        {
+                            self.monitors[idx].pending_rgb_gain = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn handle_win32_event(&mut self, event: Win32Event) {
         match event {
             Win32Event::DisplayChanged => {
@@ -1031,6 +1275,7 @@ impl Coordinator {
     }
 
     fn handle_tray_action(&mut self, action: TrayAction) {
+        self.gain_trigger_interactive = true;
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1093,6 +1338,7 @@ impl Coordinator {
     }
 
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
+        self.gain_trigger_interactive = true;
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1234,6 +1480,15 @@ impl Coordinator {
     }
 
     async fn handle_rpc(&mut self, rpc: IncomingRpc) {
+        if matches!(
+            &rpc.command,
+            LumosCommand::UpdateConfig(_)
+                | LumosCommand::ApplyProfile(_)
+                | LumosCommand::SetOverride(_)
+                | LumosCommand::ReturnToAuto
+        ) {
+            self.gain_trigger_interactive = true;
+        }
         let res = match rpc.command {
             LumosCommand::GetStatus => {
                 let backend = Arc::clone(self.hw_runner.backend());
@@ -1469,6 +1724,7 @@ impl Coordinator {
                     software_brightness: cur.sw_brightness,
                     hardware_brightness: m.last_hw_brightness.or(m.resolved.target.hw_brightness),
                     override_source: m.resolved.source.clone(),
+                    rgb_gain_capabilities: m.rgb_gain_capabilities,
                     active_backend: m.active_backend,
                 }
             })
@@ -2712,6 +2968,7 @@ mod tests {
                 software_brightness: 85,
                 hardware_brightness: None,
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -3469,6 +3726,123 @@ mod tests {
             }
         }
         assert!(saw_acm_event, "expected HdrModeChanged for ACM-only flip");
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hardware_rgb_gain_applies_persists_through_pause_and_resets_on_direct_set() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.monitors.insert(
+            "TEST_MON_1".to_string(),
+            lumos_core::config::MonitorConfig {
+                friendly_name: "Test Display".to_string(),
+                sync_with_master: true,
+                kelvin_offset: 0,
+                brightness_offset: 0,
+                backend_override: BackendOverride::Auto,
+                custom_tint: lumos_core::config::CustomTintConfig::default(),
+                hardware_rgb_gain: [80, 90, 100],
+            },
+        );
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_rgb_gain_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // Startup enforcement: saved non-neutral gain reaches the panel and
+        // capabilities are reported back in MonitorStatus.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline
+            && backend.rgb_gain(&mon.id) != Some([80, 90, 100])
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(backend.rgb_gain(&mon.id), Some([80, 90, 100]));
+
+        let status_val = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let status: DaemonStatus = serde_json::from_value(status_val).unwrap();
+        let caps = status.monitors[0]
+            .rgb_gain_capabilities
+            .expect("capabilities cached after probe");
+        assert_eq!(caps.r, Some(100));
+
+        // Pause leaves panel gains untouched (no neutralizing write).
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        let calls_after_pause = backend.set_rgb_gain_call_count();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(backend.rgb_gain(&mon.id), Some([80, 90, 100]));
+        assert_eq!(backend.set_rgb_gain_call_count(), calls_after_pause);
+
+        // Direct config set back to neutral applies after the debounce window.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "monitors": { "TEST_MON_1": { "hardware_rgb_gain": [100, 100, 100] } }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline
+            && backend.rgb_gain(&mon.id) != Some([100, 100, 100])
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(backend.rgb_gain(&mon.id), Some([100, 100, 100]));
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

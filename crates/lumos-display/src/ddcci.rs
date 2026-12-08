@@ -9,18 +9,115 @@ use std::thread::{self, JoinHandle};
 
 use tracing::{debug, warn};
 use windows::Win32::Devices::Display::{
-    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
-    GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR,
-    SetMonitorBrightness, SetVCPFeature,
+    CapabilitiesRequestAndCapabilitiesReply, DestroyPhysicalMonitors, GetCapabilitiesStringLength,
+    GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
+    GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR, SetMonitorBrightness, SetVCPFeature,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 
 use crate::DisplayError;
+use crate::RgbGainCapabilities;
 use crate::guard::{percent_to_raw_brightness, raw_brightness_to_percent};
 use crate::topology::enumerate_hmonitors;
 
 const VCP_CODE_LUMINANCE: u8 = 0x10;
+/// Hardware RGB Gain VCP codes (MCCS): R / G / B gain.
+const VCP_CODES_RGB_GAIN: [u8; 3] = [0x16, 0x18, 0x1A];
+
+/// Parses Hardware RGB Gain presence + raw maximum per channel from an
+/// MCCS capabilities string's `vcp(...)` section. Codes without an explicit
+/// `(min max)` range default to a maximum of 100.
+#[must_use]
+pub fn parse_rgb_gain_capabilities(caps: &str) -> RgbGainCapabilities {
+    let mut out = RgbGainCapabilities::default();
+    let Some(inner) = extract_vcp_section(caps) else {
+        return out;
+    };
+    for (code, max) in parse_vcp_entries(&inner) {
+        match code {
+            0x16 => out.r = Some(max),
+            0x18 => out.g = Some(max),
+            0x1A => out.b = Some(max),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_vcp_section(caps: &str) -> Option<String> {
+    let lower = caps.to_ascii_lowercase();
+    let start = lower.find("vcp(")? + 4;
+    let mut depth = 1usize;
+    let mut end = None;
+    for (idx, ch) in caps[start..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(start + idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    end.map(|e| caps[start..e].to_string())
+}
+
+/// Parses `(code, max)` pairs from the inside of a `vcp(...)` section.
+/// Codes are two hex digits; an optional `(min max)` group follows.
+fn parse_vcp_entries(inner: &str) -> Vec<(u8, u16)> {
+    let bytes = inner.as_bytes();
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_hexdigit() {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() {
+            i += 1;
+            continue;
+        }
+        if i + 2 < bytes.len() && bytes[i + 2].is_ascii_hexdigit() {
+            // Not a standalone two-digit code (e.g. inside a word); skip.
+            i += 1;
+            continue;
+        }
+        let code_str = &inner[i..i + 2];
+        let Ok(code) = u8::from_str_radix(code_str, 16) else {
+            i += 2;
+            continue;
+        };
+        i += 2;
+        // Optional "(min max)" range group (hexadecimal values per MCCS).
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let mut max: u16 = 100;
+        if j < bytes.len() && bytes[j] == b'(' {
+            if let Some(close) = inner[j..].find(')') {
+                let range = &inner[j + 1..j + close];
+                // MCCS capability-string range values are hexadecimal.
+                let nums: Vec<u32> = range
+                    .split_whitespace()
+                    .filter_map(|tok| u32::from_str_radix(tok, 16).ok())
+                    .collect();
+                if let Some(&mx) = nums.get(1) {
+                    max = mx.min(u32::from(u16::MAX)) as u16;
+                }
+                i = j + close + 1;
+            } else {
+                i = j + 1;
+            }
+        }
+        entries.push((code, max));
+    }
+    entries
+}
 
 /// RAII wrapper pairing `GetPhysicalMonitorsFromHMONITOR` with `DestroyPhysicalMonitors`.
 struct PhysicalMonitorsGuard(Vec<PHYSICAL_MONITOR>);
@@ -102,6 +199,17 @@ enum DdcWorkerMsg {
         percent: u8,
         reply: SyncSender<Result<(), DisplayError>>,
     },
+    ReadCapabilities {
+        device_name: String,
+        target_index: usize,
+        reply: SyncSender<Result<String, DisplayError>>,
+    },
+    SetRgbGain {
+        device_name: String,
+        target_index: usize,
+        raw_values: [Option<u16>; 3],
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
     Shutdown,
 }
 
@@ -157,6 +265,50 @@ impl DdcCiWorker {
         tx.send(DdcWorkerMsg::ReadBrightness {
             device_name: device_name.to_string(),
             target_index,
+            reply: reply_tx,
+        })
+        .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
+
+        reply_rx.recv().map_err(|_| {
+            DisplayError::BackendFailure("DDC/CI worker failed to reply".to_string())
+        })?
+    }
+
+    pub fn read_capabilities_string(
+        &self,
+        device_name: &str,
+        target_index: usize,
+    ) -> Result<String, DisplayError> {
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            DisplayError::BackendFailure("DDC/CI worker has already shut down".to_string())
+        })?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(DdcWorkerMsg::ReadCapabilities {
+            device_name: device_name.to_string(),
+            target_index,
+            reply: reply_tx,
+        })
+        .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
+
+        reply_rx.recv().map_err(|_| {
+            DisplayError::BackendFailure("DDC/CI worker failed to reply".to_string())
+        })?
+    }
+
+    pub fn set_rgb_gain(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        raw_values: [Option<u16>; 3],
+    ) -> Result<(), DisplayError> {
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            DisplayError::BackendFailure("DDC/CI worker has already shut down".to_string())
+        })?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(DdcWorkerMsg::SetRgbGain {
+            device_name: device_name.to_string(),
+            target_index,
+            raw_values,
             reply: reply_tx,
         })
         .map_err(|_| DisplayError::BackendFailure("DDC/CI worker disconnected".to_string()))?;
@@ -237,6 +389,25 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
                 reply,
             } => {
                 let _ = reply.send(set_brightness_blocking(&device_name, target_index, percent));
+            }
+            DdcWorkerMsg::ReadCapabilities {
+                device_name,
+                target_index,
+                reply,
+            } => {
+                let _ = reply.send(read_capabilities_blocking(&device_name, target_index));
+            }
+            DdcWorkerMsg::SetRgbGain {
+                device_name,
+                target_index,
+                raw_values,
+                reply,
+            } => {
+                let _ = reply.send(set_rgb_gain_blocking(
+                    &device_name,
+                    target_index,
+                    raw_values,
+                ));
             }
             DdcWorkerMsg::Shutdown => break,
         }
@@ -333,6 +504,65 @@ fn set_brightness_blocking(
     )))
 }
 
+fn read_capabilities_blocking(
+    device_name: &str,
+    target_index: usize,
+) -> Result<String, DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let mut len: u32 = 0;
+    // SAFETY: `handle` is owned by `PhysicalMonitorsGuard`; `len` is stack storage.
+    let ok = unsafe { GetCapabilitiesStringLength(handle, &mut len) };
+    if ok == 0 || len == 0 {
+        return Err(DisplayError::Unsupported(format!(
+            "GetCapabilitiesStringLength failed for '{device_name}'"
+        )));
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: `buf` capacity matches the reported length including null terminator.
+    let ok = unsafe { CapabilitiesRequestAndCapabilitiesReply(handle, &mut buf) };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "CapabilitiesRequestAndCapabilitiesReply failed for '{device_name}'"
+        )));
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+fn set_rgb_gain_blocking(
+    device_name: &str,
+    target_index: usize,
+    raw_values: [Option<u16>; 3],
+) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    for (idx, raw) in raw_values.iter().enumerate() {
+        let Some(raw) = raw else { continue };
+        let code = VCP_CODES_RGB_GAIN[idx];
+        // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+        let ok = unsafe { SetVCPFeature(handle, code, u32::from(*raw)) };
+        if ok == 0 {
+            return Err(DisplayError::BackendFailure(format!(
+                "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +584,33 @@ mod tests {
         }
         assert!(!worker.probe_support(r"\\.\NONEXISTENT_DISPLAY_999", 0));
         assert!(!worker.probe_support("", 0));
+    }
+
+    #[test]
+    fn parse_rgb_gain_capabilities_extracts_ranges_and_defaults() {
+        let caps = "(prot(monitor)type(LCD)model(TEST)cmds(01 02 03)vcp(10 12 16(01 64) 18(00 64) 1A(00 FF) 20(00 64))mccs_ver(2.2)";
+        let parsed = parse_rgb_gain_capabilities(caps);
+        assert_eq!(parsed.r, Some(100));
+        assert_eq!(parsed.g, Some(100));
+        assert_eq!(parsed.b, Some(255));
+
+        let bare = parse_rgb_gain_capabilities("vcp(10 16 18)");
+        assert_eq!(bare.r, Some(100));
+        assert_eq!(bare.g, Some(100));
+        assert_eq!(bare.b, None);
+
+        assert_eq!(
+            parse_rgb_gain_capabilities("(model(X))"),
+            RgbGainCapabilities::default()
+        );
+        assert_eq!(
+            parse_rgb_gain_capabilities("VCP(16(0 FF)1A)"),
+            RgbGainCapabilities {
+                r: Some(255),
+                g: None,
+                b: Some(100),
+            }
+        );
     }
 
     #[test]

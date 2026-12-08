@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use lumos_core::color::GammaRamp;
 use lumos_core::config::DdcciConfig;
+use lumos_display::RgbGainCapabilities;
 use lumos_display::guard::HardwareWriteStatus;
 use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -53,9 +54,21 @@ struct PendingColorState {
     shutdown: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingRgbGainWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    percent: [u8; 3],
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+}
+
 #[derive(Debug, Default)]
 struct PendingHwState {
     hw_writes: BTreeMap<MonitorId, PendingHwWrite>,
+    rgb_gain_writes: BTreeMap<MonitorId, PendingRgbGainWrite>,
+    rgb_gain_capability_queries: BTreeMap<MonitorId, MonitorInfo>,
     shutdown: bool,
 }
 
@@ -66,6 +79,21 @@ pub struct HwWriteOutcome {
     pub monitor_id: MonitorId,
     pub requested_percent: u8,
     pub result: Result<HardwareWriteStatus, DisplayError>,
+}
+
+/// Outcome of a Hardware RGB Gain worker operation reported to the coordinator.
+#[derive(Debug)]
+pub enum RgbGainWorkerOutcome {
+    Capabilities {
+        monitor_id: MonitorId,
+        capabilities: RgbGainCapabilities,
+    },
+    Write {
+        seq: u64,
+        monitor_id: MonitorId,
+        requested: [u8; 3],
+        result: Result<HardwareWriteStatus, DisplayError>,
+    },
 }
 
 /// Outcome of reading back a monitor's GDI gamma LUT during the watchdog pass.
@@ -94,6 +122,7 @@ impl HardwareRunner {
     pub fn spawn(
         backend: Arc<dyn DisplayBackend>,
         outcome_tx: mpsc::UnboundedSender<HwWriteOutcome>,
+        rgb_gain_outcome_tx: mpsc::UnboundedSender<RgbGainWorkerOutcome>,
     ) -> Self {
         let pending_color = Arc::new(Mutex::new(PendingColorState::default()));
         let color_notify = Arc::new(Notify::new());
@@ -214,24 +243,34 @@ impl HardwareRunner {
         let hw_wake = Arc::clone(&hw_notify);
         let hw_handle = tokio::spawn(async move {
             loop {
-                let (hw_writes, should_stop) = {
+                let (hw_writes, rgb_gain_writes, caps_queries, should_stop) = {
                     let mut st = hw_state.lock().unwrap_or_else(|p| p.into_inner());
                     let writes = std::mem::take(&mut st.hw_writes);
-                    (writes, st.shutdown)
+                    let gains = std::mem::take(&mut st.rgb_gain_writes);
+                    let caps = std::mem::take(&mut st.rgb_gain_capability_queries);
+                    (writes, gains, caps, st.shutdown)
                 };
 
                 if should_stop {
                     break;
                 }
 
-                if hw_writes.is_empty() {
+                if hw_writes.is_empty() && rgb_gain_writes.is_empty() && caps_queries.is_empty() {
                     hw_wake.notified().await;
                     continue;
                 }
 
                 let b = Arc::clone(&hw_backend);
                 let tx = outcome_tx.clone();
+                let gain_tx = rgb_gain_outcome_tx.clone();
                 let _ = tokio::task::spawn_blocking(move || {
+                    for (id, mon) in caps_queries {
+                        let capabilities = b.rgb_gain_capabilities(&mon);
+                        let _ = gain_tx.send(RgbGainWorkerOutcome::Capabilities {
+                            monitor_id: id,
+                            capabilities,
+                        });
+                    }
                     for (id, req) in hw_writes {
                         let res = b.set_hardware_brightness_with_policy(
                             &req.monitor,
@@ -244,6 +283,21 @@ impl HardwareRunner {
                             seq: req.seq,
                             monitor_id: id,
                             requested_percent: req.percent,
+                            result: res,
+                        });
+                    }
+                    for (id, req) in rgb_gain_writes {
+                        let res = b.set_rgb_gain_with_policy(
+                            &req.monitor,
+                            req.percent,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = gain_tx.send(RgbGainWorkerOutcome::Write {
+                            seq: req.seq,
+                            monitor_id: id,
+                            requested: req.percent,
                             result: res,
                         });
                     }
@@ -336,6 +390,54 @@ impl HardwareRunner {
                 ddcci_config,
             },
         );
+        self.hw_notify.notify_one();
+    }
+
+    /// Enqueues a Hardware RGB Gain write, coalescing pending updates for
+    /// `monitor.id` without downgrading an already-queued interactive commit
+    /// to scheduled when the percent triple matches.
+    pub fn queue_rgb_gain(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let clamped = percent.map(|v| v.min(100));
+        let preserve_interactive = st
+            .rgb_gain_writes
+            .get(&monitor.id)
+            .is_some_and(|prev| prev.is_interactive_commit && prev.percent == clamped);
+
+        st.rgb_gain_writes.insert(
+            monitor.id.clone(),
+            PendingRgbGainWrite {
+                seq,
+                monitor,
+                percent: clamped,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
+    /// Enqueues an MCCS capabilities query for `monitor` (deduplicated while pending).
+    pub fn queue_rgb_gain_capabilities_query(&self, monitor: MonitorInfo) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.rgb_gain_capability_queries
+            .entry(monitor.id.clone())
+            .or_insert(monitor);
         self.hw_notify.notify_one();
     }
 

@@ -215,6 +215,7 @@ pub fn validate_profile_draft(
             software_brightness,
             hardware_brightness,
             tint_rgb,
+            hardware_rgb_gain: None,
         },
     ))
 }
@@ -2415,6 +2416,7 @@ mod tests {
                 software_brightness: 88,
                 hardware_brightness: Some(55),
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             },
         );
         cfg.profiles.insert(
@@ -2424,6 +2426,7 @@ mod tests {
                 software_brightness: 85,
                 hardware_brightness: None,
                 tint_rgb: Some([1.0, 0.85, 0.7]),
+                hardware_rgb_gain: None,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -2633,6 +2636,7 @@ mod tests {
                 software_brightness: 70,
                 hardware_brightness: Some(20),
                 tint_rgb: Some([1.0, 0.2, 0.1]),
+                hardware_rgb_gain: None,
             },
         );
         cfg = apply_rfc7396_for_test(&cfg, &dark_patch);
@@ -2647,6 +2651,7 @@ mod tests {
                 software_brightness: 95,
                 hardware_brightness: None,
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             },
         );
         cfg = apply_rfc7396_for_test(&cfg, &keep_patch);
@@ -2689,6 +2694,7 @@ mod tests {
                 software_brightness: 85,
                 hardware_brightness: None,
                 tint_rgb: Some([1.0, 0.85, 0.70]),
+                hardware_rgb_gain: None,
             },
         );
 
@@ -2761,6 +2767,7 @@ mod tests {
         let tinted = &cfg.profiles["focus_warm"];
         let no_tint = ProfileConfig {
             tint_rgb: None,
+            hardware_rgb_gain: None,
             ..tinted.clone()
         };
         let sdr_status = DaemonStatus {
@@ -2777,6 +2784,7 @@ mod tests {
                 hardware_brightness: None,
                 override_source: OverrideSource::Scheduled,
                 active_backend: ColorBackendKind::Gdi,
+                rgb_gain_capabilities: None,
             }],
             ..sample_status(OverrideSource::Scheduled)
         };
@@ -2817,6 +2825,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Mhc2,
                 custom_tint: CustomTintConfig::default(),
+                hardware_rgb_gain: [100, 100, 100],
             },
         );
         assert_eq!(

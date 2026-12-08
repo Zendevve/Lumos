@@ -354,6 +354,9 @@ pub struct MonitorStatus {
     pub software_brightness: f32,
     pub hardware_brightness: Option<u8>,
     pub override_source: OverrideSource,
+    /// Hardware RGB Gain capabilities when known for this Monitor.
+    #[serde(default)]
+    pub rgb_gain_capabilities: Option<crate::color_backend::RgbGainCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
 }

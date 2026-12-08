@@ -388,6 +388,20 @@ pub fn build_monitor_custom_tint_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Builds a patch setting a Monitor's Hardware RGB Gain percent triple,
+/// clamped to `0..=100` per channel.
+#[must_use]
+pub fn build_monitor_rgb_gain_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    rgb_gain: [u8; 3],
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_rgb_gain = rgb_gain.map(|v| v.min(100));
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 /// Builds a patch toggling a Monitor's Sync with Master.
 #[must_use]
 pub fn build_monitor_sync_patch(
@@ -561,6 +575,7 @@ mod tests {
             software_brightness: 80,
             hardware_brightness: None,
             tint_rgb: None,
+            hardware_rgb_gain: None,
         }
     }
 
@@ -619,6 +634,7 @@ mod tests {
                 brightness_offset: 0,
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
+                hardware_rgb_gain: [100, 100, 100],
             },
         );
 

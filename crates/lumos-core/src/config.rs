@@ -289,7 +289,16 @@ pub struct MonitorConfig {
     pub brightness_offset: i32,
     pub backend_override: BackendOverride,
     pub custom_tint: CustomTintConfig,
+    /// Hardware RGB Gain percent per channel (R/G/B), applied in the panel
+    /// scaler via DDC/CI. Neutral `[100, 100, 100]` is the no-op.
+    pub hardware_rgb_gain: [u8; 3],
 }
+
+/// Default Hardware RGB Gain percent for one channel (neutral).
+pub const DEFAULT_HARDWARE_RGB_GAIN_PERCENT: u8 = 100;
+
+/// The neutral Hardware RGB Gain triple (no panel change).
+pub const NEUTRAL_HARDWARE_RGB_GAIN: [u8; 3] = [DEFAULT_HARDWARE_RGB_GAIN_PERCENT; 3];
 
 impl Default for MonitorConfig {
     fn default() -> Self {
@@ -300,6 +309,7 @@ impl Default for MonitorConfig {
             brightness_offset: 0,
             backend_override: BackendOverride::Auto,
             custom_tint: CustomTintConfig::default(),
+            hardware_rgb_gain: NEUTRAL_HARDWARE_RGB_GAIN,
         }
     }
 }
@@ -313,6 +323,10 @@ pub struct ProfileConfig {
     pub hardware_brightness: Option<u8>,
     #[serde(default)]
     pub tint_rgb: Option<[f32; 3]>,
+    /// Optional Hardware RGB Gain percent triple applied on activation
+    /// (absent = panel gains unchanged), mirroring `hardware_brightness`.
+    #[serde(default)]
+    pub hardware_rgb_gain: Option<[u8; 3]>,
 }
 
 fn default_software_brightness() -> u8 {
@@ -343,30 +357,35 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             software_brightness: 100,
             hardware_brightness: None,
             tint_rgb: None,
+            hardware_rgb_gain: None,
         }),
         "reading" => Some(ProfileConfig {
             kelvin: 4100,
             software_brightness: 90,
             hardware_brightness: Some(65),
             tint_rgb: None,
+            hardware_rgb_gain: None,
         }),
         "darkroom" => Some(ProfileConfig {
             kelvin: 1900,
             software_brightness: 60,
             hardware_brightness: Some(15),
             tint_rgb: Some([1.0, 0.12, 0.05]),
+            hardware_rgb_gain: None,
         }),
         "movie" => Some(ProfileConfig {
             kelvin: 5600,
             software_brightness: 100,
             hardware_brightness: Some(80),
             tint_rgb: None,
+            hardware_rgb_gain: None,
         }),
         "neutral" => Some(ProfileConfig {
             kelvin: 6500,
             software_brightness: 100,
             hardware_brightness: None,
             tint_rgb: None,
+            hardware_rgb_gain: None,
         }),
         _ => None,
     }
@@ -631,6 +650,10 @@ impl LumosConfig {
                 &format!("monitors.{id}.custom_tint"),
                 [mon.custom_tint.r, mon.custom_tint.g, mon.custom_tint.b],
             )?;
+            validate_rgb_gain_percent(
+                &format!("monitors.{id}.hardware_rgb_gain"),
+                mon.hardware_rgb_gain,
+            )?;
         }
 
         for (name, profile) in &self.profiles {
@@ -656,6 +679,9 @@ impl LumosConfig {
             if let Some(rgb) = profile.tint_rgb {
                 validate_rgb_array(&format!("profiles.{name}.tint_rgb"), rgb)?;
             }
+            if let Some(gain) = profile.hardware_rgb_gain {
+                validate_rgb_gain_percent(&format!("profiles.{name}.hardware_rgb_gain"), gain)?;
+            }
         }
 
         Ok(())
@@ -667,6 +693,17 @@ fn validate_kelvin(field: &str, kelvin: u32) -> Result<(), ConfigError> {
         return Err(ConfigError::Validation(format!(
             "{field} ({kelvin}K) must be within 1000..=10000"
         )));
+    }
+    Ok(())
+}
+
+fn validate_rgb_gain_percent(field: &str, gain: [u8; 3]) -> Result<(), ConfigError> {
+    for (idx, val) in gain.iter().enumerate() {
+        if *val > 100 {
+            return Err(ConfigError::Validation(format!(
+                "{field}[{idx}] ({val}) must be <= 100"
+            )));
+        }
     }
     Ok(())
 }
@@ -919,6 +956,7 @@ latitude = 14.2783
                 software_brightness: 90,
                 hardware_brightness: Some(50),
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             },
         );
         let custom_warm = cfg.resolve_profile("warm").expect("user warm override");
@@ -970,6 +1008,7 @@ backend_override = "overlay"
                 software_brightness: 100,
                 hardware_brightness: None,
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             })
         );
         assert_eq!(
@@ -979,6 +1018,7 @@ backend_override = "overlay"
                 software_brightness: 90,
                 hardware_brightness: Some(65),
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             })
         );
         assert_eq!(
@@ -988,6 +1028,7 @@ backend_override = "overlay"
                 software_brightness: 60,
                 hardware_brightness: Some(15),
                 tint_rgb: Some([1.0, 0.12, 0.05]),
+                hardware_rgb_gain: None,
             })
         );
         assert_eq!(
@@ -997,6 +1038,7 @@ backend_override = "overlay"
                 software_brightness: 100,
                 hardware_brightness: Some(80),
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             })
         );
         assert_eq!(
@@ -1017,6 +1059,7 @@ backend_override = "overlay"
             software_brightness: 95,
             hardware_brightness: Some(75),
             tint_rgb: None,
+            hardware_rgb_gain: None,
         };
         cfg.profiles
             .insert("neutral".to_string(), custom_neutral.clone());
@@ -1063,6 +1106,7 @@ profile_name = "color_accurate_neutral"
                 software_brightness: 90,
                 hardware_brightness: None,
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -1085,6 +1129,7 @@ profile_name = "color_accurate_neutral"
                 software_brightness: 90,
                 hardware_brightness: None,
                 tint_rgb: None,
+                hardware_rgb_gain: None,
             },
         );
         assert!(matches!(

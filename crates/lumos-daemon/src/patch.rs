@@ -127,6 +127,7 @@ mod tests {
                 software_brightness: 85,
                 hardware_brightness: Some(70),
                 tint_rgb: Some([1.0, 0.85, 0.7]),
+                hardware_rgb_gain: None,
             },
         );
         base.app_rules.push(lumos_core::config::AppRule {

@@ -36,14 +36,38 @@ use crate::logic::{SliderSyncGuard, build_monitor_sync_patch};
 use crate::{cap_badge, color_mode_accent, pill_button_variant, theme};
 
 /// Per-monitor pure calibration & Custom Tint draft state enforcing release-only config commits.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MonitorCalibrationDraft {
     pub kelvin_offset: i32,
     pub brightness_offset: i32,
     pub custom_tint: CustomTintConfig,
+    pub hardware_rgb_gain: [u8; 3],
     kelvin_guard: SliderSyncGuard,
     brightness_guard: SliderSyncGuard,
     tint_guards: [SliderSyncGuard; 3],
+    gain_guards: [SliderSyncGuard; 3],
+}
+
+impl Default for MonitorCalibrationDraft {
+    fn default() -> Self {
+        Self {
+            kelvin_offset: 0,
+            brightness_offset: 0,
+            custom_tint: CustomTintConfig::default(),
+            hardware_rgb_gain: lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN,
+            kelvin_guard: SliderSyncGuard::default(),
+            brightness_guard: SliderSyncGuard::default(),
+            tint_guards: Default::default(),
+            gain_guards: Default::default(),
+        }
+    }
+}
+
+fn snap_rgb_gain_percent(raw: f32) -> u8 {
+    if !raw.is_finite() {
+        return 100;
+    }
+    raw.round().clamp(0.0, 100.0) as u8
 }
 
 impl MonitorCalibrationDraft {
@@ -54,6 +78,7 @@ impl MonitorCalibrationDraft {
             draft.kelvin_offset = clamp_kelvin_offset(c.kelvin_offset);
             draft.brightness_offset = clamp_brightness_offset(c.brightness_offset);
             draft.custom_tint = sanitize_custom_tint(c.custom_tint.clone());
+            draft.hardware_rgb_gain = c.hardware_rgb_gain.map(|v| v.min(100));
         }
         draft
     }
@@ -97,6 +122,17 @@ impl MonitorCalibrationDraft {
         {
             self.custom_tint.b = target_tint.b;
             changed = true;
+        }
+        let target_gain = cfg.map_or(lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN, |c| {
+            c.hardware_rgb_gain.map(|v| v.min(100))
+        });
+        for ch in 0..3 {
+            if !self.gain_guards[ch].should_suppress_external_sync(now)
+                && self.hardware_rgb_gain[ch] != target_gain[ch]
+            {
+                self.hardware_rgb_gain[ch] = target_gain[ch];
+                changed = true;
+            }
         }
         changed
     }
@@ -169,10 +205,48 @@ impl MonitorCalibrationDraft {
         build_monitor_custom_tint_patch(config, monitor_id, friendly_name, self.custom_tint.clone())
     }
 
+    pub fn on_rgb_gain_change(&mut self, channel: usize, raw: f32, now: Instant) -> u8 {
+        let val = snap_rgb_gain_percent(raw);
+        if let Some(slot) = self.hardware_rgb_gain.get_mut(channel) {
+            *slot = val;
+        }
+        if let Some(guard) = self.gain_guards.get_mut(channel) {
+            guard.on_change(now);
+        }
+        val
+    }
+
+    pub fn on_rgb_gain_release(
+        &mut self,
+        channel: usize,
+        raw: f32,
+        now: Instant,
+        config: &LumosConfig,
+        monitor_id: &str,
+        friendly_name: &str,
+    ) -> Value {
+        let val = snap_rgb_gain_percent(raw);
+        if let Some(slot) = self.hardware_rgb_gain.get_mut(channel) {
+            *slot = val;
+        }
+        if let Some(guard) = self.gain_guards.get_mut(channel) {
+            guard.on_release(now);
+        }
+        lumos_core::config_intent::build_monitor_rgb_gain_patch(
+            config,
+            monitor_id,
+            friendly_name,
+            self.hardware_rgb_gain,
+        )
+    }
+
     pub fn reset_guards(&mut self) {
         self.kelvin_guard.reset();
         self.brightness_guard.reset();
         for g in &mut self.tint_guards {
+            g.reset();
+        }
+        for g in &mut self.gain_guards {
             g.reset();
         }
     }
@@ -199,6 +273,13 @@ impl MonitorCalibrationDraft {
     #[must_use]
     pub fn is_tint_suppressed(&self, channel: usize, now: Instant) -> bool {
         self.tint_guards
+            .get(channel)
+            .is_some_and(|g| g.should_suppress_external_sync(now))
+    }
+
+    #[must_use]
+    pub fn is_rgb_gain_suppressed(&self, channel: usize, now: Instant) -> bool {
+        self.gain_guards
             .get(channel)
             .is_some_and(|g| g.should_suppress_external_sync(now))
     }
@@ -384,6 +465,7 @@ struct MonitorControlEntry {
     kelvin_offset_slider: Entity<SliderState>,
     brightness_offset_slider: Entity<SliderState>,
     tint_sliders: [Entity<SliderState>; 3],
+    rgb_gain_sliders: [Entity<SliderState>; 3],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -434,6 +516,7 @@ impl DisplaysTabState {
                 let prev_k = entry.draft.kelvin_offset;
                 let prev_b = entry.draft.brightness_offset;
                 let prev_tint = entry.draft.custom_tint.clone();
+                let prev_gain = entry.draft.hardware_rgb_gain;
                 if entry.draft.sync_from_config(mon_cfg, now) {
                     if entry.draft.kelvin_offset != prev_k {
                         let val = entry.draft.kelvin_offset as f32;
@@ -457,6 +540,13 @@ impl DisplaysTabState {
                         if (next_chs[ch] - prev_chs[ch]).abs() > 1e-4 {
                             let val = next_chs[ch];
                             entry.tint_sliders[ch].update(cx, |s, cx| s.set_value(val, window, cx));
+                        }
+                    }
+                    for ch in 0..3 {
+                        if entry.draft.hardware_rgb_gain[ch] != prev_gain[ch] {
+                            let val = f32::from(entry.draft.hardware_rgb_gain[ch]);
+                            entry.rgb_gain_sliders[ch]
+                                .update(cx, |s, cx| s.set_value(val, window, cx));
                         }
                     }
                 }
@@ -540,6 +630,18 @@ impl DisplaysTabState {
                 .step(0.01)
                 .default_value(draft.custom_tint.b)
         });
+        let mut rgb_gain_sliders = Vec::with_capacity(3);
+        for gain_ch in draft.hardware_rgb_gain {
+            rgb_gain_sliders.push(cx.new(move |_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(f32::from(gain_ch))
+            }));
+        }
+        let rgb_gain_sliders: [Entity<SliderState>; 3] =
+            rgb_gain_sliders.try_into().expect("three gain sliders");
 
         let mut subscriptions = Vec::new();
 
@@ -561,6 +663,17 @@ impl DisplaysTabState {
             },
         ));
 
+        for (channel, slider) in rgb_gain_sliders.iter().enumerate() {
+            let id_g = monitor_id.to_owned();
+            subscriptions.push(cx.subscribe_in(
+                slider,
+                window,
+                move |view, _, event: &SliderEvent, _window, cx| {
+                    Self::on_rgb_gain_slider_event(view, &id_g, channel, event, cx);
+                },
+            ));
+        }
+
         let tint_sliders = [tint_r, tint_g, tint_b];
         for (channel, slider) in tint_sliders.iter().enumerate() {
             let id_t = monitor_id.to_owned();
@@ -578,6 +691,7 @@ impl DisplaysTabState {
             kelvin_offset_slider,
             brightness_offset_slider,
             tint_sliders,
+            rgb_gain_sliders,
             _subscriptions: subscriptions,
         }
     }
@@ -724,6 +838,73 @@ impl DisplaysTabState {
                 view.send_config_patch(patch, cx);
             }
         }
+    }
+
+    fn on_rgb_gain_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        channel: usize,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry.draft.on_rgb_gain_change(channel, val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let Some((cfg, friendly_name)) =
+                    Self::load_monitor_config_and_name(view, monitor_id, cx)
+                else {
+                    return;
+                };
+                let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                    return;
+                };
+                let patch = entry.draft.on_rgb_gain_release(
+                    channel,
+                    val.start(),
+                    now,
+                    &cfg,
+                    monitor_id,
+                    &friendly_name,
+                );
+                let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+                updated.hardware_rgb_gain = entry.draft.hardware_rgb_gain;
+                Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+            }
+        }
+    }
+
+    fn on_reset_rgb_gain(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.hardware_rgb_gain = lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+            entry.draft.reset_guards();
+            for slider in &entry.rgb_gain_sliders {
+                slider.update(cx, |s, cx| s.set_value(100.0, window, cx));
+            }
+        }
+        let patch = lumos_core::config_intent::build_monitor_rgb_gain_patch(
+            &cfg,
+            monitor_id,
+            &friendly_name,
+            lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN,
+        );
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.hardware_rgb_gain = lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
     }
 
     fn on_toggle_sync(
@@ -1276,12 +1457,25 @@ impl DisplaysTabState {
         } else {
             "Multiplies RGB gains multiplicatively over Kelvin / Preset Profile GDI Gamma Ramps."
         };
+        let rgb_gain = entry.draft.hardware_rgb_gain;
+        let rgb_gain_caps = mon.rgb_gain_capabilities;
+        let rgb_gain_is_neutral = rgb_gain == lumos_core::config::NEUTRAL_HARDWARE_RGB_GAIN;
+        let rgb_gain_caption = match rgb_gain_caps {
+            Some(caps) if caps.any() => {
+                "Panel hardware gain (VCP 0x16/0x18/0x1A); stacks with Custom Tint."
+            }
+            Some(_) => "No Hardware RGB Gain VCP codes reported by this Monitor.",
+            None => "Probing panel capabilities…",
+        };
+        let rgb_gain_ch_disabled =
+            |ch: usize| !online || !rgb_gain_caps.is_some_and(|c| c.max_for(ch).is_some());
 
         let mon_id_sync = mon.id.clone();
         let mon_id_reset_k = mon.id.clone();
         let mon_id_reset_b = mon.id.clone();
         let mon_id_tint_toggle = mon.id.clone();
         let mon_id_tint_reset = mon.id.clone();
+        let mon_id_gain_reset = mon.id.clone();
 
         div()
             .p(px(12.0))
@@ -1904,6 +2098,84 @@ impl DisplaysTabState {
                         }
                     }),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Hardware RGB Gain"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(rgb_gain_caption),
+                                    ),
+                            )
+                            .when(!rgb_gain_is_neutral, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-rgb-gain-reset-{}",
+                                        mon.id
+                                    )))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_tint_style)
+                                    .border_1()
+                                    .border_color(reset_tint_border)
+                                    .label("Reset 100")
+                                    .disabled(!online)
+                                    .on_click(cx.listener(
+                                        move |view, _ev, window, cx| {
+                                            Self::on_reset_rgb_gain(
+                                                view,
+                                                &mon_id_gain_reset,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .child(render_rgb_gain_row(
+                        "R",
+                        rgb_gain[0],
+                        rgb(0xF87171).into(),
+                        &entry.rgb_gain_sliders[0],
+                        rgb_gain_ch_disabled(0),
+                    ))
+                    .child(render_rgb_gain_row(
+                        "G",
+                        rgb_gain[1],
+                        rgb(0x4ADE80).into(),
+                        &entry.rgb_gain_sliders[1],
+                        rgb_gain_ch_disabled(1),
+                    ))
+                    .child(render_rgb_gain_row(
+                        "B",
+                        rgb_gain[2],
+                        rgb(0x60A5FA).into(),
+                        &entry.rgb_gain_sliders[2],
+                        rgb_gain_ch_disabled(2),
+                    )),
+            )
     }
 }
 
@@ -1985,6 +2257,43 @@ fn render_tint_channel_row(
         )
 }
 
+fn render_rgb_gain_row(
+    label: &'static str,
+    value: u8,
+    color: Hsla,
+    slider: &Entity<SliderState>,
+    disabled: bool,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w(px(16.0))
+                .text_xs()
+                .font_semibold()
+                .text_color(color)
+                .child(label),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Slider::new(slider)
+                    .horizontal()
+                    .disabled(disabled)
+                    .bg(color)
+                    .text_color(theme::text_primary()),
+            ),
+        )
+        .child(
+            div()
+                .w(px(36.0))
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .child(SharedString::from(format!("{value}%"))),
+        )
+}
+
 fn notice_banner(msg: &str, is_err: bool) -> impl IntoElement {
     let accent = if is_err {
         theme::status_alert()
@@ -2035,6 +2344,7 @@ mod tests {
             } else {
                 ColorBackendKind::Gdi
             },
+            rgb_gain_capabilities: None,
         }
     }
 
@@ -2069,6 +2379,7 @@ mod tests {
                     g: 0.9,
                     b: 0.8,
                 },
+                hardware_rgb_gain: [100, 100, 100],
             },
         );
 
@@ -2264,6 +2575,7 @@ mod tests {
                 software_brightness: 60,
                 hardware_brightness: Some(15),
                 tint_rgb: Some([1.0, 0.12, 0.05]),
+                hardware_rgb_gain: None,
             },
         );
         let dr_key = needed_custom_mhc2_key(&hdr_darkroom, &cfg, None).expect("darkroom custom");

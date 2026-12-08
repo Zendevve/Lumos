@@ -5,8 +5,50 @@
 //! route decision so each adapter renders or applies the same answer.
 //! Which MHC2 profile (bank vs custom) applies stays with the adapters.
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::BackendOverride;
 use crate::ipc::ColorBackendKind;
+
+/// Per-channel Hardware RGB Gain capability reported by a Monitor:
+/// `Some(raw_max)` when the VCP code exists, `None` when absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RgbGainCapabilities {
+    pub r: Option<u16>,
+    pub g: Option<u16>,
+    pub b: Option<u16>,
+}
+
+impl RgbGainCapabilities {
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.r.is_some() || self.g.is_some() || self.b.is_some()
+    }
+
+    /// Raw maximum for a channel index (0=R, 1=G, 2=B).
+    #[must_use]
+    pub const fn max_for(self, channel: usize) -> Option<u16> {
+        match channel {
+            0 => self.r,
+            1 => self.g,
+            _ => self.b,
+        }
+    }
+
+    /// Converts a percent triple to raw VCP values per channel
+    /// (`None` for incapable channels), rounding to nearest.
+    #[must_use]
+    pub fn percent_to_raw(self, percent: [u8; 3]) -> [Option<u16>; 3] {
+        let mut out = [None; 3];
+        for (idx, chan) in out.iter_mut().enumerate() {
+            if let Some(max) = self.max_for(idx) {
+                let raw = (u32::from(percent[idx].min(100)) * u32::from(max) + 50) / 100;
+                *chan = Some(raw.min(u32::from(u16::MAX)) as u16);
+            }
+        }
+        out
+    }
+}
 
 /// Plain facts needed to select a Color Backend for one Monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +174,22 @@ mod tests {
             select_color_backend(facts(false, false, BackendOverride::Mhc2, false)),
             ColorBackendKind::None
         );
+    }
+
+    #[test]
+    fn percent_to_raw_conversion_rounds_and_skips_absent_channels() {
+        let caps = RgbGainCapabilities {
+            r: Some(255),
+            g: Some(100),
+            b: None,
+        };
+        assert_eq!(
+            caps.percent_to_raw([100, 50, 80]),
+            [Some(255), Some(50), None]
+        );
+        assert_eq!(caps.percent_to_raw([0, 0, 0]), [Some(0), Some(0), None]);
+        assert!(caps.any());
+        assert!(!RgbGainCapabilities::default().any());
     }
 
     #[test]

@@ -767,6 +767,7 @@ mod tests {
                 software_brightness: 1.0,
                 hardware_brightness: Some(80),
                 override_source: OverrideSource::Scheduled,
+                rgb_gain_capabilities: None,
                 active_backend: ColorBackendKind::Gdi,
             }],
         };

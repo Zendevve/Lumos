@@ -37,6 +37,8 @@ pub mod wmi;
 #[cfg(windows)]
 pub use windows_backend::WindowsDisplayBackend;
 
+pub use lumos_core::color_backend::RgbGainCapabilities;
+
 /// Stable display identifier derived from EDID or Windows device path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MonitorId(pub String);
@@ -153,6 +155,22 @@ pub trait DisplayBackend: Send + Sync {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
 
+    /// Returns the Monitor's Hardware RGB Gain capabilities (per-channel
+    /// raw maximum when the VCP code exists). Expensive DDC/CI reads must
+    /// only be called from hardware worker threads, never the UI thread.
+    fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities;
+
+    /// Applies Hardware RGB Gain percent enforcing the EEPROM protection
+    /// policy and retries. Required: no default bypass.
+    fn set_rgb_gain_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError>;
+
     /// Updates the stored DDC/CI EEPROM protection configuration.
     fn update_ddcci_config(&self, _config: DdcciConfig) {}
 
@@ -245,7 +263,10 @@ pub struct MockDisplayBackend {
     gamma_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     hardware_brightness: Mutex<BTreeMap<MonitorId, u8>>,
+    rgb_gains: Mutex<BTreeMap<MonitorId, [u8; 3]>>,
+    rgb_gain_capabilities: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
     guard: Mutex<HardwareBrightnessGuard>,
+    rgb_gain_guard: Mutex<crate::guard::HardwareRgbGainGuard>,
     extended_gamma_unlocked: AtomicBool,
     hdr_profiles_installed: AtomicBool,
     installed_custom_profiles: Mutex<BTreeSet<String>>,
@@ -257,15 +278,29 @@ pub struct MockDisplayBackend {
     apply_mhc2_calls: AtomicUsize,
     restore_mhc2_calls: AtomicUsize,
     set_hardware_calls: AtomicUsize,
+    set_rgb_gain_calls: AtomicUsize,
 }
 
 impl MockDisplayBackend {
     pub fn with_monitors(monitors: Vec<MonitorInfo>) -> Self {
         let mut hw = BTreeMap::new();
         let mut ramps = BTreeMap::new();
+        let mut rgb_gains = BTreeMap::new();
+        let mut rgb_caps = BTreeMap::new();
         for mon in &monitors {
             if mon.supports_ddcci || mon.supports_wmi_brightness {
                 hw.insert(mon.id.clone(), 80);
+            }
+            if mon.supports_ddcci {
+                rgb_gains.insert(mon.id.clone(), [100, 100, 100]);
+                rgb_caps.insert(
+                    mon.id.clone(),
+                    RgbGainCapabilities {
+                        r: Some(100),
+                        g: Some(100),
+                        b: Some(100),
+                    },
+                );
             }
             if !mon.skips_gdi_gamma() {
                 ramps.insert(mon.id.clone(), GammaRamp::neutral());
@@ -277,7 +312,10 @@ impl MockDisplayBackend {
             gamma_ramps: Mutex::new(ramps),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
             hardware_brightness: Mutex::new(hw),
+            rgb_gains: Mutex::new(rgb_gains),
+            rgb_gain_capabilities: Mutex::new(rgb_caps),
             guard: Mutex::new(HardwareBrightnessGuard::default()),
+            rgb_gain_guard: Mutex::new(crate::guard::HardwareRgbGainGuard::default()),
             extended_gamma_unlocked: AtomicBool::new(false),
             hdr_profiles_installed: AtomicBool::new(false),
             installed_custom_profiles: Mutex::new(BTreeSet::new()),
@@ -289,6 +327,7 @@ impl MockDisplayBackend {
             apply_mhc2_calls: AtomicUsize::new(0),
             restore_mhc2_calls: AtomicUsize::new(0),
             set_hardware_calls: AtomicUsize::new(0),
+            set_rgb_gain_calls: AtomicUsize::new(0),
         }
     }
 
@@ -367,6 +406,25 @@ impl MockDisplayBackend {
 
     pub fn set_hardware_call_count(&self) -> usize {
         self.set_hardware_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_rgb_gain_capabilities(&self, id: &MonitorId, caps: RgbGainCapabilities) {
+        self.rgb_gain_capabilities
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), caps);
+    }
+
+    pub fn rgb_gain(&self, id: &MonitorId) -> Option<[u8; 3]> {
+        self.rgb_gains
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+    }
+
+    pub fn set_rgb_gain_call_count(&self) -> usize {
+        self.set_rgb_gain_calls.load(Ordering::SeqCst)
     }
 
     pub fn last_command(&self, id: &MonitorId) -> Option<DisplayCommand> {
@@ -556,8 +614,59 @@ impl DisplayBackend for MockDisplayBackend {
         )
     }
 
+    fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities {
+        if !monitor.supports_ddcci {
+            return RgbGainCapabilities::default();
+        }
+        self.rgb_gain_capabilities
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn set_rgb_gain_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: [u8; 3],
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self.rgb_gain_guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+            |pct| {
+                self.set_rgb_gain_calls.fetch_add(1, Ordering::SeqCst);
+                self.rgb_gains
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .insert(monitor.id.clone(), pct.map(|v| v.min(100)));
+                Ok(())
+            },
+        )
+    }
+
     fn update_ddcci_config(&self, config: DdcciConfig) {
         self.guard
+            .lock()
+            .expect("mock lock poisoned")
+            .set_config(config.clone());
+        self.rgb_gain_guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config);

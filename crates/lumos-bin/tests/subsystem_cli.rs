@@ -421,6 +421,7 @@ fn cli_profiles_crud_apply_and_app_rule_referential_integrity_work_end_to_end() 
             software_brightness: 90,
             hardware_brightness: Some(60),
             tint_rgb: None,
+            hardware_rgb_gain: None,
         },
     );
     initial.app_rules.push(AppRule {
@@ -723,6 +724,41 @@ fn cli_monitor_list_and_set_configure_sync_offsets_backend_and_tint_end_to_end()
     assert_eq!(sdr["custom_tint"]["enabled"], false);
     assert!((sdr["custom_tint"]["g"].as_f64().unwrap() - 0.88).abs() < 1e-5);
 
+    // Hardware RGB Gain percent set + clear round-trips through config.
+    let gain_set = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--rgb-gain",
+        "80,90,100",
+        "--json",
+    ]);
+    assert!(
+        gain_set.status.success(),
+        "monitor set --rgb-gain failed: {}",
+        String::from_utf8_lossy(&gain_set.stderr)
+    );
+    let gain_json: serde_json::Value = serde_json::from_slice(&gain_set.stdout).unwrap();
+    assert_eq!(
+        gain_json["monitor"]["hardware_rgb_gain"],
+        serde_json::json!([80, 90, 100])
+    );
+    let gain_clear = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--clear-rgb-gain",
+        "--json",
+    ]);
+    assert!(gain_clear.status.success());
+    let clear_json: serde_json::Value = serde_json::from_slice(&gain_clear.stdout).unwrap();
+    assert_eq!(
+        clear_json["monitor"]["hardware_rgb_gain"],
+        serde_json::json!([100, 100, 100])
+    );
+
     // Verify persisted TOML config matches #6 MonitorConfig structure.
     let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
     let mon_cfg = &persisted.monitors["MOCK_SDR_1"];
@@ -730,6 +766,7 @@ fn cli_monitor_list_and_set_configure_sync_offsets_backend_and_tint_end_to_end()
     assert!(!mon_cfg.sync_with_master);
     assert_eq!(mon_cfg.kelvin_offset, -400);
     assert_eq!(mon_cfg.brightness_offset, -12);
+    assert_eq!(mon_cfg.hardware_rgb_gain, [100, 100, 100]);
 
     // Unknown monitor ID must fail cleanly.
     let unknown_mon = harness.run_cli(&[
@@ -938,6 +975,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         software_brightness: 0.9,
         hardware_brightness: Some(70),
         override_source: OverrideSource::Scheduled,
+        rgb_gain_capabilities: None,
         active_backend: ColorBackendKind::Mhc2,
     };
     let sample_status = DaemonStatus {
