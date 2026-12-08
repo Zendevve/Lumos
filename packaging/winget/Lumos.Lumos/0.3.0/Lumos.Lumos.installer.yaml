@@ -4,7 +4,7 @@ MinimumOSVersion: 10.0.19041.0
 InstallerType: portable
 Scope: user
 InstallerUrl: https://github.com/Zendevve/Lumos/releases/download/v0.3.0/lumos-0.3.0-windows-x64.zip
-InstallerSha256: REPLACE_WITH_RELEASE_ZIP_SHA256
+InstallerSha256: AAF8164296783C64ABCD8E435F245B442AC12B503349A9CFD8DBE577757B792F
 NestedInstallerFiles:
   - RelativeFilePath: lumos.exe
     PortableCommandAlias: lumos

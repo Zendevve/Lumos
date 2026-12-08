@@ -4,7 +4,7 @@
   "homepage": "https://github.com/Zendevve/Lumos",
   "license": "LicenseRef-Lumos-Proprietary",
   "url": "https://github.com/Zendevve/Lumos/releases/download/v$version/lumos-$version-windows-x64.zip",
-  "hash": "REPLACE_WITH_RELEASE_ZIP_SHA256",
+  "hash": "aaf8164296783c64abcd8e435f245b442ac12b503349a9cfd8dbe577757b792f",
   "bin": "lumos.exe",
   "shortcuts": [
     [
