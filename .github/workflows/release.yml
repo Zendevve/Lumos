@@ -53,9 +53,11 @@ jobs:
           ZIP_NAME: ${{ steps.ver.outputs.zip }}
         run: |
           Expand-Archive $env:ZIP_NAME -DestinationPath smoke -Force
-          $out = & ./smoke/lumos.exe cli monitors --json
-          if ($LASTEXITCODE -ne 0) { throw "packaged lumos.exe smoke test failed" }
-          $out | Select-Object -First 5
+          # GUI-subsystem binary: redirect to files instead of capturing the
+          # pipeline (pwsh capture races the child and its stdout pipe).
+          $proc = Start-Process -FilePath ./smoke/lumos.exe -ArgumentList 'cli', 'monitors', '--json' -RedirectStandardOutput smoke-out.json -RedirectStandardError smoke-err.txt -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "packaged lumos.exe smoke test failed" }
+          Get-Content smoke-out.json -TotalCount 5
 
       - name: Upload workflow artifact (dry run)
         if: github.event_name == 'workflow_dispatch'
