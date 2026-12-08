@@ -1369,6 +1369,7 @@ impl ProfilesTabState {
                                             del_border
                                         })
                                         .icon(IconName::Delete)
+                                        .tooltip("Delete Profile")
                                         .disabled(config.is_none())
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             Self::delete_profile_action(this, &item_for_delete, cx);
@@ -2051,6 +2052,7 @@ impl ProfilesTabState {
                                             .border_1()
                                             .border_color(del_border)
                                             .icon(IconName::Delete)
+                                            .tooltip("Remove Rule")
                                             .disabled(config.is_none())
                                             .on_click(cx.listener(
                                                 move |this, _ev, _window, cx| {
