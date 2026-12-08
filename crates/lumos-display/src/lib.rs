@@ -180,16 +180,23 @@ pub trait DisplayBackend: Send + Sync {
     }
 
     /// Returns `true` if Lumos's quantized `MHC2` ICC bank is installed in Windows Color System.
+    /// Implementations should cache this (the Windows adapter keeps an atomic
+    /// snapshot): callers query it on every reconcile tick.
     fn are_hdr_profiles_installed(&self) -> bool {
         false
     }
 
     /// Re-checks whether Lumos's quantized `MHC2` ICC bank is installed and returns the latest state.
+    /// This one may probe the filesystem (460-file directory scan on Windows);
+    /// callers must route it through a worker, never the coordinator loop.
     fn refresh_hdr_profiles_installed(&self) -> bool {
         self.are_hdr_profiles_installed()
     }
 
     /// Returns `true` when the named `MHC2` `.icm` profile is installed in Windows Color System.
+    /// Windows implementation is a color-directory lookup plus one file stat
+    /// (microseconds, no DDC/CI I2C), so it is safe to call synchronously on
+    /// the coordinator loop during reconcile (see #16).
     fn is_mhc2_profile_installed(&self, _profile_name: &str) -> bool {
         false
     }
