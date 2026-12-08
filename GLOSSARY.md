@@ -36,6 +36,10 @@ _Avoid_: Warmth, blue-light filter, color shift
 An explicit per-channel RGB gain multiplier (`0.0–1.0`). A Monitor's Custom Tint _multiplies_ the resolved color (Master/scheduled or Preset Profile output). Distinctly, a Preset Profile's optional `tint_rgb` _replaces_ its Kelvin-derived color multiplier before the Monitor's Custom Tint multiplies on top of it.
 _Avoid_: Color filter, hue, ICC tint
 
+**Hardware RGB Gain**:
+Per-channel R/G/B gain applied inside a **Monitor**'s own scaler via DDC/CI VCP `0x16/0x18/0x1A`. Distinct from **Custom Tint**, whose multiplier is applied in software: **Hardware RGB Gain** changes channel gains in panel hardware.
+_Avoid_: Hardware tint, VCP gain, RGB trim
+
 **Software Brightness**:
 Framebuffer luminance scaling (`10%–100%`) baked into the **Gamma Ramp** or **MHC2 Profile** without altering physical panel backlight power.
 _Avoid_: Gamma dimming, digital brightness, contrast dimming
@@ -113,6 +117,10 @@ _Avoid_: Popup, quick menu, tray widget
 **Dashboard**:
 The persistent desktop window hosting schedule visualization, per-**Monitor** **Calibration Offset**s, **Preset Profile** and **App Rule** management, and **Hotkey Binding** configuration.
 _Avoid_: Main window, settings drawer, full panel
+
+**OSD Toast**:
+A transient on-screen text display announcing the result of a **Hotkey Binding** action, shown without interaction and dismissed automatically.
+_Avoid_: Toast notification, HUD, popup
 
 **Hotkey Binding**:
 A configurable global keyboard shortcut mapping a modifier-plus-key combination to a Lumos control action.
