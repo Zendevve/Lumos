@@ -34,10 +34,12 @@ pub(crate) struct SettingsViewProps<'a> {
 
 fn chip_variant(selected: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
     if selected {
+        // Sidebar pattern (#20): hover `bg_elevated`, press `bg_active_surface`;
+        // the accent border carries selected-vs-hovered.
         let style = ButtonCustomVariant::new(cx)
             .color(theme::bg_active_surface())
             .foreground(theme::text_primary())
-            .hover(theme::bg_active_surface())
+            .hover(theme::bg_elevated())
             .active(theme::bg_active_surface());
         (style, theme::accent_cool())
     } else {
@@ -45,7 +47,7 @@ fn chip_variant(selected: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
             .color(theme::bg_elevated())
             .foreground(theme::text_secondary())
             .hover(theme::bg_active_surface())
-            .active(theme::bg_active_surface());
+            .active(theme::bg_pressed_surface());
         (style, theme::border_hairline())
     }
 }
@@ -55,7 +57,7 @@ fn subtle_btn_variant(cx: &App) -> (ButtonCustomVariant, Hsla) {
         .color(theme::bg_elevated())
         .foreground(theme::text_primary())
         .hover(theme::bg_active_surface())
-        .active(theme::bg_active_surface());
+        .active(theme::bg_pressed_surface());
     (style, theme::border_strong())
 }
 
@@ -100,8 +102,8 @@ pub(crate) fn render_settings_drawer<V: 'static>(
             ButtonCustomVariant::new(cx)
                 .color(theme::accent_warm())
                 .foreground(theme::bg_canvas())
-                .hover(theme::accent_warm())
-                .active(theme::accent_warm()),
+                .hover(theme::accent_warm_hover())
+                .active(theme::accent_warm_active()),
             theme::accent_warm(),
         )
     };

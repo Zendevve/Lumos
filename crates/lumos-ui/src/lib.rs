@@ -169,10 +169,13 @@ pub(crate) fn pill_button_variant(
     cx: &App,
 ) -> (ButtonCustomVariant, Hsla) {
     if selected {
+        // Sidebar pattern (#20): hover steps down to `bg_elevated`, press
+        // returns to the selected `bg_active_surface`; the accent border
+        // (and primary foreground) carries selected-vs-hovered.
         let style = ButtonCustomVariant::new(cx)
             .color(theme::bg_active_surface())
             .foreground(theme::text_primary())
-            .hover(theme::bg_active_surface())
+            .hover(theme::bg_elevated())
             .active(theme::bg_active_surface());
         (style, border_accent.unwrap_or_else(theme::accent_cool))
     } else {
@@ -180,12 +183,20 @@ pub(crate) fn pill_button_variant(
             .color(theme::bg_elevated())
             .foreground(theme::text_secondary())
             .hover(theme::bg_active_surface())
-            .active(theme::bg_active_surface());
+            .active(theme::bg_pressed_surface());
         (style, theme::border_hairline())
     }
 }
 
 pub(crate) fn icon_surface_variant(active: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
+    // Press-shade pair (#20) follows the resting surface: toggled-on buttons
+    // rest on `bg_active_surface` (sidebar pair below), resting buttons sit
+    // on `bg_elevated` and step up through hover to pressed.
+    let (hover_shade, pressed_shade) = if active {
+        (theme::bg_elevated(), theme::bg_active_surface())
+    } else {
+        (theme::bg_active_surface(), theme::bg_pressed_surface())
+    };
     let style = ButtonCustomVariant::new(cx)
         .color(if active {
             theme::bg_active_surface()
@@ -193,8 +204,8 @@ pub(crate) fn icon_surface_variant(active: bool, cx: &App) -> (ButtonCustomVaria
             theme::bg_elevated()
         })
         .foreground(theme::text_primary())
-        .hover(theme::bg_active_surface())
-        .active(theme::bg_active_surface());
+        .hover(hover_shade)
+        .active(pressed_shade);
     let border = if active {
         theme::border_strong()
     } else {
