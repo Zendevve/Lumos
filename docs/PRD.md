@@ -22,6 +22,7 @@
 - **Performance Budget:** Daemon under 12 MB working set RAM, under 0.2% average CPU, 0 MB VRAM when UI closed.
 - **Latency Budget:** Tray flyout interactive in under 150 ms; temperature slider response under 16 ms (60+ Hz smooth LUT updates); DDC/CI debounced commit under 200 ms after slider settle.
 - **Reliability Budget:** Automatic gamma restoration within 1 second of display hotplug, wake from sleep, or session unlock; guaranteed restore to neutral (`6500K / 100%`) on clean exit or crash guard.
+- **Measured values & harness:** `docs/perf-budgets.md` (smoke run 2026-12-08: private working set 2.60 MB, idle CPU ~0%, cli round-trip median 11.9 ms — all within budget; see that page for method and metric caveats).
 
 ## 3. Target Personas
 
