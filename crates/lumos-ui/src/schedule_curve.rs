@@ -581,6 +581,68 @@ pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
     })
 }
 
+/// Validated Day/Night Kelvin + Brightness levels from the Schedule tab numeric inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayNightLevels {
+    pub day_kelvin: u32,
+    pub night_kelvin: u32,
+    pub day_brightness: u8,
+    pub night_brightness: u8,
+}
+
+fn parse_kelvin_field(label: &str, raw: &str) -> Result<u32, String> {
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number (1000–10000)"))?;
+    if !(u32::from(MIN_KELVIN)..=u32::from(MAX_KELVIN)).contains(&value) {
+        return Err(format!(
+            "{label} must be between {MIN_KELVIN} and {MAX_KELVIN}"
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_brightness_field(label: &str, raw: &str) -> Result<u8, String> {
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number (10–100)"))?;
+    if !(10..=100).contains(&value) {
+        return Err(format!("{label} must be between 10 and 100"));
+    }
+    Ok(value as u8)
+}
+
+/// Parses and validates the four Schedule Day/Night numeric inputs
+/// (Kelvin `1000..=10000`, Brightness `10..=100`).
+pub fn parse_day_night_levels(
+    day_kelvin: &str,
+    night_kelvin: &str,
+    day_brightness: &str,
+    night_brightness: &str,
+) -> Result<DayNightLevels, String> {
+    Ok(DayNightLevels {
+        day_kelvin: parse_kelvin_field("Day Kelvin", day_kelvin)?,
+        night_kelvin: parse_kelvin_field("Night Kelvin", night_kelvin)?,
+        day_brightness: parse_brightness_field("Day Brightness", day_brightness)?,
+        night_brightness: parse_brightness_field("Night Brightness", night_brightness)?,
+    })
+}
+
+/// Builds one JSON Merge Patch updating all four schedule Day/Night level fields.
+#[must_use]
+pub fn build_day_night_levels_patch(levels: &DayNightLevels) -> Value {
+    json!({
+        "schedule": {
+            "day_kelvin": levels.day_kelvin.clamp(u32::from(MIN_KELVIN), u32::from(MAX_KELVIN)),
+            "night_kelvin": levels.night_kelvin.clamp(u32::from(MIN_KELVIN), u32::from(MAX_KELVIN)),
+            "day_brightness": levels.day_brightness.clamp(10, 100),
+            "night_brightness": levels.night_brightness.clamp(10, 100),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
@@ -828,5 +890,51 @@ mod tests {
             ),
             Some(CurveDragTarget::DayBrightness)
         );
+    }
+
+    #[test]
+    fn day_night_numeric_levels_parse_and_build_single_patch() {
+        let levels =
+            parse_day_night_levels("6500", "3400", "80", "35").expect("valid day/night levels");
+        assert_eq!(
+            levels,
+            DayNightLevels {
+                day_kelvin: 6500,
+                night_kelvin: 3400,
+                day_brightness: 80,
+                night_brightness: 35,
+            }
+        );
+
+        let patch = build_day_night_levels_patch(&levels);
+        assert_eq!(patch["schedule"]["day_kelvin"], 6500);
+        assert_eq!(patch["schedule"]["night_kelvin"], 3400);
+        assert_eq!(patch["schedule"]["day_brightness"], 80);
+        assert_eq!(patch["schedule"]["night_brightness"], 35);
+
+        // Boundary values are accepted.
+        assert!(parse_day_night_levels("1000", "10000", "10", "100").is_ok());
+        assert!(parse_day_night_levels(" 4500 ", " 3200 ", " 50 ", " 25 ").is_ok());
+    }
+
+    #[test]
+    fn day_night_numeric_levels_reject_out_of_range_and_non_numeric() {
+        for (dk, nk, db, nb) in [
+            ("999", "3400", "80", "35"),      // kelvin below range
+            ("10001", "3400", "80", "35"),    // kelvin above range
+            ("6500", "500", "80", "35"),      // night kelvin below range
+            ("6500", "3400", "9", "35"),      // brightness below range
+            ("6500", "3400", "80", "101"),    // brightness above range
+            ("warm", "3400", "80", "35"),     // non-numeric kelvin
+            ("6500", "3400", "bright", "35"), // non-numeric brightness
+            ("", "3400", "80", "35"),         // empty
+            ("6500.5", "3400", "80", "35"),   // fractional
+            ("6500", "3400", "80", "-5"),     // negative
+        ] {
+            assert!(
+                parse_day_night_levels(dk, nk, db, nb).is_err(),
+                "must reject ({dk}, {nk}, {db}, {nb})"
+            );
+        }
     }
 }

@@ -389,6 +389,8 @@ pub enum DaemonEvent {
     HdrModeChanged {
         monitor_id: String,
         hdr_active: bool,
+        #[serde(default)]
+        acm_active: bool,
     },
 }
 
@@ -461,10 +463,45 @@ mod tests {
         let evt = DaemonEvent::HdrModeChanged {
             monitor_id: "LG_123".to_string(),
             hdr_active: true,
+            acm_active: false,
         };
         let json = serde_json::to_string(&evt).unwrap();
         let decoded: DaemonEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, evt);
+    }
+
+    #[test]
+    fn hdr_mode_changed_defaults_acm_active_from_v1_json() {
+        // v1 payloads predate `acm_active`; they must decode with acm_active=false.
+        let v1_json = serde_json::json!({
+            "event": "hdr_mode_changed",
+            "data": { "monitor_id": "LG_123", "hdr_active": true }
+        });
+        let decoded: DaemonEvent =
+            serde_json::from_value(v1_json).expect("decode v1 HdrModeChanged");
+        match decoded {
+            DaemonEvent::HdrModeChanged {
+                monitor_id,
+                hdr_active,
+                acm_active,
+            } => {
+                assert_eq!(monitor_id, "LG_123");
+                assert!(hdr_active);
+                assert!(!acm_active);
+            }
+            other => panic!("expected HdrModeChanged, got {other:?}"),
+        }
+
+        // New payloads carry acm_active and round-trip it.
+        let with_acm = DaemonEvent::HdrModeChanged {
+            monitor_id: "LG_123".to_string(),
+            hdr_active: false,
+            acm_active: true,
+        };
+        let encoded = serde_json::to_value(&with_acm).unwrap();
+        assert_eq!(encoded["data"]["acm_active"], true);
+        let roundtrip: DaemonEvent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtrip, with_acm);
     }
 
     #[test]

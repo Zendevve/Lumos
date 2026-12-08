@@ -61,6 +61,7 @@ pub enum UiBridgeEvent {
     HdrModeChanged {
         monitor_id: String,
         hdr_active: bool,
+        acm_active: bool,
     },
     RpcError(String),
 }
@@ -473,10 +474,12 @@ fn forward_daemon_event(event: DaemonEvent, event_tx: &UnboundedSender<UiBridgeE
         DaemonEvent::HdrModeChanged {
             monitor_id,
             hdr_active,
+            acm_active,
         } => {
             let _ = event_tx.unbounded_send(UiBridgeEvent::HdrModeChanged {
                 monitor_id,
                 hdr_active,
+                acm_active,
             });
         }
     }
@@ -617,6 +620,7 @@ mod tests {
                     let _ = events_broadcast.send(DaemonEvent::HdrModeChanged {
                         monitor_id: "mon-1".to_owned(),
                         hdr_active: true,
+                        acm_active: true,
                     });
                     sent_broadcast = true;
                 }
@@ -640,9 +644,11 @@ mod tests {
                         UiBridgeEvent::HdrModeChanged {
                             monitor_id,
                             hdr_active,
+                            acm_active,
                         } => {
                             assert_eq!(monitor_id, "mon-1");
                             assert!(hdr_active);
+                            assert!(acm_active);
                             saw_hdr_event = true;
                             break;
                         }

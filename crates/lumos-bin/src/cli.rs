@@ -626,30 +626,188 @@ fn format_profile_summary(entry: &ProfileCatalogEntry) -> String {
     )
 }
 
-fn custom_mhc2_hint_for_profile(
-    profile: &ProfileConfig,
+/// Environment opt-out for the CLI custom-MHC2 self-spawn, used by integration tests
+/// so exercising `profiles set`/`monitor set` never triggers a real UAC elevation.
+pub(crate) const LUMOS_NO_CUSTOM_MHC2_INSTALL_ENV: &str = "LUMOS_NO_CUSTOM_MHC2_INSTALL";
+
+/// Pure plan for installing a composed custom `.icm` profile after a successful
+/// daemon patch. The CLI arguments are the exact self-spawn spec the Dashboard
+/// install path uses (`lumos --install-custom-mhc2 <spec>`; the child performs the
+/// direct install and elevates itself on access-denied, mirroring `ensure_elevated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CustomMhc2InstallPlan {
+    pub key: CustomMhc2Key,
+}
+
+impl CustomMhc2InstallPlan {
+    #[must_use]
+    pub fn filename(self) -> String {
+        self.key.filename()
+    }
+
+    #[must_use]
+    pub fn spec(self) -> String {
+        self.key.to_cli_spec()
+    }
+
+    #[must_use]
+    pub fn cli_args(self) -> [String; 2] {
+        ["--install-custom-mhc2".to_owned(), self.spec()]
+    }
+}
+
+/// Composed-key plan for a Preset Profile save, mirroring the coordinator
+/// (`profile tint_rgb x Monitor Custom Tint`, sw shifted by `brightness_offset`)
+/// via the same helper the Dashboard Profiles tab uses.
+fn plan_custom_mhc2_install_for_profile(
     status: Option<&DaemonStatus>,
     config: &LumosConfig,
-) -> Option<String> {
-    let tint = profile.tint_rgb?;
-    let has_advanced = status
-        .is_some_and(|s| s.monitors.iter().any(|m| m.color_mode().is_advanced()))
-        || config
-            .monitors
-            .values()
-            .any(|m| m.backend_override == BackendOverride::Mhc2);
-    if !has_advanced {
-        return None;
-    }
-    let sw = (f32::from(profile.software_brightness) / 100.0).clamp(0.1, 1.0);
-    let key = CustomMhc2Key::from_state(tint, sw);
-    let filename = key.filename();
-    if is_mhc2_profile_installed(&filename) {
+    profile: &ProfileConfig,
+    is_installed: impl Fn(&str) -> bool,
+) -> Option<CustomMhc2InstallPlan> {
+    let key = lumos_ui::profiles_tab::custom_mhc2_key_needing_install_with(
+        status,
+        Some(config),
+        profile,
+        is_installed,
+    )?;
+    Some(CustomMhc2InstallPlan { key })
+}
+
+/// Composed-key plan for a Monitor Custom Tint save, mirroring the Dashboard
+/// Displays-tab helper (`needed_custom_mhc2_key`): `None` for SDR/non-MHC2
+/// monitors, disabled tint, or a tint that already equals the expected output.
+fn plan_custom_mhc2_install_for_monitor(
+    monitor: &MonitorStatus,
+    config: &LumosConfig,
+    is_installed: impl Fn(&str) -> bool,
+) -> Option<CustomMhc2InstallPlan> {
+    let key = lumos_ui::displays_tab::needed_custom_mhc2_key(monitor, config, None)?;
+    if is_installed(&key.filename()) {
         None
     } else {
-        Some(format!(
-            "Custom tint profile '{filename}' is not installed for HDR/ACM displays; run `lumos --setup-hdr` or install custom MHC2 from the Dashboard."
-        ))
+        Some(CustomMhc2InstallPlan { key })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CliCustomMhc2InstallOutcome {
+    Installed,
+    Failed(String),
+    Skipped(String),
+}
+
+/// Spawns the current executable with `--install-custom-mhc2 <spec>` so the elevated
+/// install helper runs exactly as from the Dashboard. The
+/// `LUMOS_NO_CUSTOM_MHC2_INSTALL` env opt-out returns a `Skipped` outcome without
+/// spawning (test safety: never trigger real UAC).
+///
+/// Stdio handling branches on the caller's output mode:
+/// - Human mode (`json_output == false`): stdio is inherited, so the helper's own
+///   progress/error lines (including any interactive UAC feedback) flow straight
+///   to the terminal as today.
+/// - JSON mode (`json_output == true`): stdout/stderr are piped and captured via
+///   `output()`. The child's stdout is discarded (never forwarded to our stdout,
+///   which would corrupt the JSON payload printed afterwards); its stderr is
+///   forwarded to our stderr only, keeping diagnostics off stdout. Success/failure
+///   is reflected in the `custom_mhc2_install` JSON field from the exit status.
+fn invoke_custom_mhc2_install(
+    plan: &CustomMhc2InstallPlan,
+    json_output: bool,
+) -> CliCustomMhc2InstallOutcome {
+    if std::env::var_os(LUMOS_NO_CUSTOM_MHC2_INSTALL_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        return CliCustomMhc2InstallOutcome::Skipped(format!(
+            "custom MHC2 install skipped because {LUMOS_NO_CUSTOM_MHC2_INSTALL_ENV} is set"
+        ));
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            return CliCustomMhc2InstallOutcome::Failed(format!(
+                "failed to locate current executable for custom MHC2 install: {err}"
+            ));
+        }
+    };
+    if json_output {
+        return match std::process::Command::new(exe)
+            .args(plan.cli_args())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(output) => {
+                // Captured stdout is discarded so stdout stays machine-readable JSON;
+                // stderr diagnostics go to stderr only (never stdout).
+                let _ = std::io::stderr().write_all(&output.stderr);
+                if output.status.success() {
+                    CliCustomMhc2InstallOutcome::Installed
+                } else {
+                    CliCustomMhc2InstallOutcome::Failed(format!(
+                        "custom MHC2 install helper exited with {}",
+                        output.status
+                    ))
+                }
+            }
+            Err(err) => CliCustomMhc2InstallOutcome::Failed(format!(
+                "failed to spawn custom MHC2 install helper: {err}"
+            )),
+        };
+    }
+    match std::process::Command::new(exe)
+        .args(plan.cli_args())
+        .status()
+    {
+        Ok(status) if status.success() => CliCustomMhc2InstallOutcome::Installed,
+        Ok(status) => CliCustomMhc2InstallOutcome::Failed(format!(
+            "custom MHC2 install helper exited with {status}"
+        )),
+        Err(err) => CliCustomMhc2InstallOutcome::Failed(format!(
+            "failed to spawn custom MHC2 install helper: {err}"
+        )),
+    }
+}
+
+fn custom_mhc2_install_json(
+    plan: &CustomMhc2InstallPlan,
+    outcome: &CliCustomMhc2InstallOutcome,
+) -> Value {
+    let (attempted, success, outcome_name, detail) = match outcome {
+        CliCustomMhc2InstallOutcome::Installed => (true, true, "installed", Value::Null),
+        CliCustomMhc2InstallOutcome::Failed(detail) => {
+            (true, false, "failed", Value::String(detail.clone()))
+        }
+        CliCustomMhc2InstallOutcome::Skipped(detail) => {
+            (false, false, "skipped", Value::String(detail.clone()))
+        }
+    };
+    json!({
+        "filename": plan.filename(),
+        "spec": plan.spec(),
+        "args": plan.cli_args(),
+        "attempted": attempted,
+        "success": success,
+        "outcome": outcome_name,
+        "detail": detail,
+    })
+}
+
+/// Human-readable hint for a non-success outcome (`None` when installed).
+fn custom_mhc2_install_note(
+    plan: &CustomMhc2InstallPlan,
+    outcome: &CliCustomMhc2InstallOutcome,
+) -> Option<String> {
+    match outcome {
+        CliCustomMhc2InstallOutcome::Installed => None,
+        CliCustomMhc2InstallOutcome::Failed(detail) => Some(format!(
+            "custom MHC2 profile '{}' could not be installed: {detail}; install it from the Dashboard Displays/Profiles tab.",
+            plan.filename()
+        )),
+        CliCustomMhc2InstallOutcome::Skipped(detail) => Some(format!(
+            "custom tint profile '{}' is not installed for HDR/ACM displays ({detail}).",
+            plan.filename()
+        )),
     }
 }
 
@@ -846,8 +1004,21 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                 .get("config")
                 .and_then(|v| serde_json::from_value::<LumosConfig>(v.clone()).ok())
                 .unwrap_or(cfg);
-            let hint =
-                custom_mhc2_hint_for_profile(&next_profile, updated_status.as_ref(), &updated_cfg);
+            // CLI parity with the Dashboard profile save: after the successful daemon
+            // patch, install the composed custom `.icm` via the elevated self-spawn.
+            let install_plan = plan_custom_mhc2_install_for_profile(
+                updated_status.as_ref(),
+                &updated_cfg,
+                &next_profile,
+                is_mhc2_profile_installed,
+            );
+            let install_outcome = install_plan
+                .as_ref()
+                .map(|plan| invoke_custom_mhc2_install(plan, json));
+            let hint = match (&install_plan, &install_outcome) {
+                (Some(plan), Some(outcome)) => custom_mhc2_install_note(plan, outcome),
+                _ => None,
+            };
 
             if json {
                 let mut payload = json!({
@@ -857,6 +1028,9 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                     "status": result.get("status").cloned().unwrap_or(Value::Null),
                     "config": result.get("config").cloned().unwrap_or(Value::Null),
                 });
+                if let (Some(plan), Some(outcome)) = (&install_plan, &install_outcome) {
+                    payload["custom_mhc2_install"] = custom_mhc2_install_json(plan, outcome);
+                }
                 if let Some(h) = hint {
                     payload["custom_mhc2_hint"] = Value::String(h);
                 }
@@ -877,6 +1051,11 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                         ", tint=({r:.2},{g:.2},{b:.2})"
                     )),
             );
+            if let (Some(plan), Some(CliCustomMhc2InstallOutcome::Installed)) =
+                (&install_plan, &install_outcome)
+            {
+                println!("Installed custom MHC2 profile '{}'.", plan.filename());
+            }
             if let Some(h) = hint {
                 println!("Hint: {h}");
             }
@@ -1473,11 +1652,30 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 .as_ref()
                 .and_then(|s| s.monitors.iter().find(|m| m.id == trimmed_id))
                 .or(live_mon);
-            let hint = monitor_mhc2_hint(
-                updated_live_mon,
-                &entry,
-                updated_status.as_ref().or(Some(&status)),
-            );
+            // CLI parity with the Dashboard Displays save: after the successful daemon
+            // patch, install the composed custom `.icm` via the elevated self-spawn.
+            let effective_cfg = result
+                .get("config")
+                .and_then(|v| serde_json::from_value::<LumosConfig>(v.clone()).ok())
+                .unwrap_or_else(|| {
+                    let mut c = cfg.clone();
+                    c.monitors.insert(trimmed_id.to_owned(), entry.clone());
+                    c
+                });
+            let install_plan = updated_live_mon.and_then(|mon| {
+                plan_custom_mhc2_install_for_monitor(mon, &effective_cfg, is_mhc2_profile_installed)
+            });
+            let install_outcome = install_plan
+                .as_ref()
+                .map(|plan| invoke_custom_mhc2_install(plan, json));
+            let hint = match (&install_plan, &install_outcome) {
+                (Some(plan), Some(outcome)) => custom_mhc2_install_note(plan, outcome),
+                _ => monitor_mhc2_hint(
+                    updated_live_mon,
+                    &entry,
+                    updated_status.as_ref().or(Some(&status)),
+                ),
+            };
 
             if json {
                 let mut payload = json!({
@@ -1486,6 +1684,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                     "status": result.get("status").cloned().unwrap_or(Value::Null),
                     "config": result.get("config").cloned().unwrap_or(Value::Null),
                 });
+                if let (Some(plan), Some(outcome)) = (&install_plan, &install_outcome) {
+                    payload["custom_mhc2_install"] = custom_mhc2_install_json(plan, outcome);
+                }
                 if let Some(h) = hint {
                     payload["mhc2_hint"] = Value::String(h);
                 }
@@ -1505,6 +1706,11 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.custom_tint.g,
                 entry.custom_tint.b,
             );
+            if let (Some(plan), Some(CliCustomMhc2InstallOutcome::Installed)) =
+                (&install_plan, &install_outcome)
+            {
+                println!("Installed custom MHC2 profile '{}'.", plan.filename());
+            }
             if let Some(h) = hint {
                 println!("Hint: {h}");
             }
@@ -1683,8 +1889,11 @@ pub(crate) fn format_human_event(evt: &DaemonEvent) -> String {
         DaemonEvent::HdrModeChanged {
             monitor_id,
             hdr_active,
+            acm_active,
         } => {
-            format!("[hdr_mode_changed] monitor={monitor_id} | hdr_active={hdr_active}")
+            format!(
+                "[hdr_mode_changed] monitor={monitor_id} | hdr_active={hdr_active} | acm_active={acm_active}"
+            )
         }
     }
 }
@@ -1947,6 +2156,8 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
 
     let gamma_status = read_gdi_icm_gamma_range_status();
     let hdr_installed = backend.are_hdr_profiles_installed();
+    let setup_hdr_recommended =
+        !hdr_installed && monitors.iter().any(|mon| mon.hdr_active || mon.acm_active);
     let entries: Vec<_> = monitors
         .into_iter()
         .map(|mon| {
@@ -1982,6 +2193,12 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
         let payload = serde_json::json!({
             "extended_gamma_unlocked": gamma_status.is_unlocked(),
             "hdr_profiles_installed": hdr_installed,
+            "setup_hdr_recommended": setup_hdr_recommended,
+            "setup_hdr_action": if setup_hdr_recommended {
+                serde_json::json!("lumos --setup-hdr")
+            } else {
+                Value::Null
+            },
             "gdi_icm_gamma_range": gamma_status,
             "monitors": json_monitors,
         });
@@ -2005,6 +2222,11 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
                 "not_installed"
             }
         );
+        if setup_hdr_recommended {
+            println!(
+                "Setup HDR: HDR/ACM monitor detected without the MHC2 bank; run `lumos --setup-hdr` to install it."
+            );
+        }
         if entries.is_empty() {
             println!("No active monitors detected.");
         } else {
@@ -2036,5 +2258,135 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
             }
         }
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lumos_core::color::kelvin_to_rgb;
+
+    use super::*;
+
+    fn plan_test_monitor(hdr_active: bool) -> MonitorStatus {
+        MonitorStatus {
+            id: "HDR_1".to_string(),
+            friendly_name: "HDR One".to_string(),
+            is_primary: true,
+            hdr_active,
+            acm_active: false,
+            supports_ddcci: false,
+            supports_wmi_brightness: false,
+            current_kelvin: 4000,
+            software_brightness: 0.90,
+            hardware_brightness: None,
+            override_source: "scheduled".to_string(),
+            active_backend: ColorBackendKind::Mhc2,
+        }
+    }
+
+    fn plan_test_config(tint: CustomTintConfig) -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "HDR_1".to_string(),
+            MonitorConfig {
+                friendly_name: "HDR One".to_string(),
+                sync_with_master: true,
+                kelvin_offset: 0,
+                brightness_offset: 0,
+                backend_override: BackendOverride::Auto,
+                custom_tint: tint,
+            },
+        );
+        cfg
+    }
+
+    /// HDR monitor with an enabled Custom Tint distinct from the expected output:
+    /// the pure plan names the composed custom key and the self-spawn spec.
+    /// (Planning only — these tests never spawn the installer or trigger UAC.)
+    #[test]
+    fn custom_mhc2_plan_for_hdr_monitor_with_tint_names_composed_key() {
+        let mon = plan_test_monitor(true);
+        let cfg = plan_test_config(CustomTintConfig {
+            enabled: true,
+            r: 1.0,
+            g: 0.85,
+            b: 0.70,
+        });
+        let base = kelvin_to_rgb(4000.0);
+        let expected_key =
+            CustomMhc2Key::from_state([base[0] * 1.0, base[1] * 0.85, base[2] * 0.70], 0.90);
+
+        let plan = plan_custom_mhc2_install_for_monitor(&mon, &cfg, |_| false)
+            .expect("HDR+tint must produce an install plan");
+        assert_eq!(plan.key, expected_key);
+        assert_eq!(plan.filename(), expected_key.filename());
+        assert_eq!(
+            plan.cli_args(),
+            [
+                "--install-custom-mhc2".to_string(),
+                expected_key.to_cli_spec()
+            ]
+        );
+
+        // Already-installed composed key -> no plan.
+        assert!(plan_custom_mhc2_install_for_monitor(&mon, &cfg, |_| true).is_none());
+    }
+
+    #[test]
+    fn custom_mhc2_plan_is_none_for_sdr_and_for_tint_equal_to_expected() {
+        // SDR (Auto backend, no HDR/ACM): no MHC2 route at all.
+        let sdr = plan_test_monitor(false);
+        let cfg = plan_test_config(CustomTintConfig {
+            enabled: true,
+            r: 1.0,
+            g: 0.85,
+            b: 0.70,
+        });
+        assert!(plan_custom_mhc2_install_for_monitor(&sdr, &cfg, |_| false).is_none());
+
+        // HDR but tint == expected output (unity gains at the current Kelvin): the
+        // coordinator would emit the plain bank key, so no custom install is needed.
+        let mut neutral = plan_test_monitor(true);
+        neutral.current_kelvin = 6500;
+        let unity = plan_test_config(CustomTintConfig {
+            enabled: true,
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+        });
+        assert!(plan_custom_mhc2_install_for_monitor(&neutral, &unity, |_| false).is_none());
+    }
+
+    #[test]
+    fn custom_mhc2_plan_for_profile_composes_monitor_tint_and_offset() {
+        let mon = plan_test_monitor(true);
+        let status = DaemonStatus {
+            version: "0.1.0".to_string(),
+            active_source: "scheduled".to_string(),
+            solar_phase: lumos_core::schedule::SolarPhase::Day,
+            next_event: None,
+            pause_remaining_secs: None,
+            extended_gamma_unlocked: false,
+            hdr_profiles_installed: true,
+            hotkey_errors: Default::default(),
+            monitors: vec![mon],
+        };
+        let mut cfg = plan_test_config(CustomTintConfig {
+            enabled: true,
+            r: 0.9,
+            g: 0.8,
+            b: 0.5,
+        });
+        cfg.monitors.get_mut("HDR_1").unwrap().brightness_offset = -5;
+        let profile = ProfileConfig {
+            kelvin: 3600,
+            software_brightness: 85,
+            hardware_brightness: None,
+            tint_rgb: Some([1.0, 0.85, 0.70]),
+        };
+
+        let plan = plan_custom_mhc2_install_for_profile(Some(&status), &cfg, &profile, |_| false)
+            .expect("tinted profile on HDR must produce an install plan");
+        assert_eq!(plan.key, CustomMhc2Key::from_state([0.9, 0.68, 0.35], 0.80));
     }
 }

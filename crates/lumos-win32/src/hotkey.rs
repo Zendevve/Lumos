@@ -83,8 +83,36 @@ pub fn normalize_hotkey_string(raw: &str) -> String {
         .join("+")
 }
 
+/// Modifier tokens a [`HotkeyAction`] binding must contain (matched case-insensitively).
+const HOTKEY_MODIFIER_TOKENS: [&str; 7] =
+    ["ctrl", "control", "alt", "shift", "meta", "win", "windows"];
+
 /// Parses a single configured shortcut string after normalizing modifier aliases.
+///
+/// Bare single keys (e.g. `F5`) are rejected here, not only in UI capture, so
+/// CLI/config patch paths cannot register modifier-less global hotkeys. Callers
+/// keep handling the empty-string unbind case before invoking this parser.
 pub fn parse_hotkey_binding(raw: &str) -> Result<HotKey, String> {
+    let tokens: Vec<&str> = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_modifier = |tok: &str| {
+        HOTKEY_MODIFIER_TOKENS
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(tok))
+    };
+    if !tokens.iter().any(|t| is_modifier(t)) {
+        return Err(format!(
+            "invalid hotkey '{raw}': requires a modifier (e.g. Ctrl+Alt+P)"
+        ));
+    }
+    if !tokens.iter().any(|t| !is_modifier(t)) {
+        return Err(format!(
+            "invalid hotkey '{raw}': requires a modifier and a key (e.g. Ctrl+Alt+P)"
+        ));
+    }
     let normalized = normalize_hotkey_string(raw);
     HotKey::from_str(&normalized).map_err(|e| format!("invalid hotkey '{raw}': {e}"))
 }
@@ -275,6 +303,33 @@ mod tests {
                 .iter()
                 .any(|(a, r)| *a == HotkeyAction::TempCooler && r.is_ok())
         );
+    }
+
+    #[test]
+    fn parse_hotkey_binding_rejects_bare_keys_without_modifier() {
+        for bare in ["F5", "Ctrl", "P", "f5"] {
+            let err = match parse_hotkey_binding(bare) {
+                Ok(hk) => panic!("bare binding '{bare}' must be rejected, parsed as {hk}"),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains("requires a modifier"),
+                "bare binding '{bare}' error must mention modifier requirement, got: {err}"
+            );
+        }
+        for combo in [
+            "Ctrl+F5",
+            "Win+L",
+            "Alt+F4",
+            "Shift+F5",
+            "Meta+P",
+            "Control+P",
+        ] {
+            assert!(
+                parse_hotkey_binding(combo).is_ok(),
+                "modifier combo '{combo}' must parse"
+            );
+        }
     }
 
     #[test]

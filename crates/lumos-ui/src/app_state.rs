@@ -165,11 +165,13 @@ impl UiSharedState {
             UiBridgeEvent::HdrModeChanged {
                 monitor_id,
                 hdr_active,
+                acm_active,
             } => {
                 if let Some(status) = self.status.as_mut()
                     && let Some(mon) = status.monitors.iter_mut().find(|m| m.id == monitor_id)
                 {
                     mon.hdr_active = hdr_active;
+                    mon.acm_active = acm_active;
                 }
                 cx.notify();
             }

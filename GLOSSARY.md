@@ -33,7 +33,7 @@ Correlated color temperature along the Planckian locus expressed in Kelvin (`100
 _Avoid_: Warmth, blue-light filter, color shift
 
 **Custom Tint**:
-An explicit per-channel RGB gain multiplier (`0.0–1.0`) that scales a monitor's output or replaces a Preset Profile's Kelvin-derived color multiplier.
+An explicit per-channel RGB gain multiplier (`0.0–1.0`). A Monitor's Custom Tint _multiplies_ the resolved color (Master/scheduled or Preset Profile output). Distinctly, a Preset Profile's optional `tint_rgb` _replaces_ its Kelvin-derived color multiplier before the Monitor's Custom Tint multiplies on top of it.
 _Avoid_: Color filter, hue, ICC tint
 
 **Software Brightness**:

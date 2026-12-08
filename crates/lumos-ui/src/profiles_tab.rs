@@ -14,8 +14,9 @@ use gpui_kit::gpui::{
 };
 use lumos_core::color::kelvin_to_rgb;
 use lumos_core::config::{
-    AppRule, AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, LumosConfig, ProfileConfig,
-    canonical_builtin_profile_name, default_builtin_profile,
+    AppRule, AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, LumosConfig, MonitorConfig,
+    ProfileConfig, canonical_builtin_profile_name, clamp_brightness_offset,
+    default_builtin_profile,
 };
 use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, UpdateConfigParams};
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -503,13 +504,93 @@ pub fn has_advanced_color_targets(
 }
 
 /// Returns `Some(key)` when `profile` uses `tint_rgb` on an HDR/ACM/`MHC2` setup and its `.icm` is not installed yet.
+///
+/// The coordinator composes the runtime custom key per Monitor as
+/// `profile_tint_rgb x Monitor Custom Tint` with Software Brightness shifted by that
+/// Monitor's `brightness_offset`, so this mirrors that composition for each advanced
+/// (`HDR`/`ACM` per status, or explicit `Mhc2` backend per config) Monitor and returns
+/// the first composed key whose file is not installed yet.
 pub fn custom_mhc2_key_needing_install_with(
     status: Option<&DaemonStatus>,
     config: Option<&LumosConfig>,
     profile: &ProfileConfig,
-    is_installed: impl FnOnce(&str) -> bool,
+    is_installed: impl Fn(&str) -> bool,
 ) -> Option<CustomMhc2Key> {
     if !has_advanced_color_targets(status, config) {
+        return None;
+    }
+    let tint = profile.tint_rgb?;
+    let sanitized_tint = [
+        clamp_tint_channel(tint[0]),
+        clamp_tint_channel(tint[1]),
+        clamp_tint_channel(tint[2]),
+    ];
+    let base_sw = (f32::from(profile.software_brightness) / 100.0).clamp(0.1, 1.0);
+
+    let compose_for = |mon_cfg: Option<&MonitorConfig>| -> CustomMhc2Key {
+        let (rgb, sw) = match mon_cfg {
+            Some(cfg) => {
+                let rgb = if cfg.custom_tint.enabled {
+                    [
+                        clamp_tint_channel(
+                            sanitized_tint[0] * clamp_tint_channel(cfg.custom_tint.r),
+                        ),
+                        clamp_tint_channel(
+                            sanitized_tint[1] * clamp_tint_channel(cfg.custom_tint.g),
+                        ),
+                        clamp_tint_channel(
+                            sanitized_tint[2] * clamp_tint_channel(cfg.custom_tint.b),
+                        ),
+                    ]
+                } else {
+                    sanitized_tint
+                };
+                let sw = (base_sw + clamp_brightness_offset(cfg.brightness_offset) as f32 / 100.0)
+                    .clamp(0.1, 1.0);
+                (rgb, sw)
+            }
+            None => (sanitized_tint, base_sw),
+        };
+        CustomMhc2Key::from_state(rgb, sw)
+    };
+
+    let mon_cfg_for = |monitor_id: &str| config.and_then(|c| c.monitors.get(monitor_id));
+    let uses_mhc2 = |monitor_id: &str, advanced: bool| {
+        advanced
+            || mon_cfg_for(monitor_id).is_some_and(|c| c.backend_override == BackendOverride::Mhc2)
+    };
+
+    let mut saw_candidate = false;
+    if let Some(st) = status {
+        for mon in &st.monitors {
+            if !uses_mhc2(&mon.id, mon.color_mode().is_advanced()) {
+                continue;
+            }
+            saw_candidate = true;
+            let key = compose_for(mon_cfg_for(&mon.id));
+            if !is_installed(&key.filename()) {
+                return Some(key);
+            }
+        }
+    }
+    // Config-only Monitors (offline entries with an explicit MHC2 backend) not in status.
+    if let Some(cfg) = config {
+        for (id, mon_cfg) in &cfg.monitors {
+            if mon_cfg.backend_override != BackendOverride::Mhc2 {
+                continue;
+            }
+            if status.is_some_and(|st| st.monitors.iter().any(|m| &m.id == id)) {
+                continue;
+            }
+            saw_candidate = true;
+            let key = compose_for(Some(mon_cfg));
+            if !is_installed(&key.filename()) {
+                return Some(key);
+            }
+        }
+    }
+
+    if saw_candidate {
         return None;
     }
     let key = custom_mhc2_key_for_profile(profile)?;
@@ -2889,5 +2970,30 @@ mod tests {
             ),
             Some(expected_key)
         );
+
+        // Coordinator composition: Monitor Custom Tint multiplies the profile tint and
+        // brightness_offset shifts Software Brightness, so the needed key must differ
+        // from the profile-only key ([1.0,0.85,0.70] @ 85% -> [0.9,0.68,0.35] @ 80%).
+        let mut composed_cfg = mhc2_cfg.clone();
+        let mon_cfg = composed_cfg.monitors.get_mut("SDR_1").expect("SDR_1 cfg");
+        mon_cfg.brightness_offset = -5;
+        mon_cfg.custom_tint = CustomTintConfig {
+            enabled: true,
+            r: 0.9,
+            g: 0.8,
+            b: 0.5,
+        };
+        let composed_key = custom_mhc2_key_needing_install_with(
+            Some(&sdr_status),
+            Some(&composed_cfg),
+            tinted,
+            |_| false,
+        )
+        .expect("composed custom key needed");
+        assert_eq!(
+            composed_key,
+            CustomMhc2Key::from_state([0.9, 0.68, 0.35], 0.80)
+        );
+        assert_ne!(composed_key, expected_key);
     }
 }
