@@ -3,6 +3,7 @@
 //! and Extended Gamma Range UAC unlock.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
@@ -158,11 +159,25 @@ pub enum HotkeysTabKeyResult {
     },
 }
 
+/// How long a **Reset All Settings** arm stays actionable before it lapses.
+pub const RESET_ALL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Outcome of a Reset All Settings click in the two-step inline confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetAllClickOutcome {
+    /// First click (or first click after expiry/disarm): confirmation is armed.
+    Armed,
+    /// Second click inside the confirmation window: execute the reset.
+    Execute,
+}
+
 /// State machine for interactive shortcut capture in the Hotkeys & System tab.
 #[derive(Debug, Default)]
 pub struct HotkeysTabState {
     capturing_slot: Option<HotkeySlot>,
     capture_hint: Option<(String, bool)>,
+    reset_all_armed_at: Option<Instant>,
+    reset_all_generation: u64,
 }
 
 impl HotkeysTabState {
@@ -202,6 +217,58 @@ impl HotkeysTabState {
 
     pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
         self.capture_hint = Some((msg.into(), is_error));
+    }
+
+    /// Registers a Reset All Settings click against the two-step confirmation:
+    /// the first click arms, a second click within
+    /// [`RESET_ALL_CONFIRM_TIMEOUT`] executes, and a click after the window
+    /// has lapsed re-arms instead of executing.
+    pub fn click_reset_all(&mut self, now: Instant) -> ResetAllClickOutcome {
+        if self.is_reset_all_armed(now) {
+            self.reset_all_armed_at = None;
+            self.reset_all_generation += 1;
+            ResetAllClickOutcome::Execute
+        } else {
+            self.reset_all_armed_at = Some(now);
+            self.reset_all_generation += 1;
+            ResetAllClickOutcome::Armed
+        }
+    }
+
+    /// Whether the Reset All Settings confirmation is currently armed at `now`.
+    #[must_use]
+    pub fn is_reset_all_armed(&self, now: Instant) -> bool {
+        self.reset_all_armed_at.is_some_and(|armed_at| {
+            now.saturating_duration_since(armed_at) < RESET_ALL_CONFIRM_TIMEOUT
+        })
+    }
+
+    /// Disarms the Reset All Settings confirmation (cancel, window blur, or
+    /// leaving the tab). Returns `true` when a confirmation was pending.
+    pub fn disarm_reset_all(&mut self) -> bool {
+        if self.reset_all_armed_at.take().is_some() {
+            self.reset_all_generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Generation token identifying the current arm, for timeout timers: a
+    /// timer scheduled for an older arm must not disarm a newer one.
+    #[must_use]
+    pub fn reset_all_generation(&self) -> u64 {
+        self.reset_all_generation
+    }
+
+    /// Disarms only when `generation` still identifies the pending arm.
+    /// Returns `true` when the confirmation was disarmed.
+    pub fn disarm_reset_all_if_generation(&mut self, generation: u64) -> bool {
+        if generation == self.reset_all_generation {
+            self.disarm_reset_all()
+        } else {
+            false
+        }
     }
 
     pub fn handle_keystroke(&mut self, keystroke: &Keystroke) -> HotkeysTabKeyResult {
@@ -418,7 +485,7 @@ pub fn slot_error(status: Option<&DaemonStatus>, slot: HotkeySlot) -> Option<&st
 
 pub use lumos_core::config_intent::{
     build_ddcci_eeprom_delta_patch, build_ddcci_eeprom_interval_patch, build_ddcci_enabled_patch,
-    build_gamma_watchdog_interval_patch, build_restore_gamma_on_exit_patch,
+    build_gamma_watchdog_interval_patch, build_reset_all_patch, build_restore_gamma_on_exit_patch,
 };
 
 pub(crate) struct HotkeysTabProps<'a> {
@@ -446,6 +513,8 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_set_ddcci_delta: fn(&mut V, u8, &mut Window, &mut Context<V>),
     pub on_set_ddcci_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
     pub on_unlock_gamma: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_reset_all: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_cancel_reset_all: fn(&mut V, &mut Window, &mut Context<V>),
 }
 
 pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
@@ -462,6 +531,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
 
     let capturing_slot = props.state.capturing_slot();
     let capture_hint = props.state.capture_hint();
+    let reset_all_armed = props.state.is_reset_all_armed(Instant::now());
 
     let (reset_style, reset_border) = icon_surface_variant(false, cx);
     let unlocked =
@@ -773,6 +843,13 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let on_set_ddcci_delta = cb.on_set_ddcci_delta;
     let on_set_ddcci_interval = cb.on_set_ddcci_interval;
     let on_unlock_gamma = cb.on_unlock_gamma;
+    let on_reset_all = cb.on_reset_all;
+    let on_cancel_reset_all = cb.on_cancel_reset_all;
+    let (danger_style, danger_border) = if reset_all_armed {
+        pill_button_variant(true, Some(theme::status_alert()), cx)
+    } else {
+        pill_button_variant(false, None, cx)
+    };
 
     let watchdog_chips: Vec<_> = [0u64, 2, 5, 10, 30]
         .into_iter()
@@ -1333,6 +1410,99 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                         ),
                 ),
         )
+        // 3. Danger Zone Card: reset all settings behind inline two-step confirmation
+        .child(
+            div()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::status_alert())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme::status_alert())
+                                .child("Danger Zone"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Reset every setting to factory defaults — custom profiles, App Rules, per-monitor calibration, hotkey bindings, and schedule. This cannot be undone."),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                .when(reset_all_armed, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::status_alert())
+                            .child(format!(
+                                "Click Confirm Reset within {} seconds to erase all settings. Cancelling or clicking away aborts.",
+                                RESET_ALL_CONFIRM_TIMEOUT.as_secs()
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!reset_all_armed, |this| {
+                            this.child(
+                                Button::new("dash-sys-reset-all")
+                                    .compact()
+                                    .small()
+                                    .custom(danger_style)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .icon(IconName::TriangleAlert)
+                                    .label("Reset All Settings")
+                                    .disabled(config.is_none())
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_reset_all(this, window, cx);
+                                    })),
+                            )
+                        })
+                        .when(reset_all_armed, |this| {
+                            this.child(
+                                Button::new("dash-sys-reset-all-confirm")
+                                    .compact()
+                                    .small()
+                                    .custom(danger_style)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .icon(IconName::TriangleAlert)
+                                    .label("Confirm Reset All")
+                                    .disabled(config.is_none())
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_reset_all(this, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dash-sys-reset-all-cancel")
+                                    .compact()
+                                    .small()
+                                    .custom(reset_style)
+                                    .border_1()
+                                    .border_color(reset_border)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_cancel_reset_all(this, window, cx);
+                                    })),
+                            )
+                        }),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -1557,6 +1727,62 @@ mod tests {
         let reset = HotkeySlot::build_reset_defaults_patch();
         assert_eq!(reset["hotkeys"]["toggle_pause"], "Ctrl+Alt+P");
         assert_eq!(reset["hotkeys"]["brightness_down"], "Ctrl+Alt+Left");
+    }
+
+    #[test]
+    fn reset_all_two_step_confirm_arms_then_executes_within_timeout() {
+        let mut state = HotkeysTabState::new();
+        let t0 = Instant::now();
+
+        assert!(!state.is_reset_all_armed(t0));
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+        assert!(state.is_reset_all_armed(t0));
+        assert!(state.is_reset_all_armed(t0 + RESET_ALL_CONFIRM_TIMEOUT - Duration::from_secs(1)));
+
+        let execute_at = t0 + Duration::from_secs(2);
+        assert_eq!(
+            state.click_reset_all(execute_at),
+            ResetAllClickOutcome::Execute
+        );
+        assert!(!state.is_reset_all_armed(execute_at));
+    }
+
+    #[test]
+    fn reset_all_click_after_timeout_rearms_instead_of_executing() {
+        let mut state = HotkeysTabState::new();
+        let t0 = Instant::now();
+
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+        assert!(!state.is_reset_all_armed(t0 + RESET_ALL_CONFIRM_TIMEOUT));
+
+        let late = t0 + RESET_ALL_CONFIRM_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(state.click_reset_all(late), ResetAllClickOutcome::Armed);
+        assert!(state.is_reset_all_armed(late));
+        assert_eq!(
+            state.click_reset_all(late + Duration::from_secs(1)),
+            ResetAllClickOutcome::Execute
+        );
+    }
+
+    #[test]
+    fn reset_all_disarm_prevents_execution_and_stale_timer_cannot_disarm_new_arm() {
+        let mut state = HotkeysTabState::new();
+        let t0 = Instant::now();
+
+        // Blur/cancel disarm: the next click must arm afresh, never execute.
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+        assert!(state.disarm_reset_all());
+        assert!(!state.is_reset_all_armed(t0));
+        assert!(!state.disarm_reset_all());
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+
+        // A timer captured for an earlier arm must not disarm a later arm.
+        let stale_generation = state.reset_all_generation() - 1;
+        assert!(!state.disarm_reset_all_if_generation(stale_generation));
+        assert!(state.is_reset_all_armed(t0));
+        let generation = state.reset_all_generation();
+        assert!(state.disarm_reset_all_if_generation(generation));
+        assert!(!state.is_reset_all_armed(t0));
     }
 
     #[test]
