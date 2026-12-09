@@ -1,0 +1,12 @@
+PackageIdentifier: Lumos.Lumos
+PackageVersion: 0.4.0
+MinimumOSVersion: 10.0.19041.0
+InstallerType: portable
+Scope: user
+InstallerUrl: https://github.com/Zendevve/Lumos/releases/download/v0.4.0/lumos-0.4.0-windows-x64.zip
+InstallerSha256: 5F5E3D16BE18AD5CC5379391E152CB576EBFDCE0E7A367B9C1302FAB550F0275
+NestedInstallerFiles:
+  - RelativeFilePath: lumos.exe
+    PortableCommandAlias: lumos
+ManifestType: installer
+ManifestVersion: 1.6.0
