@@ -259,7 +259,7 @@ pub fn create_default_tray_icon() -> Result<Icon, Win32Error> {
 #[must_use]
 pub fn ui_launch_args(target: UiWakeTarget) -> &'static [&'static str] {
     match target {
-        UiWakeTarget::Flyout => &["--ui"],
+        UiWakeTarget::Flyout | UiWakeTarget::ToggleFlyout => &["--ui"],
         UiWakeTarget::Dashboard => &["--ui", "--dashboard"],
     }
 }
@@ -274,6 +274,17 @@ pub fn launch_ui_process() -> Result<(), Win32Error> {
 /// or signals an already-running `--ui` process to open and focus its Dashboard window.
 pub fn launch_dashboard_process() -> Result<(), Win32Error> {
     launch_ui_surface(UiWakeTarget::Dashboard)
+}
+
+/// Toggles the Flyout via the toggle-window hotkey: signals an existing
+/// `--ui` process to hide/show itself, or launches a fresh Flyout when no
+/// UI process is running.
+pub fn toggle_ui_process() -> Result<(), Win32Error> {
+    crate::flyout::allow_ui_foreground_activation(None);
+    if crate::ui_instance::try_signal_existing_ui_for(UiWakeTarget::ToggleFlyout) {
+        return Ok(());
+    }
+    launch_ui_surface(UiWakeTarget::Flyout)
 }
 
 fn launch_ui_surface(target: UiWakeTarget) -> Result<(), Win32Error> {

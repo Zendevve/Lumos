@@ -9,7 +9,7 @@ use lumos_core::color_backend::{
     ColorBackendFacts, RgbGainCapabilities, RgbGainPercent, select_color_backend,
     skipped_color_backend,
 };
-use lumos_core::config::{BackendOverride, LumosConfig};
+use lumos_core::config::{BackendOverride, LumosConfig, ProfileConfig};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus,
     PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
@@ -27,7 +27,9 @@ use lumos_display::{DisplayBackend, DisplayCommand, MonitorId, MonitorInfo};
 use lumos_win32::host::{Win32Control, Win32Event, Win32HostHandle};
 use lumos_win32::hotkey::HotkeyAction;
 use lumos_win32::pipe::IncomingRpc;
-use lumos_win32::tray::{TrayAction, TrayStateUpdate, launch_dashboard_process, launch_ui_process};
+use lumos_win32::tray::{
+    TrayAction, TrayStateUpdate, launch_dashboard_process, launch_ui_process, toggle_ui_process,
+};
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -1378,8 +1380,53 @@ impl Coordinator {
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
         let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
         let mut interactive = InteractiveHwMode::None;
+        let mut gain_interactive = false;
+        let mut allow_scheduled_hw = false;
 
         match action {
+            HotkeyAction::ToggleWindow => {
+                if let Err(err) = toggle_ui_process() {
+                    warn!(error = %err, "Failed to toggle Lumos UI process");
+                }
+                return;
+            }
+            HotkeyAction::ResetOffset => {
+                self.state_machine.reset_offset();
+                for mon in &mut self.monitors {
+                    mon.pending_hw_commit = None;
+                }
+                allow_scheduled_hw = true;
+            }
+            HotkeyAction::QuickProfileCycle => {
+                let Some(name) = self
+                    .config
+                    .next_profile_in_cycle(self.state_machine.active_profile.as_deref())
+                else {
+                    warn!("Quick profile cycle has no profiles to activate");
+                    return;
+                };
+                match self.config.resolve_profile(&name) {
+                    Some(prof) => {
+                        self.state_machine.apply_profile(name);
+                        (interactive, gain_interactive) = profile_activation_interactive(&prof);
+                    }
+                    None => warn!(profile = %name, "Quick profile cycle target is unknown; no-op"),
+                }
+            }
+            HotkeyAction::ActivateProfile => {
+                // Parameter resolved from live config at dispatch time (see
+                // `HotkeyAction::ActivateProfile` in lumos-win32).
+                let name = self.config.hotkeys.activate_profile_name.trim().to_owned();
+                match self.config.resolve_profile(&name) {
+                    Some(prof) => {
+                        self.state_machine.apply_profile(name);
+                        (interactive, gain_interactive) = profile_activation_interactive(&prof);
+                    }
+                    None => {
+                        warn!(profile = %name, "Activate-profile hotkey name is empty or unknown; no-op")
+                    }
+                }
+            }
             HotkeyAction::TogglePause => {
                 let next_mode = if self.state_machine.pause.is_some() {
                     PauseMode::None
@@ -1509,7 +1556,7 @@ impl Coordinator {
             }
         }
 
-        self.reconcile_monitors_inner(false, false, interactive, false);
+        self.reconcile_monitors_inner(false, allow_scheduled_hw, interactive, gain_interactive);
         self.sync_tray_and_events();
 
         if self.config.general.show_hotkey_osd {
@@ -1555,6 +1602,7 @@ impl Coordinator {
             LumosCommand::SetPause(params) => self.rpc_set_pause(params),
             LumosCommand::ApplyProfile(params) => self.rpc_apply_profile(params),
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
+            LumosCommand::ResetOffset => self.rpc_reset_offset(),
             LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
             LumosCommand::Shutdown => {
@@ -1660,6 +1708,16 @@ impl Coordinator {
             mon.pending_hw_commit = None;
         }
         self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, gain_interactive);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    fn rpc_reset_offset(&mut self) -> Result<Value, RpcError> {
+        self.state_machine.reset_offset();
+        for mon in &mut self.monitors {
+            mon.pending_hw_commit = None;
+        }
+        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -1876,6 +1934,18 @@ impl Coordinator {
     }
 }
 
+/// Interactive write modes for a manual Preset Profile activation
+/// (Master-level hardware commit + RGB-gain interactivity), shared by the
+/// RPC and hotkey activation paths.
+fn profile_activation_interactive(prof: &ProfileConfig) -> (InteractiveHwMode<'static>, bool) {
+    let interactive = if prof.hardware_brightness.is_some() {
+        InteractiveHwMode::MasterCommit
+    } else {
+        InteractiveHwMode::None
+    };
+    (interactive, prof.hardware_rgb_gain.is_some())
+}
+
 /// Pure OSD Toast decision: which outcome (if any) a hotkey action produced,
 /// by comparing primary-monitor snapshots from before/after the action.
 fn hotkey_osd_outcome(
@@ -1896,6 +1966,17 @@ fn hotkey_osd_outcome(
         HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
             (after.1 != before.1).then_some(HotkeyOsdOutcome::Brightness { percent: after.1 })
         }
+        HotkeyAction::ResetOffset => (after != before).then_some(HotkeyOsdOutcome::ResetOffset),
+        HotkeyAction::QuickProfileCycle | HotkeyAction::ActivateProfile => {
+            if after.0 != before.0 {
+                Some(HotkeyOsdOutcome::Temperature { kelvin: after.0 })
+            } else if after.1 != before.1 {
+                Some(HotkeyOsdOutcome::Brightness { percent: after.1 })
+            } else {
+                None
+            }
+        }
+        HotkeyAction::ToggleWindow => None,
     }
 }
 
@@ -3233,6 +3314,7 @@ mod tests {
             temp_cooler: String::new(),
             brightness_up: String::new(),
             brightness_down: String::new(),
+            ..HotkeysConfig::default()
         })
         .expect("claim F16 via external LumosHotkeys");
         assert!(ext_errs.is_empty());
@@ -3245,6 +3327,7 @@ mod tests {
             temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
             brightness_up: "".to_string(),
             brightness_down: "".to_string(),
+            ..HotkeysConfig::default()
         };
 
         let backend = Arc::new(MockDisplayBackend::with_monitors(vec![test_mon(
@@ -3369,6 +3452,190 @@ mod tests {
         assert_eq!(st_after.hotkey_errors, errored.hotkey_errors);
 
         drop(external_hotkeys);
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_hotkey_actions_cycle_activate_and_reset_offset_only() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.schedule_hardware_brightness = false;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.hotkeys.activate_profile_name = "darkroom".to_string();
+
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![test_mon(
+            false, false,
+        )]));
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_new_hotkeys_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        async fn status(rpc_tx: &mpsc::Sender<IncomingRpc>) -> DaemonStatus {
+            serde_json::from_value(call_rpc(rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap()
+        }
+        async fn settle() {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        // Quick-profile-cycle: None -> warm -> reading (canonical order).
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::QuickProfileCycle))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualProfile {
+                name: "warm".to_string()
+            }
+        );
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::QuickProfileCycle))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualProfile {
+                name: "reading".to_string()
+            }
+        );
+
+        // Parameterized activate-profile resolves its name from live config.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ActivateProfile))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualProfile {
+                name: "darkroom".to_string()
+            }
+        );
+
+        // Manual temp step cancels the profile into a master interactive offset.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempWarmer))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualInteractive
+        );
+
+        // Reset-offset hotkey clears the offset, back to schedule.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ResetOffset))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
+        // Reset-offset preserves Pause: offset set under pause, reset, resume
+        // must land on Scheduled (not ManualInteractive).
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempWarmer))
+            .unwrap();
+        settle().await;
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ResetOffset))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualPause
+        );
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
+        // ResetOffset RPC performs the same offset-only clear.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempCooler))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualInteractive
+        );
+        call_rpc(&rpc_tx, LumosCommand::ResetOffset).await.unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
+        // Unknown activate-profile name is a warned no-op.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "hotkeys": { "activate_profile_name": "no_such_profile" }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ActivateProfile))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3968,6 +4235,31 @@ mod tests {
         assert_eq!(
             hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (3400, 35), false),
             Some(HotkeyOsdOutcome::Resumed { kelvin: 3400 })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ResetOffset, (3400, 80), (6500, 80), false),
+            Some(HotkeyOsdOutcome::ResetOffset)
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ResetOffset, (6500, 80), (6500, 80), false),
+            None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::QuickProfileCycle,
+                (6500, 80),
+                (3200, 80),
+                false
+            ),
+            Some(HotkeyOsdOutcome::Temperature { kelvin: 3200 })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ActivateProfile, (6500, 80), (6500, 80), false),
+            None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ToggleWindow, (6500, 80), (6500, 80), false),
+            None
         );
     }
 }

@@ -539,7 +539,29 @@ pub(crate) fn handle_wake_target(
     match target {
         UiWakeTarget::Flyout => open_or_focus_flyout(shared, cx),
         UiWakeTarget::Dashboard => open_or_focus_dashboard(shared, cx),
+        UiWakeTarget::ToggleFlyout => toggle_flyout(shared, cx),
     }
+}
+
+/// Toggles Flyout visibility for the toggle-window hotkey: hides instantly
+/// (ADR-0008, no animation) when visible, otherwise shows/focuses it.
+pub(crate) fn toggle_flyout(shared: &Entity<UiSharedState>, cx: &mut App) {
+    let (visible, existing) = {
+        let s = shared.read(cx);
+        (
+            s.lifecycle.flyout_visible(),
+            s.flyout_window.zip(s.flyout_view.clone()),
+        )
+    };
+    if visible && let Some((wh, view)) = existing {
+        let _ = wh.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.hide_to_idle_grace(window, cx);
+            });
+        });
+        return;
+    }
+    open_or_focus_flyout(shared, cx);
 }
 
 pub(crate) fn open_or_focus_flyout(shared: &Entity<UiSharedState>, cx: &mut App) {
@@ -774,8 +796,15 @@ fn complete_idle_teardown(generation: u64, shared: &Entity<UiSharedState>, cx: &
                     .lifecycle
                     .abort_teardown_for_wake(UiWakeTarget::Dashboard);
             }
+            if pending_wakes.toggle_flyout {
+                state
+                    .lifecycle
+                    .abort_teardown_for_wake(UiWakeTarget::ToggleFlyout);
+            }
         });
-        if pending_wakes.flyout {
+        if pending_wakes.toggle_flyout {
+            toggle_flyout(shared, cx);
+        } else if pending_wakes.flyout {
             open_or_focus_flyout(shared, cx);
         }
         if pending_wakes.dashboard {

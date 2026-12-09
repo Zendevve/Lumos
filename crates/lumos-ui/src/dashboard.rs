@@ -1749,6 +1749,28 @@ impl LumosDashboardView {
         self.apply_hotkey_binding_patch(slot, String::new(), slot.build_patch(""), cx);
     }
 
+    fn on_set_activate_profile_name(
+        &mut self,
+        name: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.hotkeys_tab.set_notice(
+            format!("Activate-profile shortcut will apply '{name}'"),
+            false,
+        );
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.hotkeys.activate_profile_name = name.trim().to_owned();
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_hotkey_activate_profile_name_patch(&name),
+            cx,
+        );
+    }
+
     fn on_reset_hotkeys_defaults(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.hotkeys_tab.cancel_capture();
         self.hotkeys_tab
@@ -1944,6 +1966,7 @@ impl LumosDashboardView {
                 on_begin_capture: Self::on_begin_hotkey_capture,
                 on_cancel_capture: Self::on_cancel_hotkey_capture,
                 on_clear_slot: Self::on_clear_hotkey_slot,
+                on_set_activate_profile_name: Self::on_set_activate_profile_name,
                 on_reset_hotkeys: Self::on_reset_hotkeys_defaults,
                 on_toggle_autostart: Self::on_toggle_autostart,
                 on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
