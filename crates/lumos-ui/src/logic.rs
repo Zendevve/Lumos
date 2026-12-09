@@ -94,9 +94,7 @@ impl TargetSelection {
 /// Whether the config blocks DDC/CI for this monitor (#49).
 #[must_use]
 pub fn monitor_block_ddcci(config: Option<&LumosConfig>, monitor_id: &str) -> bool {
-    config
-        .and_then(|c| c.monitors.get(monitor_id))
-        .is_some_and(|m| m.block_ddcci)
+    config.is_some_and(|c| c.monitor_block_ddcci(monitor_id))
 }
 
 /// Whether this monitor is hidden from Flyout/Dashboard lists (#49).
@@ -150,23 +148,12 @@ pub fn hidden_monitors<'a>(
 /// live friendly name (status) > saved config `friendly_name` > Monitor ID.
 #[must_use]
 pub fn monitor_display_name_for(monitor: &MonitorStatus, config: Option<&LumosConfig>) -> String {
-    let mon_cfg = config.and_then(|c| c.monitors.get(&monitor.id));
-    if let Some(name) = mon_cfg
-        .map(|c| c.display_name.trim())
-        .filter(|n| !n.is_empty())
-    {
-        return name.to_owned();
+    match config.and_then(|c| c.monitors.get(&monitor.id)) {
+        Some(mc) => mc.effective_display_name(&monitor.friendly_name, &monitor.id),
+        None => {
+            MonitorConfig::default().effective_display_name(&monitor.friendly_name, &monitor.id)
+        }
     }
-    if !monitor.friendly_name.trim().is_empty() {
-        return monitor.friendly_name.clone();
-    }
-    if let Some(name) = mon_cfg
-        .map(|c| c.friendly_name.trim())
-        .filter(|n| !n.is_empty())
-    {
-        return name.to_owned();
-    }
-    monitor.id.clone()
 }
 
 /// Hardware or software dimming channel for the brightness slider.
@@ -719,22 +706,14 @@ pub fn is_status_paused(status: &DaemonStatus) -> bool {
         || parse_pause_like_source(&status.active_source).is_some()
 }
 
-/// Returns `true` when a manual temperature/brightness offset is effectively
-/// active (master interactive override, or any per-monitor independent
-/// override), which gates the Flyout reset-offset chip.
+/// Returns `true` when a manual temperature/brightness offset is stored
+/// in the daemon state machine (`StateMachine::has_manual_offset`, mirrored
+/// into [`DaemonStatus::has_manual_offset`]), which gates the Flyout
+/// reset-offset chip. Keying on stored presence — not the resolved source —
+/// keeps the chip visible when Pause masks an offset stored underneath it.
 #[must_use]
 pub fn manual_offset_active(status: &DaemonStatus) -> bool {
-    fn is_offset(source: &OverrideSource) -> bool {
-        matches!(
-            source,
-            OverrideSource::ManualInteractive | OverrideSource::MonitorIndependent
-        )
-    }
-    is_offset(&status.active_source)
-        || status
-            .monitors
-            .iter()
-            .any(|m| is_offset(&m.override_source))
+    status.has_manual_offset
 }
 
 /// Formats the header status pill label and tone from daemon status.
@@ -1362,6 +1341,7 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: false,
             hotkey_errors: Default::default(),
+            has_manual_offset: false,
             monitors,
         }
     }
@@ -1940,25 +1920,28 @@ mod tests {
     }
 
     #[test]
-    fn manual_offset_active_tracks_interactive_sources_only() {
+    fn manual_offset_active_tracks_stored_offset_not_resolved_source() {
         let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
         let mut status = sample_status(vec![sample_monitor("m1", true, false, false, false)], now);
         assert!(!manual_offset_active(&status));
 
+        // Resolved interactive sources no longer gate the chip by themselves.
         status.active_source = OverrideSource::ManualInteractive;
+        assert!(!manual_offset_active(&status));
+
+        // A stored offset shows the chip even when Pause masks the source.
+        status.has_manual_offset = true;
+        status.active_source = OverrideSource::ManualPause;
+        status.monitors[0].override_source = OverrideSource::ManualPause;
         assert!(manual_offset_active(&status));
 
         status.active_source = OverrideSource::Scheduled;
-        status.monitors[0].override_source = OverrideSource::MonitorIndependent;
-        assert!(manual_offset_active(&status));
-
         status.monitors[0].override_source = OverrideSource::ManualProfile {
             name: "warm".to_string(),
         };
-        assert!(!manual_offset_active(&status));
+        assert!(manual_offset_active(&status));
 
-        status.active_source = OverrideSource::ManualPause;
-        status.monitors[0].override_source = OverrideSource::ManualPause;
+        status.has_manual_offset = false;
         assert!(!manual_offset_active(&status));
     }
 

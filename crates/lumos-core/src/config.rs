@@ -612,6 +612,12 @@ impl LumosConfig {
         })
     }
 
+    /// Returns `true` when DDC/CI is blocked for `monitor_id` (#49).
+    #[must_use]
+    pub fn monitor_block_ddcci(&self, monitor_id: &str) -> bool {
+        self.monitors.get(monitor_id).is_some_and(|m| m.block_ddcci)
+    }
+
     /// Lists the stored profile names flagged `pinned_to_tray`, in config
     /// (BTreeMap) order. Built-in presets appear only once pinned via a
     /// stored `[profiles]` entry.
@@ -1033,6 +1039,21 @@ friendly_name = "Desk"
 
         let bare = MonitorConfig::default();
         assert_eq!(bare.effective_display_name("", "MON_1"), "MON_1");
+    }
+
+    #[test]
+    fn monitor_block_ddcci_helper_reads_the_stored_flag_per_monitor() {
+        let mut cfg = LumosConfig::default();
+        assert!(!cfg.monitor_block_ddcci("MON_1"));
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        assert!(cfg.monitor_block_ddcci("MON_1"));
+        assert!(!cfg.monitor_block_ddcci("OTHER"));
     }
 
     #[test]

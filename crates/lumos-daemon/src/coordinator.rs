@@ -9,7 +9,7 @@ use lumos_core::color_backend::{
     ColorBackendFacts, RgbGainCapabilities, RgbGainPercent, select_color_backend,
     skipped_color_backend,
 };
-use lumos_core::config::{BackendOverride, LumosConfig, ProfileConfig};
+use lumos_core::config::{BackendOverride, LumosConfig, MonitorConfig, ProfileConfig};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
@@ -74,13 +74,22 @@ fn assemble_diagnostics_report(
     monitors: &[(MonitorInfo, ColorBackendKind)],
     backend: &dyn DisplayBackend,
     operation_log: &[String],
+    config: &LumosConfig,
 ) -> DiagnosticsReport {
     DiagnosticsReport {
         monitors: monitors
             .iter()
             .map(|(info, active_backend)| MonitorDiagnostics {
                 monitor_id: info.id.0.clone(),
-                friendly_name: info.friendly_name.clone(),
+                // Rename precedence (#49): user display_name > live friendly
+                // name > saved label > Monitor ID.
+                friendly_name: config.monitors.get(&info.id.0).map_or_else(
+                    || {
+                        MonitorConfig::default()
+                            .effective_display_name(&info.friendly_name, &info.id.0)
+                    },
+                    |c| c.effective_display_name(&info.friendly_name, &info.id.0),
+                ),
                 connection_type: backend.connection_type(info),
                 capabilities_string: backend.capabilities_string(info),
                 active_backend: *active_backend,
@@ -536,9 +545,7 @@ impl Coordinator {
             // Block-DDC (#49): a commit debounced before the block was enabled is dropped.
             let block_ddcci = self
                 .config
-                .monitors
-                .get(&self.monitors[idx].info.id.0)
-                .is_some_and(|c| c.block_ddcci);
+                .monitor_block_ddcci(&self.monitors[idx].info.id.0);
             if interactive_allowed
                 && !block_ddcci
                 && (self.monitors[idx].info.supports_ddcci
@@ -594,9 +601,7 @@ impl Coordinator {
         // Block-DDC (#49): a gain queued before the block was enabled is dropped.
         if self
             .config
-            .monitors
-            .get(&self.monitors[idx].info.id.0)
-            .is_some_and(|c| c.block_ddcci)
+            .monitor_block_ddcci(&self.monitors[idx].info.id.0)
         {
             return;
         }
@@ -832,9 +837,7 @@ impl Coordinator {
             // already folded the hardware target into software brightness.
             let block_ddcci = self
                 .config
-                .monitors
-                .get(&self.monitors[idx].info.id.0)
-                .is_some_and(|c| c.block_ddcci);
+                .monitor_block_ddcci(&self.monitors[idx].info.id.0);
             let hw_capable = !block_ddcci
                 && (self.monitors[idx].info.supports_ddcci
                     || self.monitors[idx].info.supports_wmi_brightness);
@@ -1745,8 +1748,9 @@ impl Coordinator {
             .collect();
         let operation_log: Vec<String> = self.operation_log.iter().cloned().collect();
         let backend = Arc::clone(self.hw_runner.backend());
+        let config = self.config.clone();
         let report = tokio::task::spawn_blocking(move || {
-            assemble_diagnostics_report(&snapshot, &*backend, &operation_log)
+            assemble_diagnostics_report(&snapshot, &*backend, &operation_log, &config)
         })
         .await
         .map_err(|err| RpcError {
@@ -1981,11 +1985,8 @@ impl Coordinator {
                     // friendly > saved label > Monitor ID (EDID fallback).
                     friendly_name: mon_cfg.map_or_else(
                         || {
-                            if m.info.friendly_name.trim().is_empty() {
-                                m.info.id.0.clone()
-                            } else {
-                                m.info.friendly_name.clone()
-                            }
+                            MonitorConfig::default()
+                                .effective_display_name(&m.info.friendly_name, &m.info.id.0)
                         },
                         |c| c.effective_display_name(&m.info.friendly_name, &m.info.id.0),
                     ),
@@ -2052,6 +2053,7 @@ impl Coordinator {
             extended_gamma_unlocked: self.hw_runner.backend().is_extended_gamma_unlocked(),
             hdr_profiles_installed: self.hw_runner.backend().are_hdr_profiles_installed(),
             hotkey_errors: self.hotkey_errors.clone(),
+            has_manual_offset: self.state_machine.has_manual_offset(),
             monitors,
         }
     }
@@ -2897,16 +2899,25 @@ mod tests {
         backend.set_capabilities_string(&mon.id, caps);
         backend.set_connection_type(&mon.id, "HDMI");
 
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            mon.id.0.clone(),
+            MonitorConfig {
+                display_name: "Desk Left".to_owned(),
+                ..MonitorConfig::default()
+            },
+        );
         let report = assemble_diagnostics_report(
             &[(mon.clone(), ColorBackendKind::Gdi)],
             &backend,
             &["2026-12-09T00:00:00Z rescan".to_owned()],
+            &cfg,
         );
 
         assert_eq!(report.monitors.len(), 1);
         let entry = &report.monitors[0];
         assert_eq!(entry.monitor_id, mon.id.0);
-        assert_eq!(entry.friendly_name, mon.friendly_name);
+        assert_eq!(entry.friendly_name, "Desk Left");
         assert_eq!(entry.capabilities_string.as_deref(), Some(caps));
         assert_eq!(entry.connection_type.as_deref(), Some("HDMI"));
         assert_eq!(entry.active_backend, ColorBackendKind::Gdi);

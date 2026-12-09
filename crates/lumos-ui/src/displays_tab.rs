@@ -1544,7 +1544,7 @@ impl DisplaysTabState {
         let backend_override = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
         let hidden_flag = mon_cfg.is_some_and(|c| c.hidden);
         let skip_auto_apply_flag = mon_cfg.is_some_and(|c| c.skip_auto_apply);
-        let block_ddcci_flag = mon_cfg.is_some_and(|c| c.block_ddcci);
+        let block_ddcci_flag = config.is_some_and(|c| c.monitor_block_ddcci(&mon.id));
         let online = config.is_some();
 
         let color_mode = mon.color_mode();
@@ -2454,20 +2454,15 @@ fn monitor_friendly_name(
 }
 
 /// Always-on connection-type label (#49): the daemon-reported DISPLAYCONFIG
-/// output technology, falling back to the brightness channel when the
-/// backend did not report one, else `"Unknown"`.
+/// output technology, else `"Unknown"`. Brightness-protocol names
+/// (`"DDC/CI"` / `"WMI"`) are never synthesized as a connection type.
 #[must_use]
 pub fn connection_label(monitor: &MonitorStatus) -> String {
     let reported = monitor.connection_type.trim();
-    if !reported.is_empty() {
-        return reported.to_owned();
-    }
-    if monitor.supports_ddcci {
-        "DDC/CI".to_owned()
-    } else if monitor.supports_wmi_brightness {
-        "WMI".to_owned()
-    } else {
+    if reported.is_empty() || matches!(reported, "DDC/CI" | "WMI") {
         "Unknown".to_owned()
+    } else {
+        reported.to_owned()
     }
 }
 
@@ -2705,8 +2700,26 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: hdr_installed,
             hotkey_errors: BTreeMap::new(),
+            has_manual_offset: false,
             monitors,
         }
+    }
+
+    #[test]
+    fn connection_label_returns_reported_label_or_unknown_never_protocol_names() {
+        let mut mon = mk_monitor("M1", false, false, true, false);
+        mon.connection_type = String::new();
+        assert_eq!(connection_label(&mon), "Unknown");
+
+        mon.supports_ddcci = false;
+        mon.supports_wmi_brightness = true;
+        assert_eq!(connection_label(&mon), "Unknown");
+
+        mon.connection_type = "HDMI".to_owned();
+        assert_eq!(connection_label(&mon), "HDMI");
+
+        mon.connection_type = "DDC/CI".to_owned();
+        assert_eq!(connection_label(&mon), "Unknown");
     }
 
     #[test]
