@@ -1,0 +1,17 @@
+PackageIdentifier: Lumos.Lumos
+PackageVersion: 0.5.0
+PackageLocale: en-US
+Publisher: Lumos Contributors
+PublisherUrl: https://github.com/Zendevve/Lumos
+PackageName: Lumos
+PackageUrl: https://github.com/Zendevve/Lumos
+License: LicenseRef-Lumos-Proprietary
+ShortDescription: Windows display color temperature, circadian scheduling, and DDC/CI hardware brightness utility
+Tags:
+  - color-temperature
+  - circadian
+  - ddc-ci
+  - brightness
+  - hdr
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
