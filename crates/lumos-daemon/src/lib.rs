@@ -9,7 +9,7 @@ pub mod coordinator;
 pub mod hardware;
 pub mod patch;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -76,23 +76,35 @@ impl Default for DaemonOptions {
     }
 }
 
-/// Resolves `%APPDATA%\Lumos\config.toml` (falling back to user profile or current dir).
+/// Resolves the daemon configuration path through the pure portable
+/// resolver (`lumos_core::config_path`): `LUMOS_CONFIG_PATH` override >
+/// exe-local `lumos.toml` when present > `%APPDATA%\Lumos\config.toml`
+/// chain. Gathers the real env/exe/filesystem facts; with nothing set the
+/// result is byte-identical to the historical AppData default.
 pub fn default_config_path() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA")
-        && !appdata.is_empty()
-    {
-        return PathBuf::from(appdata).join("Lumos").join("config.toml");
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE")
-        && !profile.is_empty()
-    {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Roaming")
-            .join("Lumos")
-            .join("config.toml");
-    }
-    PathBuf::from("lumos-config.toml")
+    use lumos_core::config_path::{
+        CONFIG_PATH_ENV_VAR, ConfigPathFacts, PORTABLE_CONFIG_FILE_NAME, resolve_config_path,
+    };
+
+    let env_override = std::env::var_os(CONFIG_PATH_ENV_VAR).map(PathBuf::from);
+    let env_override_is_dir = env_override.as_ref().is_some_and(|p| p.is_dir());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let exe_local_present = exe_dir
+        .as_ref()
+        .is_some_and(|dir| dir.join(PORTABLE_CONFIG_FILE_NAME).is_file());
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+
+    resolve_config_path(ConfigPathFacts {
+        env_override: env_override.as_deref(),
+        env_override_is_dir,
+        exe_dir: exe_dir.as_deref(),
+        exe_local_present,
+        appdata: appdata.as_deref(),
+        userprofile: userprofile.as_deref(),
+    })
 }
 
 /// Starts the Lumos background daemon with default production options.

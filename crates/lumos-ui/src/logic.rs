@@ -1135,6 +1135,19 @@ impl UiLifecycleState {
         }
     }
 
+    /// Hidden start (`--ui --start-hidden`): no window is active until the
+    /// first wake. Idle teardown is only armed by shown-then-hidden
+    /// transitions, so a never-shown lifecycle cannot self-terminate.
+    #[must_use]
+    pub fn new_hidden() -> Self {
+        Self {
+            flyout_visible: false,
+            dashboard_open: false,
+            idle_generation: 0,
+            tearing_down: false,
+        }
+    }
+
     #[must_use]
     pub fn flyout_visible(&self) -> bool {
         self.flyout_visible
@@ -1723,6 +1736,33 @@ mod tests {
         status.active_source = OverrideSource::ManualPause;
         status.monitors[0].override_source = OverrideSource::ManualPause;
         assert!(!manual_offset_active(&status));
+    }
+
+    #[test]
+    fn hidden_lifecycle_starts_inactive_and_wake_activates_window() {
+        use lumos_win32::ui_instance::UiWakeTarget;
+
+        // A `--ui --start-hidden` launch owns no window yet.
+        let mut state = UiLifecycleState::new_hidden();
+        assert!(!state.flyout_visible());
+        assert!(!state.dashboard_open());
+        assert!(!state.any_window_active());
+
+        // Never shown: a stray hide/close must not arm idle teardown, so
+        // the hidden process stays alive awaiting its first wake.
+        assert_eq!(state.on_flyout_hidden_or_closed(), None);
+        assert_eq!(state.on_dashboard_closed(), None);
+        assert!(!state.any_window_active());
+
+        // The next wake activates its target window normally.
+        state.abort_teardown_for_wake(UiWakeTarget::Dashboard);
+        assert!(state.dashboard_open());
+        assert!(state.any_window_active());
+
+        let generation = state
+            .on_dashboard_closed()
+            .expect("closing a shown dashboard arms teardown");
+        assert!(state.should_complete_idle_teardown(generation));
     }
 
     #[test]

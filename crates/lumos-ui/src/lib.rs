@@ -76,9 +76,38 @@ pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Launches the on-demand GPUI UI process targeting either `Flyout` (`--ui`)
-/// or `Dashboard` (`--ui --dashboard`).
+/// or `Dashboard` (`--ui --dashboard`), showing its window immediately.
 pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::error::Error>> {
+    run_ui_with_options(target, false)
+}
+
+/// Launches the on-demand GPUI UI process like [`run_ui_with_target`], but
+/// with `start_hidden` (`--ui --start-hidden`) no window is shown: a fresh
+/// primary stays alive awaiting the next wake signal, and an existing
+/// instance is left untouched instead of being signaled to show.
+pub fn run_ui_with_options(
+    target: UiLaunchTarget,
+    start_hidden: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     lumos_win32::enable_per_monitor_dpi_awareness();
+
+    // Non-signaling existence probe for hidden launches: when a primary is
+    // already running, `acquire_ui_instance_or_signal_for` below would wake
+    // it to show a window, contradicting `--start-hidden`. The probe mutex
+    // guard (`Ok`) drops at the end of the statement; the benign race is a
+    // primary exiting between probe and acquire, which then starts hidden.
+    if start_hidden
+        && matches!(
+            lumos_win32::SingleInstanceMutex::acquire(lumos_win32::ui_instance::UI_MUTEX_NAME),
+            Err(lumos_win32::Win32Error::AlreadyRunning(_))
+        )
+    {
+        info!(
+            ?target,
+            "Lumos UI already running; --start-hidden launch leaving it untouched"
+        );
+        return Ok(());
+    }
 
     let mut ui_guard = match acquire_ui_instance_or_signal_for(target) {
         Ok(UiStartupRole::SignaledExisting) => {
@@ -117,7 +146,7 @@ pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::err
                 return;
             };
             let (ipc_bridge, mut ipc_rx) = IpcBridge::spawn();
-            let shared = cx.new(|_| UiSharedState::new(ui_guard, ipc_bridge, target));
+            let shared = cx.new(|_| UiSharedState::new(ui_guard, ipc_bridge, target, start_hidden));
 
             // GPUI honors this for one-shot `with_animation` calls (renders
             // the end state immediately); Phase 4 durations additionally
@@ -148,7 +177,14 @@ pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::err
                 .detach();
             }
 
-            handle_wake_target(target, &shared, cx);
+            if start_hidden {
+                info!(
+                    ?target,
+                    "Lumos UI started hidden; awaiting next wake signal"
+                );
+            } else {
+                handle_wake_target(target, &shared, cx);
+            }
         });
 
     Ok(())
