@@ -171,6 +171,10 @@ pub enum LumosCommand {
     UpdateConfig(UpdateConfigParams),
     SubscribeEvents,
     Shutdown,
+    /// Read-only diagnostics probe report (zero hardware writes).
+    GetDiagnostics,
+    /// Re-run the existing topology refresh, then return a fresh diagnostics report.
+    Rescan,
 }
 
 impl LumosCommand {
@@ -185,6 +189,8 @@ impl LumosCommand {
             Self::UpdateConfig(p) => ("update_config", serde_json::to_value(p)?),
             Self::SubscribeEvents => ("subscribe_events", serde_json::json!({})),
             Self::Shutdown => ("shutdown", serde_json::json!({})),
+            Self::GetDiagnostics => ("get_diagnostics", serde_json::json!({})),
+            Self::Rescan => ("rescan", serde_json::json!({})),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -229,6 +235,8 @@ impl LumosCommand {
                 .map_err(|e| invalid_params(e.to_string())),
             "subscribe_events" => Ok(Self::SubscribeEvents),
             "shutdown" => Ok(Self::Shutdown),
+            "get_diagnostics" => Ok(Self::GetDiagnostics),
+            "rescan" => Ok(Self::Rescan),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -383,6 +391,59 @@ pub struct DaemonStatus {
     pub monitors: Vec<MonitorStatus>,
 }
 
+/// Read-only per-monitor diagnostics probe entry (#48).
+///
+/// Assembled daemon-side from backend/topology queries only; assembling a
+/// report must never issue hardware writes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorDiagnostics {
+    pub monitor_id: String,
+    pub friendly_name: String,
+    #[serde(default)]
+    pub connection_type: Option<String>,
+    #[serde(default)]
+    pub capabilities_string: Option<String>,
+    #[serde(default)]
+    pub active_backend: ColorBackendKind,
+}
+
+/// Read-only diagnostics report served over the existing IPC request/response (#48).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DiagnosticsReport {
+    pub monitors: Vec<MonitorDiagnostics>,
+    /// Bounded recent daemon operation entries (newest last).
+    #[serde(default)]
+    pub operation_log: Vec<String>,
+}
+
+impl DiagnosticsReport {
+    /// Plain-text rendering for the Dashboard copy surface.
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut out = String::from("Lumos diagnostics (read-only probe)\n");
+        if self.monitors.is_empty() {
+            out.push_str("No monitors reported by daemon.\n");
+        }
+        for mon in &self.monitors {
+            out.push_str(&format!(
+                "Monitor: {}\n  Friendly name: {}\n  Connection: {}\n  Active backend: {}\n  Capabilities: {}\n",
+                mon.monitor_id,
+                mon.friendly_name,
+                mon.connection_type.as_deref().unwrap_or("Unknown"),
+                mon.active_backend.label(),
+                mon.capabilities_string.as_deref().unwrap_or("unavailable"),
+            ));
+        }
+        out
+    }
+
+    /// Recent operation-log entries joined for the copy surface.
+    #[must_use]
+    pub fn operation_log_text(&self) -> String {
+        self.operation_log.join("\n")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum DaemonEvent {
@@ -439,6 +500,66 @@ mod tests {
         let cfg_json = serde_json::to_string(&cfg_req).unwrap();
         let decoded_cfg: JsonRpcRequest = serde_json::from_str(&cfg_json).unwrap();
         assert_eq!(LumosCommand::from_request(&decoded_cfg).unwrap(), get_cfg);
+    }
+
+    #[test]
+    fn diagnostics_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (LumosCommand::GetDiagnostics, "get_diagnostics"),
+            (LumosCommand::Rescan, "rescan"),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_text_contains_per_monitor_probe_fields_and_log() {
+        let report = DiagnosticsReport {
+            monitors: vec![MonitorDiagnostics {
+                monitor_id: "DEL_41A2_SN123".to_owned(),
+                friendly_name: "Dell U2723QE".to_owned(),
+                connection_type: Some("HDMI".to_owned()),
+                capabilities_string: Some("vcp(10 16(0 255) 18(0 255) 1A(0 255))".to_owned()),
+                active_backend: ColorBackendKind::Gdi,
+            }],
+            operation_log: vec!["2026-12-09T00:00:00Z rescan".to_owned()],
+        };
+
+        let text = report.render_text();
+        for needle in [
+            "DEL_41A2_SN123",
+            "Dell U2723QE",
+            "HDMI",
+            "GDI",
+            "vcp(10 16(0 255) 18(0 255) 1A(0 255))",
+        ] {
+            assert!(
+                text.contains(needle),
+                "report text missing {needle}: {text}"
+            );
+        }
+        assert_eq!(report.operation_log_text(), "2026-12-09T00:00:00Z rescan");
+
+        let roundtrip: DiagnosticsReport =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        assert_eq!(roundtrip, report);
+
+        let no_caps = DiagnosticsReport {
+            monitors: vec![MonitorDiagnostics {
+                capabilities_string: None,
+                connection_type: None,
+                ..report.monitors[0].clone()
+            }],
+            operation_log: Vec::new(),
+        };
+        let text = no_caps.render_text();
+        assert!(text.contains("Unknown"));
+        assert!(text.contains("unavailable"));
+        assert_eq!(no_caps.operation_log_text(), "");
     }
 
     #[test]

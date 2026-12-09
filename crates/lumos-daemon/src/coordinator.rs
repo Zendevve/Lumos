@@ -1,6 +1,6 @@
 //! Core async coordinator loop running on Tokio `current_thread`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,9 +11,9 @@ use lumos_core::color_backend::{
 };
 use lumos_core::config::{BackendOverride, LumosConfig};
 use lumos_core::ipc::{
-    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus,
-    PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
-    UpdateConfigParams,
+    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
+    LumosCommand, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
+    RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
@@ -43,6 +43,8 @@ const MIN_MHC2_UPDATE_INTERVAL_MS: u64 = 250;
 const MIN_MHC2_UPDATE_INTERVAL: Duration = Duration::from_millis(MIN_MHC2_UPDATE_INTERVAL_MS);
 const HOTKEY_KELVIN_STEP: i32 = 200;
 const HOTKEY_BRIGHTNESS_STEP: i16 = 5;
+/// Bounded recent-operation entries retained for the diagnostics report (#48).
+const OPERATION_LOG_CAPACITY: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mhc2Target {
@@ -62,6 +64,47 @@ impl Mhc2Target {
 /// Queues a WCS restore for `mon` when an MHC2 profile is active and clears its
 /// active/target bookkeeping. Single home for the queue+clear triple used at every
 /// restore site (backend switch, pause/exit source, missing target, topology change).
+/// Assembles the read-only diagnostics probe report (#48) from backend
+/// queries only. Never issues hardware writes: the only backend calls are
+/// [`DisplayBackend::capabilities_string`] and
+/// [`DisplayBackend::connection_type`].
+fn assemble_diagnostics_report(
+    monitors: &[(MonitorInfo, ColorBackendKind)],
+    backend: &dyn DisplayBackend,
+    operation_log: &[String],
+) -> DiagnosticsReport {
+    DiagnosticsReport {
+        monitors: monitors
+            .iter()
+            .map(|(info, active_backend)| MonitorDiagnostics {
+                monitor_id: info.id.0.clone(),
+                friendly_name: info.friendly_name.clone(),
+                connection_type: backend.connection_type(info),
+                capabilities_string: backend.capabilities_string(info),
+                active_backend: *active_backend,
+            })
+            .collect(),
+        operation_log: operation_log.to_vec(),
+    }
+}
+
+/// Stable operation-log label for an IPC command (no payloads recorded).
+fn command_operation_label(command: &LumosCommand) -> &'static str {
+    match command {
+        LumosCommand::GetStatus => "get_status",
+        LumosCommand::GetConfig => "get_config",
+        LumosCommand::SetOverride(_) => "set_override",
+        LumosCommand::SetPause(_) => "set_pause",
+        LumosCommand::ApplyProfile(_) => "apply_profile",
+        LumosCommand::ReturnToAuto => "return_to_auto",
+        LumosCommand::UpdateConfig(_) => "update_config",
+        LumosCommand::SubscribeEvents => "subscribe_events",
+        LumosCommand::Shutdown => "shutdown",
+        LumosCommand::GetDiagnostics => "get_diagnostics",
+        LumosCommand::Rescan => "rescan",
+    }
+}
+
 fn restore_mhc2_runtime(runner: &HardwareRunner, mon: &mut MonitorRuntime) {
     if mon.mhc2_active {
         runner.queue_mhc2_restore(mon.info.clone());
@@ -172,6 +215,7 @@ pub(crate) struct Coordinator {
     last_hdr_profiles_installed: bool,
     hotkey_errors: BTreeMap<String, String>,
     last_anim_tick: Instant,
+    operation_log: VecDeque<String>,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
 }
@@ -234,6 +278,7 @@ impl Coordinator {
             last_hdr_profiles_installed: false,
             hotkey_errors: BTreeMap::new(),
             last_anim_tick: Instant::now(),
+            operation_log: VecDeque::new(),
             exiting: false,
             pending_endsession_ack: None,
         };
@@ -1531,6 +1576,8 @@ impl Coordinator {
     }
 
     async fn handle_rpc(&mut self, rpc: IncomingRpc) {
+        let label = command_operation_label(&rpc.command);
+        self.record_operation(label);
         let res = match rpc.command {
             LumosCommand::GetStatus => {
                 let backend = Arc::clone(self.hw_runner.backend());
@@ -1557,6 +1604,12 @@ impl Coordinator {
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
             LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
+            LumosCommand::GetDiagnostics => self.rpc_get_diagnostics().await,
+            LumosCommand::Rescan => {
+                // Existing topology refresh path only (#48): no new probe path.
+                self.refresh_topology().await;
+                self.rpc_get_diagnostics().await
+            }
             LumosCommand::Shutdown => {
                 info!("IPC shutdown command received");
                 self.begin_shutdown();
@@ -1565,6 +1618,38 @@ impl Coordinator {
         };
 
         let _ = rpc.reply.send(res);
+    }
+
+    /// Records one bounded operation-log entry for the diagnostics surface.
+    /// Display-control behaviour is unaffected (log/copy surface only, #48).
+    fn record_operation(&mut self, label: &str) {
+        let stamp = utc_now().format("%Y-%m-%dT%H:%M:%SZ");
+        self.operation_log.push_back(format!("{stamp} {label}"));
+        while self.operation_log.len() > OPERATION_LOG_CAPACITY {
+            self.operation_log.pop_front();
+        }
+    }
+
+    /// Assembles the read-only diagnostics report on a blocking worker so
+    /// DDC/CI capabilities reads never stall the coordinator loop.
+    async fn rpc_get_diagnostics(&self) -> Result<Value, RpcError> {
+        let snapshot: Vec<(MonitorInfo, ColorBackendKind)> = self
+            .monitors
+            .iter()
+            .map(|m| (m.info.clone(), m.active_backend))
+            .collect();
+        let operation_log: Vec<String> = self.operation_log.iter().cloned().collect();
+        let backend = Arc::clone(self.hw_runner.backend());
+        let report = tokio::task::spawn_blocking(move || {
+            assemble_diagnostics_report(&snapshot, &*backend, &operation_log)
+        })
+        .await
+        .map_err(|err| RpcError {
+            code: RPC_INTERNAL_ERROR,
+            message: format!("diagnostics probe task failed: {err}"),
+            data: None,
+        })?;
+        serde_json::to_value(&report).map_err(internal_err)
     }
 
     fn rpc_set_override(&mut self, params: SetOverrideParams) -> Result<Value, RpcError> {
@@ -2606,6 +2691,150 @@ mod tests {
         let updated_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
         let updated: DaemonStatus = serde_json::from_value(updated_json).unwrap();
         assert!(updated.hdr_profiles_installed);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn diagnostics_assembly_contains_probe_fields_and_makes_zero_writes() {
+        let mon = test_mon(false, true);
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        let caps = "vcp(10 16(0 255) 18(0 255) 1A(0 255))";
+        backend.set_capabilities_string(&mon.id, caps);
+        backend.set_connection_type(&mon.id, "HDMI");
+
+        let report = assemble_diagnostics_report(
+            &[(mon.clone(), ColorBackendKind::Gdi)],
+            &backend,
+            &["2026-12-09T00:00:00Z rescan".to_owned()],
+        );
+
+        assert_eq!(report.monitors.len(), 1);
+        let entry = &report.monitors[0];
+        assert_eq!(entry.monitor_id, mon.id.0);
+        assert_eq!(entry.friendly_name, mon.friendly_name);
+        assert_eq!(entry.capabilities_string.as_deref(), Some(caps));
+        assert_eq!(entry.connection_type.as_deref(), Some("HDMI"));
+        assert_eq!(entry.active_backend, ColorBackendKind::Gdi);
+        assert_eq!(
+            report.operation_log,
+            vec!["2026-12-09T00:00:00Z rescan".to_owned()]
+        );
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        assert_eq!(backend.apply_mhc2_call_count(), 0);
+        assert_eq!(backend.restore_mhc2_call_count(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_serves_read_only_diagnostics_and_rescan_uses_topology_refresh() {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let caps = "vcp(10 16(0 255) 18(0 255) 1A(0 255))";
+        backend.set_capabilities_string(&mon.id, caps);
+        backend.set_connection_type(&mon.id, "HDMI");
+
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_diag_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let writes_before = (
+            backend.apply_color_call_count(),
+            backend.set_hardware_call_count(),
+            backend.set_rgb_gain_call_count(),
+            backend.apply_mhc2_call_count(),
+            backend.restore_mhc2_call_count(),
+        );
+        let report: DiagnosticsReport = serde_json::from_value(
+            call_rpc(&rpc_tx, LumosCommand::GetDiagnostics)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.monitors.len(), 1);
+        let entry = &report.monitors[0];
+        assert_eq!(entry.monitor_id, mon.id.0);
+        assert_eq!(entry.friendly_name, mon.friendly_name);
+        assert_eq!(entry.capabilities_string.as_deref(), Some(caps));
+        assert_eq!(entry.connection_type.as_deref(), Some("HDMI"));
+        assert!(entry.active_backend.is_active());
+        assert!(
+            report
+                .operation_log
+                .iter()
+                .any(|line| line.contains("get_diagnostics")),
+            "operation log should record get_diagnostics: {:?}",
+            report.operation_log
+        );
+        let writes_after = (
+            backend.apply_color_call_count(),
+            backend.set_hardware_call_count(),
+            backend.set_rgb_gain_call_count(),
+            backend.apply_mhc2_call_count(),
+            backend.restore_mhc2_call_count(),
+        );
+        assert_eq!(writes_before, writes_after, "probe must make zero writes");
+
+        // Rescan reuses topology refresh: a swapped-in monitor appears in the
+        // returned report without any new probe path.
+        let mut mon2 = test_mon(false, true);
+        mon2.id = MonitorId("TEST_MON_2".to_string());
+        mon2.friendly_name = "Rescanned Display".to_string();
+        backend.set_monitors(vec![mon2.clone()]);
+        backend.set_capabilities_string(&mon2.id, caps);
+        backend.set_connection_type(&mon2.id, "DisplayPort");
+        let report: DiagnosticsReport =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::Rescan).await.unwrap()).unwrap();
+        assert_eq!(report.monitors.len(), 1);
+        assert_eq!(report.monitors[0].monitor_id, "TEST_MON_2");
+        assert_eq!(report.monitors[0].friendly_name, "Rescanned Display");
+        assert_eq!(
+            report.monitors[0].connection_type.as_deref(),
+            Some("DisplayPort")
+        );
+        assert!(
+            report
+                .operation_log
+                .iter()
+                .any(|line| line.contains("rescan")),
+            "operation log should record rescan: {:?}",
+            report.operation_log
+        );
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

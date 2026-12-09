@@ -48,6 +48,8 @@ pub(crate) struct GdiMonitorEntry {
 pub struct DiscoveredTopologyEntry {
     pub info: MonitorInfo,
     pub device_path: String,
+    /// Human-readable connection type from `outputTechnology` (e.g. `HDMI`).
+    pub connection_type: String,
     pub target_index_on_gdi: usize,
     pub adapter_id: Option<LUID>,
     pub source_id: Option<u32>,
@@ -143,6 +145,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
                         bounds: g.bounds,
                     },
                     device_path: String::new(),
+                    connection_type: "Unknown".to_owned(),
                     target_index_on_gdi: 0,
                     adapter_id: None,
                     source_id: None,
@@ -270,6 +273,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
                 bounds,
             },
             device_path,
+            connection_type: connection_type_label(output_tech),
             target_index_on_gdi,
             adapter_id: Some(path.sourceInfo.adapterId),
             source_id: Some(path.sourceInfo.id),
@@ -495,6 +499,50 @@ fn query_advanced_color_state(path: &DISPLAYCONFIG_PATH_INFO) -> AdvancedColorSt
     parse_advanced_color_info_v1(raw_flags)
 }
 
+/// Human-readable label for a `DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY` value.
+#[must_use]
+pub fn connection_type_label(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> String {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL,
+    };
+    match tech {
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL => "Internal".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS => "Internal (LVDS)".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED => {
+            "Internal (DisplayPort Embedded)".to_owned()
+        }
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED => "Internal (UDI Embedded)".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => "HDMI".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL => "DisplayPort".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL => {
+            "DisplayPort (USB-C tunnel)".to_owned()
+        }
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI => "DVI".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 => "VGA (HD15)".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST => "Miracast".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED => "Indirect (wired)".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL => "Indirect (virtual)".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO => "Component video".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO => "Composite video".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO => "S-Video".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI => "SDI".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE => "SD TV dongle".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN => "D-JPN".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL => "UDI (external)".to_owned(),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER => "Other".to_owned(),
+        _ => format!("Other ({})", tech.0),
+    }
+}
+
 fn is_internal_output_technology(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
     tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
         || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
@@ -630,6 +678,68 @@ mod tests {
         assert!(!is_internal_output_technology(
             windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
         ));
+    }
+
+    #[test]
+    fn connection_type_labels_distinguish_external_and_internal_technologies() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+        };
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI),
+            "HDMI"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL),
+            "DisplayPort"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL),
+            "DisplayPort (USB-C tunnel)"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI),
+            "DVI"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15),
+            "VGA (HD15)"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST),
+            "Miracast"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO),
+            "Component video"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER),
+            "Other"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+            "Internal"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS),
+            "Internal (LVDS)"
+        );
+        assert_eq!(
+            connection_type_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED),
+            "Internal (DisplayPort Embedded)"
+        );
+        assert_eq!(
+            connection_type_label(
+                windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY(99)
+            ),
+            "Other (99)"
+        );
     }
 
     #[test]

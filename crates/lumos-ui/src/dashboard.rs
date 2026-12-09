@@ -13,11 +13,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Animation, AnimationExt, AnyWindowHandle, App, AppContext, BorderStyle, Bounds, Context,
-    Corners, DispatchPhase, Edges, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString, Styled,
-    Subscription, WeakEntity, Window, canvas, div, ease_out_quint, fill, point, px, quad, size,
+    Animation, AnimationExt, AnyWindowHandle, App, AppContext, BorderStyle, Bounds, ClipboardItem,
+    Context, Corners, DispatchPhase, Edges, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
+    Styled, Subscription, WeakEntity, Window, canvas, div, ease_out_quint, fill, point, px, quad,
+    size,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
@@ -1864,12 +1865,55 @@ impl LumosDashboardView {
         self.send_config_patch(build_ddcci_eeprom_interval_patch(clamped), cx);
     }
 
+    fn on_fetch_diagnostics(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab
+            .set_notice("Requesting diagnostics from daemon...", false);
+        self.shared.read(cx).send_ipc(UiCommand::GetDiagnostics);
+        cx.notify();
+    }
+
+    fn on_rescan_monitors(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab
+            .set_notice("Rescanning monitor topology...", false);
+        self.shared.read(cx).send_ipc(UiCommand::Rescan);
+        cx.notify();
+    }
+
+    fn on_copy_diagnostics_text(
+        &mut self,
+        text: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.hotkeys_tab.set_notice("Copied to clipboard", false);
+        cx.notify();
+    }
+
+    fn on_toggle_operation_log(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.set_operation_log_visible(checked);
+        cx.notify();
+    }
+
     fn render_hotkeys_tab(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::Div {
-        let (status, config, gamma_status, uac_in_progress, gamma_notice, rpc_feedback) = {
+        let (
+            status,
+            config,
+            gamma_status,
+            uac_in_progress,
+            gamma_notice,
+            rpc_feedback,
+            diagnostics,
+        ) = {
             let s = self.shared.read(cx);
             (
                 s.status.clone(),
@@ -1878,6 +1922,7 @@ impl LumosDashboardView {
                 s.uac_in_progress,
                 s.gamma_notice.clone(),
                 s.settings_feedback.clone(),
+                s.diagnostics.clone(),
             )
         };
         render_hotkeys_and_system_tab(
@@ -1889,6 +1934,7 @@ impl LumosDashboardView {
                 uac_in_progress,
                 gamma_notice: gamma_notice.as_deref(),
                 rpc_feedback: rpc_feedback.as_ref(),
+                diagnostics: diagnostics.as_ref(),
             },
             window,
             cx,
@@ -1906,6 +1952,10 @@ impl LumosDashboardView {
                 on_set_ddcci_delta: Self::on_set_ddcci_delta,
                 on_set_ddcci_interval: Self::on_set_ddcci_interval,
                 on_unlock_gamma: |this, _window, cx| this.on_unlock_gamma(cx),
+                on_fetch_diagnostics: Self::on_fetch_diagnostics,
+                on_rescan_monitors: Self::on_rescan_monitors,
+                on_copy_diagnostics_text: Self::on_copy_diagnostics_text,
+                on_toggle_operation_log: Self::on_toggle_operation_log,
             },
         )
     }
