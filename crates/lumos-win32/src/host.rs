@@ -503,6 +503,7 @@ mod tests {
             tooltip: "Lumos — 4100K (reading)".to_string(),
             pause_mode: lumos_core::ipc::PauseMode::None,
             is_manual_override: true,
+            ..TrayStateUpdate::default()
         }));
         host.send_control(Win32Control::UpdateHotkeys(HotkeysConfig {
             toggle_pause: "Ctrl+Alt+Shift+F18".to_string(),

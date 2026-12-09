@@ -586,6 +586,50 @@ pub fn build_delete_profile_patch(config: &LumosConfig, name: &str) -> Result<Va
     Ok(json!({ "profiles": profiles_patch }))
 }
 
+/// Builds a JSON Merge Patch setting a Preset Profile's `pinned_to_tray` flag.
+///
+/// Returns `None` when `name` is blank or unknown, or the stored/resolved
+/// profile is already in the desired state. A stored entry patches only the
+/// flag (the merge preserves its other fields); a built-in preset without a
+/// stored entry materializes its full resolved profile so the merged entry
+/// has every required field.
+#[must_use]
+pub fn build_profile_pinned_to_tray_patch(
+    config: &LumosConfig,
+    name: &str,
+    pinned: bool,
+) -> Option<Value> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((key, profile)) = config
+        .profiles
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(trimmed))
+    {
+        if profile.pinned_to_tray == pinned {
+            return None;
+        }
+        return Some(json!({
+            "profiles": {
+                key: { "pinned_to_tray": pinned }
+            }
+        }));
+    }
+    let mut profile = config.resolve_profile(trimmed)?;
+    if profile.pinned_to_tray == pinned {
+        return None;
+    }
+    profile.pinned_to_tray = pinned;
+    let canon = canonical_builtin_profile_name(trimmed)?;
+    Some(json!({
+        "profiles": {
+            canon: serde_json::to_value(profile).ok()?
+        }
+    }))
+}
+
 /// Builds a JSON Merge Patch restoring one built-in preset to its canonical default (or `None` if already default).
 #[must_use]
 pub fn build_restore_builtin_profile_patch(
@@ -639,6 +683,7 @@ mod tests {
             hardware_brightness: None,
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }
     }
 
@@ -805,6 +850,45 @@ mod tests {
         merge(&mut merged, &patch);
         let reset: LumosConfig = serde_json::from_value(merged).expect("reset config");
         assert_eq!(reset, LumosConfig::default());
+    }
+
+    #[test]
+    fn pinned_to_tray_patch_materializes_builtins_and_patches_existing_entries() {
+        let mut cfg = LumosConfig::default();
+        cfg.profiles.insert("Focus".to_owned(), profile(3400));
+
+        // Existing custom profile: partial merge patch under the stored key.
+        let patch =
+            build_profile_pinned_to_tray_patch(&cfg, "focus", true).expect("custom pin patch");
+        assert_eq!(patch["profiles"]["Focus"]["pinned_to_tray"], true);
+        assert!(patch["profiles"]["Focus"].get("kelvin").is_none());
+
+        // Built-in preset with no stored entry: full resolved entry is materialized
+        // so the merge patch has the required fields.
+        let patch =
+            build_profile_pinned_to_tray_patch(&cfg, "warm", true).expect("builtin pin patch");
+        assert_eq!(patch["profiles"]["warm"]["pinned_to_tray"], true);
+        assert_eq!(patch["profiles"]["warm"]["kelvin"], 3200);
+
+        // Unknown, blank, and already-desired toggles are no-ops.
+        assert_eq!(build_profile_pinned_to_tray_patch(&cfg, "nope", true), None);
+        assert_eq!(build_profile_pinned_to_tray_patch(&cfg, "  ", true), None);
+        assert_eq!(
+            build_profile_pinned_to_tray_patch(&cfg, "warm", false),
+            None
+        );
+        assert_eq!(
+            build_profile_pinned_to_tray_patch(&cfg, "focus", false),
+            None
+        );
+
+        // Unpinning an existing pinned entry patches `false`.
+        cfg.profiles
+            .get_mut("Focus")
+            .expect("focus entry")
+            .pinned_to_tray = true;
+        let patch = build_profile_pinned_to_tray_patch(&cfg, "FOCUS", false).expect("unpin patch");
+        assert_eq!(patch["profiles"]["Focus"]["pinned_to_tray"], false);
     }
 
     #[test]

@@ -2593,6 +2593,7 @@ mod tests {
                 hardware_brightness: Some(15),
                 tint_rgb: Some([1.0, 0.12, 0.05]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         let dr_key = needed_custom_mhc2_key(&hdr_darkroom, &cfg, None).expect("darkroom custom");
