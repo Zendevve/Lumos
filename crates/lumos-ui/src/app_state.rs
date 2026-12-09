@@ -83,11 +83,20 @@ pub(crate) struct UiSharedState {
 }
 
 impl UiSharedState {
-    pub fn new(ui_guard: UiInstanceGuard, ipc: IpcBridge, initial_target: UiWakeTarget) -> Self {
+    pub fn new(
+        ui_guard: UiInstanceGuard,
+        ipc: IpcBridge,
+        initial_target: UiWakeTarget,
+        start_hidden: bool,
+    ) -> Self {
         Self {
             ui_guard: Some(ui_guard),
             ipc: Some(ipc),
-            lifecycle: UiLifecycleState::new_for_target(initial_target),
+            lifecycle: if start_hidden {
+                UiLifecycleState::new_hidden()
+            } else {
+                UiLifecycleState::new_for_target(initial_target)
+            },
             connection: ConnectionState::Connecting,
             status: None,
             config: None,
