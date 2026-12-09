@@ -18,6 +18,10 @@ trade-offs stay in `docs/adr/`.
   brightens). Lightness direction stated from memory was wrong in
   three Phase 4 documents before review caught it.
 
+## Competitor-derived work
+
+- Review against ADR-0009: MIT sources consultable (reimplementation default, reuse needs attribution), GPL/proprietary sources behaviour-only via the research inventories, Dimmer most-restrictive. PRs implementing clean-room-class features carry a source-basis attestation; verify it before approving.
+
 ## Motion
 
 - New animation is reviewed against ADR-0008 (frequency decides;

@@ -135,3 +135,7 @@ _Avoid_: Animation toggle, motion setting
 **Parity Bar**:
 The per-dimension thresholds — footprint, feature and hardware breadth, automation coverage, UX feel, and privacy — a feature or release must meet for Lumos to claim parity-or-better against the inventoried competitors (f.lux, LightBulb, ScreenTemperature, Monitorian, Twinkle Tray, Dimmer).
 _Avoid_: Superiority threshold, feature checklist
+
+**Clean-room Implementation**:
+Reimplementing a competitor feature solely from its behaviour inventory and documentation, without consulting its source, as required for GPL and proprietary competitors under ADR-0009.
+_Avoid_: Independent invention, inspired-by copy
