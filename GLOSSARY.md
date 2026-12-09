@@ -83,7 +83,7 @@ The winning priority tier in the deterministic override stack currently governin
 _Avoid_: Active mode, state source
 
 **Pause**:
-A temporary or indefinite suspension of color shifting and software dimming that holds displays at neutral `6500K` / `100%` without modifying saved schedule settings.
+A suspension of color shifting and software dimming that holds displays at neutral `6500K` / `100%` without modifying saved schedule settings. Shipped modes: for a set number of minutes (`Minutes(n)`), indefinitely (`Indefinite`), or until the next sunrise (`UntilSunrise`); `None` clears the Pause.
 _Avoid_: Disable, snooze, bypass
 
 **Preset Profile**:

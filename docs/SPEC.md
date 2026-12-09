@@ -2,7 +2,11 @@
 
 ## 1. Configuration Schema (`%APPDATA%\Lumos\config.toml`)
 
+Default path resolution (`default_config_path`): `%APPDATA%\Lumos\config.toml`, falling back to `%USERPROFILE%\AppData\Roaming\Lumos\config.toml`, then `lumos-config.toml` in the current directory when neither variable is set.
+
 Atomic write strategy: serialize pretty TOML to a sibling temp file, call `sync_all()`, and atomically rename over `config.toml`.
+
+Autostart: `general.autostart` (default `true`) is synced by the daemon to HKCU `Software\Microsoft\Windows\CurrentVersion\Run`, value `Lumos` = `"<exe>" --daemon` (written when enabled, removed when disabled) — at daemon startup and on config update when the value changes.
 
 ```toml
 schema_version = 1
@@ -68,6 +72,11 @@ temp_warmer = "Ctrl+Alt+Down"
 temp_cooler = "Ctrl+Alt+Up"
 brightness_up = "Ctrl+Alt+Right"
 brightness_down = "Ctrl+Alt+Left"
+toggle_window = ""                 # Flyout show/hide; unbound by default
+reset_offset = ""                  # clear manual offsets only; unbound by default
+quick_profile_cycle = ""           # step to next Preset Profile; unbound by default
+activate_profile = ""              # activate activate_profile_name; unbound by default
+activate_profile_name = ""         # profile for activate_profile ("" = none)
 ```
 
 ## 2. State Machine & Override Priority Stack
@@ -75,7 +84,7 @@ brightness_down = "Ctrl+Alt+Left"
 At each evaluation tick, each monitor's `TargetDisplayState` is resolved strictly top-down:
 
 1. **System Exit / Shutdown Override:** Neutral (`6500K`, `[1.0, 1.0, 1.0]`, `1.0` software brightness, hardware untouched, immediate `0 ms`).
-2. **Manual Pause Override:** Active while user pause (`Indefinite`, `Until(ts)`, `UntilSunrise`) is non-expired -> Neutral (`6500K`, `1.0` software brightness).
+2. **Manual Pause Override:** Active while user pause (`Minutes(n)`, `Indefinite`, or `UntilSunrise`) is non-expired -> Neutral (`6500K`, `1.0` software brightness).
 3. **Foreground App Rule / Fullscreen Override:** Active if foreground process matches `app_rules` (`Pause` or `Profile`) or `pause_on_fullscreen` triggers outside `fullscreen_ignore_list`.
 4. **Manual Profile / Interactive Override:** Active when a profile is selected or interactive slider values are adjusted (persists until next solar transition or `return_to_auto`).
 5. **Scheduled Curve Baseline:** Continuous cosine-eased evaluation from `schedule.rs` + per-monitor calibration offsets (`kelvin_offset`, `brightness_offset` applied to both Software Brightness — percentage points clamped to `10%..=100%` — and Hardware Brightness when present, `custom_tint`, or independent override when `sync_with_master = false`). The same offsets also layer onto Preset Profile tiers (App Rule profile and manual profile), except `kelvin_offset` is skipped when the profile's `tint_rgb` replaces the Kelvin-derived color.
