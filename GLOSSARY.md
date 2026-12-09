@@ -129,3 +129,9 @@ _Avoid_: Keybind, macro, keyboard hook
 **Reduced Motion**:
 The user's Windows client-area animation preference, honored by collapsing Lumos interface motion to instant or opacity-only. Lumos has no setting of its own for it.
 _Avoid_: Animation toggle, motion setting
+
+## Competitive Parity
+
+**Parity Bar**:
+The per-dimension thresholds — footprint, feature and hardware breadth, automation coverage, UX feel, and privacy — a feature or release must meet for Lumos to claim parity-or-better against the inventoried competitors (f.lux, LightBulb, ScreenTemperature, Monitorian, Twinkle Tray, Dimmer).
+_Avoid_: Superiority threshold, feature checklist
