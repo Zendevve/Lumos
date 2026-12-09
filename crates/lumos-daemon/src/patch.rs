@@ -99,6 +99,54 @@ mod tests {
     }
 
     #[test]
+    fn reset_all_patch_applied_through_merge_equals_default_config() {
+        let mut base = LumosConfig::default();
+        base.general.autostart = false;
+        base.schedule.mode = lumos_core::config::ScheduleMode::Manual;
+        base.schedule.latitude = Some(14.2783);
+        base.schedule.longitude = Some(121.4150);
+        base.hotkeys.toggle_pause = "Ctrl+Shift+F9".to_string();
+        base.profiles.insert(
+            "custom".to_string(),
+            lumos_core::config::ProfileConfig {
+                kelvin: 3600,
+                software_brightness: 85,
+                hardware_brightness: Some(70),
+                tint_rgb: Some([1.0, 0.85, 0.7]),
+                hardware_rgb_gain: None,
+            },
+        );
+        base.profiles.insert(
+            "darkroom".to_string(),
+            lumos_core::config::ProfileConfig {
+                kelvin: 2900,
+                software_brightness: 80,
+                hardware_brightness: None,
+                tint_rgb: None,
+                hardware_rgb_gain: None,
+            },
+        );
+        base.monitors.insert(
+            "M1".to_string(),
+            lumos_core::config::MonitorConfig {
+                friendly_name: "Primary".to_string(),
+                sync_with_master: false,
+                kelvin_offset: 300,
+                ..lumos_core::config::MonitorConfig::default()
+            },
+        );
+        base.app_rules.push(lumos_core::config::AppRule {
+            process_name: "Code.exe".to_string(),
+            action: lumos_core::config::AppRuleAction::Profile,
+            profile_name: Some("custom".to_string()),
+        });
+
+        let patch = lumos_core::config_intent::build_reset_all_patch(&base);
+        let reset = apply_config_patch(&base, &patch).expect("reset patch must validate");
+        assert_eq!(reset, LumosConfig::default());
+    }
+
+    #[test]
     fn merge_patch_rejects_invalid_values_and_non_objects() {
         let base = LumosConfig::default();
 

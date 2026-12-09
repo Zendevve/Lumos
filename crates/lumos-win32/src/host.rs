@@ -494,6 +494,7 @@ mod tests {
                 temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
                 brightness_up: "Ctrl+Alt+Shift+F22".to_string(),
                 brightness_down: "Ctrl+Alt+Shift+F23".to_string(),
+                ..HotkeysConfig::default()
             },
             ..Win32HostOptions::default()
         };
@@ -509,6 +510,7 @@ mod tests {
             temp_cooler: "InvalidCombo".to_string(),
             brightness_up: "Ctrl+Alt+Shift+F22".to_string(),
             brightness_down: "Ctrl+Alt+Shift+F23".to_string(),
+            ..HotkeysConfig::default()
         }));
         host.shutdown_and_join();
         // Should cleanly drain any initial foreground event without panicking
@@ -578,6 +580,7 @@ mod tests {
                 temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
                 brightness_up: "".to_string(),
                 brightness_down: "".to_string(),
+                ..HotkeysConfig::default()
             },
             ..Win32HostOptions::default()
         };
@@ -610,6 +613,7 @@ mod tests {
             temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
             brightness_up: "".to_string(),
             brightness_down: "".to_string(),
+            ..HotkeysConfig::default()
         }));
 
         let reloaded_errs = recv_hotkey_errors(&mut rx);

@@ -41,6 +41,7 @@ pub enum UiCommand {
     SetPause(SetPauseParams),
     ApplyProfile(ApplyProfileParams),
     ReturnToAuto,
+    ResetOffset,
     UpdateConfig(UpdateConfigParams),
     Shutdown,
     /// Request the daemon's read-only diagnostics probe report (#48).
@@ -400,6 +401,9 @@ async fn dispatch_command(
         }
         UiCommand::ReturnToAuto => {
             call_status_rpc(rpc_client, LumosCommand::ReturnToAuto, event_tx).await
+        }
+        UiCommand::ResetOffset => {
+            call_status_rpc(rpc_client, LumosCommand::ResetOffset, event_tx).await
         }
         UiCommand::UpdateConfig(params) => {
             match call_rpc(rpc_client, LumosCommand::UpdateConfig(params)).await {
