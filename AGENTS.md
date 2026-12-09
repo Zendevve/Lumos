@@ -21,7 +21,7 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
    - Scheduled hardware brightness updates MUST enforce `delta >= 2%` and `cooldown >= 60s`.
 5. **GPUI Dependency Pinning:**
    - Do NOT use the outdated `gpui = "0.2"` crate from crates.io.
-   - Use pinned `gpui-kit` (`=0.11.0`, or `gpui-ce`) verified against `Cargo.lock`. Consult installed crate source/examples before writing GPUI view code; do not guess deprecated APIs.
+   - Use pinned `gpui-kit` (`=0.11.0`, or `gpui-ce`) verified against `Cargo.lock`. Before writing GPUI view code, grep `crates/lumos-ui/src` for a call site, then the gpui-component/gpui-pre registry source — gotchas: `docs/agents/gpui-crate-notes.md`.
 6. **Clean Teardown:**
    - On daemon exit (`SIGINT`, `WM_CLOSE`, `WM_ENDSESSION`, or panic hook), restore neutral `6500K` GDI gamma ramps on all managed monitors.
 
@@ -30,7 +30,10 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - Pure Core Tests: `cargo test -p lumos-core`
 - Full Workspace Build (Windows): `cargo build --workspace`
 - Dry-Run Hardware Check: `cargo run -p lumos-bin -- cli monitors --json`
-- PowerShell harness: single-quote `gh --jq` expressions (double quotes expand `$...`); cargo writes progress to stderr—judge success by `$LASTEXITCODE`, not the error stream. GUI-subsystem binary output: see README, "PowerShell Note … | Out-Host".
+- PowerShell + `gh`: jq expressions in single quotes (double quotes expand `$...`); or skip jq and use `--template`/plain output.
+- Cargo in PowerShell: progress goes to stderr — judge success by `$LASTEXITCODE`, not the error stream.
+- Timing a process: use the .NET Process API. `Start-Process -Wait` adds ~1 s per call on Windows PowerShell 5.1 (see "Harness pitfall", `docs/perf-budgets.md`).
+- GUI-subsystem binary output: see README, "PowerShell Note … | Out-Host".
 
 ## Implementation Discipline
 - Build vertically: Core -> Display HAL -> Daemon/IPC -> GPUI UI.
@@ -51,6 +54,10 @@ Issues and specs live in GitHub Issues on `Zendevve/Lumos` via the `gh` CLI. See
 ### Triage labels
 
 The five canonical triage roles map to labels of the same name (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Coding standards
+
+Review-time judgement calls (theme seams, documentation accuracy): `CODING_STANDARDS.md`, read by code-review agents. Implementation works from this file plus the relevant ADR.
 
 ### Domain docs
 
