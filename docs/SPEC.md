@@ -1,8 +1,8 @@
 # Lumos — Technical Specification
 
-## 1. Configuration Schema (`%APPDATA%\Lumos\config.toml`)
+## 1. Configuration Schema (`config.toml`)
 
-Default path resolution (`default_config_path`): `%APPDATA%\Lumos\config.toml`, falling back to `%USERPROFILE%\AppData\Roaming\Lumos\config.toml`, then `lumos-config.toml` in the current directory when neither variable is set.
+Path resolution (`resolve_config_path`, pure function of injected env/presence facts): `LUMOS_CONFIG_PATH` environment override (a file path, or a directory meaning `lumos.toml` inside it) > a `lumos.toml` present beside the executable > `%APPDATA%\Lumos\config.toml` > `%USERPROFILE%\AppData\Roaming\Lumos\config.toml` > `lumos-config.toml` in the current directory. With neither the env override nor an exe-local file, resolution is byte-identical to the historical `%APPDATA%` fallback chain.
 
 Atomic write strategy: serialize pretty TOML to a sibling temp file, call `sync_all()`, and atomically rename over `config.toml`.
 

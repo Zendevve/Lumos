@@ -35,7 +35,7 @@ cargo run -p lumos-bin -- --ui
 cargo run -p lumos-bin -- --unlock-gamma | Out-Host
 ```
 
-Configuration is stored at `%APPDATA%\Lumos\config.toml` (see [docs/SPEC.md](docs/SPEC.md) for schema and default hotkeys). On daemon exit (`Ctrl+C`, tray **Exit**, `cli shutdown`, or Windows shutdown/logoff), Lumos restores neutral `6500K` gamma ramps on all managed monitors.
+Configuration defaults to `%APPDATA%\Lumos\config.toml`; the `LUMOS_CONFIG_PATH` environment override and an exe-local `lumos.toml` take precedence when present (see [docs/SPEC.md](docs/SPEC.md) for resolution order, schema, and default hotkeys). On daemon exit (`Ctrl+C`, tray **Exit**, `cli shutdown`, or Windows shutdown/logoff), Lumos restores neutral `6500K` gamma ramps on all managed monitors.
 
 ### PowerShell Note for GUI-Subsystem CLI Output
 
