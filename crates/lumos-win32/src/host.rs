@@ -534,6 +534,29 @@ mod tests {
     }
 
     #[test]
+    fn win32_host_retriggering_osd_toast_during_fade_in_and_hold_shuts_down_cleanly() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let opts = Win32HostOptions {
+            enable_power_window: true,
+            enable_tray: false,
+            enable_hotkeys: false,
+            enable_window_watch: false,
+            ..Win32HostOptions::default()
+        };
+        let mut host = Win32HostHandle::spawn(opts, tx).expect("spawn Win32HostHandle");
+        // Retrigger inside the ~120 ms fade-in window, then during the
+        // restarted hold: each retrigger must reset cleanly (new text,
+        // no stuck alpha, no orphaned timers) and shut down cleanly.
+        host.send_control(Win32Control::ShowToast("3200K".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        host.send_control(Win32Control::ShowToast("3400K".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        host.send_control(Win32Control::ShowToast("Paused".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        host.shutdown_and_join();
+    }
+
+    #[test]
     fn win32_host_emits_hotkey_errors_at_startup_and_on_update_hotkeys() {
         use global_hotkey::GlobalHotKeyManager;
         use global_hotkey::hotkey::HotKey;

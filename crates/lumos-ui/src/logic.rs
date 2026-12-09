@@ -27,6 +27,31 @@ pub const HARDWARE_DEBOUNCE_MS: u64 = lumos_core::state::EEPROM_SLIDER_DEBOUNCE_
 pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
 pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
 
+/// Collapses a Phase 4 motion duration to instant (`0 ms`) when Reduced
+/// Motion is on, otherwise returns the base duration unchanged (ADR-0008).
+/// The flag comes from the Windows client-area animation setting, read once
+/// at UI startup; there is no Lumos config toggle for it.
+#[must_use]
+pub fn effective_motion_duration(reduced_motion: bool, base: Duration) -> Duration {
+    if reduced_motion { Duration::ZERO } else { base }
+}
+
+/// Dashboard tab-switch crossfade duration: ~120 ms, opacity-only, keyed by
+/// the active tab in the render layer so rapid switching retargets instead
+/// of queueing (ADR-0008, #23). Collapses to instant under Reduced Motion.
+#[must_use]
+pub fn dashboard_tab_crossfade_duration(reduced_motion: bool) -> Duration {
+    effective_motion_duration(reduced_motion, Duration::from_millis(120))
+}
+
+/// Dashboard window-open fade-in duration: ~150 ms, opacity-only on the
+/// root view at window creation (ADR-0008, #23). Collapses to instant
+/// under Reduced Motion.
+#[must_use]
+pub fn dashboard_window_fade_in_duration(reduced_motion: bool) -> Duration {
+    effective_motion_duration(reduced_motion, Duration::from_millis(150))
+}
+
 /// Selected target in the monitor pill bar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TargetSelection {
@@ -1762,5 +1787,47 @@ mod tests {
             )
             .enabled
         );
+    }
+
+    #[test]
+    fn reduced_motion_collapses_duration_to_instant() {
+        assert_eq!(
+            effective_motion_duration(true, Duration::from_millis(120)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            effective_motion_duration(true, Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn without_reduced_motion_duration_passes_through() {
+        assert_eq!(
+            effective_motion_duration(false, Duration::from_millis(120)),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            effective_motion_duration(false, Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn dashboard_tab_crossfade_is_120ms_and_collapses_under_reduced_motion() {
+        assert_eq!(
+            dashboard_tab_crossfade_duration(false),
+            Duration::from_millis(120)
+        );
+        assert_eq!(dashboard_tab_crossfade_duration(true), Duration::ZERO);
+    }
+
+    #[test]
+    fn dashboard_window_fade_in_is_150ms_and_collapses_under_reduced_motion() {
+        assert_eq!(
+            dashboard_window_fade_in_duration(false),
+            Duration::from_millis(150)
+        );
+        assert_eq!(dashboard_window_fade_in_duration(true), Duration::ZERO);
     }
 }

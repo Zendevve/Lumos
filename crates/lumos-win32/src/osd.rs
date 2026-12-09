@@ -17,6 +17,154 @@ impl OsdToast {
     }
 
     pub fn show(&mut self, _text: &str) {}
+
+    pub fn reduced_motion(&self) -> bool {
+        false
+    }
+}
+
+/// How long the toast stays at full alpha once fade-in completes.
+/// Unchanged by the #22 retiming (muscle-memory timing).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const TOAST_HOLD_MS: u32 = 1600;
+
+/// Fade-in pacing: three 40 ms intervals take the stepped alpha
+/// 64 -> 128 -> 192 -> 255, reaching full alpha ~120 ms after show.
+#[cfg_attr(not(windows), allow(dead_code))]
+const TOAST_FADE_IN_STEP_MS: u32 = 40;
+#[cfg_attr(not(windows), allow(dead_code))]
+const TOAST_FADE_IN_ALPHAS: [u8; 4] = [64, 128, 192, 255];
+
+/// Fade-out pacing: three visible 50 ms steps (180 -> 120 -> 60) then
+/// the hide step, reaching hidden ~150 ms after the hold expires.
+#[cfg_attr(not(windows), allow(dead_code))]
+const TOAST_FADE_OUT_STEP_MS: u32 = 50;
+#[cfg_attr(not(windows), allow(dead_code))]
+const TOAST_FADE_OUT_ALPHAS: [u8; 4] = [180, 120, 60, 0];
+
+/// One sequenced toast step: layered-window alpha to apply now, the
+/// delay after which the next timer tick is due (`None` when done),
+/// and whether the window should hide instead of staying visible.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ToastTimerStep {
+    pub(crate) alpha: u8,
+    pub(crate) next_delay_ms: Option<u32>,
+    pub(crate) hide: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ToastPhase {
+    FadingIn,
+    Holding,
+    FadingOut,
+    #[default]
+    Done,
+}
+
+/// Pure fade-in -> hold -> fade-out sequencing for the OSD Toast
+/// (#22). `start` is called on every `show` (including retriggers, so
+/// a retrigger during fade-in, hold, or fade-out resets cleanly with
+/// no stuck alpha); `on_timer` advances one timer tick. Reduced
+/// Motion skips fade-in entirely (full alpha immediately) and hides
+/// immediately after the hold — no fade-out steps — collapsing every
+/// Phase-4 duration to instant (spec #18 / ADR-0008).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct ToastSequencer {
+    phase: ToastPhase,
+    index: usize,
+    reduced_motion: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ToastSequencer {
+    pub(crate) fn start(&mut self, reduced_motion: bool) -> ToastTimerStep {
+        self.index = 0;
+        self.reduced_motion = reduced_motion;
+        if reduced_motion {
+            self.phase = ToastPhase::Holding;
+            ToastTimerStep {
+                alpha: 255,
+                next_delay_ms: Some(TOAST_HOLD_MS),
+                hide: false,
+            }
+        } else {
+            self.phase = ToastPhase::FadingIn;
+            ToastTimerStep {
+                alpha: TOAST_FADE_IN_ALPHAS[0],
+                next_delay_ms: Some(TOAST_FADE_IN_STEP_MS),
+                hide: false,
+            }
+        }
+    }
+
+    pub(crate) fn on_timer(&mut self) -> ToastTimerStep {
+        match self.phase {
+            ToastPhase::FadingIn => {
+                self.index = self.index.saturating_add(1);
+                let alpha = TOAST_FADE_IN_ALPHAS[self.index];
+                if alpha == 255 {
+                    self.phase = ToastPhase::Holding;
+                    self.index = 0;
+                    ToastTimerStep {
+                        alpha,
+                        next_delay_ms: Some(TOAST_HOLD_MS),
+                        hide: false,
+                    }
+                } else {
+                    ToastTimerStep {
+                        alpha,
+                        next_delay_ms: Some(TOAST_FADE_IN_STEP_MS),
+                        hide: false,
+                    }
+                }
+            }
+            ToastPhase::Holding => {
+                if self.reduced_motion {
+                    self.phase = ToastPhase::Done;
+                    self.index = 0;
+                    ToastTimerStep {
+                        alpha: 0,
+                        next_delay_ms: None,
+                        hide: true,
+                    }
+                } else {
+                    self.phase = ToastPhase::FadingOut;
+                    self.index = 0;
+                    ToastTimerStep {
+                        alpha: TOAST_FADE_OUT_ALPHAS[0],
+                        next_delay_ms: Some(TOAST_FADE_OUT_STEP_MS),
+                        hide: false,
+                    }
+                }
+            }
+            ToastPhase::FadingOut => {
+                self.index = self.index.saturating_add(1);
+                let alpha = TOAST_FADE_OUT_ALPHAS[self.index];
+                if alpha == 0 {
+                    self.phase = ToastPhase::Done;
+                    ToastTimerStep {
+                        alpha,
+                        next_delay_ms: None,
+                        hide: true,
+                    }
+                } else {
+                    ToastTimerStep {
+                        alpha,
+                        next_delay_ms: Some(TOAST_FADE_OUT_STEP_MS),
+                        hide: false,
+                    }
+                }
+            }
+            ToastPhase::Done => ToastTimerStep {
+                alpha: 0,
+                next_delay_ms: None,
+                hide: true,
+            },
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -52,8 +200,6 @@ mod win {
 
     const WINDOW_CLASS_NAME: &str = "LumosOsdToastWindow";
     const TOAST_TIMER_ID: usize = 1;
-    const TOAST_HOLD_MS: u32 = 1600;
-    const TOAST_FADE_MS: u32 = 100;
     // PRD palette: canvas #0B0B0D, accent amber #F5A623 (COLORREF 0x00BBGGRR).
     const COLOR_BG: u32 = 0x000D0B0B;
     const COLOR_ACCENT: u32 = 0x0023A6F5;
@@ -68,13 +214,14 @@ mod win {
     #[derive(Default)]
     struct OsdState {
         text: String,
-        fade_step: u8,
+        sequencer: super::ToastSequencer,
     }
 
     /// Layered click-through toast window. Must be created, shown, and
     /// dropped on the Win32 message-pump thread that owns its HWND.
     pub struct OsdToast {
         hwnd: HWND,
+        reduced_motion: bool,
     }
 
     impl OsdToast {
@@ -110,14 +257,31 @@ mod win {
                     "CreateWindowExW(OSD toast) returned null HWND".to_string(),
                 ));
             }
-            Ok(Self { hwnd })
+            // The daemon process reads the OS setting itself at construction
+            // (no IPC; ADR-0008). The OSD fade retiming consumes this flag.
+            let reduced_motion = crate::motion::reduced_motion_enabled();
+            Ok(Self {
+                hwnd,
+                reduced_motion,
+            })
+        }
+
+        /// Whether the user disabled Windows client-area animations when
+        /// this toast was constructed.
+        pub fn reduced_motion(&self) -> bool {
+            self.reduced_motion
         }
 
         pub fn show(&mut self, text: &str) {
-            STATE.with(|s| {
+            // `start` resets the sequencer from any phase, so a retrigger
+            // during fade-in, hold, or fade-out restarts cleanly: the old
+            // timer is killed below before the new one is set, and the
+            // alpha restarts at the fade-in first step (or full alpha
+            // under Reduced Motion) instead of sticking at a stale step.
+            let step = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 st.text = text.to_string();
-                st.fade_step = 0;
+                st.sequencer.start(self.reduced_motion)
             });
             let wide = to_wide_null(text);
             let text_len = wide.len().saturating_sub(1);
@@ -127,7 +291,7 @@ mod win {
             let (x, y) = toast_position(width, height);
             // SAFETY: `self.hwnd` is a live window owned by this thread.
             unsafe {
-                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), step.alpha, LWA_ALPHA);
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(HWND_TOPMOST),
@@ -139,7 +303,9 @@ mod win {
                 );
                 let _ = InvalidateRect(Some(self.hwnd), None, true);
                 let _ = KillTimer(Some(self.hwnd), TOAST_TIMER_ID);
-                let _ = SetTimer(Some(self.hwnd), TOAST_TIMER_ID, TOAST_HOLD_MS, None);
+                if let Some(delay) = step.next_delay_ms {
+                    let _ = SetTimer(Some(self.hwnd), TOAST_TIMER_ID, delay, None);
+                }
             }
         }
     }
@@ -298,24 +464,23 @@ mod win {
     }
 
     fn on_timer(hwnd: HWND) {
-        let alpha = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.fade_step = st.fade_step.saturating_add(1);
-            match st.fade_step {
-                1 => 200u8,
-                2 => 120u8,
-                3 => 40u8,
-                _ => 0u8,
-            }
-        });
+        let step = STATE.with(|s| s.borrow_mut().sequencer.on_timer());
         // SAFETY: `hwnd` is our live layered window.
         unsafe {
-            if alpha == 0 {
+            if step.hide {
                 let _ = KillTimer(Some(hwnd), TOAST_TIMER_ID);
                 let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
             } else {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                let _ = SetTimer(Some(hwnd), TOAST_TIMER_ID, TOAST_FADE_MS, None);
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), step.alpha, LWA_ALPHA);
+                match step.next_delay_ms {
+                    Some(delay) => {
+                        let _ = SetTimer(Some(hwnd), TOAST_TIMER_ID, delay, None);
+                    }
+                    None => {
+                        let _ = KillTimer(Some(hwnd), TOAST_TIMER_ID);
+                        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                    }
+                }
             }
         }
     }
@@ -376,5 +541,133 @@ mod win {
             let _ = DeleteDC(mem);
             let _ = EndPaint(hwnd, &ps);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ToastSequencer, ToastTimerStep};
+
+    fn step(alpha: u8, next_delay_ms: Option<u32>) -> ToastTimerStep {
+        ToastTimerStep {
+            alpha,
+            next_delay_ms,
+            hide: alpha == 0,
+        }
+    }
+
+    /// Drives a fresh (non-reduced) sequencer through fade-in; returns
+    /// every step from `start` until full alpha is reached.
+    fn fade_in_steps(seq: &mut ToastSequencer) -> Vec<ToastTimerStep> {
+        let mut steps = vec![seq.start(false)];
+        while steps.last().expect("one step").alpha != 255 {
+            steps.push(seq.on_timer());
+        }
+        steps
+    }
+
+    #[test]
+    fn fade_in_rises_monotonically_to_full_alpha_in_about_120ms_then_holds_1600ms() {
+        let mut seq = ToastSequencer::default();
+        let steps = fade_in_steps(&mut seq);
+        assert_eq!(
+            steps,
+            vec![
+                step(64, Some(40)),
+                step(128, Some(40)),
+                step(192, Some(40)),
+                step(255, Some(1600)),
+            ]
+        );
+        assert!(steps.windows(2).all(|w| w[1].alpha > w[0].alpha));
+        // Time from show until full alpha: sum of delays before the 255 step.
+        let time_to_full: u32 = steps[..steps.len() - 1]
+            .iter()
+            .filter_map(|s| s.next_delay_ms)
+            .sum();
+        assert_eq!(time_to_full, 120);
+    }
+
+    #[test]
+    fn fade_out_follows_hold_over_about_150ms_and_hides() {
+        let mut seq = ToastSequencer::default();
+        let _ = fade_in_steps(&mut seq);
+        let out = vec![
+            seq.on_timer(),
+            seq.on_timer(),
+            seq.on_timer(),
+            seq.on_timer(),
+        ];
+        assert_eq!(
+            out,
+            vec![
+                step(180, Some(50)),
+                step(120, Some(50)),
+                step(60, Some(50)),
+                step(0, None),
+            ]
+        );
+        assert!(out.windows(2).all(|w| w[1].alpha < w[0].alpha));
+        // From the first fade-out step until the hide step: sum of the
+        // delays of the visible fade-out steps.
+        let fade_out_span: u32 = out[..3].iter().filter_map(|s| s.next_delay_ms).sum();
+        assert_eq!(fade_out_span, 150);
+        for s in &out[..3] {
+            assert!(!s.hide);
+        }
+        assert!(out[3].hide);
+    }
+
+    #[test]
+    fn reduced_motion_starts_at_full_alpha_and_hides_immediately_after_hold() {
+        let mut seq = ToastSequencer::default();
+        assert_eq!(seq.start(true), step(255, Some(1600)));
+        // Reduced Motion collapses every Phase-4 duration to instant
+        // (spec #18 / ADR-0008): no fade-out steps after the hold.
+        assert_eq!(seq.on_timer(), step(0, None));
+    }
+
+    #[test]
+    fn retrigger_during_fade_in_resets_cleanly_to_new_fade_in() {
+        let mut seq = ToastSequencer::default();
+        assert_eq!(seq.start(false), step(64, Some(40)));
+        assert_eq!(seq.on_timer(), step(128, Some(40)));
+        // Retrigger with new text mid-fade-in: back to the first step,
+        // then monotonically to full alpha again (no stuck alpha).
+        assert_eq!(seq.start(false), step(64, Some(40)));
+        assert_eq!(seq.on_timer(), step(128, Some(40)));
+        assert_eq!(seq.on_timer(), step(192, Some(40)));
+        assert_eq!(seq.on_timer(), step(255, Some(1600)));
+    }
+
+    #[test]
+    fn retrigger_during_hold_resets_cleanly_to_new_fade_in() {
+        let mut seq = ToastSequencer::default();
+        let _ = fade_in_steps(&mut seq);
+        assert_eq!(seq.start(false), step(64, Some(40)));
+        let steps = {
+            let mut v = Vec::new();
+            while v.last().is_none_or(|s: &ToastTimerStep| s.alpha != 255) {
+                v.push(seq.on_timer());
+            }
+            v
+        };
+        assert_eq!(
+            steps,
+            vec![
+                step(128, Some(40)),
+                step(192, Some(40)),
+                step(255, Some(1600)),
+            ]
+        );
+    }
+
+    #[test]
+    fn retrigger_during_fade_out_resets_cleanly() {
+        let mut seq = ToastSequencer::default();
+        let _ = fade_in_steps(&mut seq);
+        assert_eq!(seq.on_timer(), step(180, Some(50)));
+        assert_eq!(seq.start(false), step(64, Some(40)));
+        assert_eq!(seq.on_timer(), step(128, Some(40)));
     }
 }

@@ -119,6 +119,13 @@ pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::err
             let (ipc_bridge, mut ipc_rx) = IpcBridge::spawn();
             let shared = cx.new(|_| UiSharedState::new(ui_guard, ipc_bridge, target));
 
+            // GPUI honors this for one-shot `with_animation` calls (renders
+            // the end state immediately); Phase 4 durations additionally
+            // collapse through `logic::effective_motion_duration`.
+            let reduced_motion = shared.read(cx).reduced_motion;
+            cx.set_reduce_motion(reduced_motion);
+            info!(reduced_motion, "Reduced Motion read from Windows setting");
+
             let shared_ipc = shared.clone();
             cx.spawn(async move |cx| {
                 while let Some(ev) = ipc_rx.next().await {
@@ -162,32 +169,41 @@ pub(crate) fn pill_button_variant(
     cx: &App,
 ) -> (ButtonCustomVariant, Hsla) {
     if selected {
+        // Sidebar pattern (#20, via `selected_shade_triple`): hover steps
+        // down, press returns to the rest shade; the accent border (and
+        // primary foreground) carries selected-vs-hovered.
+        let (rest, hover, active) = theme::selected_shade_triple();
         let style = ButtonCustomVariant::new(cx)
-            .color(theme::bg_active_surface())
+            .color(rest)
             .foreground(theme::text_primary())
-            .hover(theme::bg_active_surface())
-            .active(theme::bg_active_surface());
+            .hover(hover)
+            .active(active);
         (style, border_accent.unwrap_or_else(theme::accent_cool))
     } else {
+        let (rest, hover, active) = theme::resting_shade_triple();
         let style = ButtonCustomVariant::new(cx)
-            .color(theme::bg_elevated())
+            .color(rest)
             .foreground(theme::text_secondary())
-            .hover(theme::bg_active_surface())
-            .active(theme::bg_active_surface());
+            .hover(hover)
+            .active(active);
         (style, theme::border_hairline())
     }
 }
 
 pub(crate) fn icon_surface_variant(active: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
+    // Press-shade triple (#20) follows the resting surface: toggled-on
+    // buttons use the selected triple, resting buttons step up through
+    // hover to pressed via the resting triple (see `theme`).
+    let (rest, hover_shade, pressed_shade) = if active {
+        theme::selected_shade_triple()
+    } else {
+        theme::resting_shade_triple()
+    };
     let style = ButtonCustomVariant::new(cx)
-        .color(if active {
-            theme::bg_active_surface()
-        } else {
-            theme::bg_elevated()
-        })
+        .color(rest)
         .foreground(theme::text_primary())
-        .hover(theme::bg_active_surface())
-        .active(theme::bg_active_surface());
+        .hover(hover_shade)
+        .active(pressed_shade);
     let border = if active {
         theme::border_strong()
     } else {
@@ -1215,6 +1231,7 @@ impl LumosFlyoutView {
                             .border_1()
                             .border_color(dash_border)
                             .icon(IconName::LayoutDashboard)
+                            .tooltip("Open Dashboard")
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 let shared = this.shared.clone();
                                 open_or_focus_dashboard(&shared, cx);
@@ -1231,6 +1248,11 @@ impl LumosFlyoutView {
                                 IconName::ChevronLeft
                             } else {
                                 IconName::Settings
+                            })
+                            .tooltip(if self.settings_open {
+                                "Close Settings"
+                            } else {
+                                "Open Settings"
                             })
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 if this.settings_open {

@@ -34,28 +34,33 @@ pub(crate) struct SettingsViewProps<'a> {
 
 fn chip_variant(selected: bool, cx: &App) -> (ButtonCustomVariant, Hsla) {
     if selected {
+        // Sidebar pattern (#20, via `selected_shade_triple`); the accent
+        // border carries selected-vs-hovered.
+        let (rest, hover, active) = theme::selected_shade_triple();
         let style = ButtonCustomVariant::new(cx)
-            .color(theme::bg_active_surface())
+            .color(rest)
             .foreground(theme::text_primary())
-            .hover(theme::bg_active_surface())
-            .active(theme::bg_active_surface());
+            .hover(hover)
+            .active(active);
         (style, theme::accent_cool())
     } else {
+        let (rest, hover, active) = theme::resting_shade_triple();
         let style = ButtonCustomVariant::new(cx)
-            .color(theme::bg_elevated())
+            .color(rest)
             .foreground(theme::text_secondary())
-            .hover(theme::bg_active_surface())
-            .active(theme::bg_active_surface());
+            .hover(hover)
+            .active(active);
         (style, theme::border_hairline())
     }
 }
 
 fn subtle_btn_variant(cx: &App) -> (ButtonCustomVariant, Hsla) {
+    let (rest, hover, active) = theme::resting_shade_triple();
     let style = ButtonCustomVariant::new(cx)
-        .color(theme::bg_elevated())
+        .color(rest)
         .foreground(theme::text_primary())
-        .hover(theme::bg_active_surface())
-        .active(theme::bg_active_surface());
+        .hover(hover)
+        .active(active);
     (style, theme::border_strong())
 }
 
@@ -96,12 +101,13 @@ pub(crate) fn render_settings_drawer<V: 'static>(
     let (unlock_style, unlock_border) = if unlocked {
         chip_variant(false, cx)
     } else {
+        let (rest, hover, active) = theme::accent_warm_shade_triple();
         (
             ButtonCustomVariant::new(cx)
-                .color(theme::accent_warm())
+                .color(rest)
                 .foreground(theme::bg_canvas())
-                .hover(theme::accent_warm())
-                .active(theme::accent_warm()),
+                .hover(hover)
+                .active(active),
             theme::accent_warm(),
         )
     };
@@ -194,6 +200,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Delete)
+                                .tooltip("Remove Rule")
                                 .on_click(cx.listener(move |this, _ev, window, cx| {
                                     on_remove_rule(this, exe_for_delete.clone(), window, cx);
                                 })),
@@ -537,6 +544,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                         .border_1()
                                         .border_color(add_rule_border)
                                         .icon(IconName::Plus)
+                                        .tooltip("Add Rule")
                                         .disabled(config.is_none())
                                         .on_click(cx.listener(move |this, _ev, window, cx| {
                                             on_add_rule_input(this, window, cx);

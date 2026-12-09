@@ -22,6 +22,7 @@ use lumos_win32::flyout::{
     FlyoutPlacement, apply_flyout_hwnd_bounds, resolve_tray_flyout_placement,
     show_and_activate_flyout_hwnd,
 };
+use lumos_win32::motion::reduced_motion_enabled;
 use lumos_win32::ui_instance::{UiInstanceGuard, UiWakeTarget};
 use tracing::{info, warn};
 
@@ -60,6 +61,9 @@ pub(crate) struct UiSharedState {
     pub config: Option<LumosConfig>,
     pub running_apps: Vec<String>,
     pub gamma_status: GammaRangeStatus,
+    /// Windows client-area animation preference, read once at startup
+    /// (ADR-0008); consumed via `logic::effective_motion_duration`.
+    pub reduced_motion: bool,
 
     pub uac_in_progress: bool,
     pub gamma_notice: Option<String>,
@@ -89,6 +93,7 @@ impl UiSharedState {
             config: None,
             running_apps: enumerate_running_apps(),
             gamma_status: read_gdi_icm_gamma_range_status(),
+            reduced_motion: reduced_motion_enabled(),
             uac_in_progress: false,
             gamma_notice: None,
             hdr_setup_notice: None,
