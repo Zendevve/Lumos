@@ -54,10 +54,10 @@ use crate::logic::{
     build_app_rules_patch, build_autostart_patch, build_brightness_override,
     build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
-    format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
-    parse_coordinates, remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
-    resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
-    upsert_app_rule,
+    format_solar_phase_label, format_status_pill, is_status_paused, manual_offset_active,
+    normalize_hhmm, parse_coordinates, remove_app_rule, resolve_brightness_for_target,
+    resolve_color_temp_control, resolve_kelvin_for_target_with_config, resolve_override_dispatch,
+    should_show_hdr_setup_banner, upsert_app_rule,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -745,6 +745,14 @@ impl LumosFlyoutView {
         cx.notify();
     }
 
+    fn reset_offset(&mut self, cx: &mut Context<Self>) {
+        self.hw_debounce.reset();
+        self.sw_sync_guard.reset();
+        self.kelvin_sync_guard.reset();
+        self.send_ipc(UiCommand::ResetOffset, cx);
+        cx.notify();
+    }
+
     fn apply_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
         self.hw_debounce.reset();
         self.sw_sync_guard.reset();
@@ -773,7 +781,7 @@ impl LumosFlyoutView {
             .and_then(|s| s.monitors.iter().find(|m| &m.id == id).cloned())
     }
 
-    fn hide_to_idle_grace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn hide_to_idle_grace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let tearing_down = self.shared.read(cx).lifecycle.tearing_down();
         if !self.visible || tearing_down {
             return;
@@ -1264,6 +1272,36 @@ impl LumosFlyoutView {
                                 }
                             })),
                     ),
+            )
+    }
+
+    fn render_reset_offset_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (chip_style, chip_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Manual offset active"),
+            )
+            .child(
+                Button::new("flyout-reset-offset")
+                    .compact()
+                    .xsmall()
+                    .custom(chip_style)
+                    .border_1()
+                    .border_color(chip_border)
+                    .icon(IconName::RotateCw)
+                    .label("Reset offset")
+                    .tooltip(
+                        "Clear manual temperature/brightness offsets (keeps Pause and profile)",
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.reset_offset(cx);
+                    })),
             )
     }
 
@@ -1946,7 +1984,10 @@ impl Render for LumosFlyoutView {
                                     gamma_status.is_unlocked(),
                                     cx,
                                 ))
-                                .child(self.render_presets_row(status.as_ref(), cx)),
+                                .child(self.render_presets_row(status.as_ref(), cx))
+                                .when(status.as_ref().is_some_and(manual_offset_active), |this| {
+                                    this.child(self.render_reset_offset_chip(cx))
+                                }),
                         )
                         .child(self.render_footer(
                             &connection,

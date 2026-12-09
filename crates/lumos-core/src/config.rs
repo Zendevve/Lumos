@@ -407,6 +407,17 @@ pub struct HotkeysConfig {
     pub temp_cooler: String,
     pub brightness_up: String,
     pub brightness_down: String,
+    /// Flyout show/hide toggle binding (`""` = unbound).
+    pub toggle_window: String,
+    /// Manual-offset reset binding (`""` = unbound).
+    pub reset_offset: String,
+    /// Quick Preset Profile cycle binding (`""` = unbound).
+    pub quick_profile_cycle: String,
+    /// Direct Preset Profile activation binding (`""` = unbound).
+    pub activate_profile: String,
+    /// Preset Profile activated by `activate_profile` (`""` = none; unknown
+    /// names are a warned no-op at runtime, never a validation failure).
+    pub activate_profile_name: String,
 }
 
 impl Default for HotkeysConfig {
@@ -417,6 +428,11 @@ impl Default for HotkeysConfig {
             temp_cooler: "Ctrl+Alt+Up".to_string(),
             brightness_up: "Ctrl+Alt+Right".to_string(),
             brightness_down: "Ctrl+Alt+Left".to_string(),
+            toggle_window: String::new(),
+            reset_offset: String::new(),
+            quick_profile_cycle: String::new(),
+            activate_profile: String::new(),
+            activate_profile_name: String::new(),
         }
     }
 }
@@ -508,6 +524,44 @@ impl LumosConfig {
             return default_builtin_profile(canonical);
         }
         None
+    }
+
+    /// Ordered Preset Profile names for quick-profile cycling: canonical
+    /// built-ins in [`BUILTIN_PROFILE_NAMES`] order, then custom profiles in
+    /// `profiles` map (alphabetical) order, skipping canonical built-ins.
+    #[must_use]
+    pub fn profile_cycle_order(&self) -> Vec<String> {
+        let mut order: Vec<String> = BUILTIN_PROFILE_NAMES
+            .iter()
+            .map(|n| (*n).to_string())
+            .collect();
+        for name in self.profiles.keys() {
+            if canonical_builtin_profile_name(name).is_none() {
+                order.push(name.clone());
+            }
+        }
+        order
+    }
+
+    /// Next profile in [`Self::profile_cycle_order`] after `active`, wrapping
+    /// to the first entry. `None`/unknown names (matched case-insensitively,
+    /// canonicalizing built-ins) start at the first entry.
+    #[must_use]
+    pub fn next_profile_in_cycle(&self, active: Option<&str>) -> Option<String> {
+        let order = self.profile_cycle_order();
+        let first = order.first()?;
+        let Some(active) = active else {
+            return Some(first.clone());
+        };
+        let canonical_active = canonical_builtin_profile_name(active).map(ToOwned::to_owned);
+        let pos = order.iter().position(|name| {
+            name.eq_ignore_ascii_case(active.trim())
+                || canonical_active.as_deref() == Some(name.as_str())
+        });
+        Some(match pos {
+            Some(idx) => order[(idx + 1) % order.len()].clone(),
+            None => first.clone(),
+        })
     }
 
     /// Returns `true` when `name` is a built-in preset whose persisted `[profiles]` entry
@@ -1221,5 +1275,95 @@ custom_tint = {bad_tint}
         assert_eq!(normalize_executable_name("   \"\"  "), None);
         assert_eq!(normalize_executable_name(r"C:\Dir\"), None);
         assert_eq!(normalize_executable_name(".exe"), None);
+    }
+
+    #[test]
+    fn new_hotkey_fields_default_empty_and_round_trip() {
+        let old_toml = r#"
+schema_version = 1
+[hotkeys]
+toggle_pause = "Ctrl+Alt+P"
+temp_warmer = "Ctrl+Alt+Down"
+temp_cooler = "Ctrl+Alt+Up"
+brightness_up = "Ctrl+Alt+Right"
+brightness_down = "Ctrl+Alt+Left"
+"#;
+        let old = LumosConfig::from_toml_str(old_toml).expect("old TOML must parse");
+        assert_eq!(old.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(old.hotkeys.toggle_window, "");
+        assert_eq!(old.hotkeys.reset_offset, "");
+        assert_eq!(old.hotkeys.quick_profile_cycle, "");
+        assert_eq!(old.hotkeys.activate_profile, "");
+        assert_eq!(old.hotkeys.activate_profile_name, "");
+
+        let mut cfg = LumosConfig::default();
+        cfg.hotkeys.toggle_window = "Ctrl+Alt+Space".to_string();
+        cfg.hotkeys.reset_offset = "Ctrl+Alt+0".to_string();
+        cfg.hotkeys.quick_profile_cycle = "Ctrl+Alt+C".to_string();
+        cfg.hotkeys.activate_profile = "Ctrl+Alt+1".to_string();
+        cfg.hotkeys.activate_profile_name = "reading".to_string();
+        let text = cfg.to_toml_string().expect("serialize new hotkeys");
+        let back = LumosConfig::from_toml_str(&text).expect("round-trip new hotkeys");
+        assert_eq!(back.hotkeys, cfg.hotkeys);
+        assert_eq!(back.schema_version, 1);
+    }
+
+    #[test]
+    fn profile_cycle_order_is_builtins_then_customs_alphabetical() {
+        let mut cfg = LumosConfig::default();
+        let prof = |k: u32| ProfileConfig {
+            kelvin: k,
+            software_brightness: 80,
+            hardware_brightness: None,
+            tint_rgb: None,
+            hardware_rgb_gain: None,
+        };
+        cfg.profiles.insert("zeta".to_string(), prof(3000));
+        cfg.profiles.insert("alpha".to_string(), prof(3100));
+        cfg.profiles.insert("Warm".to_string(), prof(3200));
+        assert_eq!(
+            cfg.profile_cycle_order(),
+            vec![
+                "warm", "reading", "darkroom", "movie", "neutral", "alpha", "zeta"
+            ]
+        );
+    }
+
+    #[test]
+    fn next_profile_in_cycle_wraps_and_handles_none_or_unknown() {
+        let mut cfg = LumosConfig::default();
+        let prof = |k: u32| ProfileConfig {
+            kelvin: k,
+            software_brightness: 80,
+            hardware_brightness: None,
+            tint_rgb: None,
+            hardware_rgb_gain: None,
+        };
+        cfg.profiles.insert("alpha".to_string(), prof(3100));
+        assert_eq!(cfg.next_profile_in_cycle(None).as_deref(), Some("warm"));
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("Warm")).as_deref(),
+            Some("reading")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("neutral")).as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("ALPHA")).as_deref(),
+            Some("warm")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("unknown")).as_deref(),
+            Some("warm")
+        );
+    }
+
+    #[test]
+    fn validation_allows_unknown_activate_profile_name_as_runtime_noop() {
+        let mut cfg = LumosConfig::default();
+        cfg.hotkeys.activate_profile = "Ctrl+Alt+1".to_string();
+        cfg.hotkeys.activate_profile_name = "no_such_profile".to_string();
+        cfg.validate().expect("unknown activate name must validate");
     }
 }

@@ -230,6 +230,17 @@ pub fn build_hotkey_patch(config_key: &str, binding: &str) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch setting the Preset Profile name bound to the
+/// parameterized activate-profile hotkey (trimmed).
+#[must_use]
+pub fn build_hotkey_activate_profile_name_patch(profile_name: &str) -> Value {
+    json!({
+        "hotkeys": {
+            "activate_profile_name": profile_name.trim()
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch resetting all Hotkey Bindings to defaults.
 #[must_use]
 pub fn build_hotkey_reset_defaults_patch() -> Value {
@@ -709,6 +720,14 @@ mod tests {
         assert_eq!(
             build_hotkey_patch("toggle_pause", "Ctrl+Alt+P")["hotkeys"]["toggle_pause"],
             "Ctrl+Alt+P"
+        );
+        assert_eq!(
+            build_hotkey_patch("toggle_window", "Ctrl+Alt+Space")["hotkeys"]["toggle_window"],
+            "Ctrl+Alt+Space"
+        );
+        assert_eq!(
+            build_hotkey_activate_profile_name_patch(" reading ")["hotkeys"]["activate_profile_name"],
+            "reading"
         );
     }
 }

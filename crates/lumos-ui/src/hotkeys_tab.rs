@@ -30,15 +30,23 @@ pub enum HotkeySlot {
     TempCooler,
     BrightnessUp,
     BrightnessDown,
+    ToggleWindow,
+    ResetOffset,
+    QuickProfileCycle,
+    ActivateProfile,
 }
 
 impl HotkeySlot {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
         Self::BrightnessUp,
         Self::BrightnessDown,
+        Self::ToggleWindow,
+        Self::ResetOffset,
+        Self::QuickProfileCycle,
+        Self::ActivateProfile,
     ];
 
     #[must_use]
@@ -49,6 +57,10 @@ impl HotkeySlot {
             Self::TempCooler => "temp_cooler",
             Self::BrightnessUp => "brightness_up",
             Self::BrightnessDown => "brightness_down",
+            Self::ToggleWindow => "toggle_window",
+            Self::ResetOffset => "reset_offset",
+            Self::QuickProfileCycle => "quick_profile_cycle",
+            Self::ActivateProfile => "activate_profile",
         }
     }
 
@@ -60,6 +72,10 @@ impl HotkeySlot {
             Self::TempCooler => "Cooler Color Temp",
             Self::BrightnessUp => "Brightness Up",
             Self::BrightnessDown => "Brightness Down",
+            Self::ToggleWindow => "Toggle Window",
+            Self::ResetOffset => "Reset Offset",
+            Self::QuickProfileCycle => "Quick Profile Cycle",
+            Self::ActivateProfile => "Activate Profile",
         }
     }
 
@@ -71,6 +87,12 @@ impl HotkeySlot {
             Self::TempCooler => "Shift Color Temperature cooler by 200K",
             Self::BrightnessUp => "Increase Hardware (or Software) Brightness by 5%",
             Self::BrightnessDown => "Decrease Hardware (or Software) Brightness by 5%",
+            Self::ToggleWindow => "Show or hide the Flyout window (launches Lumos UI if closed)",
+            Self::ResetOffset => {
+                "Clear manual temperature/brightness offsets only (Pause and profile kept)"
+            }
+            Self::QuickProfileCycle => "Step to the next Preset Profile (built-ins, then customs)",
+            Self::ActivateProfile => "Activate the profile selected below in one keypress",
         }
     }
 
@@ -82,6 +104,10 @@ impl HotkeySlot {
             Self::TempCooler => cfg.temp_cooler.as_str(),
             Self::BrightnessUp => cfg.brightness_up.as_str(),
             Self::BrightnessDown => cfg.brightness_down.as_str(),
+            Self::ToggleWindow => cfg.toggle_window.as_str(),
+            Self::ResetOffset => cfg.reset_offset.as_str(),
+            Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
+            Self::ActivateProfile => cfg.activate_profile.as_str(),
         }
     }
 
@@ -92,6 +118,10 @@ impl HotkeySlot {
             Self::TempCooler => cfg.temp_cooler = value,
             Self::BrightnessUp => cfg.brightness_up = value,
             Self::BrightnessDown => cfg.brightness_down = value,
+            Self::ToggleWindow => cfg.toggle_window = value,
+            Self::ResetOffset => cfg.reset_offset = value,
+            Self::QuickProfileCycle => cfg.quick_profile_cycle = value,
+            Self::ActivateProfile => cfg.activate_profile = value,
         }
     }
 
@@ -405,6 +435,7 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_begin_capture: fn(&mut V, HotkeySlot, &mut Window, &mut Context<V>),
     pub on_cancel_capture: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_clear_slot: fn(&mut V, HotkeySlot, &mut Window, &mut Context<V>),
+    pub on_set_activate_profile_name: fn(&mut V, String, &mut Window, &mut Context<V>),
     pub on_reset_hotkeys: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_toggle_autostart: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_hotkey_osd: fn(&mut V, bool, &mut Window, &mut Context<V>),
@@ -502,6 +533,38 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
             let on_begin = cb.on_begin_capture;
             let on_cancel = cb.on_cancel_capture;
             let on_clear = cb.on_clear_slot;
+            let on_set_profile = cb.on_set_activate_profile_name;
+
+            let profile_chips: Vec<_> = if slot == HotkeySlot::ActivateProfile {
+                let selected_name = config
+                    .map(|c| c.hotkeys.activate_profile_name.trim().to_owned())
+                    .unwrap_or_default();
+                config
+                    .map(|c| c.profile_cycle_order())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pidx, name)| {
+                        let selected = name.eq_ignore_ascii_case(&selected_name);
+                        let (chip_style, chip_border) =
+                            pill_button_variant(selected, Some(theme::accent_cool()), cx);
+                        let chip_name = name.clone();
+                        Button::new(("dash-hk-profile", pidx))
+                            .compact()
+                            .xsmall()
+                            .custom(chip_style)
+                            .border_1()
+                            .border_color(chip_border)
+                            .label(SharedString::from(name))
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                on_set_profile(this, chip_name.clone(), window, cx);
+                            }))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             div()
                 .p(px(10.0))
@@ -607,6 +670,34 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 ),
                         ),
                 )
+                .when(slot == HotkeySlot::ActivateProfile, |this| {
+                    this.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Profile activated by this shortcut:"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(profile_chips),
+                            ),
+                    )
+                })
                 .when_some(inline_rejection, |this, hint| {
                     this.child(
                         div()
@@ -1441,7 +1532,7 @@ mod tests {
     }
 
     #[test]
-    fn all_five_slots_build_patches_and_update_config_cleanly() {
+    fn all_nine_slots_build_patches_and_update_config_cleanly() {
         let mut cfg = HotkeysConfig::default();
         let expected_keys = [
             "toggle_pause",
@@ -1449,11 +1540,15 @@ mod tests {
             "temp_cooler",
             "brightness_up",
             "brightness_down",
+            "toggle_window",
+            "reset_offset",
+            "quick_profile_cycle",
+            "activate_profile",
         ];
+        assert_eq!(HotkeySlot::ALL.len(), 9);
 
         for (slot, key) in HotkeySlot::ALL.into_iter().zip(expected_keys) {
             assert_eq!(slot.config_key(), key);
-            assert!(!slot.binding_in(&cfg).is_empty());
             slot.set_in(&mut cfg, "Ctrl+Shift+F9".to_owned());
             assert_eq!(slot.binding_in(&cfg), "Ctrl+Shift+F9");
             assert_eq!(slot.build_patch(""), json!({ "hotkeys": { key: "" } }));
