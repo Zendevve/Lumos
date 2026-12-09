@@ -1372,6 +1372,14 @@ struct MergedMonitorView<'a> {
     backend_override: BackendOverride,
     custom_tint: CustomTintConfig,
     hardware_rgb_gain: RgbGainPercent,
+    /// User rename override from config (`""` = none; `friendly_name`
+    /// above already applies rename precedence).
+    display_name: &'a str,
+    /// Hidden monitors stay listed here, flagged (#49).
+    hidden: bool,
+    skip_auto_apply: bool,
+    block_ddcci: bool,
+    connection_type: &'a str,
 }
 
 #[derive(Debug, Serialize)]
@@ -1448,10 +1456,16 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                     let mc = cfg.monitors.get(&mon.id).unwrap_or(&default_cfg);
                     MergedMonitorView {
                         id: &mon.id,
-                        friendly_name: if mon.friendly_name.trim().is_empty() {
+                        // Rename precedence (#49): user display_name >
+                        // live/daemon friendly > saved label > Monitor ID.
+                        friendly_name: if !mc.display_name.trim().is_empty() {
+                            mc.display_name.trim()
+                        } else if !mon.friendly_name.trim().is_empty() {
+                            &mon.friendly_name
+                        } else if !mc.friendly_name.trim().is_empty() {
                             &mc.friendly_name
                         } else {
-                            &mon.friendly_name
+                            &mon.id
                         },
                         connected: true,
                         is_primary: mon.is_primary,
@@ -1471,6 +1485,11 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         backend_override: mc.backend_override,
                         custom_tint: mc.custom_tint.clone(),
                         hardware_rgb_gain: mc.hardware_rgb_gain,
+                        display_name: &mc.display_name,
+                        hidden: mon.hidden || mc.hidden,
+                        skip_auto_apply: mc.skip_auto_apply,
+                        block_ddcci: mc.block_ddcci,
+                        connection_type: &mon.connection_type,
                     }
                 })
                 .collect();
@@ -1511,11 +1530,30 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                     } else {
                         "off".to_string()
                     };
+                    let flags: Vec<&str> = [
+                        m.hidden.then_some("hidden"),
+                        m.skip_auto_apply.then_some("skip_auto_apply"),
+                        m.block_ddcci.then_some("block_ddcci"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let flags = if flags.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        flags.join(",")
+                    };
                     println!(
-                        "  - {} ({}){} | mode={} hdr={} acm={} | active_backend={} override={} | sync={} | offsets=({:+}K,{:+}%) | tint={} | rgb_gain=({},{},{}) | {}K sw={:.0}% hw={} | {}",
+                        "  - {} ({}){} | flags={} | conn={} | mode={} hdr={} acm={} | active_backend={} override={} | sync={} | offsets=({:+}K,{:+}%) | tint={} | rgb_gain=({},{},{}) | {}K sw={:.0}% hw={} | {}",
                         m.id,
                         m.friendly_name,
                         primary,
+                        flags,
+                        if m.connection_type.trim().is_empty() {
+                            "unknown"
+                        } else {
+                            m.connection_type
+                        },
                         m.color_mode,
                         m.hdr_active,
                         m.acm_active,
@@ -2208,6 +2246,7 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
                     "supports_wmi_brightness": mon.supports_wmi_brightness,
                     "hardware_brightness": hw,
                     "bounds": mon.bounds,
+                    "connection_type": backend.connection_type(mon),
                 })
             })
             .collect();
@@ -2303,6 +2342,9 @@ mod tests {
             override_source: OverrideSource::Scheduled,
             rgb_gain_capabilities: None,
             active_backend: ColorBackendKind::Mhc2,
+            hidden: false,
+            connection_type: String::new(),
+            bounds: lumos_core::ipc::MonitorBounds::default(),
         }
     }
 
@@ -2318,6 +2360,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: tint,
                 hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         cfg

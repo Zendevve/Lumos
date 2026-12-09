@@ -478,6 +478,65 @@ pub fn build_monitor_sync_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Builds a patch setting a Monitor's user display-name override (rename).
+/// The name is trimmed and capped at
+/// [`MAX_MONITOR_DISPLAY_NAME_CHARS`](crate::config::MAX_MONITOR_DISPLAY_NAME_CHARS);
+/// an empty name clears the override and falls back to the friendly name.
+#[must_use]
+pub fn build_monitor_display_name_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    display_name: &str,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.display_name = display_name
+        .trim()
+        .chars()
+        .take(crate::config::MAX_MONITOR_DISPLAY_NAME_CHARS)
+        .collect();
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch toggling a Monitor's hidden-from-UI flag.
+#[must_use]
+pub fn build_monitor_hidden_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    hidden: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hidden = hidden;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch toggling a Monitor's skip-auto-apply flag.
+#[must_use]
+pub fn build_monitor_skip_auto_apply_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    skip_auto_apply: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.skip_auto_apply = skip_auto_apply;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch toggling a Monitor's block-DDC/CI flag.
+#[must_use]
+pub fn build_monitor_block_ddcci_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    block_ddcci: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.block_ddcci = block_ddcci;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 // ---------------------------------------------------------------------------
 // Preset Profile intents
 // ---------------------------------------------------------------------------
@@ -743,6 +802,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: crate::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
 
@@ -765,6 +825,33 @@ mod tests {
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["r"], 1.0);
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["g"], 1.0);
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["b"], 0.0);
+    }
+
+    #[test]
+    fn monitor_identity_patches_trim_rename_and_preserve_entry() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+
+        let rename = build_monitor_display_name_patch(&cfg, "M1", "Primary", "  Desk Left  ");
+        assert_eq!(rename["monitors"]["M1"]["display_name"], "Desk Left");
+        assert_eq!(rename["monitors"]["M1"]["sync_with_master"], false);
+
+        let hidden = build_monitor_hidden_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(hidden["monitors"]["M1"]["hidden"], true);
+        assert_eq!(hidden["monitors"]["M1"]["sync_with_master"], false);
+
+        let skip = build_monitor_skip_auto_apply_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(skip["monitors"]["M1"]["skip_auto_apply"], true);
+
+        let block = build_monitor_block_ddcci_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(block["monitors"]["M1"]["block_ddcci"], true);
     }
 
     #[test]

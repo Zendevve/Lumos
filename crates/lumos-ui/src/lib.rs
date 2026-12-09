@@ -55,9 +55,10 @@ use crate::logic::{
     build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
     format_solar_phase_label, format_status_pill, is_status_paused, manual_offset_active,
-    normalize_hhmm, parse_coordinates, remove_app_rule, resolve_brightness_for_target,
-    resolve_color_temp_control, resolve_kelvin_for_target_with_config, resolve_override_dispatch,
-    should_show_hdr_setup_banner, upsert_app_rule,
+    monitor_display_name_for, normalize_hhmm, parse_coordinates, remove_app_rule,
+    resolve_brightness_for_target, resolve_color_temp_control,
+    resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
+    upsert_app_rule, visible_monitors,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -577,7 +578,9 @@ impl LumosFlyoutView {
             };
             (status, s.config.clone())
         };
-        self.target = self.target.reconcile(&status.monitors);
+        // Hidden monitors are not selectable targets (#49).
+        let visible = visible_monitors(&status, config.as_ref());
+        self.target = self.target.reconcile_visible(&visible);
         let now = Instant::now();
 
         if !self.kelvin_sync_guard.should_suppress_external_sync(now) {
@@ -1347,7 +1350,9 @@ impl LumosFlyoutView {
         config: Option<&LumosConfig>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let monitors = status.map(|s| s.monitors.as_slice()).unwrap_or(&[]);
+        // Flyout pills: hidden monitors excluded, arrangement order (#49).
+        let monitors: Vec<&MonitorStatus> =
+            status.map_or_else(Vec::new, |s| visible_monitors(s, config));
         let is_all = matches!(self.target, TargetSelection::All);
         let selected_mon = self.selected_monitor_status(cx);
         let (all_style, all_border) = pill_button_variant(is_all, None, cx);
@@ -1359,7 +1364,8 @@ impl LumosFlyoutView {
                 let selected =
                     matches!(&self.target, TargetSelection::Monitor(id) if id == &mon.id);
                 let mon_id = mon.id.clone();
-                let short_name = truncate_display_name(&mon.friendly_name, idx + 1);
+                let short_name =
+                    truncate_display_name(&monitor_display_name_for(mon, config), idx + 1);
                 let color_mode = mon.color_mode();
                 let accent = color_mode_accent(color_mode);
                 let (mon_style, mon_border) = pill_button_variant(selected, accent, cx);

@@ -78,6 +78,95 @@ impl TargetSelection {
             Self::Monitor(id) => Some(id.as_str()),
         }
     }
+
+    /// Like [`Self::reconcile`], but against the visible (non-hidden) list:
+    /// a selected monitor that becomes hidden falls back to `All` (#49).
+    #[must_use]
+    pub fn reconcile_visible(&self, visible: &[&MonitorStatus]) -> Self {
+        match self {
+            Self::All => Self::All,
+            Self::Monitor(id) if visible.iter().any(|m| &m.id == id) => Self::Monitor(id.clone()),
+            Self::Monitor(_) => Self::All,
+        }
+    }
+}
+
+/// Whether the config blocks DDC/CI for this monitor (#49).
+#[must_use]
+pub fn monitor_block_ddcci(config: Option<&LumosConfig>, monitor_id: &str) -> bool {
+    config
+        .and_then(|c| c.monitors.get(monitor_id))
+        .is_some_and(|m| m.block_ddcci)
+}
+
+/// Whether this monitor is hidden from Flyout/Dashboard lists (#49).
+/// The daemon mirrors the config flag into `MonitorStatus::hidden`; either
+/// source hiding it is honored so stale statuses still filter correctly.
+#[must_use]
+pub fn is_monitor_hidden(config: Option<&LumosConfig>, monitor: &MonitorStatus) -> bool {
+    monitor.hidden
+        || config
+            .and_then(|c| c.monitors.get(&monitor.id))
+            .is_some_and(|m| m.hidden)
+}
+
+/// Monitors shown in Flyout/Dashboard lists: hidden monitors excluded,
+/// ordered by physical arrangement (virtual-desktop left, then top) with
+/// stable discovery-order fallback when positions are equal/unknown (#49).
+#[must_use]
+pub fn visible_monitors<'a>(
+    status: &'a DaemonStatus,
+    config: Option<&LumosConfig>,
+) -> Vec<&'a MonitorStatus> {
+    let mut visible: Vec<&MonitorStatus> = status
+        .monitors
+        .iter()
+        .filter(|m| !is_monitor_hidden(config, m))
+        .collect();
+    visible.sort_by(|a, b| {
+        a.bounds
+            .left
+            .cmp(&b.bounds.left)
+            .then_with(|| a.bounds.top.cmp(&b.bounds.top))
+    });
+    visible
+}
+
+/// Hidden monitors (for the Displays-tab management section that allows
+/// unhiding; they never appear in the main Flyout/Dashboard lists).
+#[must_use]
+pub fn hidden_monitors<'a>(
+    status: &'a DaemonStatus,
+    config: Option<&LumosConfig>,
+) -> Vec<&'a MonitorStatus> {
+    status
+        .monitors
+        .iter()
+        .filter(|m| is_monitor_hidden(config, m))
+        .collect()
+}
+
+/// Display-name precedence (#49): user rename (config `display_name`) >
+/// live friendly name (status) > saved config `friendly_name` > Monitor ID.
+#[must_use]
+pub fn monitor_display_name_for(monitor: &MonitorStatus, config: Option<&LumosConfig>) -> String {
+    let mon_cfg = config.and_then(|c| c.monitors.get(&monitor.id));
+    if let Some(name) = mon_cfg
+        .map(|c| c.display_name.trim())
+        .filter(|n| !n.is_empty())
+    {
+        return name.to_owned();
+    }
+    if !monitor.friendly_name.trim().is_empty() {
+        return monitor.friendly_name.clone();
+    }
+    if let Some(name) = mon_cfg
+        .map(|c| c.friendly_name.trim())
+        .filter(|n| !n.is_empty())
+    {
+        return name.to_owned();
+    }
+    monitor.id.clone()
 }
 
 /// Hardware or software dimming channel for the brightness slider.
@@ -392,8 +481,12 @@ pub fn resolve_brightness_for_target(
             if let Some(ddc) = pool
                 .iter()
                 .copied()
-                .find(|m| m.is_primary && m.supports_ddcci)
-                .or_else(|| pool.iter().copied().find(|m| m.supports_ddcci))
+                .find(|m| m.is_primary && m.supports_ddcci && !monitor_block_ddcci(config, &m.id))
+                .or_else(|| {
+                    pool.iter()
+                        .copied()
+                        .find(|m| m.supports_ddcci && !monitor_block_ddcci(config, &m.id))
+                })
             {
                 BrightnessControlState {
                     method: BrightnessMethod::DdcCi,
@@ -404,8 +497,14 @@ pub fn resolve_brightness_for_target(
             } else if let Some(wmi) = pool
                 .iter()
                 .copied()
-                .find(|m| m.is_primary && m.supports_wmi_brightness)
-                .or_else(|| pool.iter().copied().find(|m| m.supports_wmi_brightness))
+                .find(|m| {
+                    m.is_primary && m.supports_wmi_brightness && !monitor_block_ddcci(config, &m.id)
+                })
+                .or_else(|| {
+                    pool.iter()
+                        .copied()
+                        .find(|m| m.supports_wmi_brightness && !monitor_block_ddcci(config, &m.id))
+                })
             {
                 BrightnessControlState {
                     method: BrightnessMethod::Wmi,
@@ -452,7 +551,10 @@ fn resolve_monitor_brightness(
 ) -> BrightnessControlState {
     let mode = monitor.color_mode();
     let mhc2_sw_allowed = monitor_allows_mhc2_software_dimming(status, config, monitor);
-    if monitor.supports_ddcci {
+    // Block-DDC (#49): brightness resolves to the software channel (the
+    // daemon folded the hardware target into `software_brightness`).
+    let block_ddcci = monitor_block_ddcci(config, &monitor.id);
+    if monitor.supports_ddcci && !block_ddcci {
         BrightnessControlState {
             method: BrightnessMethod::DdcCi,
             value: monitor.hardware_brightness.unwrap_or(100).min(100),
@@ -467,7 +569,7 @@ fn resolve_monitor_brightness(
                 None
             },
         }
-    } else if monitor.supports_wmi_brightness {
+    } else if monitor.supports_wmi_brightness && !block_ddcci {
         BrightnessControlState {
             method: BrightnessMethod::Wmi,
             value: monitor.hardware_brightness.unwrap_or(100).min(100),
@@ -1025,6 +1127,7 @@ pub fn apply_optimistic_monitor_sync(
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
     }
@@ -1239,6 +1342,9 @@ mod tests {
             override_source: OverrideSource::Scheduled,
             active_backend: lumos_core::ipc::ColorBackendKind::None,
             rgb_gain_capabilities: None,
+            hidden: false,
+            connection_type: String::new(),
+            bounds: lumos_core::ipc::MonitorBounds::default(),
         }
     }
 
@@ -1271,6 +1377,122 @@ mod tests {
             TargetSelection::Monitor("m2".to_owned()).reconcile(&monitors),
             TargetSelection::All
         );
+    }
+
+    #[test]
+    fn visible_monitors_exclude_hidden_and_sort_by_arrangement() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut right = sample_monitor("right", false, true, false, false);
+        right.bounds = lumos_core::ipc::MonitorBounds {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let mut left = sample_monitor("left", true, true, false, false);
+        left.bounds = lumos_core::ipc::MonitorBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mut mid = sample_monitor("mid", false, false, false, false);
+        mid.bounds = lumos_core::ipc::MonitorBounds {
+            left: 960,
+            top: 500,
+            right: 1920,
+            bottom: 1500,
+        };
+        let mut hidden = sample_monitor("hid", false, true, false, false);
+        hidden.bounds = lumos_core::ipc::MonitorBounds {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let status = sample_status(vec![right, left, mid, hidden], now);
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "hid".to_owned(),
+            MonitorConfig {
+                hidden: true,
+                ..MonitorConfig::default()
+            },
+        );
+
+        let visible = visible_monitors(&status, Some(&cfg));
+        let ids: Vec<&str> = visible.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["left", "mid", "right"]);
+    }
+
+    #[test]
+    fn visible_monitors_fall_back_to_discovery_order_without_positions() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let status = sample_status(
+            vec![
+                sample_monitor("b", false, true, false, false),
+                sample_monitor("a", true, true, false, false),
+                sample_monitor("c", false, false, false, false),
+            ],
+            now,
+        );
+        let visible = visible_monitors(&status, None);
+        let ids: Vec<&str> = visible.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn monitor_display_name_rename_wins_then_friendly_then_id() {
+        let mut mon = sample_monitor("m1", true, true, false, false);
+        mon.friendly_name = "Live Friendly".to_owned();
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                display_name: "Desk Left".to_owned(),
+                ..MonitorConfig::default()
+            },
+        );
+        assert_eq!(monitor_display_name_for(&mon, Some(&cfg)), "Desk Left");
+        assert_eq!(monitor_display_name_for(&mon, None), "Live Friendly");
+
+        mon.friendly_name = String::new();
+        let mut cfg_saved = LumosConfig::default();
+        cfg_saved.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Saved Label".to_owned(),
+                ..MonitorConfig::default()
+            },
+        );
+        assert_eq!(
+            monitor_display_name_for(&mon, Some(&cfg_saved)),
+            "Saved Label"
+        );
+        assert_eq!(monitor_display_name_for(&mon, None), "m1");
+    }
+
+    #[test]
+    fn blocked_ddcci_brightness_resolves_to_software() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut mon = sample_monitor("m1", true, true, false, false);
+        mon.software_brightness = 0.45;
+        let status = sample_status(vec![mon], now);
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let state = resolve_brightness_for_target(
+            &status,
+            Some(&cfg),
+            &TargetSelection::Monitor("m1".to_owned()),
+        );
+        assert_eq!(state.method, BrightnessMethod::Software);
+        assert_eq!(state.value, 45);
     }
 
     #[test]
@@ -1499,6 +1721,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         let mon_patch = build_monitor_sync_patch(&cfg, "m1", "Primary", false);
@@ -1585,6 +1808,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         let mut k_status = multi_status;
@@ -1857,6 +2081,7 @@ mod tests {
                 backend_override: BackendOverride::Disabled,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         let disabled_ct = resolve_color_temp_control(

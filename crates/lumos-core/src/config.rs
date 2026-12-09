@@ -297,6 +297,42 @@ pub struct MonitorConfig {
     /// Hardware RGB Gain percent per channel (R/G/B), applied in the panel
     /// scaler via DDC/CI. Neutral `[100, 100, 100]` is the no-op.
     pub hardware_rgb_gain: RgbGainPercent,
+    /// User rename override (`""` = none). Wins over the live friendly name
+    /// for display everywhere; the Monitor ID remains the stable key (#49).
+    pub display_name: String,
+    /// Hide this Monitor from Flyout/Dashboard lists (presentation only;
+    /// CLI listings still include it, flagged hidden).
+    pub hidden: bool,
+    /// Skip automatic targets (schedule/preset profile/App Rule/startup);
+    /// explicit manual sets still apply.
+    pub skip_auto_apply: bool,
+    /// Block DDC/CI for this Monitor: no hardware brightness or RGB gain
+    /// writes; brightness falls back to the software path.
+    pub block_ddcci: bool,
+}
+
+/// Maximum length (in characters) of a per-monitor user display-name override.
+pub const MAX_MONITOR_DISPLAY_NAME_CHARS: usize = 128;
+
+impl MonitorConfig {
+    /// Display-name precedence: user rename > live DISPLAYCONFIG friendly
+    /// name > saved `friendly_name` label > Monitor ID (EDID-derived).
+    #[must_use]
+    pub fn effective_display_name(&self, live_friendly_name: &str, monitor_id: &str) -> String {
+        let renamed = self.display_name.trim();
+        if !renamed.is_empty() {
+            return renamed.to_owned();
+        }
+        let live = live_friendly_name.trim();
+        if !live.is_empty() {
+            return live.to_owned();
+        }
+        let saved = self.friendly_name.trim();
+        if !saved.is_empty() {
+            return saved.to_owned();
+        }
+        monitor_id.to_owned()
+    }
 }
 
 impl Default for MonitorConfig {
@@ -309,6 +345,10 @@ impl Default for MonitorConfig {
             backend_override: BackendOverride::Auto,
             custom_tint: CustomTintConfig::default(),
             hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+            display_name: String::new(),
+            hidden: false,
+            skip_auto_apply: false,
+            block_ddcci: false,
         }
     }
 }
@@ -727,6 +767,13 @@ impl LumosConfig {
                 &format!("monitors.{id}.hardware_rgb_gain"),
                 mon.hardware_rgb_gain,
             )?;
+            if mon.display_name.chars().count() > MAX_MONITOR_DISPLAY_NAME_CHARS
+                || mon.display_name.chars().any(|c| c.is_control())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.display_name must be at most {MAX_MONITOR_DISPLAY_NAME_CHARS} characters with no control characters"
+                )));
+            }
         }
 
         for (name, profile) in &self.profiles {
@@ -926,6 +973,66 @@ latitude = 95.0
 "#;
         let bad_lat_res = LumosConfig::from_toml_str(bad_lat);
         assert!(matches!(bad_lat_res, Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn legacy_monitor_toml_without_identity_fields_loads_with_safe_defaults() {
+        let toml = r#"
+schema_version = 1
+[monitors."MON_1"]
+friendly_name = "Desk"
+"#;
+        let cfg = LumosConfig::from_toml_str(toml).expect("legacy monitor TOML must parse");
+        let mon = &cfg.monitors["MON_1"];
+        assert_eq!(mon.display_name, "");
+        assert!(!mon.hidden);
+        assert!(!mon.skip_auto_apply);
+        assert!(!mon.block_ddcci);
+    }
+
+    #[test]
+    fn monitor_display_name_validation_rejects_overlong_and_control_chars() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                display_name: "a".repeat(129),
+                ..MonitorConfig::default()
+            },
+        );
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .display_name = "bad\nname".to_owned();
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn effective_display_name_precedence_is_rename_then_friendly_then_id() {
+        let renamed = MonitorConfig {
+            display_name: "  Desk Left  ".to_owned(),
+            friendly_name: "Saved Label".to_owned(),
+            ..MonitorConfig::default()
+        };
+        assert_eq!(
+            renamed.effective_display_name("Live Friendly", "MON_1"),
+            "Desk Left"
+        );
+
+        let unnamed = MonitorConfig {
+            friendly_name: "Saved Label".to_owned(),
+            ..MonitorConfig::default()
+        };
+        assert_eq!(
+            unnamed.effective_display_name("Live Friendly", "MON_1"),
+            "Live Friendly"
+        );
+        assert_eq!(unnamed.effective_display_name("  ", "MON_1"), "Saved Label");
+
+        let bare = MonitorConfig::default();
+        assert_eq!(bare.effective_display_name("", "MON_1"), "MON_1");
     }
 
     #[test]

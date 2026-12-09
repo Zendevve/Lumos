@@ -2817,6 +2817,9 @@ mod tests {
                 override_source: OverrideSource::Scheduled,
                 active_backend: ColorBackendKind::Gdi,
                 rgb_gain_capabilities: None,
+                hidden: false,
+                connection_type: String::new(),
+                bounds: lumos_core::ipc::MonitorBounds::default(),
             }],
             ..sample_status(OverrideSource::Scheduled)
         };
@@ -2858,6 +2861,7 @@ mod tests {
                 backend_override: BackendOverride::Mhc2,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         assert_eq!(

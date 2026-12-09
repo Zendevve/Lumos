@@ -353,9 +353,21 @@ impl ColorBackendKind {
     }
 }
 
+/// Virtual-desktop bounds of a Monitor (DISPLAYCONFIG/GDI `rcMonitor`),
+/// used for physical-arrangement ordering in UI lists (#49).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MonitorBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorStatus {
     pub id: String,
+    /// Resolved display name: user rename > live friendly name > saved
+    /// label > Monitor ID fallback (see `MonitorConfig::effective_display_name`).
     pub friendly_name: String,
     pub is_primary: bool,
     pub hdr_active: bool,
@@ -372,6 +384,18 @@ pub struct MonitorStatus {
     pub rgb_gain_capabilities: Option<crate::color_backend::RgbGainCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
+    /// Hidden from Flyout/Dashboard lists (presentation only; CLI listings
+    /// still include the monitor, flagged hidden).
+    #[serde(default)]
+    pub hidden: bool,
+    /// DISPLAYCONFIG output technology label (e.g. `"HDMI"`,
+    /// `"DisplayPort"`, `"Internal"`); `""` when unknown.
+    #[serde(default)]
+    pub connection_type: String,
+    /// Virtual-desktop bounds for arrangement ordering; all-zero when
+    /// topology did not report a position (discovery-order fallback).
+    #[serde(default)]
+    pub bounds: MonitorBounds,
 }
 
 impl MonitorStatus {

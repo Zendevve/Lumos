@@ -12,7 +12,7 @@ use lumos_core::color_backend::{
 use lumos_core::config::{BackendOverride, LumosConfig, ProfileConfig};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
-    LumosCommand, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
+    LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
     RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
@@ -447,6 +447,7 @@ impl Coordinator {
             if select_backend(&mon.info, backend_override, true, false) != ColorBackendKind::Mhc2
                 || is_neutral_pause_or_exit(&mon.resolved.source)
                 || mon.resolved.source == OverrideSource::MonitorDisabled
+                || mon.resolved.source == OverrideSource::SkipAutoApply
             {
                 continue;
             }
@@ -485,6 +486,7 @@ impl Coordinator {
                 .map_or(BackendOverride::Auto, |c| c.backend_override);
             if select_backend(&mon.info, backend_override, false, false) == ColorBackendKind::Gdi
                 && mon.resolved.source != OverrideSource::MonitorDisabled
+                && mon.resolved.source != OverrideSource::SkipAutoApply
             {
                 let cur = mon.transition.current();
                 self.hw_runner.queue_color(
@@ -531,7 +533,14 @@ impl Coordinator {
                     | OverrideSource::MonitorIndependent
                     | OverrideSource::ManualProfile { .. }
             );
+            // Block-DDC (#49): a commit debounced before the block was enabled is dropped.
+            let block_ddcci = self
+                .config
+                .monitors
+                .get(&self.monitors[idx].info.id.0)
+                .is_some_and(|c| c.block_ddcci);
             if interactive_allowed
+                && !block_ddcci
                 && (self.monitors[idx].info.supports_ddcci
                     || self.monitors[idx].info.supports_wmi_brightness)
             {
@@ -580,6 +589,15 @@ impl Coordinator {
             return;
         }
         if !self.monitors[idx].info.supports_ddcci {
+            return;
+        }
+        // Block-DDC (#49): a gain queued before the block was enabled is dropped.
+        if self
+            .config
+            .monitors
+            .get(&self.monitors[idx].info.id.0)
+            .is_some_and(|c| c.block_ddcci)
+        {
             return;
         }
         let seq = self.alloc_hw_seq();
@@ -648,6 +666,22 @@ impl Coordinator {
             let target_changed = !prev_target.approx_eq(&resolved.target, 0.0005);
             let prev_source = self.monitors[idx].resolved.source.clone();
             self.monitors[idx].resolved = resolved.clone();
+
+            // Skip-auto-apply (#49): no automatic target (schedule/profile/
+            // App Rule/startup) may touch this Monitor. Freeze the transition
+            // at its current output and drop pending automatic work; explicit
+            // manual sets resolve through ManualInteractive/MonitorIndependent
+            // in the core and never reach this branch.
+            if resolved.source == OverrideSource::SkipAutoApply {
+                let cur = self.monitors[idx].transition.current();
+                self.monitors[idx]
+                    .transition
+                    .set_target(cur, chrono::Duration::zero());
+                self.monitors[idx].pending_hw_commit = None;
+                self.monitors[idx].pending_mhc2 = None;
+                self.monitors[idx].pending_rgb_gain = None;
+                continue;
+            }
 
             let custom_installed =
                 custom_mhc2_key_if_divergent(&resolved.target).is_some_and(|key| {
@@ -794,8 +828,16 @@ impl Coordinator {
             // Tier 4 actually won for this monitor (`ManualInteractive`, `MonitorIndependent`,
             // or `ManualProfile`), never bypassing `ManualPause` / `AppRule` / `Disabled`.
             let mut interactive_handled = false;
-            let hw_capable = self.monitors[idx].info.supports_ddcci
-                || self.monitors[idx].info.supports_wmi_brightness;
+            // Block-DDC (#49): no hardware brightness path at all; the core
+            // already folded the hardware target into software brightness.
+            let block_ddcci = self
+                .config
+                .monitors
+                .get(&self.monitors[idx].info.id.0)
+                .is_some_and(|c| c.block_ddcci);
+            let hw_capable = !block_ddcci
+                && (self.monitors[idx].info.supports_ddcci
+                    || self.monitors[idx].info.supports_wmi_brightness);
             if hw_capable {
                 match interactive {
                     InteractiveHwMode::None => {}
@@ -906,7 +948,10 @@ impl Coordinator {
             // triggers debounce like brightness; automated (scheduled-class)
             // writes retry once per reconcile tick when the guard defers them.
             if !self.exiting {
-                if self.monitors[idx].rgb_gain_capabilities.is_none()
+                if block_ddcci {
+                    // Block-DDC (#49): never probe or write panel gains.
+                    self.monitors[idx].pending_rgb_gain = None;
+                } else if self.monitors[idx].rgb_gain_capabilities.is_none()
                     && !self.monitors[idx].rgb_gain_caps_in_flight
                     && self.monitors[idx].info.supports_ddcci
                 {
@@ -914,7 +959,8 @@ impl Coordinator {
                     self.hw_runner
                         .queue_rgb_gain_capabilities_query(self.monitors[idx].info.clone());
                 }
-                if resolved.source != OverrideSource::MonitorDisabled
+                if !block_ddcci
+                    && resolved.source != OverrideSource::MonitorDisabled
                     && self.monitors[idx]
                         .rgb_gain_capabilities
                         .is_some_and(|c| c.any())
@@ -968,6 +1014,7 @@ impl Coordinator {
         for mon in &self.monitors {
             if mon.transition.is_animating()
                 || mon.resolved.source == OverrideSource::MonitorDisabled
+                || mon.resolved.source == OverrideSource::SkipAutoApply
             {
                 continue;
             }
@@ -1907,6 +1954,7 @@ impl Coordinator {
                     .map_or(BackendOverride::Auto, |c| c.backend_override);
                 if select_backend(&m.info, backend_override, true, false) != ColorBackendKind::Mhc2
                     || m.resolved.source == OverrideSource::MonitorDisabled
+                    || m.resolved.source == OverrideSource::SkipAutoApply
                     || is_neutral_pause_or_exit(&m.resolved.source)
                 {
                     return None;
@@ -1926,9 +1974,21 @@ impl Coordinator {
             .iter()
             .map(|m| {
                 let cur = m.transition.current();
+                let mon_cfg = self.config.monitors.get(&m.info.id.0);
                 MonitorStatus {
                     id: m.info.id.0.clone(),
-                    friendly_name: m.info.friendly_name.clone(),
+                    // Rename precedence (#49): user display_name > live
+                    // friendly > saved label > Monitor ID (EDID fallback).
+                    friendly_name: mon_cfg.map_or_else(
+                        || {
+                            if m.info.friendly_name.trim().is_empty() {
+                                m.info.id.0.clone()
+                            } else {
+                                m.info.friendly_name.clone()
+                            }
+                        },
+                        |c| c.effective_display_name(&m.info.friendly_name, &m.info.id.0),
+                    ),
                     is_primary: m.info.is_primary,
                     hdr_active: m.info.hdr_active,
                     acm_active: m.info.acm_active,
@@ -1940,6 +2000,18 @@ impl Coordinator {
                     override_source: m.resolved.source.clone(),
                     rgb_gain_capabilities: m.rgb_gain_capabilities,
                     active_backend: m.active_backend,
+                    hidden: mon_cfg.is_some_and(|c| c.hidden),
+                    connection_type: self
+                        .hw_runner
+                        .backend()
+                        .connection_type(&m.info)
+                        .unwrap_or_default(),
+                    bounds: MonitorBounds {
+                        left: m.info.bounds.left,
+                        top: m.info.bounds.top,
+                        right: m.info.bounds.right,
+                        bottom: m.info.bounds.bottom,
+                    },
                 }
             })
             .collect()
@@ -2210,7 +2282,7 @@ fn internal_err(err: impl std::fmt::Display) -> RpcError {
 #[cfg(all(test, windows))]
 mod tests {
     use lumos_core::color::{GammaRamp, build_gamma_ramp, kelvin_to_rgb};
-    use lumos_core::config::{AppRule, AppRuleAction, ScheduleMode};
+    use lumos_core::config::{AppRule, AppRuleAction, MonitorConfig, ScheduleMode};
     use lumos_core::state::ForegroundContext;
     use lumos_display::{MockDisplayBackend, RectI32};
     use tokio::sync::oneshot;
@@ -4369,6 +4441,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: lumos_core::config::CustomTintConfig::default(),
                 hardware_rgb_gain: RgbGainPercent::new([80, 90, 100]),
+                ..lumos_core::config::MonitorConfig::default()
             },
         );
 
@@ -4473,6 +4546,236 @@ mod tests {
             backend.rgb_gain(&mon.id),
             Some(RgbGainPercent::new([100, 100, 100]))
         );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    async fn spawn_test_coordinator(
+        cfg: LumosConfig,
+        backend: Arc<MockDisplayBackend>,
+    ) -> (
+        mpsc::UnboundedSender<Win32Event>,
+        mpsc::Sender<IncomingRpc>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_identity_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        (win32_tx, rpc_tx, run_handle, tmp_dir)
+    }
+
+    fn identity_test_config() -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "18:00".to_string();
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.night_kelvin = 3200;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_skip_auto_apply_gets_no_automatic_targets_but_accepts_manual_sets() {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                display_name: "Desk Left".to_owned(),
+                hidden: true,
+                skip_auto_apply: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        // Startup/scheduled targets must not touch the skipped monitor.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            status.monitors[0].override_source,
+            OverrideSource::SkipAutoApply
+        );
+        assert_eq!(status.monitors[0].friendly_name, "Desk Left");
+        assert!(status.monitors[0].hidden);
+
+        // Preset-profile activation is automatic for this monitor -> still skipped.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "reading".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+
+        // Explicit per-monitor manual set still works (software + hardware commit).
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: Some(4000),
+                sw_brightness: Some(0.8),
+                hw_brightness: Some(55),
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        // MonitorIndependent transition runs 250 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            backend.apply_color_call_count() > 0,
+            "manual set must apply color"
+        );
+        let cmd = backend.last_command(&mon.id).expect("manual color applied");
+        assert!((cmd.software_brightness - 0.8).abs() < 1e-6);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_block_ddcci_routes_brightness_to_software_without_hardware_or_gain_writes()
+    {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                hardware_rgb_gain: RgbGainPercent([80, 90, 100]),
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        // Blocked DDC/CI is never probed for gain capabilities by the coordinator.
+        assert!(status.monitors[0].rgb_gain_capabilities.is_none());
+
+        // Profile hw 65% / sw 90% folds onto the software path: 0.90 * 0.65 = 0.585.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "reading".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        // ManualProfile transition runs 400 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let cmd = backend
+            .last_command(&mon.id)
+            .expect("software fallback applied");
+        assert!((cmd.software_brightness - 0.585).abs() < 1e-3);
+
+        // Explicit hardware-brightness manual set also falls back to software.
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: Some(30),
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let cmd = backend
+            .last_command(&mon.id)
+            .expect("software fallback applied");
+        assert!((cmd.software_brightness - 0.30).abs() < 1e-3);
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
