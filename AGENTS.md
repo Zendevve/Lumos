@@ -44,6 +44,8 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - windows-crate calls: grep `crates/` for an existing call site first, then the windows 0.62 registry source for the exact signature — never guess a signature. Gotchas: `docs/agents/win32-crate-notes.md`.
 - Source edits via the edit tool; scripts only for repo-wide mechanical transforms, with `git diff` review of script output before compiling.
 - Before adding a required field to a widely-constructed struct, grep-count its construction sites first.
+- Subagent gate ownership: implementers run crate-scoped tests plus fmt/clippy; the merger runs the one full workspace gate on the merged tree; marking a PR ready quotes `gh pr checks` results, not a local rerun.
+- Parallel worktrees on one machine share one `CARGO_TARGET_DIR`: cargo serializes on the build lock and reuses registry artifacts — measured 28.3 s vs 38.3 s wall for two concurrent cold `cargo check -p lumos-display` runs (2026-12-09).
 
 ## Agent skills
 

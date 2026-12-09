@@ -48,11 +48,18 @@ CLI/UI probes used the freshly built binary.
   first top-level window), not input-interactive latency. It is the
   worst case; no warm-path measurement is claimed.
 - **Spawned-daemon mode** of the harness (isolated temp `APPDATA`,
-  graceful shutdown, registry restore) was not exercised for this
-  measurement because the live daemon held the single-instance mutex.
-  Its logic is exercised by the `-UseRunningDaemon` run's CLI paths;
-  re-run without the flag on a machine with no daemon running to cover
-  it fully.
+  graceful shutdown, registry restore) was exercised 2026-12-09 by
+  gracefully shutting down the live daemon, running the harness, and
+  restarting the daemon (verified responsive afterwards). Spawned
+  results: startup-to-responsive 3513 ms, private working set max
+  2.47 MB, private memory max 4.05 MB, total WS max 15.87 MB (fresh
+  daemon; the long-running daemon's 31.68 MB is page growth over uptime),
+  CPU 0.0000 %, `cli status` median 11.6 ms / max 13.2 ms. The cold
+  first `--ui` window probe read 969 ms (one-off outlier against a
+  fresh temp config); a warm re-probe minutes later read 102 ms.
+  An informational CI job (`perf-smoke` in `.github/workflows/ci.yml`,
+  continue-on-error) now exercises the spawned path per push/PR;
+  judge it from the RESULT log lines, not the job verdict.
 
 ### Harness pitfall (found while building this)
 

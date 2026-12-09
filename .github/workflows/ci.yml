@@ -34,3 +34,24 @@ jobs:
 
       - name: Workspace tests
         run: cargo test --workspace
+
+  # Informational only: exercises the harness's spawned-daemon mode and
+  # prints RESULT budget lines to the log. continue-on-error because
+  # runner timing/display differ from a real desktop; judge from logs.
+  perf-smoke:
+    name: perf smoke (spawned daemon, informational)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release -p lumos-bin
+
+      - name: Perf smoke (isolated spawned daemon)
+        shell: pwsh
+        run: ./scripts/perf-smoke.ps1 -SampleSeconds 5 -SkipUiProbe
