@@ -12,25 +12,31 @@ pub const UI_SHOW_EVENT_NAME: &str = r"Local\LumosUiShowEvent";
 /// Named Win32 auto-reset event signaled when the tray or CLI launches `--ui --dashboard` while
 /// an existing `--ui` process is already running.
 pub const UI_SHOW_DASHBOARD_EVENT_NAME: &str = r"Local\LumosUiShowDashboardEvent";
+/// Named Win32 auto-reset event signaled by the toggle-window hotkey while an
+/// existing `--ui` process is running; the UI toggles Flyout visibility itself.
+pub const UI_TOGGLE_EVENT_NAME: &str = r"Local\LumosUiToggleEvent";
 
 /// Target UI window requested by an `--ui` launch or wake signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiWakeTarget {
     Flyout,
     Dashboard,
+    /// Toggle Flyout visibility (hotkey only; a fresh launch shows the Flyout).
+    ToggleFlyout,
 }
 
-/// Pending wake signals recorded across the dual Flyout / Dashboard wake events.
+/// Pending wake signals recorded across the Flyout / Dashboard / toggle wake events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PendingUiWakes {
     pub flyout: bool,
     pub dashboard: bool,
+    pub toggle_flyout: bool,
 }
 
 impl PendingUiWakes {
     #[must_use]
     pub fn any(self) -> bool {
-        self.flyout || self.dashboard
+        self.flyout || self.dashboard || self.toggle_flyout
     }
 }
 
@@ -60,6 +66,7 @@ pub fn try_signal_existing_ui_for(target: UiWakeTarget) -> bool {
         UI_MUTEX_NAME,
         UI_SHOW_EVENT_NAME,
         UI_SHOW_DASHBOARD_EVENT_NAME,
+        UI_TOGGLE_EVENT_NAME,
         target,
     )
 }
@@ -81,6 +88,7 @@ pub fn try_signal_existing_ui_named_for(
     _mutex_name: &str,
     flyout_event_name: &str,
     dashboard_event_name: &str,
+    toggle_event_name: &str,
     target: UiWakeTarget,
 ) -> bool {
     #[cfg(windows)]
@@ -89,12 +97,18 @@ pub fn try_signal_existing_ui_named_for(
         let event_name = match target {
             UiWakeTarget::Flyout => flyout_event_name,
             UiWakeTarget::Dashboard => dashboard_event_name,
+            UiWakeTarget::ToggleFlyout => toggle_event_name,
         };
         win::try_signal_existing_event(event_name, &gate_name)
     }
     #[cfg(not(windows))]
     {
-        let _ = (flyout_event_name, dashboard_event_name, target);
+        let _ = (
+            flyout_event_name,
+            dashboard_event_name,
+            toggle_event_name,
+            target,
+        );
         false
     }
 }
@@ -112,6 +126,7 @@ pub fn acquire_ui_instance_or_signal_for(
         UI_MUTEX_NAME,
         UI_SHOW_EVENT_NAME,
         UI_SHOW_DASHBOARD_EVENT_NAME,
+        UI_TOGGLE_EVENT_NAME,
         target,
     )
 }
@@ -121,10 +136,12 @@ pub fn acquire_ui_instance_or_signal_named(
     event_name: &str,
 ) -> Result<UiStartupRole, Win32Error> {
     let dashboard_event_name = format!("{event_name}_Dashboard");
+    let toggle_event_name = format!("{event_name}_Toggle");
     acquire_ui_instance_or_signal_named_for(
         mutex_name,
         event_name,
         &dashboard_event_name,
+        &toggle_event_name,
         UiWakeTarget::Flyout,
     )
 }
@@ -133,15 +150,28 @@ pub fn acquire_ui_instance_or_signal_named_for(
     mutex_name: &str,
     flyout_event_name: &str,
     dashboard_event_name: &str,
+    toggle_event_name: &str,
     target: UiWakeTarget,
 ) -> Result<UiStartupRole, Win32Error> {
     #[cfg(windows)]
     {
-        win::acquire_or_signal(mutex_name, flyout_event_name, dashboard_event_name, target)
+        win::acquire_or_signal(
+            mutex_name,
+            flyout_event_name,
+            dashboard_event_name,
+            toggle_event_name,
+            target,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (mutex_name, flyout_event_name, dashboard_event_name, target);
+        let _ = (
+            mutex_name,
+            flyout_event_name,
+            dashboard_event_name,
+            toggle_event_name,
+            target,
+        );
         Ok(UiStartupRole::Primary(UiInstanceGuard {
             _mutex: SingleInstanceMutex::acquire(mutex_name)?,
         }))
@@ -382,13 +412,19 @@ mod win {
         pub(super) gate_mutex_name: String,
         flyout_event: Arc<OwnedHandle>,
         dashboard_event: Arc<OwnedHandle>,
+        toggle_event: Arc<OwnedHandle>,
         stop_event: Arc<OwnedHandle>,
         pending_flyout_wake: Arc<AtomicBool>,
         pending_dashboard_wake: Arc<AtomicBool>,
+        pending_toggle_wake: Arc<AtomicBool>,
     }
 
     impl UiEventHandles {
-        fn create(flyout_event_name: &str, dashboard_event_name: &str) -> Result<Self, Win32Error> {
+        fn create(
+            flyout_event_name: &str,
+            dashboard_event_name: &str,
+            toggle_event_name: &str,
+        ) -> Result<Self, Win32Error> {
             let flyout_w = to_wide_null(flyout_event_name);
             // SAFETY: Valid null-terminated name; auto-reset initial=false event.
             let flyout_handle =
@@ -411,6 +447,18 @@ mod win {
                 })?;
             let dash_guard = Arc::new(OwnedHandle(dash_handle));
 
+            let toggle_w = to_wide_null(toggle_event_name);
+            // SAFETY: Valid null-terminated name; auto-reset initial=false event.
+            let toggle_handle =
+                unsafe { CreateEventW(None, false, false, PCWSTR(toggle_w.as_ptr())) }.map_err(
+                    |e| {
+                        Win32Error::Platform(format!(
+                            "CreateEventW('{toggle_event_name}') failed: {e}"
+                        ))
+                    },
+                )?;
+            let toggle_guard = Arc::new(OwnedHandle(toggle_handle));
+
             // SAFETY: Unnamed manual-reset stop event.
             let stop_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
                 .map_err(|e| Win32Error::Platform(format!("CreateEventW(stop) failed: {e}")))?;
@@ -419,9 +467,11 @@ mod win {
                 gate_mutex_name: format!("{flyout_event_name}_Gate"),
                 flyout_event: flyout_guard,
                 dashboard_event: dash_guard,
+                toggle_event: toggle_guard,
                 stop_event: Arc::new(OwnedHandle(stop_handle)),
                 pending_flyout_wake: Arc::new(AtomicBool::new(false)),
                 pending_dashboard_wake: Arc::new(AtomicBool::new(false)),
+                pending_toggle_wake: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -442,14 +492,18 @@ mod win {
         pub fn take_pending_wakes(&self) -> PendingUiWakes {
             let flyout_flag = self.pending_flyout_wake.swap(false, Ordering::SeqCst);
             let dash_flag = self.pending_dashboard_wake.swap(false, Ordering::SeqCst);
+            let toggle_flag = self.pending_toggle_wake.swap(false, Ordering::SeqCst);
             // SAFETY: Zero-timeout polls on valid auto-reset events.
             let flyout_kernel =
                 unsafe { WaitForSingleObject(self.flyout_event.0, 0) == WAIT_OBJECT_0 };
             let dash_kernel =
                 unsafe { WaitForSingleObject(self.dashboard_event.0, 0) == WAIT_OBJECT_0 };
+            let toggle_kernel =
+                unsafe { WaitForSingleObject(self.toggle_event.0, 0) == WAIT_OBJECT_0 };
             PendingUiWakes {
                 flyout: flyout_flag || flyout_kernel,
                 dashboard: dash_flag || dash_kernel,
+                toggle_flyout: toggle_flag || toggle_kernel,
             }
         }
     }
@@ -472,17 +526,23 @@ mod win {
         mutex_name: &str,
         flyout_event_name: &str,
         dashboard_event_name: &str,
+        toggle_event_name: &str,
         target: UiWakeTarget,
     ) -> Result<UiStartupRole, Win32Error> {
         let gate_name = format!("{flyout_event_name}_Gate");
         let target_event = match target {
             UiWakeTarget::Flyout => flyout_event_name,
             UiWakeTarget::Dashboard => dashboard_event_name,
+            UiWakeTarget::ToggleFlyout => toggle_event_name,
         };
         for attempt in 0..40 {
             match SingleInstanceMutex::acquire(mutex_name) {
                 Ok(mutex) => {
-                    let handles = UiEventHandles::create(flyout_event_name, dashboard_event_name)?;
+                    let handles = UiEventHandles::create(
+                        flyout_event_name,
+                        dashboard_event_name,
+                        toggle_event_name,
+                    )?;
                     return Ok(UiStartupRole::Primary(UiInstanceGuard {
                         _mutex: mutex,
                         inner: Some(handles),
@@ -510,10 +570,11 @@ mod win {
         let wait_handles = [
             handles.flyout_event.0,
             handles.dashboard_event.0,
+            handles.toggle_event.0,
             handles.stop_event.0,
         ];
         loop {
-            // SAFETY: All three handles remain valid via `Arc<OwnedHandle>` inside `handles`.
+            // SAFETY: All handles remain valid via `Arc<OwnedHandle>` inside `handles`.
             let res = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
             if res.0 == WAIT_OBJECT_0.0 {
                 handles.pending_flyout_wake.store(true, Ordering::SeqCst);
@@ -521,8 +582,11 @@ mod win {
             } else if res.0 == WAIT_OBJECT_0.0 + 1 {
                 handles.pending_dashboard_wake.store(true, Ordering::SeqCst);
                 on_wake(UiWakeTarget::Dashboard);
+            } else if res.0 == WAIT_OBJECT_0.0 + 2 {
+                handles.pending_toggle_wake.store(true, Ordering::SeqCst);
+                on_wake(UiWakeTarget::ToggleFlyout);
             } else {
-                // `WAIT_OBJECT_0 + 2` (stop_event) or error -> exit thread cleanly.
+                // `WAIT_OBJECT_0 + 3` (stop_event) or error -> exit thread cleanly.
                 break;
             }
         }
@@ -599,11 +663,13 @@ mod tests {
         let mutex_name = format!(r"Local\LumosUiDualTestMutex_{pid}");
         let flyout_event = format!(r"Local\LumosUiDualTestFlyout_{pid}");
         let dash_event = format!(r"Local\LumosUiDualTestDash_{pid}");
+        let toggle_event = format!(r"Local\LumosUiDualTestToggle_{pid}");
 
         let UiStartupRole::Primary(mut primary) = acquire_ui_instance_or_signal_named_for(
             &mutex_name,
             &flyout_event,
             &dash_event,
+            &toggle_event,
             UiWakeTarget::Flyout,
         )
         .expect("primary acquire") else {
@@ -622,6 +688,7 @@ mod tests {
             &mutex_name,
             &flyout_event,
             &dash_event,
+            &toggle_event,
             UiWakeTarget::Dashboard,
         )
         .expect("dashboard caller signals existing");
@@ -631,26 +698,39 @@ mod tests {
             &mutex_name,
             &flyout_event,
             &dash_event,
+            &toggle_event,
             UiWakeTarget::Flyout,
         )
         .expect("flyout caller signals existing");
         assert!(matches!(flyout_caller, UiStartupRole::SignaledExisting));
 
+        let toggle_caller = acquire_ui_instance_or_signal_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            &toggle_event,
+            UiWakeTarget::ToggleFlyout,
+        )
+        .expect("toggle caller signals existing");
+        assert!(matches!(toggle_caller, UiStartupRole::SignaledExisting));
+
         for _ in 0..40 {
-            if seen.lock().unwrap().len() >= 2 {
+            if seen.lock().unwrap().len() >= 3 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         let observed = seen.lock().unwrap().clone();
-        assert_eq!(observed.len(), 2);
+        assert_eq!(observed.len(), 3);
         assert!(observed.contains(&UiWakeTarget::Dashboard));
         assert!(observed.contains(&UiWakeTarget::Flyout));
+        assert!(observed.contains(&UiWakeTarget::ToggleFlyout));
         assert_eq!(
             primary.take_pending_wakes(),
             PendingUiWakes {
                 flyout: true,
-                dashboard: true
+                dashboard: true,
+                toggle_flyout: true
             }
         );
 
@@ -659,17 +739,19 @@ mod tests {
             &mutex_name,
             &flyout_event,
             &dash_event,
+            &toggle_event,
             UiWakeTarget::Dashboard
         ));
         assert_eq!(
             primary.abort_shutdown_if_pending_wake(),
             PendingUiWakes {
                 flyout: false,
-                dashboard: true
+                dashboard: true,
+                toggle_flyout: false
             }
         );
 
-        // Without another signal, abort closes both events cleanly under the shared gate.
+        // Without another signal, abort closes all events cleanly under the shared gate.
         assert_eq!(
             primary.abort_shutdown_if_pending_wake(),
             PendingUiWakes::default()
@@ -678,13 +760,22 @@ mod tests {
             &mutex_name,
             &flyout_event,
             &dash_event,
+            &toggle_event,
             UiWakeTarget::Flyout
         ));
         assert!(!try_signal_existing_ui_named_for(
             &mutex_name,
             &flyout_event,
             &dash_event,
+            &toggle_event,
             UiWakeTarget::Dashboard
+        ));
+        assert!(!try_signal_existing_ui_named_for(
+            &mutex_name,
+            &flyout_event,
+            &dash_event,
+            &toggle_event,
+            UiWakeTarget::ToggleFlyout
         ));
 
         primary.release_for_shutdown();

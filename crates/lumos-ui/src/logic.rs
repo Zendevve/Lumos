@@ -617,6 +617,24 @@ pub fn is_status_paused(status: &DaemonStatus) -> bool {
         || parse_pause_like_source(&status.active_source).is_some()
 }
 
+/// Returns `true` when a manual temperature/brightness offset is effectively
+/// active (master interactive override, or any per-monitor independent
+/// override), which gates the Flyout reset-offset chip.
+#[must_use]
+pub fn manual_offset_active(status: &DaemonStatus) -> bool {
+    fn is_offset(source: &OverrideSource) -> bool {
+        matches!(
+            source,
+            OverrideSource::ManualInteractive | OverrideSource::MonitorIndependent
+        )
+    }
+    is_offset(&status.active_source)
+        || status
+            .monitors
+            .iter()
+            .any(|m| is_offset(&m.override_source))
+}
+
 /// Formats the header status pill label and tone from daemon status.
 #[must_use]
 pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
@@ -1178,7 +1196,7 @@ impl UiLifecycleState {
 
     pub fn abort_teardown_for_wake(&mut self, target: UiWakeTarget) {
         match target {
-            UiWakeTarget::Flyout => self.on_flyout_shown(),
+            UiWakeTarget::Flyout | UiWakeTarget::ToggleFlyout => self.on_flyout_shown(),
             UiWakeTarget::Dashboard => self.on_dashboard_opened(),
         }
     }
@@ -1676,6 +1694,35 @@ mod tests {
         dash.begin_teardown();
         assert!(!dash.should_complete_idle_teardown(gen3));
         assert_eq!(dash.on_flyout_hidden_or_closed(), None);
+
+        // ToggleFlyout wake shows the Flyout and aborts pending teardown.
+        let mut toggled = UiLifecycleState::new_for_target(UiWakeTarget::ToggleFlyout);
+        assert!(!toggled.flyout_visible());
+        toggled.abort_teardown_for_wake(UiWakeTarget::ToggleFlyout);
+        assert!(toggled.flyout_visible());
+    }
+
+    #[test]
+    fn manual_offset_active_tracks_interactive_sources_only() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut status = sample_status(vec![sample_monitor("m1", true, false, false, false)], now);
+        assert!(!manual_offset_active(&status));
+
+        status.active_source = OverrideSource::ManualInteractive;
+        assert!(manual_offset_active(&status));
+
+        status.active_source = OverrideSource::Scheduled;
+        status.monitors[0].override_source = OverrideSource::MonitorIndependent;
+        assert!(manual_offset_active(&status));
+
+        status.monitors[0].override_source = OverrideSource::ManualProfile {
+            name: "warm".to_string(),
+        };
+        assert!(!manual_offset_active(&status));
+
+        status.active_source = OverrideSource::ManualPause;
+        status.monitors[0].override_source = OverrideSource::ManualPause;
+        assert!(!manual_offset_active(&status));
     }
 
     #[test]
