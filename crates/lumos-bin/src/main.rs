@@ -36,6 +36,11 @@ struct CliArgs {
     #[arg(long, requires = "ui")]
     dashboard: bool,
 
+    /// Launch the `--ui` process without showing any window (requires `--ui`);
+    /// it appears on the next wake/toggle.
+    #[arg(long, requires = "ui")]
+    start_hidden: bool,
+
     /// Run elevated GdiIcmGammaRange registry unlock helper.
     #[arg(long)]
     unlock_gamma: bool,
@@ -77,6 +82,18 @@ enum TopSubcommand {
     },
 }
 
+/// Counts mutually exclusive top-level modes. `--dashboard` and
+/// `--start-hidden` are `--ui` modifiers (clap `requires = "ui"`), never
+/// modes of their own, so they do not contribute.
+fn top_level_mode_count(args: &CliArgs) -> usize {
+    usize::from(args.daemon)
+        + usize::from(args.ui)
+        + usize::from(args.unlock_gamma)
+        + usize::from(args.setup_hdr)
+        + usize::from(args.install_custom_mhc2.is_some())
+        + usize::from(args.command.is_some())
+}
+
 fn should_attach_parent_console_for<I, S>(args: I, no_attach_env: Option<&std::ffi::OsStr>) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -112,13 +129,7 @@ fn main() -> ExitCode {
 
     let args = CliArgs::parse();
 
-    let mode_count = usize::from(args.daemon)
-        + usize::from(args.ui)
-        + usize::from(args.unlock_gamma)
-        + usize::from(args.setup_hdr)
-        + usize::from(args.install_custom_mhc2.is_some())
-        + usize::from(args.command.is_some());
-    if mode_count > 1 {
+    if top_level_mode_count(&args) > 1 {
         eprintln!(
             "Error: --daemon, --ui, --unlock-gamma, --setup-hdr, and `cli` are mutually exclusive."
         );
@@ -131,7 +142,7 @@ fn main() -> ExitCode {
         } else {
             lumos_ui::UiLaunchTarget::Flyout
         };
-        if let Err(err) = lumos_ui::run_ui_with_target(target) {
+        if let Err(err) = lumos_ui::run_ui_with_options(target, args.start_hidden) {
             tracing::error!("Lumos UI failed: {err}");
             std::process::exit(1);
         }
@@ -271,6 +282,23 @@ mod tests {
         assert!(dash.ui);
         assert!(dash.dashboard);
         assert!(CliArgs::try_parse_from(["lumos", "--dashboard"]).is_err());
+
+        let hidden = CliArgs::try_parse_from(["lumos", "--ui", "--start-hidden"]).unwrap();
+        assert!(hidden.ui);
+        assert!(hidden.start_hidden);
+        assert!(!hidden.dashboard);
+
+        let hidden_dash =
+            CliArgs::try_parse_from(["lumos", "--ui", "--dashboard", "--start-hidden"]).unwrap();
+        assert!(hidden_dash.ui);
+        assert!(hidden_dash.dashboard);
+        assert!(hidden_dash.start_hidden);
+
+        // `--start-hidden` is a modifier of `--ui`, never a standalone mode.
+        assert!(CliArgs::try_parse_from(["lumos", "--start-hidden"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumos", "--dashboard", "--start-hidden"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumos", "--daemon", "--start-hidden"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--start-hidden"]).is_err());
 
         let unlock =
             CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
@@ -657,26 +685,29 @@ mod tests {
 
     #[test]
     fn mode_count_detects_mutually_exclusive_flags() {
-        let count_modes = |args: &CliArgs| {
-            usize::from(args.daemon)
-                + usize::from(args.ui)
-                + usize::from(args.unlock_gamma)
-                + usize::from(args.setup_hdr)
-                + usize::from(args.command.is_some())
-        };
         let both = CliArgs::try_parse_from(["lumos", "--ui", "--daemon"]).unwrap();
-        assert_eq!(count_modes(&both), 2);
+        assert_eq!(top_level_mode_count(&both), 2);
 
         let ui_dash = CliArgs::try_parse_from(["lumos", "--ui", "--dashboard"]).unwrap();
-        assert_eq!(count_modes(&ui_dash), 1);
+        assert_eq!(top_level_mode_count(&ui_dash), 1);
         let dash_conflict =
             CliArgs::try_parse_from(["lumos", "--daemon", "--ui", "--dashboard"]).unwrap();
-        assert_eq!(count_modes(&dash_conflict), 2);
+        assert_eq!(top_level_mode_count(&dash_conflict), 2);
+
+        // `--start-hidden` rides along with `--ui` and never counts as a mode.
+        let ui_hidden = CliArgs::try_parse_from(["lumos", "--ui", "--start-hidden"]).unwrap();
+        assert_eq!(top_level_mode_count(&ui_hidden), 1);
+        let ui_dash_hidden =
+            CliArgs::try_parse_from(["lumos", "--ui", "--dashboard", "--start-hidden"]).unwrap();
+        assert_eq!(top_level_mode_count(&ui_dash_hidden), 1);
+        let hidden_conflict =
+            CliArgs::try_parse_from(["lumos", "--daemon", "--ui", "--start-hidden"]).unwrap();
+        assert_eq!(top_level_mode_count(&hidden_conflict), 2);
 
         let elevated =
             CliArgs::try_parse_from(["lumos", "--unlock-gamma", "--unlock-gamma-elevated"])
                 .unwrap();
-        assert_eq!(count_modes(&elevated), 1);
+        assert_eq!(top_level_mode_count(&elevated), 1);
 
         // Passing the internal elevated flag without --unlock-gamma must fail parsing
         // instead of falling through to daemon startup.
@@ -755,6 +786,7 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: true,
             hotkey_errors: hk_errors,
+            has_manual_offset: false,
             monitors: vec![MonitorStatus {
                 id: "MON_A".to_string(),
                 friendly_name: "Monitor A".to_string(),
@@ -769,6 +801,9 @@ mod tests {
                 override_source: OverrideSource::Scheduled,
                 rgb_gain_capabilities: None,
                 active_backend: ColorBackendKind::Gdi,
+                hidden: false,
+                connection_type: String::new(),
+                bounds: lumos_core::ipc::MonitorBounds::default(),
             }],
         };
 

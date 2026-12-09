@@ -230,12 +230,65 @@ pub fn build_hotkey_patch(config_key: &str, binding: &str) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch setting the Preset Profile name bound to the
+/// parameterized activate-profile hotkey (trimmed).
+#[must_use]
+pub fn build_hotkey_activate_profile_name_patch(profile_name: &str) -> Value {
+    json!({
+        "hotkeys": {
+            "activate_profile_name": profile_name.trim()
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch resetting all Hotkey Bindings to defaults.
 #[must_use]
 pub fn build_hotkey_reset_defaults_patch() -> Value {
     json!({
         "hotkeys": HotkeysConfig::default()
     })
+}
+
+// ---------------------------------------------------------------------------
+// Reset-all intent
+// ---------------------------------------------------------------------------
+
+/// Builds a full-replace JSON Merge Patch that resets the entire configuration
+/// to [`LumosConfig::default()`].
+///
+/// A plain serialized-defaults patch is not enough: RFC 7396 merging recurses
+/// into objects, so surplus keys in the `monitors`/`profiles` maps would
+/// survive. This patch therefore nulls every key present in `current` but
+/// absent from the defaults (and clears optional fields the defaults leave
+/// unset), so applying it through the daemon's existing `update_config` path
+/// yields exactly the default configuration.
+#[must_use]
+pub fn build_reset_all_patch(current: &LumosConfig) -> Value {
+    let current_value = serde_json::to_value(current).unwrap_or_else(|_| json!({}));
+    let default_value = serde_json::to_value(LumosConfig::default()).unwrap_or_else(|_| json!({}));
+    full_replace_merge_patch(&current_value, &default_value)
+}
+
+fn full_replace_merge_patch(current: &Value, target: &Value) -> Value {
+    match (current, target) {
+        (Value::Object(current_map), Value::Object(target_map)) => {
+            let mut patch = Map::new();
+            for (key, target_value) in target_map {
+                let patch_value = match current_map.get(key) {
+                    Some(current_value) => full_replace_merge_patch(current_value, target_value),
+                    None => target_value.clone(),
+                };
+                patch.insert(key.clone(), patch_value);
+            }
+            for key in current_map.keys() {
+                if !target_map.contains_key(key) {
+                    patch.insert(key.clone(), Value::Null);
+                }
+            }
+            Value::Object(patch)
+        }
+        _ => target.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +478,65 @@ pub fn build_monitor_sync_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Builds a patch setting a Monitor's user display-name override (rename).
+/// The name is trimmed and capped at
+/// [`MAX_MONITOR_DISPLAY_NAME_CHARS`](crate::config::MAX_MONITOR_DISPLAY_NAME_CHARS);
+/// an empty name clears the override and falls back to the friendly name.
+#[must_use]
+pub fn build_monitor_display_name_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    display_name: &str,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.display_name = display_name
+        .trim()
+        .chars()
+        .take(crate::config::MAX_MONITOR_DISPLAY_NAME_CHARS)
+        .collect();
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch toggling a Monitor's hidden-from-UI flag.
+#[must_use]
+pub fn build_monitor_hidden_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    hidden: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hidden = hidden;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch toggling a Monitor's skip-auto-apply flag.
+#[must_use]
+pub fn build_monitor_skip_auto_apply_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    skip_auto_apply: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.skip_auto_apply = skip_auto_apply;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch toggling a Monitor's block-DDC/CI flag.
+#[must_use]
+pub fn build_monitor_block_ddcci_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    block_ddcci: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.block_ddcci = block_ddcci;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 // ---------------------------------------------------------------------------
 // Preset Profile intents
 // ---------------------------------------------------------------------------
@@ -533,6 +645,50 @@ pub fn build_delete_profile_patch(config: &LumosConfig, name: &str) -> Result<Va
     Ok(json!({ "profiles": profiles_patch }))
 }
 
+/// Builds a JSON Merge Patch setting a Preset Profile's `pinned_to_tray` flag.
+///
+/// Returns `None` when `name` is blank or unknown, or the stored/resolved
+/// profile is already in the desired state. A stored entry patches only the
+/// flag (the merge preserves its other fields); a built-in preset without a
+/// stored entry materializes its full resolved profile so the merged entry
+/// has every required field.
+#[must_use]
+pub fn build_profile_pinned_to_tray_patch(
+    config: &LumosConfig,
+    name: &str,
+    pinned: bool,
+) -> Option<Value> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((key, profile)) = config
+        .profiles
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(trimmed))
+    {
+        if profile.pinned_to_tray == pinned {
+            return None;
+        }
+        return Some(json!({
+            "profiles": {
+                key: { "pinned_to_tray": pinned }
+            }
+        }));
+    }
+    let mut profile = config.resolve_profile(trimmed)?;
+    if profile.pinned_to_tray == pinned {
+        return None;
+    }
+    profile.pinned_to_tray = pinned;
+    let canon = canonical_builtin_profile_name(trimmed)?;
+    Some(json!({
+        "profiles": {
+            canon: serde_json::to_value(profile).ok()?
+        }
+    }))
+}
+
 /// Builds a JSON Merge Patch restoring one built-in preset to its canonical default (or `None` if already default).
 #[must_use]
 pub fn build_restore_builtin_profile_patch(
@@ -586,6 +742,7 @@ mod tests {
             hardware_brightness: None,
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }
     }
 
@@ -645,6 +802,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: crate::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
 
@@ -667,6 +825,33 @@ mod tests {
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["r"], 1.0);
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["g"], 1.0);
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["b"], 0.0);
+    }
+
+    #[test]
+    fn monitor_identity_patches_trim_rename_and_preserve_entry() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+
+        let rename = build_monitor_display_name_patch(&cfg, "M1", "Primary", "  Desk Left  ");
+        assert_eq!(rename["monitors"]["M1"]["display_name"], "Desk Left");
+        assert_eq!(rename["monitors"]["M1"]["sync_with_master"], false);
+
+        let hidden = build_monitor_hidden_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(hidden["monitors"]["M1"]["hidden"], true);
+        assert_eq!(hidden["monitors"]["M1"]["sync_with_master"], false);
+
+        let skip = build_monitor_skip_auto_apply_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(skip["monitors"]["M1"]["skip_auto_apply"], true);
+
+        let block = build_monitor_block_ddcci_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(block["monitors"]["M1"]["block_ddcci"], true);
     }
 
     #[test]
@@ -697,6 +882,103 @@ mod tests {
     }
 
     #[test]
+    fn reset_all_patch_replaces_entire_config_with_defaults() {
+        // RFC 7396 merge, written from the spec (null removes a key, objects
+        // recurse, everything else replaces) so the builder is checked against
+        // independent semantics rather than daemon internals.
+        fn merge(target: &mut Value, patch: &Value) {
+            match (target, patch) {
+                (Value::Object(t), Value::Object(p)) => {
+                    for (k, v) in p {
+                        if v.is_null() {
+                            t.remove(k);
+                        } else if let Some(existing) = t.get_mut(k)
+                            && existing.is_object()
+                            && v.is_object()
+                        {
+                            merge(existing, v);
+                        } else {
+                            t.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                (slot, p) => *slot = p.clone(),
+            }
+        }
+
+        let mut cfg = LumosConfig::default();
+        cfg.general.autostart = false;
+        cfg.schedule.night_kelvin = 2700;
+        cfg.schedule.latitude = Some(14.2783);
+        cfg.schedule.longitude = Some(121.4150);
+        cfg.hotkeys.toggle_pause = "Ctrl+Shift+F9".to_owned();
+        cfg.profiles.insert("custom".to_owned(), profile(3600));
+        cfg.profiles.insert("darkroom".to_owned(), profile(2900));
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+        cfg.app_rules.push(AppRule {
+            process_name: "Code.exe".to_owned(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("custom".to_owned()),
+        });
+
+        let patch = build_reset_all_patch(&cfg);
+        assert_eq!(patch["monitors"]["M1"], Value::Null);
+        assert_eq!(patch["profiles"]["custom"], Value::Null);
+        assert_eq!(patch["schedule"]["latitude"], Value::Null);
+
+        let mut merged = serde_json::to_value(&cfg).expect("serialize current");
+        merge(&mut merged, &patch);
+        let reset: LumosConfig = serde_json::from_value(merged).expect("reset config");
+        assert_eq!(reset, LumosConfig::default());
+    }
+
+    #[test]
+    fn pinned_to_tray_patch_materializes_builtins_and_patches_existing_entries() {
+        let mut cfg = LumosConfig::default();
+        cfg.profiles.insert("Focus".to_owned(), profile(3400));
+
+        // Existing custom profile: partial merge patch under the stored key.
+        let patch =
+            build_profile_pinned_to_tray_patch(&cfg, "focus", true).expect("custom pin patch");
+        assert_eq!(patch["profiles"]["Focus"]["pinned_to_tray"], true);
+        assert!(patch["profiles"]["Focus"].get("kelvin").is_none());
+
+        // Built-in preset with no stored entry: full resolved entry is materialized
+        // so the merge patch has the required fields.
+        let patch =
+            build_profile_pinned_to_tray_patch(&cfg, "warm", true).expect("builtin pin patch");
+        assert_eq!(patch["profiles"]["warm"]["pinned_to_tray"], true);
+        assert_eq!(patch["profiles"]["warm"]["kelvin"], 3200);
+
+        // Unknown, blank, and already-desired toggles are no-ops.
+        assert_eq!(build_profile_pinned_to_tray_patch(&cfg, "nope", true), None);
+        assert_eq!(build_profile_pinned_to_tray_patch(&cfg, "  ", true), None);
+        assert_eq!(
+            build_profile_pinned_to_tray_patch(&cfg, "warm", false),
+            None
+        );
+        assert_eq!(
+            build_profile_pinned_to_tray_patch(&cfg, "focus", false),
+            None
+        );
+
+        // Unpinning an existing pinned entry patches `false`.
+        cfg.profiles
+            .get_mut("Focus")
+            .expect("focus entry")
+            .pinned_to_tray = true;
+        let patch = build_profile_pinned_to_tray_patch(&cfg, "FOCUS", false).expect("unpin patch");
+        assert_eq!(patch["profiles"]["Focus"]["pinned_to_tray"], false);
+    }
+
+    #[test]
     fn schedule_and_hotkey_patches_have_expected_shape() {
         assert_eq!(
             build_schedule_level_patch(ScheduleLevelField::NightKelvin, 3200)["schedule"]["night_kelvin"],
@@ -709,6 +991,14 @@ mod tests {
         assert_eq!(
             build_hotkey_patch("toggle_pause", "Ctrl+Alt+P")["hotkeys"]["toggle_pause"],
             "Ctrl+Alt+P"
+        );
+        assert_eq!(
+            build_hotkey_patch("toggle_window", "Ctrl+Alt+Space")["hotkeys"]["toggle_window"],
+            "Ctrl+Alt+Space"
+        );
+        assert_eq!(
+            build_hotkey_activate_profile_name_patch(" reading ")["hotkeys"]["activate_profile_name"],
+            "reading"
         );
     }
 }

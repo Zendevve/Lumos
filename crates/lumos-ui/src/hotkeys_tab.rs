@@ -3,6 +3,7 @@
 //! and Extended Gamma Range UAC unlock.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
@@ -12,7 +13,7 @@ use gpui_kit::gpui::{
     Context, Div, Keystroke, ParentElement, SharedString, Styled, Window, div, px,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig};
-use lumos_core::ipc::DaemonStatus;
+use lumos_core::ipc::{DaemonStatus, DiagnosticsReport};
 use lumos_display::registry::GammaRangeStatus;
 use lumos_win32::hotkey::parse_hotkey_binding;
 use serde_json::Value;
@@ -30,15 +31,23 @@ pub enum HotkeySlot {
     TempCooler,
     BrightnessUp,
     BrightnessDown,
+    ToggleWindow,
+    ResetOffset,
+    QuickProfileCycle,
+    ActivateProfile,
 }
 
 impl HotkeySlot {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
         Self::BrightnessUp,
         Self::BrightnessDown,
+        Self::ToggleWindow,
+        Self::ResetOffset,
+        Self::QuickProfileCycle,
+        Self::ActivateProfile,
     ];
 
     #[must_use]
@@ -49,6 +58,10 @@ impl HotkeySlot {
             Self::TempCooler => "temp_cooler",
             Self::BrightnessUp => "brightness_up",
             Self::BrightnessDown => "brightness_down",
+            Self::ToggleWindow => "toggle_window",
+            Self::ResetOffset => "reset_offset",
+            Self::QuickProfileCycle => "quick_profile_cycle",
+            Self::ActivateProfile => "activate_profile",
         }
     }
 
@@ -60,6 +73,10 @@ impl HotkeySlot {
             Self::TempCooler => "Cooler Color Temp",
             Self::BrightnessUp => "Brightness Up",
             Self::BrightnessDown => "Brightness Down",
+            Self::ToggleWindow => "Toggle Window",
+            Self::ResetOffset => "Reset Offset",
+            Self::QuickProfileCycle => "Quick Profile Cycle",
+            Self::ActivateProfile => "Activate Profile",
         }
     }
 
@@ -71,6 +88,12 @@ impl HotkeySlot {
             Self::TempCooler => "Shift Color Temperature cooler by 200K",
             Self::BrightnessUp => "Increase Hardware (or Software) Brightness by 5%",
             Self::BrightnessDown => "Decrease Hardware (or Software) Brightness by 5%",
+            Self::ToggleWindow => "Show or hide the Flyout window (launches Lumos UI if closed)",
+            Self::ResetOffset => {
+                "Clear manual temperature/brightness offsets only (Pause and profile kept)"
+            }
+            Self::QuickProfileCycle => "Step to the next Preset Profile (built-ins, then customs)",
+            Self::ActivateProfile => "Activate the profile selected below in one keypress",
         }
     }
 
@@ -82,6 +105,10 @@ impl HotkeySlot {
             Self::TempCooler => cfg.temp_cooler.as_str(),
             Self::BrightnessUp => cfg.brightness_up.as_str(),
             Self::BrightnessDown => cfg.brightness_down.as_str(),
+            Self::ToggleWindow => cfg.toggle_window.as_str(),
+            Self::ResetOffset => cfg.reset_offset.as_str(),
+            Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
+            Self::ActivateProfile => cfg.activate_profile.as_str(),
         }
     }
 
@@ -92,6 +119,10 @@ impl HotkeySlot {
             Self::TempCooler => cfg.temp_cooler = value,
             Self::BrightnessUp => cfg.brightness_up = value,
             Self::BrightnessDown => cfg.brightness_down = value,
+            Self::ToggleWindow => cfg.toggle_window = value,
+            Self::ResetOffset => cfg.reset_offset = value,
+            Self::QuickProfileCycle => cfg.quick_profile_cycle = value,
+            Self::ActivateProfile => cfg.activate_profile = value,
         }
     }
 
@@ -128,11 +159,26 @@ pub enum HotkeysTabKeyResult {
     },
 }
 
+/// How long a **Reset All Settings** arm stays actionable before it lapses.
+pub const RESET_ALL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Outcome of a Reset All Settings click in the two-step inline confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetAllClickOutcome {
+    /// First click (or first click after expiry/disarm): confirmation is armed.
+    Armed,
+    /// Second click inside the confirmation window: execute the reset.
+    Execute,
+}
+
 /// State machine for interactive shortcut capture in the Hotkeys & System tab.
 #[derive(Debug, Default)]
 pub struct HotkeysTabState {
     capturing_slot: Option<HotkeySlot>,
     capture_hint: Option<(String, bool)>,
+    operation_log_visible: bool,
+    reset_all_armed_at: Option<Instant>,
+    reset_all_generation: u64,
 }
 
 impl HotkeysTabState {
@@ -170,8 +216,75 @@ impl HotkeysTabState {
         self.capture_hint = None;
     }
 
+    /// Whether the diagnostics operation log is shown. Visibility only:
+    /// toggling never mutates the report or any display-control behaviour.
+    #[must_use]
+    pub fn operation_log_visible(&self) -> bool {
+        self.operation_log_visible
+    }
+
+    pub fn set_operation_log_visible(&mut self, visible: bool) {
+        self.operation_log_visible = visible;
+    }
+
+    pub fn toggle_operation_log(&mut self) {
+        self.operation_log_visible = !self.operation_log_visible;
+    }
+
     pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
         self.capture_hint = Some((msg.into(), is_error));
+    }
+
+    /// Registers a Reset All Settings click against the two-step confirmation:
+    /// the first click arms, a second click within
+    /// [`RESET_ALL_CONFIRM_TIMEOUT`] executes, and a click after the window
+    /// has lapsed re-arms instead of executing.
+    pub fn click_reset_all(&mut self, now: Instant) -> ResetAllClickOutcome {
+        if self.is_reset_all_armed(now) {
+            self.reset_all_armed_at = None;
+            self.reset_all_generation += 1;
+            ResetAllClickOutcome::Execute
+        } else {
+            self.reset_all_armed_at = Some(now);
+            self.reset_all_generation += 1;
+            ResetAllClickOutcome::Armed
+        }
+    }
+
+    /// Whether the Reset All Settings confirmation is currently armed at `now`.
+    #[must_use]
+    pub fn is_reset_all_armed(&self, now: Instant) -> bool {
+        self.reset_all_armed_at.is_some_and(|armed_at| {
+            now.saturating_duration_since(armed_at) < RESET_ALL_CONFIRM_TIMEOUT
+        })
+    }
+
+    /// Disarms the Reset All Settings confirmation (cancel, window blur, or
+    /// leaving the tab). Returns `true` when a confirmation was pending.
+    pub fn disarm_reset_all(&mut self) -> bool {
+        if self.reset_all_armed_at.take().is_some() {
+            self.reset_all_generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Generation token identifying the current arm, for timeout timers: a
+    /// timer scheduled for an older arm must not disarm a newer one.
+    #[must_use]
+    pub fn reset_all_generation(&self) -> u64 {
+        self.reset_all_generation
+    }
+
+    /// Disarms only when `generation` still identifies the pending arm.
+    /// Returns `true` when the confirmation was disarmed.
+    pub fn disarm_reset_all_if_generation(&mut self, generation: u64) -> bool {
+        if generation == self.reset_all_generation {
+            self.disarm_reset_all()
+        } else {
+            false
+        }
     }
 
     pub fn handle_keystroke(&mut self, keystroke: &Keystroke) -> HotkeysTabKeyResult {
@@ -388,7 +501,7 @@ pub fn slot_error(status: Option<&DaemonStatus>, slot: HotkeySlot) -> Option<&st
 
 pub use lumos_core::config_intent::{
     build_ddcci_eeprom_delta_patch, build_ddcci_eeprom_interval_patch, build_ddcci_enabled_patch,
-    build_gamma_watchdog_interval_patch, build_restore_gamma_on_exit_patch,
+    build_gamma_watchdog_interval_patch, build_reset_all_patch, build_restore_gamma_on_exit_patch,
 };
 
 pub(crate) struct HotkeysTabProps<'a> {
@@ -399,12 +512,14 @@ pub(crate) struct HotkeysTabProps<'a> {
     pub uac_in_progress: bool,
     pub gamma_notice: Option<&'a str>,
     pub rpc_feedback: Option<&'a (String, bool)>,
+    pub diagnostics: Option<&'a DiagnosticsReport>,
 }
 
 pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_begin_capture: fn(&mut V, HotkeySlot, &mut Window, &mut Context<V>),
     pub on_cancel_capture: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_clear_slot: fn(&mut V, HotkeySlot, &mut Window, &mut Context<V>),
+    pub on_set_activate_profile_name: fn(&mut V, String, &mut Window, &mut Context<V>),
     pub on_reset_hotkeys: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_toggle_autostart: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_hotkey_osd: fn(&mut V, bool, &mut Window, &mut Context<V>),
@@ -415,6 +530,12 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_set_ddcci_delta: fn(&mut V, u8, &mut Window, &mut Context<V>),
     pub on_set_ddcci_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
     pub on_unlock_gamma: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_fetch_diagnostics: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_rescan_monitors: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_copy_diagnostics_text: fn(&mut V, String, &mut Window, &mut Context<V>),
+    pub on_toggle_operation_log: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_reset_all: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_cancel_reset_all: fn(&mut V, &mut Window, &mut Context<V>),
 }
 
 pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
@@ -431,6 +552,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
 
     let capturing_slot = props.state.capturing_slot();
     let capture_hint = props.state.capture_hint();
+    let reset_all_armed = props.state.is_reset_all_armed(Instant::now());
 
     let (reset_style, reset_border) = icon_surface_variant(false, cx);
     let unlocked =
@@ -502,6 +624,38 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
             let on_begin = cb.on_begin_capture;
             let on_cancel = cb.on_cancel_capture;
             let on_clear = cb.on_clear_slot;
+            let on_set_profile = cb.on_set_activate_profile_name;
+
+            let profile_chips: Vec<_> = if slot == HotkeySlot::ActivateProfile {
+                let selected_name = config
+                    .map(|c| c.hotkeys.activate_profile_name.trim().to_owned())
+                    .unwrap_or_default();
+                config
+                    .map(|c| c.profile_cycle_order())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pidx, name)| {
+                        let selected = name.eq_ignore_ascii_case(&selected_name);
+                        let (chip_style, chip_border) =
+                            pill_button_variant(selected, Some(theme::accent_cool()), cx);
+                        let chip_name = name.clone();
+                        Button::new(("dash-hk-profile", pidx))
+                            .compact()
+                            .xsmall()
+                            .custom(chip_style)
+                            .border_1()
+                            .border_color(chip_border)
+                            .label(SharedString::from(name))
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                on_set_profile(this, chip_name.clone(), window, cx);
+                            }))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             div()
                 .p(px(10.0))
@@ -607,6 +761,34 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 ),
                         ),
                 )
+                .when(slot == HotkeySlot::ActivateProfile, |this| {
+                    this.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Profile activated by this shortcut:"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(profile_chips),
+                            ),
+                    )
+                })
                 .when_some(inline_rejection, |this, hint| {
                     this.child(
                         div()
@@ -682,6 +864,20 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let on_set_ddcci_delta = cb.on_set_ddcci_delta;
     let on_set_ddcci_interval = cb.on_set_ddcci_interval;
     let on_unlock_gamma = cb.on_unlock_gamma;
+    let on_fetch_diagnostics = cb.on_fetch_diagnostics;
+    let on_rescan_monitors = cb.on_rescan_monitors;
+    let on_copy_diagnostics_text = cb.on_copy_diagnostics_text;
+    let on_toggle_operation_log = cb.on_toggle_operation_log;
+    let operation_log_visible = props.state.operation_log_visible();
+    let diagnostics_text = props.diagnostics.map(|r| r.render_text());
+    let operation_log_text = props.diagnostics.map(|r| r.operation_log_text());
+    let on_reset_all = cb.on_reset_all;
+    let on_cancel_reset_all = cb.on_cancel_reset_all;
+    let (danger_style, danger_border) = if reset_all_armed {
+        pill_button_variant(true, Some(theme::status_alert()), cx)
+    } else {
+        pill_button_variant(false, None, cx)
+    };
 
     let watchdog_chips: Vec<_> = [0u64, 2, 5, 10, 30]
         .into_iter()
@@ -744,6 +940,183 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                 }))
         })
         .collect();
+
+    // 3. System Diagnostics Card (#48): read-only probe report, rescan via
+    // the existing topology refresh, operation-log toggle/copy. Rendering
+    // and copying here never issue hardware writes.
+    let diagnostics_copy_text = diagnostics_text.clone();
+    let operation_log_copy_text = operation_log_text.clone();
+    let diagnostics_card = div()
+        .p(px(14.0))
+        .rounded(px(10.0))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("System Diagnostics"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Read-only probe report (capabilities, Monitor ID, connection, backend). Assembling it makes zero hardware writes."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("dash-diag-fetch")
+                                .compact()
+                                .xsmall()
+                                .custom(reset_style)
+                                .border_1()
+                                .border_color(reset_border)
+                                .label("Fetch diagnostics")
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    on_fetch_diagnostics(this, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("dash-diag-rescan")
+                                .compact()
+                                .xsmall()
+                                .custom(reset_style)
+                                .border_1()
+                                .border_color(reset_border)
+                                .icon(IconName::RotateCw)
+                                .label("Rescan")
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    on_rescan_monitors(this, window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+        .when(diagnostics_text.is_none(), |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("No diagnostics loaded yet. Fetch diagnostics or Rescan to assemble the read-only probe report."),
+            )
+        })
+        .when_some(diagnostics_text, |this, text| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child(SharedString::from(text)),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("Operation log"),
+                        )
+                        .child(
+                            Switch::new("dash-diag-op-log")
+                                .checked(operation_log_visible)
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(
+                                    move |this, checked: &bool, window, cx| {
+                                        on_toggle_operation_log(this, *checked, window, cx);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(diagnostics_copy_text.clone(), |this, text| {
+                            this.child(
+                                Button::new("dash-diag-copy")
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_style)
+                                    .border_1()
+                                    .border_color(reset_border)
+                                    .label("Copy report")
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_copy_diagnostics_text(this, text.clone(), window, cx);
+                                    })),
+                            )
+                        })
+                        .when(operation_log_visible, |this| {
+                            this.when_some(operation_log_copy_text.clone(), |this, text| {
+                                this.child(
+                                    Button::new("dash-diag-copy-log")
+                                        .compact()
+                                        .xsmall()
+                                        .custom(reset_style)
+                                        .border_1()
+                                        .border_color(reset_border)
+                                        .label("Copy log")
+                                        .on_click(cx.listener(
+                                            move |this, _ev, window, cx| {
+                                                on_copy_diagnostics_text(
+                                                    this,
+                                                    text.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                )
+                            })
+                        }),
+                ),
+        )
+        .when(operation_log_visible, |this| {
+            this.when_some(operation_log_text, |this, text| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(if text.is_empty() {
+                            "No operations recorded yet.".to_owned()
+                        } else {
+                            text
+                        })),
+                )
+            })
+        });
 
     div()
         .flex()
@@ -1240,6 +1613,101 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                         .children(interval_chips),
                                 ),
                         ),
+                )
+        // 3. System Diagnostics Card (#48)
+        .child(diagnostics_card)
+        )
+        // 3. Danger Zone Card: reset all settings behind inline two-step confirmation
+        .child(
+            div()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::status_alert())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme::status_alert())
+                                .child("Danger Zone"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Reset every setting to factory defaults — custom profiles, App Rules, per-monitor calibration, hotkey bindings, and schedule. This cannot be undone."),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                .when(reset_all_armed, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::status_alert())
+                            .child(format!(
+                                "Click Confirm Reset within {} seconds to erase all settings. Cancelling or clicking away aborts.",
+                                RESET_ALL_CONFIRM_TIMEOUT.as_secs()
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!reset_all_armed, |this| {
+                            this.child(
+                                Button::new("dash-sys-reset-all")
+                                    .compact()
+                                    .small()
+                                    .custom(danger_style)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .icon(IconName::TriangleAlert)
+                                    .label("Reset All Settings")
+                                    .disabled(config.is_none())
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_reset_all(this, window, cx);
+                                    })),
+                            )
+                        })
+                        .when(reset_all_armed, |this| {
+                            this.child(
+                                Button::new("dash-sys-reset-all-confirm")
+                                    .compact()
+                                    .small()
+                                    .custom(danger_style)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .icon(IconName::TriangleAlert)
+                                    .label("Confirm Reset All")
+                                    .disabled(config.is_none())
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_reset_all(this, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dash-sys-reset-all-cancel")
+                                    .compact()
+                                    .small()
+                                    .custom(reset_style)
+                                    .border_1()
+                                    .border_color(reset_border)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_cancel_reset_all(this, window, cx);
+                                    })),
+                            )
+                        }),
                 ),
         )
 }
@@ -1441,7 +1909,7 @@ mod tests {
     }
 
     #[test]
-    fn all_five_slots_build_patches_and_update_config_cleanly() {
+    fn all_nine_slots_build_patches_and_update_config_cleanly() {
         let mut cfg = HotkeysConfig::default();
         let expected_keys = [
             "toggle_pause",
@@ -1449,11 +1917,15 @@ mod tests {
             "temp_cooler",
             "brightness_up",
             "brightness_down",
+            "toggle_window",
+            "reset_offset",
+            "quick_profile_cycle",
+            "activate_profile",
         ];
+        assert_eq!(HotkeySlot::ALL.len(), 9);
 
         for (slot, key) in HotkeySlot::ALL.into_iter().zip(expected_keys) {
             assert_eq!(slot.config_key(), key);
-            assert!(!slot.binding_in(&cfg).is_empty());
             slot.set_in(&mut cfg, "Ctrl+Shift+F9".to_owned());
             assert_eq!(slot.binding_in(&cfg), "Ctrl+Shift+F9");
             assert_eq!(slot.build_patch(""), json!({ "hotkeys": { key: "" } }));
@@ -1462,6 +1934,62 @@ mod tests {
         let reset = HotkeySlot::build_reset_defaults_patch();
         assert_eq!(reset["hotkeys"]["toggle_pause"], "Ctrl+Alt+P");
         assert_eq!(reset["hotkeys"]["brightness_down"], "Ctrl+Alt+Left");
+    }
+
+    #[test]
+    fn reset_all_two_step_confirm_arms_then_executes_within_timeout() {
+        let mut state = HotkeysTabState::new();
+        let t0 = Instant::now();
+
+        assert!(!state.is_reset_all_armed(t0));
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+        assert!(state.is_reset_all_armed(t0));
+        assert!(state.is_reset_all_armed(t0 + RESET_ALL_CONFIRM_TIMEOUT - Duration::from_secs(1)));
+
+        let execute_at = t0 + Duration::from_secs(2);
+        assert_eq!(
+            state.click_reset_all(execute_at),
+            ResetAllClickOutcome::Execute
+        );
+        assert!(!state.is_reset_all_armed(execute_at));
+    }
+
+    #[test]
+    fn reset_all_click_after_timeout_rearms_instead_of_executing() {
+        let mut state = HotkeysTabState::new();
+        let t0 = Instant::now();
+
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+        assert!(!state.is_reset_all_armed(t0 + RESET_ALL_CONFIRM_TIMEOUT));
+
+        let late = t0 + RESET_ALL_CONFIRM_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(state.click_reset_all(late), ResetAllClickOutcome::Armed);
+        assert!(state.is_reset_all_armed(late));
+        assert_eq!(
+            state.click_reset_all(late + Duration::from_secs(1)),
+            ResetAllClickOutcome::Execute
+        );
+    }
+
+    #[test]
+    fn reset_all_disarm_prevents_execution_and_stale_timer_cannot_disarm_new_arm() {
+        let mut state = HotkeysTabState::new();
+        let t0 = Instant::now();
+
+        // Blur/cancel disarm: the next click must arm afresh, never execute.
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+        assert!(state.disarm_reset_all());
+        assert!(!state.is_reset_all_armed(t0));
+        assert!(!state.disarm_reset_all());
+        assert_eq!(state.click_reset_all(t0), ResetAllClickOutcome::Armed);
+
+        // A timer captured for an earlier arm must not disarm a later arm.
+        let stale_generation = state.reset_all_generation() - 1;
+        assert!(!state.disarm_reset_all_if_generation(stale_generation));
+        assert!(state.is_reset_all_armed(t0));
+        let generation = state.reset_all_generation();
+        assert!(state.disarm_reset_all_if_generation(generation));
+        assert!(!state.is_reset_all_armed(t0));
     }
 
     #[test]
@@ -1489,6 +2017,41 @@ mod tests {
     }
 
     #[test]
+    fn operation_log_toggle_only_changes_visibility_not_report_text() {
+        use lumos_core::ipc::{ColorBackendKind, DiagnosticsReport, MonitorDiagnostics};
+
+        let mut state = HotkeysTabState::new();
+        assert!(!state.operation_log_visible());
+        state.set_operation_log_visible(true);
+        assert!(state.operation_log_visible());
+        state.toggle_operation_log();
+        assert!(!state.operation_log_visible());
+        state.toggle_operation_log();
+        assert!(state.operation_log_visible());
+
+        let report = DiagnosticsReport {
+            monitors: vec![MonitorDiagnostics {
+                monitor_id: "DEL_41A2_SN123".to_owned(),
+                friendly_name: "Dell U2723QE".to_owned(),
+                connection_type: Some("HDMI".to_owned()),
+                capabilities_string: Some("vcp(10 16(0 255))".to_owned()),
+                active_backend: ColorBackendKind::Gdi,
+            }],
+            operation_log: vec![
+                "2026-12-09T00:00:00Z get_diagnostics".to_owned(),
+                "2026-12-09T00:01:00Z rescan".to_owned(),
+            ],
+        };
+        // Toggling visibility must never mutate the copyable log text.
+        assert_eq!(
+            report.operation_log_text(),
+            "2026-12-09T00:00:00Z get_diagnostics\n2026-12-09T00:01:00Z rescan"
+        );
+        assert!(report.render_text().contains("vcp(10 16(0 255))"));
+        assert!(report.render_text().contains("DEL_41A2_SN123"));
+    }
+
+    #[test]
     fn slot_error_reads_live_daemon_hotkey_diagnostics_and_clears_when_resolved() {
         let mut errors = BTreeMap::new();
         errors.insert(
@@ -1504,6 +2067,7 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: false,
             hotkey_errors: errors,
+            has_manual_offset: false,
             monitors: Vec::new(),
         };
 

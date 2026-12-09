@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _};
@@ -27,14 +28,19 @@ use lumos_display::registry::GammaRangeStatus;
 use serde_json::Value;
 
 pub use lumos_core::config_intent::{
-    build_monitor_backend_override_patch, build_monitor_brightness_offset_patch,
-    build_monitor_custom_tint_patch, build_monitor_entry_patch, build_monitor_kelvin_offset_patch,
-    monitor_config_base, sanitize_custom_tint,
+    build_monitor_backend_override_patch, build_monitor_block_ddcci_patch,
+    build_monitor_brightness_offset_patch, build_monitor_custom_tint_patch,
+    build_monitor_display_name_patch, build_monitor_entry_patch, build_monitor_hidden_patch,
+    build_monitor_kelvin_offset_patch, build_monitor_skip_auto_apply_patch, monitor_config_base,
+    sanitize_custom_tint,
 };
 
 use crate::app_state::UiSharedState;
 use crate::dashboard::LumosDashboardView;
-use crate::logic::{SliderSyncGuard, build_monitor_sync_patch};
+use crate::logic::{
+    SliderSyncGuard, build_monitor_sync_patch, hidden_monitors, monitor_display_name_for,
+    visible_monitors,
+};
 use crate::{cap_badge, color_mode_accent, pill_button_variant, theme};
 
 /// Per-monitor pure calibration & Custom Tint draft state enforcing release-only config commits.
@@ -477,6 +483,7 @@ pub(crate) struct CustomMhc2Prompt {
 
 struct MonitorControlEntry {
     draft: MonitorCalibrationDraft,
+    name_input: Entity<InputState>,
     kelvin_offset_slider: Entity<SliderState>,
     brightness_offset_slider: Entity<SliderState>,
     tint_sliders: [Entity<SliderState>; 3],
@@ -567,7 +574,8 @@ impl DisplaysTabState {
                     }
                 }
             } else {
-                let entry = Self::create_monitor_entry(&mon.id, mon_cfg, window, cx);
+                let initial_name = mon_cfg.map_or("", |c| c.display_name.trim());
+                let entry = Self::create_monitor_entry(&mon.id, mon_cfg, initial_name, window, cx);
                 self.monitors.insert(mon.id.clone(), entry);
             }
         }
@@ -606,10 +614,16 @@ impl DisplaysTabState {
     fn create_monitor_entry(
         monitor_id: &str,
         mon_cfg: Option<&MonitorConfig>,
+        initial_display_name: &str,
         window: &mut Window,
         cx: &mut Context<LumosDashboardView>,
     ) -> MonitorControlEntry {
         let draft = MonitorCalibrationDraft::from_config(mon_cfg);
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Display name (empty = friendly name)")
+                .default_value(initial_display_name.to_owned())
+        });
 
         let kelvin_offset_slider = cx.new(|_| {
             SliderState::new()
@@ -679,6 +693,17 @@ impl DisplaysTabState {
             },
         ));
 
+        let id_n = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &name_input,
+            window,
+            move |view, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    Self::on_commit_monitor_name(view, &id_n, cx);
+                }
+            },
+        ));
+
         for (channel, slider) in rgb_gain_sliders.iter().enumerate() {
             let id_g = monitor_id.to_owned();
             subscriptions.push(cx.subscribe_in(
@@ -704,6 +729,7 @@ impl DisplaysTabState {
 
         MonitorControlEntry {
             draft,
+            name_input,
             kelvin_offset_slider,
             brightness_offset_slider,
             tint_sliders,
@@ -939,6 +965,79 @@ impl DisplaysTabState {
         Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
     }
 
+    fn on_commit_monitor_name(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let raw = view
+            .displays
+            .monitors
+            .get(monitor_id)
+            .map(|e| e.name_input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let patch = build_monitor_display_name_patch(&cfg, monitor_id, &friendly_name, &raw);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.display_name = raw
+            .trim()
+            .chars()
+            .take(lumos_core::config::MAX_MONITOR_DISPLAY_NAME_CHARS)
+            .collect();
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_toggle_hidden(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        hidden: bool,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let patch = build_monitor_hidden_patch(&cfg, monitor_id, &friendly_name, hidden);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.hidden = hidden;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_toggle_skip_auto_apply(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        skip: bool,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let patch = build_monitor_skip_auto_apply_patch(&cfg, monitor_id, &friendly_name, skip);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.skip_auto_apply = skip;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_toggle_block_ddcci(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        block: bool,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let patch = build_monitor_block_ddcci_patch(&cfg, monitor_id, &friendly_name, block);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.block_ddcci = block;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
     fn on_select_backend_override(
         view: &mut LumosDashboardView,
         monitor_id: &str,
@@ -1160,7 +1259,10 @@ impl DisplaysTabState {
             pill_button_variant(false, Some(theme::accent_warm()), cx);
         let (dismiss_style, dismiss_border) = pill_button_variant(false, None, cx);
 
-        let cards: Vec<_> = monitors
+        // Main list: hidden monitors excluded, arrangement order (#49).
+        let visible: Vec<&MonitorStatus> =
+            status.map_or_else(Vec::new, |s| visible_monitors(s, config));
+        let cards: Vec<_> = visible
             .iter()
             .filter_map(|m| {
                 let entry = self.monitors.get(&m.id)?;
@@ -1174,6 +1276,59 @@ impl DisplaysTabState {
                     custom_mhc2_installed,
                     cx,
                 ))
+            })
+            .collect();
+
+        // Hidden monitors stay manageable (unhide) in a compact section
+        // below the main list instead of occupying a full card (#49).
+        let hidden_rows: Vec<_> = status
+            .map_or_else(Vec::new, |s| hidden_monitors(s, config))
+            .iter()
+            .map(|m| {
+                let mon_id = m.id.clone();
+                let mon_id_toggle = m.id.clone();
+                div()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child(SharedString::from(monitor_display_name_for(m, config))),
+                            )
+                            .child(div().text_xs().text_color(theme::text_muted()).child(
+                                SharedString::from(format!(
+                                    "Monitor ID: {} • Connection: {} • Hidden",
+                                    m.id,
+                                    connection_label(m)
+                                )),
+                            )),
+                    )
+                    .child(
+                        Switch::new(SharedString::from(format!("disp-hidden-row-{mon_id}")))
+                            .checked(true)
+                            .disabled(config.is_none())
+                            .with_size(Size::Small)
+                            .color(theme::accent_cool())
+                            .on_change(cx.listener(move |view, checked: &bool, _w, cx| {
+                                Self::on_toggle_hidden(view, &mon_id_toggle, *checked, cx);
+                            })),
+                    )
             })
             .collect();
 
@@ -1360,6 +1515,16 @@ impl DisplaysTabState {
                 )
             })
             .children(cards)
+            .when(!hidden_rows.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme::text_secondary())
+                        .child("Hidden monitors"),
+                )
+                .children(hidden_rows)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1377,6 +1542,9 @@ impl DisplaysTabState {
         let mon_cfg = config.and_then(|c| c.monitors.get(&mon.id));
         let sync_with_master = mon_cfg.is_none_or(|c| c.sync_with_master);
         let backend_override = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
+        let hidden_flag = mon_cfg.is_some_and(|c| c.hidden);
+        let skip_auto_apply_flag = mon_cfg.is_some_and(|c| c.skip_auto_apply);
+        let block_ddcci_flag = config.is_some_and(|c| c.monitor_block_ddcci(&mon.id));
         let online = config.is_some();
 
         let color_mode = mon.color_mode();
@@ -1384,20 +1552,17 @@ impl DisplaysTabState {
         let needs_hdr_setup =
             status.is_some_and(|st| monitor_needs_hdr_bank_setup(st, config, mon));
 
-        let brightness_readout = if mon.supports_ddcci || mon.supports_wmi_brightness {
-            format!("HW {}%", mon.hardware_brightness.unwrap_or(100).min(100))
-        } else {
-            format!(
-                "SW {}%",
-                (mon.software_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
-            )
-        };
+        let brightness_readout =
+            if (mon.supports_ddcci || mon.supports_wmi_brightness) && !block_ddcci_flag {
+                format!("HW {}%", mon.hardware_brightness.unwrap_or(100).min(100))
+            } else {
+                format!(
+                    "SW {}%",
+                    (mon.software_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
+                )
+            };
 
-        let display_name = if mon.friendly_name.trim().is_empty() {
-            mon.id.clone()
-        } else {
-            mon.friendly_name.clone()
-        };
+        let display_name = monitor_display_name_for(mon, config);
 
         let k_off = entry.draft.kelvin_offset;
         let b_off = entry.draft.brightness_offset;
@@ -1476,15 +1641,21 @@ impl DisplaysTabState {
         let rgb_gain = entry.draft.hardware_rgb_gain;
         let rgb_gain_caps = mon.rgb_gain_capabilities;
         let rgb_gain_is_neutral = rgb_gain == RgbGainPercent::NEUTRAL;
-        let rgb_gain_caption = match rgb_gain_caps {
-            Some(caps) if caps.any() => {
-                "Panel hardware gain (VCP 0x16/0x18/0x1A); stacks with Custom Tint."
+        let rgb_gain_caption = if block_ddcci_flag {
+            "DDC/CI blocked for this monitor: hardware RGB gain writes are disabled."
+        } else {
+            match rgb_gain_caps {
+                Some(caps) if caps.any() => {
+                    "Panel hardware gain (VCP 0x16/0x18/0x1A); stacks with Custom Tint."
+                }
+                Some(_) => "No Hardware RGB Gain VCP codes reported by this Monitor.",
+                None => "Probing panel capabilities…",
             }
-            Some(_) => "No Hardware RGB Gain VCP codes reported by this Monitor.",
-            None => "Probing panel capabilities…",
         };
         let rgb_gain_ch_disabled = |ch: usize| {
-            !online || !rgb_gain_caps.is_some_and(|c| c.max_for(RgbChannel::ALL[ch]).is_some())
+            !online
+                || block_ddcci_flag
+                || !rgb_gain_caps.is_some_and(|c| c.max_for(RgbChannel::ALL[ch]).is_some())
         };
 
         let mon_id_sync = mon.id.clone();
@@ -1493,6 +1664,10 @@ impl DisplaysTabState {
         let mon_id_tint_toggle = mon.id.clone();
         let mon_id_tint_reset = mon.id.clone();
         let mon_id_gain_reset = mon.id.clone();
+        let mon_id_name_save = mon.id.clone();
+        let mon_id_hidden = mon.id.clone();
+        let mon_id_skip = mon.id.clone();
+        let mon_id_block = mon.id.clone();
 
         div()
             .p(px(12.0))
@@ -1544,6 +1719,12 @@ impl DisplaysTabState {
                                     .when(!mon.supports_ddcci && mon.supports_wmi_brightness, |this| {
                                         this.child(cap_badge("WMI", theme::accent_cool()))
                                     })
+                                    .when(block_ddcci_flag, |this| {
+                                        this.child(cap_badge(
+                                            "DDC Blocked",
+                                            theme::accent_warm(),
+                                        ))
+                                    })
                                     .child(cap_badge(
                                         mon.active_backend.label(),
                                         backend_badge_color(mon.active_backend),
@@ -1568,8 +1749,9 @@ impl DisplaysTabState {
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(format!(
-                                        "{} • {}K • {} • {}",
+                                        "Monitor ID: {} • Connection: {} • {}K • {} • {}",
                                         mon.id,
+                                        connection_label(mon),
                                         mon.current_kelvin,
                                         brightness_readout,
                                         mon.override_source.label()
@@ -1627,6 +1809,33 @@ impl DisplaysTabState {
                             }),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme::text_secondary())
+                            .child("Display name"),
+                    )
+                    .child(div().flex_1().min_w_0().child(Input::new(&entry.name_input).xsmall()))
+                    .child(
+                        Button::new(SharedString::from(format!("disp-name-save-{}", mon.id)))
+                            .compact()
+                            .xsmall()
+                            .custom(reset_tint_style)
+                            .border_1()
+                            .border_color(reset_tint_border)
+                            .label("Save name")
+                            .disabled(!online)
+                            .on_click(cx.listener(move |view, _ev, _window, cx| {
+                                Self::on_commit_monitor_name(view, &mon_id_name_save, cx);
+                            })),
+                    ),
+            )
             .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
             // 2. Sync with Master & Color Backend
             .child(
@@ -1669,6 +1878,36 @@ impl DisplaysTabState {
                             })),
                     ),
             )
+            .child(render_identity_toggle_row(
+                SharedString::from(format!("disp-hidden-toggle-{}", mon.id)),
+                "Hidden from lists",
+                "Excluded from Flyout/Dashboard lists; CLI still lists it flagged.",
+                hidden_flag,
+                !online,
+                IdentityFlag::Hidden,
+                mon_id_hidden,
+                cx,
+            ))
+            .child(render_identity_toggle_row(
+                SharedString::from(format!("disp-skip-toggle-{}", mon.id)),
+                "Skip auto-apply",
+                "No scheduled, preset-profile, App Rule, or startup targets; manual sets still apply.",
+                skip_auto_apply_flag,
+                !online,
+                IdentityFlag::SkipAutoApply,
+                mon_id_skip,
+                cx,
+            ))
+            .child(render_identity_toggle_row(
+                SharedString::from(format!("disp-block-toggle-{}", mon.id)),
+                "Block DDC/CI",
+                "No hardware brightness or RGB gain writes; brightness uses the software path.",
+                block_ddcci_flag,
+                !online,
+                IdentityFlag::BlockDdcci,
+                mon_id_block,
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -2201,17 +2440,100 @@ fn monitor_friendly_name(
     config: &LumosConfig,
     monitor_id: &str,
 ) -> String {
-    status
-        .and_then(|s| s.monitors.iter().find(|m| m.id == monitor_id))
+    // Rename precedence (#49): config display_name > status friendly >
+    // config friendly_name > Monitor ID.
+    if let Some(monitor) = status.and_then(|s| s.monitors.iter().find(|m| m.id == monitor_id)) {
+        return monitor_display_name_for(monitor, Some(config));
+    }
+    config
+        .monitors
+        .get(monitor_id)
         .map(|m| m.friendly_name.clone())
-        .or_else(|| {
-            config
-                .monitors
-                .get(monitor_id)
-                .map(|m| m.friendly_name.clone())
-        })
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| monitor_id.to_owned())
+}
+
+/// Always-on connection-type label (#49): the daemon-reported DISPLAYCONFIG
+/// output technology, else `"Unknown"`. Brightness-protocol names
+/// (`"DDC/CI"` / `"WMI"`) are never synthesized as a connection type.
+#[must_use]
+pub fn connection_label(monitor: &MonitorStatus) -> String {
+    let reported = monitor.connection_type.trim();
+    if reported.is_empty() || matches!(reported, "DDC/CI" | "WMI") {
+        "Unknown".to_owned()
+    } else {
+        reported.to_owned()
+    }
+}
+
+/// Which per-monitor identity flag a toggle row edits (#49).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityFlag {
+    Hidden,
+    SkipAutoApply,
+    BlockDdcci,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_identity_toggle_row(
+    switch_id: SharedString,
+    label: &'static str,
+    hint: &'static str,
+    checked: bool,
+    disabled: bool,
+    kind: IdentityFlag,
+    monitor_id: String,
+    cx: &mut Context<LumosDashboardView>,
+) -> gpui_kit::gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme::text_primary())
+                        .child(label),
+                )
+                .child(div().text_xs().text_color(theme::text_muted()).child(hint)),
+        )
+        .child(
+            Switch::new(switch_id)
+                .checked(checked)
+                .disabled(disabled)
+                .with_size(Size::Small)
+                .color(theme::accent_cool())
+                .on_change(
+                    cx.listener(move |view, checked: &bool, _window, cx| match kind {
+                        IdentityFlag::Hidden => {
+                            DisplaysTabState::on_toggle_hidden(view, &monitor_id, *checked, cx);
+                        }
+                        IdentityFlag::SkipAutoApply => {
+                            DisplaysTabState::on_toggle_skip_auto_apply(
+                                view,
+                                &monitor_id,
+                                *checked,
+                                cx,
+                            );
+                        }
+                        IdentityFlag::BlockDdcci => {
+                            DisplaysTabState::on_toggle_block_ddcci(
+                                view,
+                                &monitor_id,
+                                *checked,
+                                cx,
+                            );
+                        }
+                    }),
+                ),
+        )
 }
 
 fn format_signed_offset(val: i32, unit: &str) -> String {
@@ -2362,6 +2684,9 @@ mod tests {
                 ColorBackendKind::Gdi
             },
             rgb_gain_capabilities: None,
+            hidden: false,
+            connection_type: String::new(),
+            bounds: lumos_core::ipc::MonitorBounds::default(),
         }
     }
 
@@ -2375,8 +2700,26 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: hdr_installed,
             hotkey_errors: BTreeMap::new(),
+            has_manual_offset: false,
             monitors,
         }
+    }
+
+    #[test]
+    fn connection_label_returns_reported_label_or_unknown_never_protocol_names() {
+        let mut mon = mk_monitor("M1", false, false, true, false);
+        mon.connection_type = String::new();
+        assert_eq!(connection_label(&mon), "Unknown");
+
+        mon.supports_ddcci = false;
+        mon.supports_wmi_brightness = true;
+        assert_eq!(connection_label(&mon), "Unknown");
+
+        mon.connection_type = "HDMI".to_owned();
+        assert_eq!(connection_label(&mon), "HDMI");
+
+        mon.connection_type = "DDC/CI".to_owned();
+        assert_eq!(connection_label(&mon), "Unknown");
     }
 
     #[test]
@@ -2397,6 +2740,7 @@ mod tests {
                     b: 0.8,
                 },
                 hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
 
@@ -2593,6 +2937,7 @@ mod tests {
                 hardware_brightness: Some(15),
                 tint_rgb: Some([1.0, 0.12, 0.05]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         let dr_key = needed_custom_mhc2_key(&hdr_darkroom, &cfg, None).expect("darkroom custom");

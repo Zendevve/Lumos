@@ -168,9 +168,16 @@ pub enum LumosCommand {
     SetPause(SetPauseParams),
     ApplyProfile(ApplyProfileParams),
     ReturnToAuto,
+    /// Clears only manual temperature/brightness overrides (see
+    /// [`crate::state::StateMachine::reset_offset`]).
+    ResetOffset,
     UpdateConfig(UpdateConfigParams),
     SubscribeEvents,
     Shutdown,
+    /// Read-only diagnostics probe report (zero hardware writes).
+    GetDiagnostics,
+    /// Re-run the existing topology refresh, then return a fresh diagnostics report.
+    Rescan,
 }
 
 impl LumosCommand {
@@ -182,9 +189,12 @@ impl LumosCommand {
             Self::SetPause(p) => ("set_pause", serde_json::to_value(p)?),
             Self::ApplyProfile(p) => ("apply_profile", serde_json::to_value(p)?),
             Self::ReturnToAuto => ("return_to_auto", serde_json::json!({})),
+            Self::ResetOffset => ("reset_offset", serde_json::json!({})),
             Self::UpdateConfig(p) => ("update_config", serde_json::to_value(p)?),
             Self::SubscribeEvents => ("subscribe_events", serde_json::json!({})),
             Self::Shutdown => ("shutdown", serde_json::json!({})),
+            Self::GetDiagnostics => ("get_diagnostics", serde_json::json!({})),
+            Self::Rescan => ("rescan", serde_json::json!({})),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -224,11 +234,14 @@ impl LumosCommand {
                 .map(Self::ApplyProfile)
                 .map_err(|e| invalid_params(e.to_string())),
             "return_to_auto" => Ok(Self::ReturnToAuto),
+            "reset_offset" => Ok(Self::ResetOffset),
             "update_config" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::UpdateConfig)
                 .map_err(|e| invalid_params(e.to_string())),
             "subscribe_events" => Ok(Self::SubscribeEvents),
             "shutdown" => Ok(Self::Shutdown),
+            "get_diagnostics" => Ok(Self::GetDiagnostics),
+            "rescan" => Ok(Self::Rescan),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -340,9 +353,21 @@ impl ColorBackendKind {
     }
 }
 
+/// Virtual-desktop bounds of a Monitor (DISPLAYCONFIG/GDI `rcMonitor`),
+/// used for physical-arrangement ordering in UI lists (#49).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MonitorBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorStatus {
     pub id: String,
+    /// Resolved display name: user rename > live friendly name > saved
+    /// label > Monitor ID fallback (see `MonitorConfig::effective_display_name`).
     pub friendly_name: String,
     pub is_primary: bool,
     pub hdr_active: bool,
@@ -359,6 +384,18 @@ pub struct MonitorStatus {
     pub rgb_gain_capabilities: Option<crate::color_backend::RgbGainCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
+    /// Hidden from Flyout/Dashboard lists (presentation only; CLI listings
+    /// still include the monitor, flagged hidden).
+    #[serde(default)]
+    pub hidden: bool,
+    /// DISPLAYCONFIG output technology label (e.g. `"HDMI"`,
+    /// `"DisplayPort"`, `"Internal"`); `""` when unknown.
+    #[serde(default)]
+    pub connection_type: String,
+    /// Virtual-desktop bounds for arrangement ordering; all-zero when
+    /// topology did not report a position (discovery-order fallback).
+    #[serde(default)]
+    pub bounds: MonitorBounds,
 }
 
 impl MonitorStatus {
@@ -380,7 +417,65 @@ pub struct DaemonStatus {
     pub hdr_profiles_installed: bool,
     #[serde(default)]
     pub hotkey_errors: BTreeMap<String, String>,
+    /// `true` when a manual temperature/brightness offset is stored in the
+    /// state machine, even when Pause (or another higher tier) masks its
+    /// resolved source. Gates the Flyout reset-offset chip.
+    #[serde(default)]
+    pub has_manual_offset: bool,
     pub monitors: Vec<MonitorStatus>,
+}
+
+/// Read-only per-monitor diagnostics probe entry (#48).
+///
+/// Assembled daemon-side from backend/topology queries only; assembling a
+/// report must never issue hardware writes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorDiagnostics {
+    pub monitor_id: String,
+    pub friendly_name: String,
+    #[serde(default)]
+    pub connection_type: Option<String>,
+    #[serde(default)]
+    pub capabilities_string: Option<String>,
+    #[serde(default)]
+    pub active_backend: ColorBackendKind,
+}
+
+/// Read-only diagnostics report served over the existing IPC request/response (#48).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DiagnosticsReport {
+    pub monitors: Vec<MonitorDiagnostics>,
+    /// Bounded recent daemon operation entries (newest last).
+    #[serde(default)]
+    pub operation_log: Vec<String>,
+}
+
+impl DiagnosticsReport {
+    /// Plain-text rendering for the Dashboard copy surface.
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut out = String::from("Lumos diagnostics (read-only probe)\n");
+        if self.monitors.is_empty() {
+            out.push_str("No monitors reported by daemon.\n");
+        }
+        for mon in &self.monitors {
+            out.push_str(&format!(
+                "Monitor: {}\n  Friendly name: {}\n  Connection: {}\n  Active backend: {}\n  Capabilities: {}\n",
+                mon.monitor_id,
+                mon.friendly_name,
+                mon.connection_type.as_deref().unwrap_or("Unknown"),
+                mon.active_backend.label(),
+                mon.capabilities_string.as_deref().unwrap_or("unavailable"),
+            ));
+        }
+        out
+    }
+
+    /// Recent operation-log entries joined for the copy surface.
+    #[must_use]
+    pub fn operation_log_text(&self) -> String {
+        self.operation_log.join("\n")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,6 +534,73 @@ mod tests {
         let cfg_json = serde_json::to_string(&cfg_req).unwrap();
         let decoded_cfg: JsonRpcRequest = serde_json::from_str(&cfg_json).unwrap();
         assert_eq!(LumosCommand::from_request(&decoded_cfg).unwrap(), get_cfg);
+
+        let reset = LumosCommand::ResetOffset;
+        let reset_req = reset.clone().into_request(Some(RpcId::Number(44))).unwrap();
+        assert_eq!(reset_req.method, "reset_offset");
+        let reset_json = serde_json::to_string(&reset_req).unwrap();
+        let decoded_reset: JsonRpcRequest = serde_json::from_str(&reset_json).unwrap();
+        assert_eq!(LumosCommand::from_request(&decoded_reset).unwrap(), reset);
+    }
+
+    #[test]
+    fn diagnostics_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (LumosCommand::GetDiagnostics, "get_diagnostics"),
+            (LumosCommand::Rescan, "rescan"),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_text_contains_per_monitor_probe_fields_and_log() {
+        let report = DiagnosticsReport {
+            monitors: vec![MonitorDiagnostics {
+                monitor_id: "DEL_41A2_SN123".to_owned(),
+                friendly_name: "Dell U2723QE".to_owned(),
+                connection_type: Some("HDMI".to_owned()),
+                capabilities_string: Some("vcp(10 16(0 255) 18(0 255) 1A(0 255))".to_owned()),
+                active_backend: ColorBackendKind::Gdi,
+            }],
+            operation_log: vec!["2026-12-09T00:00:00Z rescan".to_owned()],
+        };
+
+        let text = report.render_text();
+        for needle in [
+            "DEL_41A2_SN123",
+            "Dell U2723QE",
+            "HDMI",
+            "GDI",
+            "vcp(10 16(0 255) 18(0 255) 1A(0 255))",
+        ] {
+            assert!(
+                text.contains(needle),
+                "report text missing {needle}: {text}"
+            );
+        }
+        assert_eq!(report.operation_log_text(), "2026-12-09T00:00:00Z rescan");
+
+        let roundtrip: DiagnosticsReport =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        assert_eq!(roundtrip, report);
+
+        let no_caps = DiagnosticsReport {
+            monitors: vec![MonitorDiagnostics {
+                capabilities_string: None,
+                connection_type: None,
+                ..report.monitors[0].clone()
+            }],
+            operation_log: Vec::new(),
+        };
+        let text = no_caps.render_text();
+        assert!(text.contains("Unknown"));
+        assert!(text.contains("unavailable"));
+        assert_eq!(no_caps.operation_log_text(), "");
     }
 
     #[test]
@@ -562,6 +724,7 @@ mod tests {
         let decoded: DaemonStatus =
             serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
         assert!(decoded.hotkey_errors.is_empty());
+        assert!(!decoded.has_manual_offset);
 
         let mut errors = std::collections::BTreeMap::new();
         errors.insert(

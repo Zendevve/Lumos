@@ -297,6 +297,42 @@ pub struct MonitorConfig {
     /// Hardware RGB Gain percent per channel (R/G/B), applied in the panel
     /// scaler via DDC/CI. Neutral `[100, 100, 100]` is the no-op.
     pub hardware_rgb_gain: RgbGainPercent,
+    /// User rename override (`""` = none). Wins over the live friendly name
+    /// for display everywhere; the Monitor ID remains the stable key (#49).
+    pub display_name: String,
+    /// Hide this Monitor from Flyout/Dashboard lists (presentation only;
+    /// CLI listings still include it, flagged hidden).
+    pub hidden: bool,
+    /// Skip automatic targets (schedule/preset profile/App Rule/startup);
+    /// explicit manual sets still apply.
+    pub skip_auto_apply: bool,
+    /// Block DDC/CI for this Monitor: no hardware brightness or RGB gain
+    /// writes; brightness falls back to the software path.
+    pub block_ddcci: bool,
+}
+
+/// Maximum length (in characters) of a per-monitor user display-name override.
+pub const MAX_MONITOR_DISPLAY_NAME_CHARS: usize = 128;
+
+impl MonitorConfig {
+    /// Display-name precedence: user rename > live DISPLAYCONFIG friendly
+    /// name > saved `friendly_name` label > Monitor ID (EDID-derived).
+    #[must_use]
+    pub fn effective_display_name(&self, live_friendly_name: &str, monitor_id: &str) -> String {
+        let renamed = self.display_name.trim();
+        if !renamed.is_empty() {
+            return renamed.to_owned();
+        }
+        let live = live_friendly_name.trim();
+        if !live.is_empty() {
+            return live.to_owned();
+        }
+        let saved = self.friendly_name.trim();
+        if !saved.is_empty() {
+            return saved.to_owned();
+        }
+        monitor_id.to_owned()
+    }
 }
 
 impl Default for MonitorConfig {
@@ -309,6 +345,10 @@ impl Default for MonitorConfig {
             backend_override: BackendOverride::Auto,
             custom_tint: CustomTintConfig::default(),
             hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+            display_name: String::new(),
+            hidden: false,
+            skip_auto_apply: false,
+            block_ddcci: false,
         }
     }
 }
@@ -326,6 +366,9 @@ pub struct ProfileConfig {
     /// (absent = panel gains unchanged), mirroring `hardware_brightness`.
     #[serde(default)]
     pub hardware_rgb_gain: Option<RgbGainPercent>,
+    /// Whether this profile appears in the tray Profiles submenu (default off).
+    #[serde(default)]
+    pub pinned_to_tray: bool,
 }
 
 fn default_software_brightness() -> u8 {
@@ -357,6 +400,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: None,
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "reading" => Some(ProfileConfig {
             kelvin: 4100,
@@ -364,6 +408,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: Some(65),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "darkroom" => Some(ProfileConfig {
             kelvin: 1900,
@@ -371,6 +416,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: Some(15),
             tint_rgb: Some([1.0, 0.12, 0.05]),
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "movie" => Some(ProfileConfig {
             kelvin: 5600,
@@ -378,6 +424,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: Some(80),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "neutral" => Some(ProfileConfig {
             kelvin: 6500,
@@ -385,6 +432,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: None,
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         _ => None,
     }
@@ -407,6 +455,17 @@ pub struct HotkeysConfig {
     pub temp_cooler: String,
     pub brightness_up: String,
     pub brightness_down: String,
+    /// Flyout show/hide toggle binding (`""` = unbound).
+    pub toggle_window: String,
+    /// Manual-offset reset binding (`""` = unbound).
+    pub reset_offset: String,
+    /// Quick Preset Profile cycle binding (`""` = unbound).
+    pub quick_profile_cycle: String,
+    /// Direct Preset Profile activation binding (`""` = unbound).
+    pub activate_profile: String,
+    /// Preset Profile activated by `activate_profile` (`""` = none; unknown
+    /// names are a warned no-op at runtime, never a validation failure).
+    pub activate_profile_name: String,
 }
 
 impl Default for HotkeysConfig {
@@ -417,6 +476,11 @@ impl Default for HotkeysConfig {
             temp_cooler: "Ctrl+Alt+Up".to_string(),
             brightness_up: "Ctrl+Alt+Right".to_string(),
             brightness_down: "Ctrl+Alt+Left".to_string(),
+            toggle_window: String::new(),
+            reset_offset: String::new(),
+            quick_profile_cycle: String::new(),
+            activate_profile: String::new(),
+            activate_profile_name: String::new(),
         }
     }
 }
@@ -508,6 +572,62 @@ impl LumosConfig {
             return default_builtin_profile(canonical);
         }
         None
+    }
+
+    /// Ordered Preset Profile names for quick-profile cycling: canonical
+    /// built-ins in [`BUILTIN_PROFILE_NAMES`] order, then custom profiles in
+    /// `profiles` map (alphabetical) order, skipping canonical built-ins.
+    #[must_use]
+    pub fn profile_cycle_order(&self) -> Vec<String> {
+        let mut order: Vec<String> = BUILTIN_PROFILE_NAMES
+            .iter()
+            .map(|n| (*n).to_string())
+            .collect();
+        for name in self.profiles.keys() {
+            if canonical_builtin_profile_name(name).is_none() {
+                order.push(name.clone());
+            }
+        }
+        order
+    }
+
+    /// Next profile in [`Self::profile_cycle_order`] after `active`, wrapping
+    /// to the first entry. `None`/unknown names (matched case-insensitively,
+    /// canonicalizing built-ins) start at the first entry.
+    #[must_use]
+    pub fn next_profile_in_cycle(&self, active: Option<&str>) -> Option<String> {
+        let order = self.profile_cycle_order();
+        let first = order.first()?;
+        let Some(active) = active else {
+            return Some(first.clone());
+        };
+        let canonical_active = canonical_builtin_profile_name(active).map(ToOwned::to_owned);
+        let pos = order.iter().position(|name| {
+            name.eq_ignore_ascii_case(active.trim())
+                || canonical_active.as_deref() == Some(name.as_str())
+        });
+        Some(match pos {
+            Some(idx) => order[(idx + 1) % order.len()].clone(),
+            None => first.clone(),
+        })
+    }
+
+    /// Returns `true` when DDC/CI is blocked for `monitor_id` (#49).
+    #[must_use]
+    pub fn monitor_block_ddcci(&self, monitor_id: &str) -> bool {
+        self.monitors.get(monitor_id).is_some_and(|m| m.block_ddcci)
+    }
+
+    /// Lists the stored profile names flagged `pinned_to_tray`, in config
+    /// (BTreeMap) order. Built-in presets appear only once pinned via a
+    /// stored `[profiles]` entry.
+    #[must_use]
+    pub fn pinned_profile_names(&self) -> Vec<String> {
+        self.profiles
+            .iter()
+            .filter(|(_, profile)| profile.pinned_to_tray)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Returns `true` when `name` is a built-in preset whose persisted `[profiles]` entry
@@ -653,6 +773,13 @@ impl LumosConfig {
                 &format!("monitors.{id}.hardware_rgb_gain"),
                 mon.hardware_rgb_gain,
             )?;
+            if mon.display_name.chars().count() > MAX_MONITOR_DISPLAY_NAME_CHARS
+                || mon.display_name.chars().any(|c| c.is_control())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.display_name must be at most {MAX_MONITOR_DISPLAY_NAME_CHARS} characters with no control characters"
+                )));
+            }
         }
 
         for (name, profile) in &self.profiles {
@@ -855,6 +982,81 @@ latitude = 95.0
     }
 
     #[test]
+    fn legacy_monitor_toml_without_identity_fields_loads_with_safe_defaults() {
+        let toml = r#"
+schema_version = 1
+[monitors."MON_1"]
+friendly_name = "Desk"
+"#;
+        let cfg = LumosConfig::from_toml_str(toml).expect("legacy monitor TOML must parse");
+        let mon = &cfg.monitors["MON_1"];
+        assert_eq!(mon.display_name, "");
+        assert!(!mon.hidden);
+        assert!(!mon.skip_auto_apply);
+        assert!(!mon.block_ddcci);
+    }
+
+    #[test]
+    fn monitor_display_name_validation_rejects_overlong_and_control_chars() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                display_name: "a".repeat(129),
+                ..MonitorConfig::default()
+            },
+        );
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .display_name = "bad\nname".to_owned();
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn effective_display_name_precedence_is_rename_then_friendly_then_id() {
+        let renamed = MonitorConfig {
+            display_name: "  Desk Left  ".to_owned(),
+            friendly_name: "Saved Label".to_owned(),
+            ..MonitorConfig::default()
+        };
+        assert_eq!(
+            renamed.effective_display_name("Live Friendly", "MON_1"),
+            "Desk Left"
+        );
+
+        let unnamed = MonitorConfig {
+            friendly_name: "Saved Label".to_owned(),
+            ..MonitorConfig::default()
+        };
+        assert_eq!(
+            unnamed.effective_display_name("Live Friendly", "MON_1"),
+            "Live Friendly"
+        );
+        assert_eq!(unnamed.effective_display_name("  ", "MON_1"), "Saved Label");
+
+        let bare = MonitorConfig::default();
+        assert_eq!(bare.effective_display_name("", "MON_1"), "MON_1");
+    }
+
+    #[test]
+    fn monitor_block_ddcci_helper_reads_the_stored_flag_per_monitor() {
+        let mut cfg = LumosConfig::default();
+        assert!(!cfg.monitor_block_ddcci("MON_1"));
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        assert!(cfg.monitor_block_ddcci("MON_1"));
+        assert!(!cfg.monitor_block_ddcci("OTHER"));
+    }
+
+    #[test]
     fn atomic_save_and_load_round_trip_leaves_no_temp_files() {
         let dir = unique_test_dir("atomic");
         let path = dir.join("nested").join("config.toml");
@@ -956,6 +1158,7 @@ latitude = 14.2783
                 hardware_brightness: Some(50),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         let custom_warm = cfg.resolve_profile("warm").expect("user warm override");
@@ -1008,6 +1211,7 @@ backend_override = "overlay"
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1018,6 +1222,7 @@ backend_override = "overlay"
                 hardware_brightness: Some(65),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1028,6 +1233,7 @@ backend_override = "overlay"
                 hardware_brightness: Some(15),
                 tint_rgb: Some([1.0, 0.12, 0.05]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1038,6 +1244,7 @@ backend_override = "overlay"
                 hardware_brightness: Some(80),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1059,6 +1266,7 @@ backend_override = "overlay"
             hardware_brightness: Some(75),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         };
         cfg.profiles
             .insert("neutral".to_string(), custom_neutral.clone());
@@ -1106,6 +1314,7 @@ profile_name = "color_accurate_neutral"
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -1129,12 +1338,38 @@ profile_name = "color_accurate_neutral"
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         assert!(matches!(
             empty_name_cfg.validate(),
             Err(ConfigError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn pinned_to_tray_defaults_false_and_pinned_names_follow_config_order() {
+        // Old configs without the additive flag load unpinned.
+        let legacy = r#"
+schema_version = 1
+[profiles.focus]
+kelvin = 3600
+"#;
+        let cfg = LumosConfig::from_toml_str(legacy).expect("legacy profile loads");
+        assert!(!cfg.profiles["focus"].pinned_to_tray);
+        assert!(cfg.pinned_profile_names().is_empty());
+
+        let pinned = r#"
+schema_version = 1
+[profiles.focus]
+kelvin = 3600
+pinned_to_tray = true
+[profiles.calm]
+kelvin = 4200
+pinned_to_tray = false
+"#;
+        let cfg = LumosConfig::from_toml_str(pinned).expect("pinned profile loads");
+        assert_eq!(cfg.pinned_profile_names(), vec!["focus".to_string()]);
     }
 
     #[test]
@@ -1221,5 +1456,97 @@ custom_tint = {bad_tint}
         assert_eq!(normalize_executable_name("   \"\"  "), None);
         assert_eq!(normalize_executable_name(r"C:\Dir\"), None);
         assert_eq!(normalize_executable_name(".exe"), None);
+    }
+
+    #[test]
+    fn new_hotkey_fields_default_empty_and_round_trip() {
+        let old_toml = r#"
+schema_version = 1
+[hotkeys]
+toggle_pause = "Ctrl+Alt+P"
+temp_warmer = "Ctrl+Alt+Down"
+temp_cooler = "Ctrl+Alt+Up"
+brightness_up = "Ctrl+Alt+Right"
+brightness_down = "Ctrl+Alt+Left"
+"#;
+        let old = LumosConfig::from_toml_str(old_toml).expect("old TOML must parse");
+        assert_eq!(old.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(old.hotkeys.toggle_window, "");
+        assert_eq!(old.hotkeys.reset_offset, "");
+        assert_eq!(old.hotkeys.quick_profile_cycle, "");
+        assert_eq!(old.hotkeys.activate_profile, "");
+        assert_eq!(old.hotkeys.activate_profile_name, "");
+
+        let mut cfg = LumosConfig::default();
+        cfg.hotkeys.toggle_window = "Ctrl+Alt+Space".to_string();
+        cfg.hotkeys.reset_offset = "Ctrl+Alt+0".to_string();
+        cfg.hotkeys.quick_profile_cycle = "Ctrl+Alt+C".to_string();
+        cfg.hotkeys.activate_profile = "Ctrl+Alt+1".to_string();
+        cfg.hotkeys.activate_profile_name = "reading".to_string();
+        let text = cfg.to_toml_string().expect("serialize new hotkeys");
+        let back = LumosConfig::from_toml_str(&text).expect("round-trip new hotkeys");
+        assert_eq!(back.hotkeys, cfg.hotkeys);
+        assert_eq!(back.schema_version, 1);
+    }
+
+    #[test]
+    fn profile_cycle_order_is_builtins_then_customs_alphabetical() {
+        let mut cfg = LumosConfig::default();
+        let prof = |k: u32| ProfileConfig {
+            kelvin: k,
+            software_brightness: 80,
+            hardware_brightness: None,
+            tint_rgb: None,
+            hardware_rgb_gain: None,
+            pinned_to_tray: false,
+        };
+        cfg.profiles.insert("zeta".to_string(), prof(3000));
+        cfg.profiles.insert("alpha".to_string(), prof(3100));
+        cfg.profiles.insert("Warm".to_string(), prof(3200));
+        assert_eq!(
+            cfg.profile_cycle_order(),
+            vec![
+                "warm", "reading", "darkroom", "movie", "neutral", "alpha", "zeta"
+            ]
+        );
+    }
+
+    #[test]
+    fn next_profile_in_cycle_wraps_and_handles_none_or_unknown() {
+        let mut cfg = LumosConfig::default();
+        let prof = |k: u32| ProfileConfig {
+            kelvin: k,
+            software_brightness: 80,
+            hardware_brightness: None,
+            tint_rgb: None,
+            hardware_rgb_gain: None,
+            pinned_to_tray: false,
+        };
+        cfg.profiles.insert("alpha".to_string(), prof(3100));
+        assert_eq!(cfg.next_profile_in_cycle(None).as_deref(), Some("warm"));
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("Warm")).as_deref(),
+            Some("reading")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("neutral")).as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("ALPHA")).as_deref(),
+            Some("warm")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("unknown")).as_deref(),
+            Some("warm")
+        );
+    }
+
+    #[test]
+    fn validation_allows_unknown_activate_profile_name_as_runtime_noop() {
+        let mut cfg = LumosConfig::default();
+        cfg.hotkeys.activate_profile = "Ctrl+Alt+1".to_string();
+        cfg.hotkeys.activate_profile_name = "no_such_profile".to_string();
+        cfg.validate().expect("unknown activate name must validate");
     }
 }

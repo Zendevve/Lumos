@@ -19,13 +19,13 @@ use lumos_core::config::{
     default_builtin_profile,
 };
 pub use lumos_core::config_intent::{
-    build_delete_profile_patch, build_restore_all_builtins_patch,
-    build_restore_builtin_profile_patch, build_save_profile_patch,
+    build_delete_profile_patch, build_profile_pinned_to_tray_patch,
+    build_restore_all_builtins_patch, build_restore_builtin_profile_patch,
+    build_save_profile_patch,
 };
 use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, UpdateConfigParams};
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
 
-#[cfg(test)]
 use serde_json::Value;
 
 use crate::app_state::{CustomMhc2InstallTarget, UacReactivateTarget, UiSharedState};
@@ -207,6 +207,20 @@ pub fn validate_profile_draft(
             clamp_tint_channel(draft.tint_b),
         ]
     });
+    // Preserve tray pinning: the draft editor has no pin toggle, so a save
+    // carries over the stored profile's flag (original name first, so
+    // renames keep it); new or unknown profiles default unpinned.
+    let pinned_to_tray = [draft.original_name.as_deref(), Some(target_name.as_str())]
+        .into_iter()
+        .flatten()
+        .find_map(|name| {
+            config
+                .profiles
+                .iter()
+                .find(|(key, _)| key.trim().eq_ignore_ascii_case(name.trim()))
+                .map(|(_, profile)| profile.pinned_to_tray)
+        })
+        .unwrap_or(false);
 
     Ok((
         target_name,
@@ -216,8 +230,21 @@ pub fn validate_profile_draft(
             hardware_brightness,
             tint_rgb,
             hardware_rgb_gain: None,
+            pinned_to_tray,
         },
     ))
+}
+
+/// Builds the patch for the per-profile "Pin to tray" toggle, via the
+/// core intent builder. Returns `None` when already in the desired state
+/// or the profile is unknown (toggle is a no-op in both cases).
+#[must_use]
+pub fn profile_pinned_toggle_patch(
+    config: &LumosConfig,
+    profile_name: &str,
+    pinned: bool,
+) -> Option<Value> {
+    build_profile_pinned_to_tray_patch(config, profile_name, pinned)
 }
 
 /// Lists all global App Rule binding targets: `Pause`, built-in presets, then custom Preset Profiles.
@@ -878,6 +905,24 @@ impl ProfilesTabState {
         cx.notify();
     }
 
+    fn on_toggle_profile_pinned<V: ProfilesTabHost>(
+        host: &mut V,
+        name: &str,
+        pinned: bool,
+        cx: &mut Context<V>,
+    ) {
+        let Some(cfg) = host.shared_state().read(cx).config.clone() else {
+            return;
+        };
+        let Some(patch) = profile_pinned_toggle_patch(&cfg, name, pinned) else {
+            return;
+        };
+        host.shared_state()
+            .read(cx)
+            .send_ipc(UiCommand::UpdateConfig(UpdateConfigParams { patch }));
+        cx.notify();
+    }
+
     fn apply_or_toggle_profile<V: ProfilesTabHost>(
         host: &mut V,
         name: &str,
@@ -1168,6 +1213,7 @@ impl ProfilesTabState {
             .enumerate()
             .map(|(idx, item)| {
                 let item_for_apply = item.name.clone();
+                let item_for_pin = item.name.clone();
                 let item_active = item.is_active;
                 let item_for_edit = item.clone();
                 let item_for_restore = item.name.clone();
@@ -1304,6 +1350,35 @@ impl ProfilesTabState {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Tray pin"),
+                                    )
+                                    .child(
+                                        Switch::new(("prof-pin", idx))
+                                            .checked(item.config.pinned_to_tray)
+                                            .disabled(config.is_none())
+                                            .with_size(Size::Small)
+                                            .color(theme::accent_cool())
+                                            .on_change(cx.listener(
+                                                move |this, checked: &bool, _window, cx| {
+                                                    Self::on_toggle_profile_pinned(
+                                                        this,
+                                                        &item_for_pin,
+                                                        *checked,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    ),
+                            )
                             .child(
                                 Button::new(("prof-apply", idx))
                                     .compact()
@@ -2399,6 +2474,7 @@ mod tests {
             extended_gamma_unlocked: true,
             hdr_profiles_installed: true,
             hotkey_errors: Default::default(),
+            has_manual_offset: false,
             monitors: Vec::new(),
         }
     }
@@ -2419,6 +2495,7 @@ mod tests {
                 hardware_brightness: Some(55),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.profiles.insert(
@@ -2429,6 +2506,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: Some([1.0, 0.85, 0.7]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -2492,6 +2570,35 @@ mod tests {
     }
 
     #[test]
+    fn profile_pinned_toggle_patch_sets_and_clears_the_tray_pin() {
+        let mut cfg = LumosConfig::default();
+        cfg.profiles.insert(
+            "Focus".to_owned(),
+            ProfileConfig {
+                kelvin: 3600,
+                software_brightness: 85,
+                hardware_brightness: None,
+                tint_rgb: None,
+                hardware_rgb_gain: None,
+                pinned_to_tray: false,
+            },
+        );
+
+        let pin = profile_pinned_toggle_patch(&cfg, "focus", true).expect("pin patch");
+        assert_eq!(
+            pin,
+            serde_json::json!({ "profiles": { "Focus": { "pinned_to_tray": true } } })
+        );
+        assert_eq!(profile_pinned_toggle_patch(&cfg, "focus", false), None);
+        assert_eq!(profile_pinned_toggle_patch(&cfg, "nope", true), None);
+
+        // Built-in without a stored entry materializes its resolved profile.
+        let builtin_pin = profile_pinned_toggle_patch(&cfg, "warm", true).expect("builtin pin");
+        assert_eq!(builtin_pin["profiles"]["warm"]["pinned_to_tray"], true);
+        assert_eq!(builtin_pin["profiles"]["warm"]["kelvin"], 3200);
+    }
+
+    #[test]
     fn profile_crud_patches_handle_create_edit_rename_delete_protection_and_restore_defaults() {
         let mut cfg = LumosConfig::default();
 
@@ -2537,6 +2644,7 @@ mod tests {
         let (created_name, created_prof) =
             validate_profile_draft(&create_draft, &cfg).expect("valid create");
         assert_eq!(created_name, "focus_warm");
+        assert!(!created_prof.pinned_to_tray);
         let patch = build_save_profile_patch(&cfg, None, &created_name, &created_prof);
         cfg = apply_rfc7396_for_test(&cfg, &patch);
         assert_eq!(cfg.profiles["focus_warm"].hardware_brightness, Some(72));
@@ -2548,6 +2656,12 @@ mod tests {
             action: AppRuleAction::Profile,
             profile_name: Some("focus_warm".to_owned()),
         });
+
+        // Pinning survives draft edits/renames (draft save must not unpin).
+        cfg.profiles
+            .get_mut("focus_warm")
+            .expect("focus_warm entry")
+            .pinned_to_tray = true;
 
         // 2. Deletion protection blocks deleting `focus_warm` with referencing exe in error message.
         let del_err = build_delete_profile_patch(&cfg, "focus_warm").unwrap_err();
@@ -2570,6 +2684,7 @@ mod tests {
         };
         let (renamed_name, renamed_prof) =
             validate_profile_draft(&rename_draft, &cfg).expect("valid rename");
+        assert!(renamed_prof.pinned_to_tray);
         let rename_patch = build_save_profile_patch(
             &cfg,
             rename_draft.original_name.as_deref(),
@@ -2578,6 +2693,7 @@ mod tests {
         );
         cfg = apply_rfc7396_for_test(&cfg, &rename_patch);
         assert!(!cfg.profiles.contains_key("focus_warm"));
+        assert!(cfg.profiles["coding_night"].pinned_to_tray);
         assert_eq!(cfg.profiles["coding_night"].kelvin, 3200);
         assert_eq!(cfg.profiles["coding_night"].hardware_brightness, None);
         assert_eq!(cfg.profiles["coding_night"].tint_rgb, None);
@@ -2606,6 +2722,7 @@ mod tests {
         cfg = apply_rfc7396_for_test(&cfg, &case_patch);
         assert!(!cfg.profiles.contains_key("coding_night"));
         assert!(cfg.profiles.contains_key("Coding_Night"));
+        assert!(cfg.profiles["Coding_Night"].pinned_to_tray);
 
         let del_patch = build_delete_profile_patch(&cfg, "Coding_Night").expect("can delete");
         cfg = apply_rfc7396_for_test(&cfg, &del_patch);
@@ -2639,6 +2756,7 @@ mod tests {
                 hardware_brightness: Some(20),
                 tint_rgb: Some([1.0, 0.2, 0.1]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg = apply_rfc7396_for_test(&cfg, &dark_patch);
@@ -2654,6 +2772,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg = apply_rfc7396_for_test(&cfg, &keep_patch);
@@ -2697,6 +2816,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: Some([1.0, 0.85, 0.70]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
 
@@ -2787,6 +2907,9 @@ mod tests {
                 override_source: OverrideSource::Scheduled,
                 active_backend: ColorBackendKind::Gdi,
                 rgb_gain_capabilities: None,
+                hidden: false,
+                connection_type: String::new(),
+                bounds: lumos_core::ipc::MonitorBounds::default(),
             }],
             ..sample_status(OverrideSource::Scheduled)
         };
@@ -2828,6 +2951,7 @@ mod tests {
                 backend_override: BackendOverride::Mhc2,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: lumos_core::color_backend::RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         assert_eq!(

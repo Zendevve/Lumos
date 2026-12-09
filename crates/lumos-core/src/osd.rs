@@ -15,6 +15,8 @@ pub enum HotkeyOsdOutcome {
     Temperature { kelvin: u32 },
     /// Brightness stepped to `percent` (hardware or software path).
     Brightness { percent: u8 },
+    /// Manual temperature/brightness offset was reset.
+    ResetOffset,
 }
 
 /// Formats the OSD Toast text for a hotkey outcome.
@@ -25,6 +27,7 @@ pub fn format_hotkey_osd_text(outcome: HotkeyOsdOutcome) -> String {
         HotkeyOsdOutcome::Resumed { kelvin } => format!("Resumed • {kelvin}K"),
         HotkeyOsdOutcome::Temperature { kelvin } => format!("{kelvin}K"),
         HotkeyOsdOutcome::Brightness { percent } => format!("{}%", percent.min(100)),
+        HotkeyOsdOutcome::ResetOffset => "Manual offset reset".to_string(),
     }
 }
 
@@ -50,6 +53,10 @@ mod tests {
         assert_eq!(
             format_hotkey_osd_text(HotkeyOsdOutcome::Brightness { percent: 250 }),
             "100%"
+        );
+        assert_eq!(
+            format_hotkey_osd_text(HotkeyOsdOutcome::ResetOffset),
+            "Manual offset reset"
         );
     }
 }

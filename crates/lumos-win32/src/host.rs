@@ -494,6 +494,7 @@ mod tests {
                 temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
                 brightness_up: "Ctrl+Alt+Shift+F22".to_string(),
                 brightness_down: "Ctrl+Alt+Shift+F23".to_string(),
+                ..HotkeysConfig::default()
             },
             ..Win32HostOptions::default()
         };
@@ -502,6 +503,7 @@ mod tests {
             tooltip: "Lumos — 4100K (reading)".to_string(),
             pause_mode: lumos_core::ipc::PauseMode::None,
             is_manual_override: true,
+            ..TrayStateUpdate::default()
         }));
         host.send_control(Win32Control::UpdateHotkeys(HotkeysConfig {
             toggle_pause: "Ctrl+Alt+Shift+F18".to_string(),
@@ -509,6 +511,7 @@ mod tests {
             temp_cooler: "InvalidCombo".to_string(),
             brightness_up: "Ctrl+Alt+Shift+F22".to_string(),
             brightness_down: "Ctrl+Alt+Shift+F23".to_string(),
+            ..HotkeysConfig::default()
         }));
         host.shutdown_and_join();
         // Should cleanly drain any initial foreground event without panicking
@@ -578,6 +581,7 @@ mod tests {
                 temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
                 brightness_up: "".to_string(),
                 brightness_down: "".to_string(),
+                ..HotkeysConfig::default()
             },
             ..Win32HostOptions::default()
         };
@@ -610,6 +614,7 @@ mod tests {
             temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
             brightness_up: "".to_string(),
             brightness_down: "".to_string(),
+            ..HotkeysConfig::default()
         }));
 
         let reloaded_errs = recv_hotkey_errors(&mut rx);

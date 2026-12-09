@@ -422,6 +422,7 @@ fn cli_profiles_crud_apply_and_app_rule_referential_integrity_work_end_to_end() 
             hardware_brightness: Some(60),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         },
     );
     initial.app_rules.push(AppRule {
@@ -855,6 +856,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
         extended_gamma_unlocked: false,
         hdr_profiles_installed: false,
         hotkey_errors: hk_errors,
+        has_manual_offset: false,
         monitors: vec![],
     };
     let mock_cfg = LumosConfig::default();
@@ -891,7 +893,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
     assert!(list_json_out.status.success());
     let list_val: serde_json::Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
     let slots = list_val["hotkeys"].as_array().unwrap();
-    assert_eq!(slots.len(), 5);
+    assert_eq!(slots.len(), 9);
     assert_eq!(slots[0]["action"], "toggle_pause");
     assert!(
         slots[0]["error"]
@@ -980,6 +982,9 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         override_source: OverrideSource::Scheduled,
         rgb_gain_capabilities: None,
         active_backend: ColorBackendKind::Mhc2,
+        hidden: false,
+        connection_type: String::new(),
+        bounds: lumos_core::ipc::MonitorBounds::default(),
     };
     let sample_status = DaemonStatus {
         version: "0.2.0".to_string(),
@@ -990,6 +995,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         extended_gamma_unlocked: false,
         hdr_profiles_installed: true,
         hotkey_errors: BTreeMap::new(),
+        has_manual_offset: false,
         monitors: vec![sample_mon.clone()],
     };
 

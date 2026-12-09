@@ -11,6 +11,12 @@ use tracing::{debug, warn};
 use crate::Win32Error;
 
 /// Logical global hotkey actions mapped from [`HotkeysConfig`].
+///
+/// Parameterization note: [`Self::ActivateProfile`] is deliberately a
+/// `Copy` marker — the profile name lives only in
+/// [`HotkeysConfig::activate_profile_name`] and is resolved by the daemon
+/// from its live config at dispatch time, keeping the `Copy` enum and the
+/// `HashMap<u32, HotkeyAction>` registration map intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
     TogglePause,
@@ -18,16 +24,24 @@ pub enum HotkeyAction {
     TempCooler,
     BrightnessUp,
     BrightnessDown,
+    ToggleWindow,
+    ResetOffset,
+    QuickProfileCycle,
+    ActivateProfile,
 }
 
 impl HotkeyAction {
     /// Canonical list of all hotkey slots in configuration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
         Self::BrightnessUp,
         Self::BrightnessDown,
+        Self::ToggleWindow,
+        Self::ResetOffset,
+        Self::QuickProfileCycle,
+        Self::ActivateProfile,
     ];
 
     /// Corresponding field name on [`HotkeysConfig`] and key in `DaemonStatus.hotkey_errors`.
@@ -39,6 +53,10 @@ impl HotkeyAction {
             Self::TempCooler => "temp_cooler",
             Self::BrightnessUp => "brightness_up",
             Self::BrightnessDown => "brightness_down",
+            Self::ToggleWindow => "toggle_window",
+            Self::ResetOffset => "reset_offset",
+            Self::QuickProfileCycle => "quick_profile_cycle",
+            Self::ActivateProfile => "activate_profile",
         }
     }
 
@@ -51,6 +69,10 @@ impl HotkeyAction {
             "temp_cooler" => Some(Self::TempCooler),
             "brightness_up" => Some(Self::BrightnessUp),
             "brightness_down" => Some(Self::BrightnessDown),
+            "toggle_window" => Some(Self::ToggleWindow),
+            "reset_offset" => Some(Self::ResetOffset),
+            "quick_profile_cycle" => Some(Self::QuickProfileCycle),
+            "activate_profile" => Some(Self::ActivateProfile),
             _ => None,
         }
     }
@@ -64,6 +86,10 @@ impl HotkeyAction {
             Self::TempCooler => cfg.temp_cooler.as_str(),
             Self::BrightnessUp => cfg.brightness_up.as_str(),
             Self::BrightnessDown => cfg.brightness_down.as_str(),
+            Self::ToggleWindow => cfg.toggle_window.as_str(),
+            Self::ResetOffset => cfg.reset_offset.as_str(),
+            Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
+            Self::ActivateProfile => cfg.activate_profile.as_str(),
         }
     }
 }
@@ -306,6 +332,35 @@ mod tests {
     }
 
     #[test]
+    fn new_actions_have_keys_and_bindings() {
+        assert_eq!(HotkeyAction::ALL.len(), 9);
+        for action in HotkeyAction::ALL {
+            assert_eq!(
+                HotkeyAction::from_config_key(action.config_key()),
+                Some(action)
+            );
+        }
+        let cfg = HotkeysConfig {
+            toggle_window: "Ctrl+Alt+Space".to_string(),
+            reset_offset: "Ctrl+Alt+0".to_string(),
+            quick_profile_cycle: "Ctrl+Alt+C".to_string(),
+            activate_profile: "Ctrl+Alt+1".to_string(),
+            activate_profile_name: "reading".to_string(),
+            ..HotkeysConfig::default()
+        };
+        assert_eq!(
+            HotkeyAction::ToggleWindow.binding_in(&cfg),
+            "Ctrl+Alt+Space"
+        );
+        assert_eq!(HotkeyAction::ResetOffset.binding_in(&cfg), "Ctrl+Alt+0");
+        assert_eq!(
+            HotkeyAction::QuickProfileCycle.binding_in(&cfg),
+            "Ctrl+Alt+C"
+        );
+        assert_eq!(HotkeyAction::ActivateProfile.binding_in(&cfg), "Ctrl+Alt+1");
+    }
+
+    #[test]
     fn parse_hotkey_binding_rejects_bare_keys_without_modifier() {
         for bare in ["F5", "Ctrl", "P", "f5"] {
             let err = match parse_hotkey_binding(bare) {
@@ -347,6 +402,7 @@ mod tests {
             temp_cooler: "Ctrl+Alt+Shift+F19".to_string(),
             brightness_up: "Ctrl+Alt+Shift+F18".to_string(),
             brightness_down: "".to_string(),
+            ..HotkeysConfig::default()
         };
 
         let (mut hotkeys, errors) = LumosHotkeys::new(&cfg).expect("LumosHotkeys::new");
@@ -371,6 +427,7 @@ mod tests {
             temp_cooler: "Ctrl+Alt+Shift+F19".to_string(),
             brightness_up: "Ctrl+Alt+Shift+F20".to_string(),
             brightness_down: "".to_string(),
+            ..HotkeysConfig::default()
         };
         let cleared_errors = hotkeys.apply_config(&clean_cfg);
         assert!(

@@ -88,6 +88,10 @@ pub enum OverrideSource {
     ManualInteractive,
     MonitorIndependent,
     MonitorDisabled,
+    /// Automatic targets (schedule/profile/App Rule/startup) are skipped for
+    /// this Monitor (`skip_auto_apply`); explicit manual sets still resolve
+    /// through the ManualInteractive/MonitorIndependent tiers (#49).
+    SkipAutoApply,
     Scheduled,
 }
 
@@ -109,6 +113,7 @@ impl OverrideSource {
             Self::ManualInteractive => "manual_override".to_string(),
             Self::MonitorIndependent => "monitor_independent".to_string(),
             Self::MonitorDisabled => "disabled".to_string(),
+            Self::SkipAutoApply => "skip_auto_apply".to_string(),
             Self::Scheduled => "scheduled".to_string(),
         }
     }
@@ -243,6 +248,20 @@ impl StateMachine {
         self.monitor_overrides.clear();
     }
 
+    /// Clears only manual temperature/brightness overrides (master and
+    /// per-monitor), preserving Pause, active Preset Profile, and foreground
+    /// (App Rules) context. Unlike [`Self::return_to_auto`], nothing else resets.
+    pub fn reset_offset(&mut self) {
+        self.master_override = None;
+        self.monitor_overrides.clear();
+    }
+
+    /// Returns `true` when any manual temperature/brightness override is stored.
+    #[must_use]
+    pub fn has_manual_offset(&self) -> bool {
+        self.master_override.is_some() || !self.monitor_overrides.is_empty()
+    }
+
     /// Expires any time-bounded pauses or boundary-scoped manual overrides.
     pub fn expire_timers(&mut self, now: DateTime<Utc>) {
         if let Some(pause) = &self.pause
@@ -273,9 +292,35 @@ impl StateMachine {
         now: DateTime<Utc>,
         utc_offset_seconds: i32,
     ) -> (ScheduleEvaluation, ResolvedMonitorState) {
+        let (schedule_eval, mut resolved) =
+            self.resolve_monitor_inner(monitor_id, config, now, utc_offset_seconds);
+
+        // Block-DDC (#49): hardware brightness folds into the software path
+        // (multiplicatively, matching the sw floor in `from_kelvin`) and RGB
+        // gain never targets a panel write.
+        let block_ddcci = config.monitor_block_ddcci(monitor_id);
+        if block_ddcci {
+            if let Some(hw) = resolved.target.hw_brightness.take() {
+                let folded = resolved.target.sw_brightness * (f32::from(hw) / 100.0);
+                resolved.target.sw_brightness = folded.clamp(0.1, 1.0);
+            }
+            resolved.target.rgb_gain = RgbGainPercent::NEUTRAL;
+        }
+
+        (schedule_eval, resolved)
+    }
+
+    fn resolve_monitor_inner(
+        &mut self,
+        monitor_id: &str,
+        config: &LumosConfig,
+        now: DateTime<Utc>,
+        utc_offset_seconds: i32,
+    ) -> (ScheduleEvaluation, ResolvedMonitorState) {
         self.expire_timers(now);
         let schedule_eval = evaluate_schedule(&config.schedule, now, utc_offset_seconds);
         let mon_cfg = config.monitors.get(monitor_id);
+        let skip_auto_apply = mon_cfg.is_some_and(|m| m.skip_auto_apply);
 
         if let Some(cfg) = mon_cfg
             && cfg.backend_override == BackendOverride::Disabled
@@ -284,7 +329,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::MonitorDisabled,
-                    target: neutral_target_with_gain(mon_cfg),
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: 0,
                 },
             );
@@ -296,7 +341,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::SystemExit,
-                    target: neutral_target_with_gain(mon_cfg),
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: 0,
                 },
             );
@@ -308,14 +353,15 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::ManualPause,
-                    target: neutral_target_with_gain(mon_cfg),
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: config.automation.transition_on_pause_ms,
                 },
             );
         }
 
         // Tier 3: Foreground App Rules & Fullscreen Detection
-        if let Some(proc_raw) = &self.foreground.process_name {
+        // (automatic targets: skipped entirely when `skip_auto_apply`, #49)
+        if !skip_auto_apply && let Some(proc_raw) = &self.foreground.process_name {
             let proc_exe = extract_exe_name(proc_raw);
             let rules = &config.app_rules;
             if let Some(rule) = rules
@@ -331,7 +377,7 @@ impl StateMachine {
                                     process_name: proc_exe.to_string(),
                                     profile_name: None,
                                 },
-                                target: neutral_target_with_gain(mon_cfg),
+                                target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                                 transition_ms: config.automation.transition_on_pause_ms,
                             },
                         );
@@ -355,7 +401,12 @@ impl StateMachine {
                                             ),
                                             mon_cfg,
                                         ),
-                                        effective_rgb_gain(mon_cfg, profile_gain),
+                                        effective_rgb_gain(
+                                            config,
+                                            monitor_id,
+                                            mon_cfg,
+                                            profile_gain,
+                                        ),
                                     ),
                                     transition_ms: config.automation.transition_on_pause_ms,
                                 },
@@ -378,7 +429,7 @@ impl StateMachine {
                         source: OverrideSource::FullscreenPause {
                             process_name: proc_exe.to_string(),
                         },
-                        target: neutral_target_with_gain(mon_cfg),
+                        target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                         transition_ms: config.automation.transition_on_pause_ms,
                     },
                 );
@@ -423,7 +474,7 @@ impl StateMachine {
             };
             let base = TargetDisplayState::from_kelvin(kelvin, sw, hw);
             let target = apply_monitor_tint(
-                with_rgb_gain(base, effective_rgb_gain(mon_cfg, None)),
+                with_rgb_gain(base, effective_rgb_gain(config, monitor_id, mon_cfg, None)),
                 mon_cfg,
             );
             return (
@@ -436,8 +487,10 @@ impl StateMachine {
             );
         }
 
-        // Tier 4b: Master manual profile
-        if let Some(profile_name) = &self.active_profile
+        // Tier 4b: Master manual profile (automatic for `skip_auto_apply`
+        // monitors: preset-profile activation must not target them, #49)
+        if !skip_auto_apply
+            && let Some(profile_name) = &self.active_profile
             && let Some((target, has_tint, profile_gain)) =
                 resolve_profile_target(config, profile_name)
         {
@@ -452,7 +505,7 @@ impl StateMachine {
                             apply_profile_calibration_offsets(target, has_tint, mon_cfg),
                             mon_cfg,
                         ),
-                        effective_rgb_gain(mon_cfg, profile_gain),
+                        effective_rgb_gain(config, monitor_id, mon_cfg, profile_gain),
                     ),
                     transition_ms: 400,
                 },
@@ -473,6 +526,20 @@ impl StateMachine {
                     source: OverrideSource::ManualInteractive,
                     target,
                     transition_ms: 150,
+                },
+            );
+        }
+
+        // No manual tier won: with `skip_auto_apply` the scheduled baseline
+        // (including the startup target) must not touch this Monitor (#49).
+        // The coordinator treats this source as leave-alone (no apply).
+        if skip_auto_apply {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::SkipAutoApply,
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                    transition_ms: 0,
                 },
             );
         }
@@ -598,9 +665,16 @@ fn apply_monitor_offsets(
 /// Effective Hardware RGB Gain: an explicit Preset Profile gain wins,
 /// otherwise the Monitor's saved gain (neutral when unsaved).
 fn effective_rgb_gain(
+    config: &LumosConfig,
+    monitor_id: &str,
     mon_cfg: Option<&MonitorConfig>,
     profile_gain: Option<RgbGainPercent>,
 ) -> RgbGainPercent {
+    // Block-DDC monitors never write panel gains (#49); defence in depth for
+    // tiers that compute a gain before the `resolve_monitor` wrapper runs.
+    if config.monitor_block_ddcci(monitor_id) {
+        return RgbGainPercent::NEUTRAL;
+    }
     profile_gain.unwrap_or_else(|| mon_cfg.map_or(RgbGainPercent::NEUTRAL, |m| m.hardware_rgb_gain))
 }
 
@@ -611,10 +685,14 @@ fn with_rgb_gain(mut state: TargetDisplayState, gain: RgbGainPercent) -> TargetD
 
 /// Neutral software target carrying the Monitor's saved Hardware RGB Gain,
 /// so Pause/exit tiers never rewrite panel gains.
-fn neutral_target_with_gain(mon_cfg: Option<&MonitorConfig>) -> TargetDisplayState {
+fn neutral_target_with_gain(
+    config: &LumosConfig,
+    monitor_id: &str,
+    mon_cfg: Option<&MonitorConfig>,
+) -> TargetDisplayState {
     with_rgb_gain(
         TargetDisplayState::neutral(),
-        effective_rgb_gain(mon_cfg, None),
+        effective_rgb_gain(config, monitor_id, mon_cfg, None),
     )
 }
 
@@ -947,9 +1025,84 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         cfg
+    }
+
+    #[test]
+    fn skip_auto_apply_blocks_automatic_tiers_but_allows_explicit_manual_sets() {
+        let mut cfg = test_config();
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2 in test_config")
+            .skip_auto_apply = true;
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        // Scheduled baseline is automatic -> skipped.
+        let (_, r_sched) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_sched.source, OverrideSource::SkipAutoApply);
+
+        // Manual Preset Profile is automatic for this monitor -> skipped.
+        sm.apply_profile("darkroom");
+        let (_, r_prof) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_prof.source, OverrideSource::SkipAutoApply);
+
+        // App Rule profile is automatic -> skipped.
+        sm.foreground = ForegroundContext {
+            process_name: Some(r"C:\Apps\Obsidian.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r_app) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_app.source, OverrideSource::SkipAutoApply);
+        sm.foreground = ForegroundContext::default();
+
+        // Explicit per-monitor manual override still applies.
+        sm.return_to_auto();
+        sm.set_override(Some("MON_2"), Some(5000), None, None, None);
+        let (_, r_indep) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_indep.source, OverrideSource::MonitorIndependent);
+        assert!((r_indep.target.kelvin - 5000.0).abs() < 1e-6);
+
+        // Explicit master manual override still applies after clearing per-monitor state.
+        sm.return_to_auto();
+        sm.set_override(None, Some(4200), None, None, None);
+        let (_, r_master) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_master.source, OverrideSource::ManualInteractive);
+        assert!((r_master.target.kelvin - 3900.0).abs() < 1e-6);
+
+        // Explicit Pause is a manual command, not an automatic target.
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.return_to_auto();
+        sm.set_pause(PauseMode::Minutes(30), night, &eval);
+        let (_, r_pause) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_pause.source, OverrideSource::ManualPause);
+    }
+
+    #[test]
+    fn block_ddcci_folds_hardware_brightness_into_software_and_neutralizes_gain() {
+        let mut cfg = test_config();
+        let mon = cfg.monitors.get_mut("MON_2").expect("MON_2 in test_config");
+        mon.block_ddcci = true;
+        mon.hardware_rgb_gain = RgbGainPercent([80, 90, 100]);
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        // Scheduled: hw 35% + 10pt offset = 45% folded onto sw 1.0 -> 0.45, no hw, neutral gain.
+        let (_, r_sched) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_sched.source, OverrideSource::Scheduled);
+        assert_eq!(r_sched.target.hw_brightness, None);
+        assert!((r_sched.target.sw_brightness - 0.45).abs() < 1e-6);
+        assert_eq!(r_sched.target.rgb_gain, RgbGainPercent::NEUTRAL);
+
+        // Profile: hw 15% + 10pt = 25%, sw 0.60 + 10pt = 0.70 -> folded 0.70 * 0.25 = 0.175.
+        sm.apply_profile("darkroom");
+        let (_, r_prof) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_prof.target.hw_brightness, None);
+        assert!((r_prof.target.sw_brightness - 0.175).abs() < 1e-6);
+        assert_eq!(r_prof.target.rgb_gain, RgbGainPercent::NEUTRAL);
     }
 
     #[test]
@@ -1146,6 +1299,7 @@ mod tests {
                 hardware_brightness: Some(50),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.profiles.insert(
@@ -1156,6 +1310,7 @@ mod tests {
                 hardware_brightness: Some(50),
                 tint_rgb: Some([1.0, 0.5, 0.25]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -1226,6 +1381,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: CustomTintConfig::default(),
                 hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
@@ -1427,6 +1583,7 @@ mod tests {
                     b: -0.2,
                 },
                 hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
         cfg.monitors.insert(
@@ -1444,6 +1601,7 @@ mod tests {
                     b: 0.25,
                 },
                 hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+                ..MonitorConfig::default()
             },
         );
 
@@ -1518,6 +1676,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: Some(RgbGainPercent::new([70, 60, 50])),
+                pinned_to_tray: false,
             },
         );
         let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
@@ -1536,6 +1695,43 @@ mod tests {
         let (_, paused) = sm.resolve_monitor("MON_2", &cfg, night, 0);
         assert_eq!(paused.target.rgb_gain, RgbGainPercent::new([80, 90, 100]));
         assert!((paused.target.kelvin - NEUTRAL_KELVIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reset_offset_clears_manual_overrides_only() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(30), night, &eval);
+        sm.apply_profile("warm");
+        sm.set_override(Some("MON_2"), Some(4000), None, None, None);
+        // Master set_override clears active_profile by design; restore it directly
+        // to prove reset_offset preserves profile + pause + foreground together.
+        sm.master_override = Some(ManualOverride {
+            kelvin: Some(4200),
+            sw_brightness: Some(0.5),
+            hw_brightness: Some(40),
+            clear_at_next_transition: None,
+        });
+        sm.active_profile = Some("warm".to_string());
+        sm.foreground = ForegroundContext {
+            process_name: Some("code.exe".to_string()),
+            is_fullscreen: true,
+        };
+
+        sm.reset_offset();
+
+        assert!(sm.master_override.is_none());
+        assert!(sm.monitor_overrides.is_empty());
+        assert!(!sm.has_manual_offset());
+        assert_eq!(
+            sm.pause.as_ref().map(|p| p.mode),
+            Some(PauseMode::Minutes(30))
+        );
+        assert_eq!(sm.active_profile.as_deref(), Some("warm"));
+        assert_eq!(sm.foreground.process_name.as_deref(), Some("code.exe"));
+        assert!(sm.foreground.is_fullscreen);
     }
 
     #[test]

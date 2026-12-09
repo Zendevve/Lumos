@@ -17,6 +17,10 @@
 - Before publishing publicly to WinGet / Microsoft Store, evaluate naming collisions (`lenbrocki/lumos` macOS DDC/CI app; "Lumos" trademarks) and select a distinctive brand qualifier (e.g., *Lumos Display*, *LumosWin*, *Solis*, *Vesper*, *Helion*, *Aurelia*, *Noxis*).
 - Licensing: proprietary under the [Copyright Notice and Limited Personal Use Terms](../LICENSE). Personal, non-commercial use only; modification and redistribution require prior written permission from the copyright holder. An earlier recommendation of dual MIT / Apache-2.0 for core crates was superseded by this decision.
 
+### Privacy Statement
+
+The shipped binary paths (`--daemon`, `--ui`, and `cli`) require no accounts and perform no telemetry, analytics, cloud sync, or network activity: configuration is a local TOML file and daemon/UI/CLI communication is the local Named Pipe `\\.\pipe\lumos-ipc-v1` only. Any future LAN feature (FR-19 smart-lighting sync) must be explicitly opt-in and local-network-only, consistent with ADR-0009 and the Parity Bar's absolute-zero privacy dimension; no shipped feature depends on a network connection.
+
 ## 2. Objective & Success Metrics
 
 - **Performance Budget:** Daemon under 12 MB working set RAM, under 0.2% average CPU, 0 MB VRAM when UI closed.
@@ -41,8 +45,8 @@
 - **FR-05 Hardware Brightness (DDC/CI + WMI):** Query and control external monitor backlight via `dxva2` DDC/CI and laptop panels via WMI, falling back gracefully to software brightness.
 - **FR-06 EEPROM-Safe DDC/CI Guard:** Debounce interactive slider drags (`>= 250 ms` or pointer release) and quantize scheduled brightness ramps (minimum `2%` delta and `60 s` cooldown).
 - **FR-07 App Whitelist / Per-App Profiles & Fullscreen Detection:** Event-driven `SetWinEventHook` foreground watcher with smooth fade-out/in on focus or fullscreen game activation.
-- **FR-08 System Tray & GPUI Flyout:** Native Windows tray icon with right-click quick menu + left-click GPUI popover anchored above the taskbar.
-- **FR-09 Global Hotkeys:** Configurable hotkeys for Toggle Pause, Warmer/Cooler, Hardware Brightness Up/Down, and Quick Profile cycling.
+- **FR-08 System Tray & GPUI Flyout:** Native Windows tray icon with right-click quick menu + left-click GPUI popover anchored above the taskbar. Autostart is shipped behaviour: `general.autostart` (default `true`) is synced to the per-user HKCU `Software\Microsoft\Windows\CurrentVersion\Run` key (value `Lumos` = `"<exe>" --daemon`) by the daemon at startup and whenever the config value changes; disabling it removes the value.
+- **FR-09 Global Hotkeys:** Configurable hotkeys for nine actions: Toggle Pause, Warmer/Cooler, Hardware Brightness Up/Down, Toggle Window (show/hide the Flyout, launching the UI if not running), Reset Offset (clears manual temperature/brightness offsets only, keeping Pause and the active profile), Quick Profile Cycle (steps to the next Preset Profile — built-ins, then customs), and Activate Profile (activates the Preset Profile named by `hotkeys.activate_profile_name`; an empty or unknown name is a warned no-op). The four newer actions ship unbound (`""`) by default.
 - **FR-10 Gamma Watchdog & Clean Exit:** Re-apply LUT on `WM_DISPLAYCHANGE`, power resume, session unlock, and optional periodic drift check; restore neutral ramps on exit.
 - **FR-11 Extended Gamma Range Unlock:** Detect `GdiIcmGammaRange` registry status and provide a one-click elevated helper (`lumos.exe --unlock-gamma`).
 

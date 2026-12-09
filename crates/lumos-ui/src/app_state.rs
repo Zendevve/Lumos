@@ -9,7 +9,7 @@ use gpui_kit::gpui::{
     TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use lumos_core::config::LumosConfig;
-use lumos_core::ipc::{ApplyProfileParams, DaemonStatus};
+use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, DiagnosticsReport};
 use lumos_display::mhc2::{
     CustomMhc2InstallOutcome, CustomMhc2Key, HdrSetupOutcome, install_custom_mhc2_key,
     is_mhc2_profile_installed, setup_hdr_profiles,
@@ -72,6 +72,7 @@ pub(crate) struct UiSharedState {
     pub custom_mhc2_installed: BTreeMap<String, bool>,
     pub custom_mhc2_pending_check: BTreeMap<String, ()>,
     pub settings_feedback: Option<(String, bool)>,
+    pub diagnostics: Option<DiagnosticsReport>,
     pub last_config_revision: u64,
     pub last_saved_revision: u64,
 
@@ -83,11 +84,20 @@ pub(crate) struct UiSharedState {
 }
 
 impl UiSharedState {
-    pub fn new(ui_guard: UiInstanceGuard, ipc: IpcBridge, initial_target: UiWakeTarget) -> Self {
+    pub fn new(
+        ui_guard: UiInstanceGuard,
+        ipc: IpcBridge,
+        initial_target: UiWakeTarget,
+        start_hidden: bool,
+    ) -> Self {
         Self {
             ui_guard: Some(ui_guard),
             ipc: Some(ipc),
-            lifecycle: UiLifecycleState::new_for_target(initial_target),
+            lifecycle: if start_hidden {
+                UiLifecycleState::new_hidden()
+            } else {
+                UiLifecycleState::new_for_target(initial_target)
+            },
             connection: ConnectionState::Connecting,
             status: None,
             config: None,
@@ -101,6 +111,7 @@ impl UiSharedState {
             custom_mhc2_installed: BTreeMap::new(),
             custom_mhc2_pending_check: BTreeMap::new(),
             settings_feedback: None,
+            diagnostics: None,
             last_config_revision: 0,
             last_saved_revision: 0,
             flyout_window: None,
@@ -178,6 +189,10 @@ impl UiSharedState {
                     mon.hdr_active = hdr_active;
                     mon.acm_active = acm_active;
                 }
+                cx.notify();
+            }
+            UiBridgeEvent::Diagnostics(report) => {
+                self.diagnostics = Some(*report);
                 cx.notify();
             }
             UiBridgeEvent::RpcError(err) => {
@@ -539,7 +554,29 @@ pub(crate) fn handle_wake_target(
     match target {
         UiWakeTarget::Flyout => open_or_focus_flyout(shared, cx),
         UiWakeTarget::Dashboard => open_or_focus_dashboard(shared, cx),
+        UiWakeTarget::ToggleFlyout => toggle_flyout(shared, cx),
     }
+}
+
+/// Toggles Flyout visibility for the toggle-window hotkey: hides instantly
+/// (ADR-0008, no animation) when visible, otherwise shows/focuses it.
+pub(crate) fn toggle_flyout(shared: &Entity<UiSharedState>, cx: &mut App) {
+    let (visible, existing) = {
+        let s = shared.read(cx);
+        (
+            s.lifecycle.flyout_visible(),
+            s.flyout_window.zip(s.flyout_view.clone()),
+        )
+    };
+    if visible && let Some((wh, view)) = existing {
+        let _ = wh.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.hide_to_idle_grace(window, cx);
+            });
+        });
+        return;
+    }
+    open_or_focus_flyout(shared, cx);
 }
 
 pub(crate) fn open_or_focus_flyout(shared: &Entity<UiSharedState>, cx: &mut App) {
@@ -774,8 +811,15 @@ fn complete_idle_teardown(generation: u64, shared: &Entity<UiSharedState>, cx: &
                     .lifecycle
                     .abort_teardown_for_wake(UiWakeTarget::Dashboard);
             }
+            if pending_wakes.toggle_flyout {
+                state
+                    .lifecycle
+                    .abort_teardown_for_wake(UiWakeTarget::ToggleFlyout);
+            }
         });
-        if pending_wakes.flyout {
+        if pending_wakes.toggle_flyout {
+            toggle_flyout(shared, cx);
+        } else if pending_wakes.flyout {
             open_or_focus_flyout(shared, cx);
         }
         if pending_wakes.dashboard {

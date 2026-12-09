@@ -54,10 +54,11 @@ use crate::logic::{
     build_app_rules_patch, build_autostart_patch, build_brightness_override,
     build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
-    format_solar_phase_label, format_status_pill, is_status_paused, normalize_hhmm,
-    parse_coordinates, remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
+    format_solar_phase_label, format_status_pill, is_status_paused, manual_offset_active,
+    monitor_display_name_for, normalize_hhmm, parse_coordinates, remove_app_rule,
+    resolve_brightness_for_target, resolve_color_temp_control,
     resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
-    upsert_app_rule,
+    upsert_app_rule, visible_monitors,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -76,9 +77,38 @@ pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Launches the on-demand GPUI UI process targeting either `Flyout` (`--ui`)
-/// or `Dashboard` (`--ui --dashboard`).
+/// or `Dashboard` (`--ui --dashboard`), showing its window immediately.
 pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::error::Error>> {
+    run_ui_with_options(target, false)
+}
+
+/// Launches the on-demand GPUI UI process like [`run_ui_with_target`], but
+/// with `start_hidden` (`--ui --start-hidden`) no window is shown: a fresh
+/// primary stays alive awaiting the next wake signal, and an existing
+/// instance is left untouched instead of being signaled to show.
+pub fn run_ui_with_options(
+    target: UiLaunchTarget,
+    start_hidden: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     lumos_win32::enable_per_monitor_dpi_awareness();
+
+    // Non-signaling existence probe for hidden launches: when a primary is
+    // already running, `acquire_ui_instance_or_signal_for` below would wake
+    // it to show a window, contradicting `--start-hidden`. The probe mutex
+    // guard (`Ok`) drops at the end of the statement; the benign race is a
+    // primary exiting between probe and acquire, which then starts hidden.
+    if start_hidden
+        && matches!(
+            lumos_win32::SingleInstanceMutex::acquire(lumos_win32::ui_instance::UI_MUTEX_NAME),
+            Err(lumos_win32::Win32Error::AlreadyRunning(_))
+        )
+    {
+        info!(
+            ?target,
+            "Lumos UI already running; --start-hidden launch leaving it untouched"
+        );
+        return Ok(());
+    }
 
     let mut ui_guard = match acquire_ui_instance_or_signal_for(target) {
         Ok(UiStartupRole::SignaledExisting) => {
@@ -117,7 +147,7 @@ pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::err
                 return;
             };
             let (ipc_bridge, mut ipc_rx) = IpcBridge::spawn();
-            let shared = cx.new(|_| UiSharedState::new(ui_guard, ipc_bridge, target));
+            let shared = cx.new(|_| UiSharedState::new(ui_guard, ipc_bridge, target, start_hidden));
 
             // GPUI honors this for one-shot `with_animation` calls (renders
             // the end state immediately); Phase 4 durations additionally
@@ -148,7 +178,14 @@ pub fn run_ui_with_target(target: UiLaunchTarget) -> Result<(), Box<dyn std::err
                 .detach();
             }
 
-            handle_wake_target(target, &shared, cx);
+            if start_hidden {
+                info!(
+                    ?target,
+                    "Lumos UI started hidden; awaiting next wake signal"
+                );
+            } else {
+                handle_wake_target(target, &shared, cx);
+            }
         });
 
     Ok(())
@@ -541,7 +578,9 @@ impl LumosFlyoutView {
             };
             (status, s.config.clone())
         };
-        self.target = self.target.reconcile(&status.monitors);
+        // Hidden monitors are not selectable targets (#49).
+        let visible = visible_monitors(&status, config.as_ref());
+        self.target = self.target.reconcile_visible(&visible);
         let now = Instant::now();
 
         if !self.kelvin_sync_guard.should_suppress_external_sync(now) {
@@ -745,6 +784,14 @@ impl LumosFlyoutView {
         cx.notify();
     }
 
+    fn reset_offset(&mut self, cx: &mut Context<Self>) {
+        self.hw_debounce.reset();
+        self.sw_sync_guard.reset();
+        self.kelvin_sync_guard.reset();
+        self.send_ipc(UiCommand::ResetOffset, cx);
+        cx.notify();
+    }
+
     fn apply_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
         self.hw_debounce.reset();
         self.sw_sync_guard.reset();
@@ -773,7 +820,7 @@ impl LumosFlyoutView {
             .and_then(|s| s.monitors.iter().find(|m| &m.id == id).cloned())
     }
 
-    fn hide_to_idle_grace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn hide_to_idle_grace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let tearing_down = self.shared.read(cx).lifecycle.tearing_down();
         if !self.visible || tearing_down {
             return;
@@ -1267,13 +1314,45 @@ impl LumosFlyoutView {
             )
     }
 
+    fn render_reset_offset_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (chip_style, chip_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Manual offset active"),
+            )
+            .child(
+                Button::new("flyout-reset-offset")
+                    .compact()
+                    .xsmall()
+                    .custom(chip_style)
+                    .border_1()
+                    .border_color(chip_border)
+                    .icon(IconName::RotateCw)
+                    .label("Reset offset")
+                    .tooltip(
+                        "Clear manual temperature/brightness offsets (keeps Pause and profile)",
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.reset_offset(cx);
+                    })),
+            )
+    }
+
     fn render_monitor_switcher(
         &self,
         status: Option<&DaemonStatus>,
         config: Option<&LumosConfig>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let monitors = status.map(|s| s.monitors.as_slice()).unwrap_or(&[]);
+        // Flyout pills: hidden monitors excluded, arrangement order (#49).
+        let monitors: Vec<&MonitorStatus> =
+            status.map_or_else(Vec::new, |s| visible_monitors(s, config));
         let is_all = matches!(self.target, TargetSelection::All);
         let selected_mon = self.selected_monitor_status(cx);
         let (all_style, all_border) = pill_button_variant(is_all, None, cx);
@@ -1285,7 +1364,8 @@ impl LumosFlyoutView {
                 let selected =
                     matches!(&self.target, TargetSelection::Monitor(id) if id == &mon.id);
                 let mon_id = mon.id.clone();
-                let short_name = truncate_display_name(&mon.friendly_name, idx + 1);
+                let short_name =
+                    truncate_display_name(&monitor_display_name_for(mon, config), idx + 1);
                 let color_mode = mon.color_mode();
                 let accent = color_mode_accent(color_mode);
                 let (mon_style, mon_border) = pill_button_variant(selected, accent, cx);
@@ -1946,7 +2026,10 @@ impl Render for LumosFlyoutView {
                                     gamma_status.is_unlocked(),
                                     cx,
                                 ))
-                                .child(self.render_presets_row(status.as_ref(), cx)),
+                                .child(self.render_presets_row(status.as_ref(), cx))
+                                .when(status.as_ref().is_some_and(manual_offset_active), |this| {
+                                    this.child(self.render_reset_offset_chip(cx))
+                                }),
                         )
                         .child(self.render_footer(
                             &connection,

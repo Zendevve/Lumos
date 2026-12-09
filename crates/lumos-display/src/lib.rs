@@ -160,6 +160,23 @@ pub trait DisplayBackend: Send + Sync {
     /// only be called from hardware worker threads, never the UI thread.
     fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities;
 
+    /// Returns the raw MCCS capabilities string for `monitor` when available.
+    /// Read-only: must never issue hardware writes. Expensive DDC/CI reads
+    /// must only be called from hardware worker threads, never the UI thread.
+    fn capabilities_string(&self, _monitor: &MonitorInfo) -> Option<String> {
+        None
+    }
+
+    /// Returns the human-readable connection type for `monitor`
+    /// (e.g. `HDMI`, `DisplayPort`, `Internal (LVDS)`) when known.
+    fn connection_type(&self, monitor: &MonitorInfo) -> Option<String> {
+        if monitor.is_internal_panel {
+            Some("Internal".to_owned())
+        } else {
+            None
+        }
+    }
+
     /// Applies Hardware RGB Gain percent enforcing the EEPROM protection
     /// policy and retries. Required: no default bypass.
     fn set_rgb_gain_with_policy(
@@ -268,6 +285,8 @@ pub struct MockDisplayBackend {
     hardware_brightness: Mutex<BTreeMap<MonitorId, u8>>,
     rgb_gains: Mutex<BTreeMap<MonitorId, RgbGainPercent>>,
     rgb_gain_capabilities: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
+    capabilities_strings: Mutex<BTreeMap<MonitorId, String>>,
+    connection_types: Mutex<BTreeMap<MonitorId, String>>,
     guard: Mutex<HardwareBrightnessGuard>,
     rgb_gain_guard: Mutex<crate::guard::HardwareRgbGainGuard>,
     extended_gamma_unlocked: AtomicBool,
@@ -317,6 +336,8 @@ impl MockDisplayBackend {
             hardware_brightness: Mutex::new(hw),
             rgb_gains: Mutex::new(rgb_gains),
             rgb_gain_capabilities: Mutex::new(rgb_caps),
+            capabilities_strings: Mutex::new(BTreeMap::new()),
+            connection_types: Mutex::new(BTreeMap::new()),
             guard: Mutex::new(HardwareBrightnessGuard::default()),
             rgb_gain_guard: Mutex::new(crate::guard::HardwareRgbGainGuard::default()),
             extended_gamma_unlocked: AtomicBool::new(false),
@@ -409,6 +430,20 @@ impl MockDisplayBackend {
 
     pub fn set_hardware_call_count(&self) -> usize {
         self.set_hardware_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_capabilities_string(&self, id: &MonitorId, caps: impl Into<String>) {
+        self.capabilities_strings
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), caps.into());
+    }
+
+    pub fn set_connection_type(&self, id: &MonitorId, connection_type: impl Into<String>) {
+        self.connection_types
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), connection_type.into());
     }
 
     pub fn set_rgb_gain_capabilities(&self, id: &MonitorId, caps: RgbGainCapabilities) {
@@ -629,6 +664,31 @@ impl DisplayBackend for MockDisplayBackend {
             .unwrap_or_default()
     }
 
+    fn capabilities_string(&self, monitor: &MonitorInfo) -> Option<String> {
+        self.capabilities_strings
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .cloned()
+    }
+
+    fn connection_type(&self, monitor: &MonitorInfo) -> Option<String> {
+        if let Some(found) = self
+            .connection_types
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .cloned()
+        {
+            return Some(found);
+        }
+        if monitor.is_internal_panel {
+            Some("Internal".to_owned())
+        } else {
+            None
+        }
+    }
+
     fn set_rgb_gain_with_policy(
         &self,
         monitor: &MonitorInfo,
@@ -833,6 +893,34 @@ mod tests {
         };
         let missing_err = backend.set_hardware_brightness(&unknown, 50);
         assert!(matches!(missing_err, Err(DisplayError::MonitorNotFound(_))));
+    }
+
+    #[test]
+    fn mock_probe_queries_return_caps_and_connection_without_hardware_writes() {
+        let mon = sample_monitor();
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        assert_eq!(backend.capabilities_string(&mon), None);
+        assert_eq!(backend.connection_type(&mon), None);
+
+        let caps = "vcp(10 16(0 255) 18(0 255) 1A(0 255))";
+        backend.set_capabilities_string(&mon.id, caps);
+        backend.set_connection_type(&mon.id, "HDMI");
+        assert_eq!(backend.capabilities_string(&mon).as_deref(), Some(caps));
+        assert_eq!(backend.connection_type(&mon).as_deref(), Some("HDMI"));
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        assert_eq!(backend.apply_mhc2_call_count(), 0);
+        assert_eq!(backend.restore_mhc2_call_count(), 0);
+
+        let mut internal = sample_monitor();
+        internal.id = MonitorId("INTERNAL_1".to_string());
+        internal.is_internal_panel = true;
+        let internal_backend = MockDisplayBackend::with_monitors(vec![internal.clone()]);
+        assert_eq!(
+            internal_backend.connection_type(&internal).as_deref(),
+            Some("Internal")
+        );
     }
 
     #[test]

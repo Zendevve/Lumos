@@ -1,6 +1,6 @@
 //! Core async coordinator loop running on Tokio `current_thread`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,11 +9,11 @@ use lumos_core::color_backend::{
     ColorBackendFacts, RgbGainCapabilities, RgbGainPercent, select_color_backend,
     skipped_color_backend,
 };
-use lumos_core::config::{BackendOverride, LumosConfig};
+use lumos_core::config::{BackendOverride, LumosConfig, MonitorConfig, ProfileConfig};
 use lumos_core::ipc::{
-    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, LumosCommand, MonitorStatus,
-    PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams,
-    UpdateConfigParams,
+    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
+    LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
+    RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
@@ -27,7 +27,9 @@ use lumos_display::{DisplayBackend, DisplayCommand, MonitorId, MonitorInfo};
 use lumos_win32::host::{Win32Control, Win32Event, Win32HostHandle};
 use lumos_win32::hotkey::HotkeyAction;
 use lumos_win32::pipe::IncomingRpc;
-use lumos_win32::tray::{TrayAction, TrayStateUpdate, launch_dashboard_process, launch_ui_process};
+use lumos_win32::tray::{
+    TrayAction, TrayStateUpdate, launch_dashboard_process, launch_ui_process, toggle_ui_process,
+};
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -43,6 +45,8 @@ const MIN_MHC2_UPDATE_INTERVAL_MS: u64 = 250;
 const MIN_MHC2_UPDATE_INTERVAL: Duration = Duration::from_millis(MIN_MHC2_UPDATE_INTERVAL_MS);
 const HOTKEY_KELVIN_STEP: i32 = 200;
 const HOTKEY_BRIGHTNESS_STEP: i16 = 5;
+/// Bounded recent-operation entries retained for the diagnostics report (#48).
+const OPERATION_LOG_CAPACITY: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mhc2Target {
@@ -62,6 +66,57 @@ impl Mhc2Target {
 /// Queues a WCS restore for `mon` when an MHC2 profile is active and clears its
 /// active/target bookkeeping. Single home for the queue+clear triple used at every
 /// restore site (backend switch, pause/exit source, missing target, topology change).
+/// Assembles the read-only diagnostics probe report (#48) from backend
+/// queries only. Never issues hardware writes: the only backend calls are
+/// [`DisplayBackend::capabilities_string`] and
+/// [`DisplayBackend::connection_type`].
+fn assemble_diagnostics_report(
+    monitors: &[(MonitorInfo, ColorBackendKind)],
+    backend: &dyn DisplayBackend,
+    operation_log: &[String],
+    config: &LumosConfig,
+) -> DiagnosticsReport {
+    DiagnosticsReport {
+        monitors: monitors
+            .iter()
+            .map(|(info, active_backend)| MonitorDiagnostics {
+                monitor_id: info.id.0.clone(),
+                // Rename precedence (#49): user display_name > live friendly
+                // name > saved label > Monitor ID.
+                friendly_name: config.monitors.get(&info.id.0).map_or_else(
+                    || {
+                        MonitorConfig::default()
+                            .effective_display_name(&info.friendly_name, &info.id.0)
+                    },
+                    |c| c.effective_display_name(&info.friendly_name, &info.id.0),
+                ),
+                connection_type: backend.connection_type(info),
+                capabilities_string: backend.capabilities_string(info),
+                active_backend: *active_backend,
+            })
+            .collect(),
+        operation_log: operation_log.to_vec(),
+    }
+}
+
+/// Stable operation-log label for an IPC command (no payloads recorded).
+fn command_operation_label(command: &LumosCommand) -> &'static str {
+    match command {
+        LumosCommand::GetStatus => "get_status",
+        LumosCommand::GetConfig => "get_config",
+        LumosCommand::SetOverride(_) => "set_override",
+        LumosCommand::SetPause(_) => "set_pause",
+        LumosCommand::ApplyProfile(_) => "apply_profile",
+        LumosCommand::ReturnToAuto => "return_to_auto",
+        LumosCommand::ResetOffset => "reset_offset",
+        LumosCommand::UpdateConfig(_) => "update_config",
+        LumosCommand::SubscribeEvents => "subscribe_events",
+        LumosCommand::Shutdown => "shutdown",
+        LumosCommand::GetDiagnostics => "get_diagnostics",
+        LumosCommand::Rescan => "rescan",
+    }
+}
+
 fn restore_mhc2_runtime(runner: &HardwareRunner, mon: &mut MonitorRuntime) {
     if mon.mhc2_active {
         runner.queue_mhc2_restore(mon.info.clone());
@@ -172,6 +227,7 @@ pub(crate) struct Coordinator {
     last_hdr_profiles_installed: bool,
     hotkey_errors: BTreeMap<String, String>,
     last_anim_tick: Instant,
+    operation_log: VecDeque<String>,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
 }
@@ -234,6 +290,7 @@ impl Coordinator {
             last_hdr_profiles_installed: false,
             hotkey_errors: BTreeMap::new(),
             last_anim_tick: Instant::now(),
+            operation_log: VecDeque::new(),
             exiting: false,
             pending_endsession_ack: None,
         };
@@ -399,6 +456,7 @@ impl Coordinator {
             if select_backend(&mon.info, backend_override, true, false) != ColorBackendKind::Mhc2
                 || is_neutral_pause_or_exit(&mon.resolved.source)
                 || mon.resolved.source == OverrideSource::MonitorDisabled
+                || mon.resolved.source == OverrideSource::SkipAutoApply
             {
                 continue;
             }
@@ -437,6 +495,7 @@ impl Coordinator {
                 .map_or(BackendOverride::Auto, |c| c.backend_override);
             if select_backend(&mon.info, backend_override, false, false) == ColorBackendKind::Gdi
                 && mon.resolved.source != OverrideSource::MonitorDisabled
+                && mon.resolved.source != OverrideSource::SkipAutoApply
             {
                 let cur = mon.transition.current();
                 self.hw_runner.queue_color(
@@ -483,7 +542,12 @@ impl Coordinator {
                     | OverrideSource::MonitorIndependent
                     | OverrideSource::ManualProfile { .. }
             );
+            // Block-DDC (#49): a commit debounced before the block was enabled is dropped.
+            let block_ddcci = self
+                .config
+                .monitor_block_ddcci(&self.monitors[idx].info.id.0);
             if interactive_allowed
+                && !block_ddcci
                 && (self.monitors[idx].info.supports_ddcci
                     || self.monitors[idx].info.supports_wmi_brightness)
             {
@@ -532,6 +596,13 @@ impl Coordinator {
             return;
         }
         if !self.monitors[idx].info.supports_ddcci {
+            return;
+        }
+        // Block-DDC (#49): a gain queued before the block was enabled is dropped.
+        if self
+            .config
+            .monitor_block_ddcci(&self.monitors[idx].info.id.0)
+        {
             return;
         }
         let seq = self.alloc_hw_seq();
@@ -600,6 +671,22 @@ impl Coordinator {
             let target_changed = !prev_target.approx_eq(&resolved.target, 0.0005);
             let prev_source = self.monitors[idx].resolved.source.clone();
             self.monitors[idx].resolved = resolved.clone();
+
+            // Skip-auto-apply (#49): no automatic target (schedule/profile/
+            // App Rule/startup) may touch this Monitor. Freeze the transition
+            // at its current output and drop pending automatic work; explicit
+            // manual sets resolve through ManualInteractive/MonitorIndependent
+            // in the core and never reach this branch.
+            if resolved.source == OverrideSource::SkipAutoApply {
+                let cur = self.monitors[idx].transition.current();
+                self.monitors[idx]
+                    .transition
+                    .set_target(cur, chrono::Duration::zero());
+                self.monitors[idx].pending_hw_commit = None;
+                self.monitors[idx].pending_mhc2 = None;
+                self.monitors[idx].pending_rgb_gain = None;
+                continue;
+            }
 
             let custom_installed =
                 custom_mhc2_key_if_divergent(&resolved.target).is_some_and(|key| {
@@ -746,8 +833,14 @@ impl Coordinator {
             // Tier 4 actually won for this monitor (`ManualInteractive`, `MonitorIndependent`,
             // or `ManualProfile`), never bypassing `ManualPause` / `AppRule` / `Disabled`.
             let mut interactive_handled = false;
-            let hw_capable = self.monitors[idx].info.supports_ddcci
-                || self.monitors[idx].info.supports_wmi_brightness;
+            // Block-DDC (#49): no hardware brightness path at all; the core
+            // already folded the hardware target into software brightness.
+            let block_ddcci = self
+                .config
+                .monitor_block_ddcci(&self.monitors[idx].info.id.0);
+            let hw_capable = !block_ddcci
+                && (self.monitors[idx].info.supports_ddcci
+                    || self.monitors[idx].info.supports_wmi_brightness);
             if hw_capable {
                 match interactive {
                     InteractiveHwMode::None => {}
@@ -858,7 +951,10 @@ impl Coordinator {
             // triggers debounce like brightness; automated (scheduled-class)
             // writes retry once per reconcile tick when the guard defers them.
             if !self.exiting {
-                if self.monitors[idx].rgb_gain_capabilities.is_none()
+                if block_ddcci {
+                    // Block-DDC (#49): never probe or write panel gains.
+                    self.monitors[idx].pending_rgb_gain = None;
+                } else if self.monitors[idx].rgb_gain_capabilities.is_none()
                     && !self.monitors[idx].rgb_gain_caps_in_flight
                     && self.monitors[idx].info.supports_ddcci
                 {
@@ -866,7 +962,8 @@ impl Coordinator {
                     self.hw_runner
                         .queue_rgb_gain_capabilities_query(self.monitors[idx].info.clone());
                 }
-                if resolved.source != OverrideSource::MonitorDisabled
+                if !block_ddcci
+                    && resolved.source != OverrideSource::MonitorDisabled
                     && self.monitors[idx]
                         .rgb_gain_capabilities
                         .is_some_and(|c| c.any())
@@ -920,6 +1017,7 @@ impl Coordinator {
         for mon in &self.monitors {
             if mon.transition.is_animating()
                 || mon.resolved.source == OverrideSource::MonitorDisabled
+                || mon.resolved.source == OverrideSource::SkipAutoApply
             {
                 continue;
             }
@@ -1282,6 +1380,7 @@ impl Coordinator {
 
     fn handle_tray_action(&mut self, action: TrayAction) {
         let mut gain_interactive = false;
+        let mut interactive: InteractiveHwMode<'static> = InteractiveHwMode::None;
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1299,14 +1398,22 @@ impl Coordinator {
                 }
                 return;
             }
-            TrayAction::Pause15m => {
-                self.state_machine
-                    .set_pause(PauseMode::Minutes(15), now, &self.last_schedule_eval);
+            TrayAction::PauseForMinutes(minutes) => {
+                self.state_machine.set_pause(
+                    PauseMode::Minutes(minutes),
+                    now,
+                    &self.last_schedule_eval,
+                );
             }
-            TrayAction::Pause1h => {
-                self.state_machine
-                    .set_pause(PauseMode::Minutes(60), now, &self.last_schedule_eval);
-            }
+            TrayAction::ActivateProfile(name) => match self.activate_manual_profile(&name) {
+                Ok((mode, gain)) => {
+                    interactive = mode;
+                    gain_interactive = gain;
+                }
+                Err(err) => {
+                    warn!(profile = %name, error = %err.message, "Tray profile activation ignored");
+                }
+            },
             TrayAction::PauseUntilSunrise => {
                 self.state_machine.set_pause(
                     PauseMode::UntilSunrise,
@@ -1345,7 +1452,7 @@ impl Coordinator {
         // `muda::CheckMenuItem` toggles its native checkmark immediately upon click;
         // clear cached tray state so `sync_tray_and_events()` always pushes authoritative state.
         self.last_tray_state = None;
-        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, gain_interactive);
+        self.reconcile_monitors_inner(false, true, interactive, gain_interactive);
         self.sync_tray_and_events();
     }
 
@@ -1378,8 +1485,53 @@ impl Coordinator {
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
         let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
         let mut interactive = InteractiveHwMode::None;
+        let mut gain_interactive = false;
+        let mut allow_scheduled_hw = false;
 
         match action {
+            HotkeyAction::ToggleWindow => {
+                if let Err(err) = toggle_ui_process() {
+                    warn!(error = %err, "Failed to toggle Lumos UI process");
+                }
+                return;
+            }
+            HotkeyAction::ResetOffset => {
+                self.state_machine.reset_offset();
+                for mon in &mut self.monitors {
+                    mon.pending_hw_commit = None;
+                }
+                allow_scheduled_hw = true;
+            }
+            HotkeyAction::QuickProfileCycle => {
+                let Some(name) = self
+                    .config
+                    .next_profile_in_cycle(self.state_machine.active_profile.as_deref())
+                else {
+                    warn!("Quick profile cycle has no profiles to activate");
+                    return;
+                };
+                match self.config.resolve_profile(&name) {
+                    Some(prof) => {
+                        self.state_machine.apply_profile(name);
+                        (interactive, gain_interactive) = profile_activation_interactive(&prof);
+                    }
+                    None => warn!(profile = %name, "Quick profile cycle target is unknown; no-op"),
+                }
+            }
+            HotkeyAction::ActivateProfile => {
+                // Parameter resolved from live config at dispatch time (see
+                // `HotkeyAction::ActivateProfile` in lumos-win32).
+                let name = self.config.hotkeys.activate_profile_name.trim().to_owned();
+                match self.config.resolve_profile(&name) {
+                    Some(prof) => {
+                        self.state_machine.apply_profile(name);
+                        (interactive, gain_interactive) = profile_activation_interactive(&prof);
+                    }
+                    None => {
+                        warn!(profile = %name, "Activate-profile hotkey name is empty or unknown; no-op")
+                    }
+                }
+            }
             HotkeyAction::TogglePause => {
                 let next_mode = if self.state_machine.pause.is_some() {
                     PauseMode::None
@@ -1509,7 +1661,7 @@ impl Coordinator {
             }
         }
 
-        self.reconcile_monitors_inner(false, false, interactive, false);
+        self.reconcile_monitors_inner(false, allow_scheduled_hw, interactive, gain_interactive);
         self.sync_tray_and_events();
 
         if self.config.general.show_hotkey_osd {
@@ -1531,6 +1683,8 @@ impl Coordinator {
     }
 
     async fn handle_rpc(&mut self, rpc: IncomingRpc) {
+        let label = command_operation_label(&rpc.command);
+        self.record_operation(label);
         let res = match rpc.command {
             LumosCommand::GetStatus => {
                 let backend = Arc::clone(self.hw_runner.backend());
@@ -1555,8 +1709,15 @@ impl Coordinator {
             LumosCommand::SetPause(params) => self.rpc_set_pause(params),
             LumosCommand::ApplyProfile(params) => self.rpc_apply_profile(params),
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
+            LumosCommand::ResetOffset => self.rpc_reset_offset(),
             LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
+            LumosCommand::GetDiagnostics => self.rpc_get_diagnostics().await,
+            LumosCommand::Rescan => {
+                // Existing topology refresh path only (#48): no new probe path.
+                self.refresh_topology().await;
+                self.rpc_get_diagnostics().await
+            }
             LumosCommand::Shutdown => {
                 info!("IPC shutdown command received");
                 self.begin_shutdown();
@@ -1565,6 +1726,39 @@ impl Coordinator {
         };
 
         let _ = rpc.reply.send(res);
+    }
+
+    /// Records one bounded operation-log entry for the diagnostics surface.
+    /// Display-control behaviour is unaffected (log/copy surface only, #48).
+    fn record_operation(&mut self, label: &str) {
+        let stamp = utc_now().format("%Y-%m-%dT%H:%M:%SZ");
+        self.operation_log.push_back(format!("{stamp} {label}"));
+        while self.operation_log.len() > OPERATION_LOG_CAPACITY {
+            self.operation_log.pop_front();
+        }
+    }
+
+    /// Assembles the read-only diagnostics report on a blocking worker so
+    /// DDC/CI capabilities reads never stall the coordinator loop.
+    async fn rpc_get_diagnostics(&self) -> Result<Value, RpcError> {
+        let snapshot: Vec<(MonitorInfo, ColorBackendKind)> = self
+            .monitors
+            .iter()
+            .map(|m| (m.info.clone(), m.active_backend))
+            .collect();
+        let operation_log: Vec<String> = self.operation_log.iter().cloned().collect();
+        let backend = Arc::clone(self.hw_runner.backend());
+        let config = self.config.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            assemble_diagnostics_report(&snapshot, &*backend, &operation_log, &config)
+        })
+        .await
+        .map_err(|err| RpcError {
+            code: RPC_INTERNAL_ERROR,
+            message: format!("diagnostics probe task failed: {err}"),
+            data: None,
+        })?;
+        serde_json::to_value(&report).map_err(internal_err)
     }
 
     fn rpc_set_override(&mut self, params: SetOverrideParams) -> Result<Value, RpcError> {
@@ -1630,18 +1824,29 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
-    fn rpc_apply_profile(&mut self, params: ApplyProfileParams) -> Result<Value, RpcError> {
-        let Some(prof) = self.config.resolve_profile(&params.name) else {
-            return Err(invalid_params(format!("unknown profile '{}'", params.name)));
+    /// Applies a manual-tier Preset Profile activation, shared by the
+    /// `apply_profile` RPC and tray Profiles submenu clicks. Unknown names
+    /// error without mutating state. Returns the interactive hardware mode
+    /// and RGB-gain flag for the caller's reconcile.
+    fn activate_manual_profile(
+        &mut self,
+        name: &str,
+    ) -> Result<(InteractiveHwMode<'static>, bool), RpcError> {
+        let Some(prof) = self.config.resolve_profile(name) else {
+            return Err(invalid_params(format!("unknown profile '{name}'")));
         };
 
-        self.state_machine.apply_profile(params.name);
+        self.state_machine.apply_profile(name.to_owned());
         let interactive = if prof.hardware_brightness.is_some() {
             InteractiveHwMode::MasterCommit
         } else {
             InteractiveHwMode::None
         };
-        let gain_interactive = prof.hardware_rgb_gain.is_some();
+        Ok((interactive, prof.hardware_rgb_gain.is_some()))
+    }
+
+    fn rpc_apply_profile(&mut self, params: ApplyProfileParams) -> Result<Value, RpcError> {
+        let (interactive, gain_interactive) = self.activate_manual_profile(&params.name)?;
 
         self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
         self.sync_tray_and_events();
@@ -1660,6 +1865,16 @@ impl Coordinator {
             mon.pending_hw_commit = None;
         }
         self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, gain_interactive);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    fn rpc_reset_offset(&mut self) -> Result<Value, RpcError> {
+        self.state_machine.reset_offset();
+        for mon in &mut self.monitors {
+            mon.pending_hw_commit = None;
+        }
+        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -1743,6 +1958,7 @@ impl Coordinator {
                     .map_or(BackendOverride::Auto, |c| c.backend_override);
                 if select_backend(&m.info, backend_override, true, false) != ColorBackendKind::Mhc2
                     || m.resolved.source == OverrideSource::MonitorDisabled
+                    || m.resolved.source == OverrideSource::SkipAutoApply
                     || is_neutral_pause_or_exit(&m.resolved.source)
                 {
                     return None;
@@ -1762,9 +1978,18 @@ impl Coordinator {
             .iter()
             .map(|m| {
                 let cur = m.transition.current();
+                let mon_cfg = self.config.monitors.get(&m.info.id.0);
                 MonitorStatus {
                     id: m.info.id.0.clone(),
-                    friendly_name: m.info.friendly_name.clone(),
+                    // Rename precedence (#49): user display_name > live
+                    // friendly > saved label > Monitor ID (EDID fallback).
+                    friendly_name: mon_cfg.map_or_else(
+                        || {
+                            MonitorConfig::default()
+                                .effective_display_name(&m.info.friendly_name, &m.info.id.0)
+                        },
+                        |c| c.effective_display_name(&m.info.friendly_name, &m.info.id.0),
+                    ),
                     is_primary: m.info.is_primary,
                     hdr_active: m.info.hdr_active,
                     acm_active: m.info.acm_active,
@@ -1776,6 +2001,18 @@ impl Coordinator {
                     override_source: m.resolved.source.clone(),
                     rgb_gain_capabilities: m.rgb_gain_capabilities,
                     active_backend: m.active_backend,
+                    hidden: mon_cfg.is_some_and(|c| c.hidden),
+                    connection_type: self
+                        .hw_runner
+                        .backend()
+                        .connection_type(&m.info)
+                        .unwrap_or_default(),
+                    bounds: MonitorBounds {
+                        left: m.info.bounds.left,
+                        top: m.info.bounds.top,
+                        right: m.info.bounds.right,
+                        bottom: m.info.bounds.bottom,
+                    },
                 }
             })
             .collect()
@@ -1816,6 +2053,7 @@ impl Coordinator {
             extended_gamma_unlocked: self.hw_runner.backend().is_extended_gamma_unlocked(),
             hdr_profiles_installed: self.hw_runner.backend().are_hdr_profiles_installed(),
             hotkey_errors: self.hotkey_errors.clone(),
+            has_manual_offset: self.state_machine.has_manual_offset(),
             monitors,
         }
     }
@@ -1856,6 +2094,8 @@ impl Coordinator {
             tooltip,
             pause_mode,
             is_manual_override,
+            pinned_profiles: self.config.pinned_profile_names(),
+            active_profile: self.state_machine.active_profile.clone(),
         }
     }
 
@@ -1874,6 +2114,18 @@ impl Coordinator {
             let _ = self.events_tx.send(DaemonEvent::StateChanged(status));
         }
     }
+}
+
+/// Interactive write modes for a manual Preset Profile activation
+/// (Master-level hardware commit + RGB-gain interactivity), shared by the
+/// RPC and hotkey activation paths.
+fn profile_activation_interactive(prof: &ProfileConfig) -> (InteractiveHwMode<'static>, bool) {
+    let interactive = if prof.hardware_brightness.is_some() {
+        InteractiveHwMode::MasterCommit
+    } else {
+        InteractiveHwMode::None
+    };
+    (interactive, prof.hardware_rgb_gain.is_some())
 }
 
 /// Pure OSD Toast decision: which outcome (if any) a hotkey action produced,
@@ -1896,6 +2148,17 @@ fn hotkey_osd_outcome(
         HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
             (after.1 != before.1).then_some(HotkeyOsdOutcome::Brightness { percent: after.1 })
         }
+        HotkeyAction::ResetOffset => (after != before).then_some(HotkeyOsdOutcome::ResetOffset),
+        HotkeyAction::QuickProfileCycle | HotkeyAction::ActivateProfile => {
+            if after.0 != before.0 {
+                Some(HotkeyOsdOutcome::Temperature { kelvin: after.0 })
+            } else if after.1 != before.1 {
+                Some(HotkeyOsdOutcome::Brightness { percent: after.1 })
+            } else {
+                None
+            }
+        }
+        HotkeyAction::ToggleWindow => None,
     }
 }
 
@@ -2021,7 +2284,7 @@ fn internal_err(err: impl std::fmt::Display) -> RpcError {
 #[cfg(all(test, windows))]
 mod tests {
     use lumos_core::color::{GammaRamp, build_gamma_ramp, kelvin_to_rgb};
-    use lumos_core::config::{AppRule, AppRuleAction, ScheduleMode};
+    use lumos_core::config::{AppRule, AppRuleAction, MonitorConfig, ScheduleMode};
     use lumos_core::state::ForegroundContext;
     use lumos_display::{MockDisplayBackend, RectI32};
     use tokio::sync::oneshot;
@@ -2263,7 +2526,7 @@ mod tests {
         assert_eq!(live_cfg.schedule.night_kelvin, 3400);
 
         win32_tx
-            .send(Win32Event::TrayAction(TrayAction::Pause15m))
+            .send(Win32Event::TrayAction(TrayAction::PauseForMinutes(15)))
             .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), GammaRamp::neutral());
@@ -2274,6 +2537,22 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let warm_3400 = build_gamma_ramp(kelvin_to_rgb(3400.0), 1.0, false).ramp;
         assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), warm_3400);
+
+        // Tray Profiles submenu click activates at the manual tier.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::ActivateProfile(
+                "reading".to_string(),
+            )))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let st: DaemonStatus = serde_json::from_value(st_json).unwrap();
+        assert_eq!(
+            st.active_source,
+            OverrideSource::ManualProfile {
+                name: "reading".to_string()
+            }
+        );
 
         // 7. EndSessionRequested must restore neutral gamma BEFORE signaling ack
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
@@ -2606,6 +2885,159 @@ mod tests {
         let updated_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
         let updated: DaemonStatus = serde_json::from_value(updated_json).unwrap();
         assert!(updated.hdr_profiles_installed);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn diagnostics_assembly_contains_probe_fields_and_makes_zero_writes() {
+        let mon = test_mon(false, true);
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        let caps = "vcp(10 16(0 255) 18(0 255) 1A(0 255))";
+        backend.set_capabilities_string(&mon.id, caps);
+        backend.set_connection_type(&mon.id, "HDMI");
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            mon.id.0.clone(),
+            MonitorConfig {
+                display_name: "Desk Left".to_owned(),
+                ..MonitorConfig::default()
+            },
+        );
+        let report = assemble_diagnostics_report(
+            &[(mon.clone(), ColorBackendKind::Gdi)],
+            &backend,
+            &["2026-12-09T00:00:00Z rescan".to_owned()],
+            &cfg,
+        );
+
+        assert_eq!(report.monitors.len(), 1);
+        let entry = &report.monitors[0];
+        assert_eq!(entry.monitor_id, mon.id.0);
+        assert_eq!(entry.friendly_name, "Desk Left");
+        assert_eq!(entry.capabilities_string.as_deref(), Some(caps));
+        assert_eq!(entry.connection_type.as_deref(), Some("HDMI"));
+        assert_eq!(entry.active_backend, ColorBackendKind::Gdi);
+        assert_eq!(
+            report.operation_log,
+            vec!["2026-12-09T00:00:00Z rescan".to_owned()]
+        );
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        assert_eq!(backend.apply_mhc2_call_count(), 0);
+        assert_eq!(backend.restore_mhc2_call_count(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_serves_read_only_diagnostics_and_rescan_uses_topology_refresh() {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let caps = "vcp(10 16(0 255) 18(0 255) 1A(0 255))";
+        backend.set_capabilities_string(&mon.id, caps);
+        backend.set_connection_type(&mon.id, "HDMI");
+
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_diag_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let writes_before = (
+            backend.apply_color_call_count(),
+            backend.set_hardware_call_count(),
+            backend.set_rgb_gain_call_count(),
+            backend.apply_mhc2_call_count(),
+            backend.restore_mhc2_call_count(),
+        );
+        let report: DiagnosticsReport = serde_json::from_value(
+            call_rpc(&rpc_tx, LumosCommand::GetDiagnostics)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.monitors.len(), 1);
+        let entry = &report.monitors[0];
+        assert_eq!(entry.monitor_id, mon.id.0);
+        assert_eq!(entry.friendly_name, mon.friendly_name);
+        assert_eq!(entry.capabilities_string.as_deref(), Some(caps));
+        assert_eq!(entry.connection_type.as_deref(), Some("HDMI"));
+        assert!(entry.active_backend.is_active());
+        assert!(
+            report
+                .operation_log
+                .iter()
+                .any(|line| line.contains("get_diagnostics")),
+            "operation log should record get_diagnostics: {:?}",
+            report.operation_log
+        );
+        let writes_after = (
+            backend.apply_color_call_count(),
+            backend.set_hardware_call_count(),
+            backend.set_rgb_gain_call_count(),
+            backend.apply_mhc2_call_count(),
+            backend.restore_mhc2_call_count(),
+        );
+        assert_eq!(writes_before, writes_after, "probe must make zero writes");
+
+        // Rescan reuses topology refresh: a swapped-in monitor appears in the
+        // returned report without any new probe path.
+        let mut mon2 = test_mon(false, true);
+        mon2.id = MonitorId("TEST_MON_2".to_string());
+        mon2.friendly_name = "Rescanned Display".to_string();
+        backend.set_monitors(vec![mon2.clone()]);
+        backend.set_capabilities_string(&mon2.id, caps);
+        backend.set_connection_type(&mon2.id, "DisplayPort");
+        let report: DiagnosticsReport =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::Rescan).await.unwrap()).unwrap();
+        assert_eq!(report.monitors.len(), 1);
+        assert_eq!(report.monitors[0].monitor_id, "TEST_MON_2");
+        assert_eq!(report.monitors[0].friendly_name, "Rescanned Display");
+        assert_eq!(
+            report.monitors[0].connection_type.as_deref(),
+            Some("DisplayPort")
+        );
+        assert!(
+            report
+                .operation_log
+                .iter()
+                .any(|line| line.contains("rescan")),
+            "operation log should record rescan: {:?}",
+            report.operation_log
+        );
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
@@ -3054,6 +3486,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -3233,6 +3666,7 @@ mod tests {
             temp_cooler: String::new(),
             brightness_up: String::new(),
             brightness_down: String::new(),
+            ..HotkeysConfig::default()
         })
         .expect("claim F16 via external LumosHotkeys");
         assert!(ext_errs.is_empty());
@@ -3245,6 +3679,7 @@ mod tests {
             temp_cooler: "Ctrl+Alt+Shift+F21".to_string(),
             brightness_up: "".to_string(),
             brightness_down: "".to_string(),
+            ..HotkeysConfig::default()
         };
 
         let backend = Arc::new(MockDisplayBackend::with_monitors(vec![test_mon(
@@ -3369,6 +3804,190 @@ mod tests {
         assert_eq!(st_after.hotkey_errors, errored.hotkey_errors);
 
         drop(external_hotkeys);
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_hotkey_actions_cycle_activate_and_reset_offset_only() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.schedule_hardware_brightness = false;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.hotkeys.activate_profile_name = "darkroom".to_string();
+
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![test_mon(
+            false, false,
+        )]));
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_new_hotkeys_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        async fn status(rpc_tx: &mpsc::Sender<IncomingRpc>) -> DaemonStatus {
+            serde_json::from_value(call_rpc(rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap()
+        }
+        async fn settle() {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        // Quick-profile-cycle: None -> warm -> reading (canonical order).
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::QuickProfileCycle))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualProfile {
+                name: "warm".to_string()
+            }
+        );
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::QuickProfileCycle))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualProfile {
+                name: "reading".to_string()
+            }
+        );
+
+        // Parameterized activate-profile resolves its name from live config.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ActivateProfile))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualProfile {
+                name: "darkroom".to_string()
+            }
+        );
+
+        // Manual temp step cancels the profile into a master interactive offset.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempWarmer))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualInteractive
+        );
+
+        // Reset-offset hotkey clears the offset, back to schedule.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ResetOffset))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
+        // Reset-offset preserves Pause: offset set under pause, reset, resume
+        // must land on Scheduled (not ManualInteractive).
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempWarmer))
+            .unwrap();
+        settle().await;
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ResetOffset))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualPause
+        );
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
+        // ResetOffset RPC performs the same offset-only clear.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TempCooler))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::ManualInteractive
+        );
+        call_rpc(&rpc_tx, LumosCommand::ResetOffset).await.unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
+        // Unknown activate-profile name is a warned no-op.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "hotkeys": { "activate_profile_name": "no_such_profile" }
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ActivateProfile))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            status(&rpc_tx).await.active_source,
+            OverrideSource::Scheduled
+        );
+
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3833,6 +4452,7 @@ mod tests {
                 backend_override: BackendOverride::Auto,
                 custom_tint: lumos_core::config::CustomTintConfig::default(),
                 hardware_rgb_gain: RgbGainPercent::new([80, 90, 100]),
+                ..lumos_core::config::MonitorConfig::default()
             },
         );
 
@@ -3943,6 +4563,236 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    async fn spawn_test_coordinator(
+        cfg: LumosConfig,
+        backend: Arc<MockDisplayBackend>,
+    ) -> (
+        mpsc::UnboundedSender<Win32Event>,
+        mpsc::Sender<IncomingRpc>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(32);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_identity_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        (win32_tx, rpc_tx, run_handle, tmp_dir)
+    }
+
+    fn identity_test_config() -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "18:00".to_string();
+        cfg.schedule.day_kelvin = 6500;
+        cfg.schedule.night_kelvin = 3200;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_skip_auto_apply_gets_no_automatic_targets_but_accepts_manual_sets() {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                display_name: "Desk Left".to_owned(),
+                hidden: true,
+                skip_auto_apply: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        // Startup/scheduled targets must not touch the skipped monitor.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            status.monitors[0].override_source,
+            OverrideSource::SkipAutoApply
+        );
+        assert_eq!(status.monitors[0].friendly_name, "Desk Left");
+        assert!(status.monitors[0].hidden);
+
+        // Preset-profile activation is automatic for this monitor -> still skipped.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "reading".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+
+        // Explicit per-monitor manual set still works (software + hardware commit).
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: Some(4000),
+                sw_brightness: Some(0.8),
+                hw_brightness: Some(55),
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        // MonitorIndependent transition runs 250 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            backend.apply_color_call_count() > 0,
+            "manual set must apply color"
+        );
+        let cmd = backend.last_command(&mon.id).expect("manual color applied");
+        assert!((cmd.software_brightness - 0.8).abs() < 1e-6);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_block_ddcci_routes_brightness_to_software_without_hardware_or_gain_writes()
+    {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                hardware_rgb_gain: RgbGainPercent([80, 90, 100]),
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        // Blocked DDC/CI is never probed for gain capabilities by the coordinator.
+        assert!(status.monitors[0].rgb_gain_capabilities.is_none());
+
+        // Profile hw 65% / sw 90% folds onto the software path: 0.90 * 0.65 = 0.585.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "reading".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        // ManualProfile transition runs 400 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let cmd = backend
+            .last_command(&mon.id)
+            .expect("software fallback applied");
+        assert!((cmd.software_brightness - 0.585).abs() < 1e-3);
+
+        // Explicit hardware-brightness manual set also falls back to software.
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: Some(30),
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let cmd = backend
+            .last_command(&mon.id)
+            .expect("software fallback applied");
+        assert!((cmd.software_brightness - 0.30).abs() < 1e-3);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[test]
     fn hotkey_osd_outcome_only_reports_visible_changes() {
         assert_eq!(
@@ -3968,6 +4818,31 @@ mod tests {
         assert_eq!(
             hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (3400, 35), false),
             Some(HotkeyOsdOutcome::Resumed { kelvin: 3400 })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ResetOffset, (3400, 80), (6500, 80), false),
+            Some(HotkeyOsdOutcome::ResetOffset)
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ResetOffset, (6500, 80), (6500, 80), false),
+            None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::QuickProfileCycle,
+                (6500, 80),
+                (3200, 80),
+                false
+            ),
+            Some(HotkeyOsdOutcome::Temperature { kelvin: 3200 })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ActivateProfile, (6500, 80), (6500, 80), false),
+            None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::ToggleWindow, (6500, 80), (6500, 80), false),
+            None
         );
     }
 }
