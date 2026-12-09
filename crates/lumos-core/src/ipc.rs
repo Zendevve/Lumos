@@ -417,6 +417,11 @@ pub struct DaemonStatus {
     pub hdr_profiles_installed: bool,
     #[serde(default)]
     pub hotkey_errors: BTreeMap<String, String>,
+    /// `true` when a manual temperature/brightness offset is stored in the
+    /// state machine, even when Pause (or another higher tier) masks its
+    /// resolved source. Gates the Flyout reset-offset chip.
+    #[serde(default)]
+    pub has_manual_offset: bool,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -719,6 +724,7 @@ mod tests {
         let decoded: DaemonStatus =
             serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
         assert!(decoded.hotkey_errors.is_empty());
+        assert!(!decoded.has_manual_offset);
 
         let mut errors = std::collections::BTreeMap::new();
         errors.insert(

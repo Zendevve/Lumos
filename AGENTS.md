@@ -45,7 +45,7 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - Source edits via the edit tool; scripts only for repo-wide mechanical transforms, with `git diff` review of script output before compiling.
 - Before adding a required field to a widely-constructed struct, grep-count its construction sites first.
 - Subagent gate ownership: implementers run crate-scoped tests plus fmt/clippy; the merger runs the one full workspace gate on the merged tree; marking a PR ready quotes `gh pr checks` results, not a local rerun.
-- Parallel worktrees on one machine share one `CARGO_TARGET_DIR`: cargo serializes on the build lock and reuses registry artifacts — measured 28.3 s vs 38.3 s wall for two concurrent cold `cargo check -p lumos-display` runs (2026-12-09).
+- Parallel worktrees on one machine share one `CARGO_TARGET_DIR`: cargo serializes on the build lock and reuses registry artifacts — measured 28.3 s vs 38.3 s wall for two concurrent cold `cargo check -p lumos-display` runs (2026-12-09). Divergent worktrees must NOT share a `CARGO_TARGET_DIR` — cross-contamination between different-source builds was observed in the Phase 4.1 review-fix run (stale artifacts from another tree leaking into a build); sharing is only safe for identical-source builds. Use each worktree's default target dir (`env CARGO_TARGET_DIR` unset) unless the sources are identical.
 
 ## Agent skills
 

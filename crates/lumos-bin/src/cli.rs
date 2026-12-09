@@ -18,8 +18,8 @@ use lumos_core::config::{
 };
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, IPC_PIPE_NAME, LumosCommand,
-    MonitorColorMode, MonitorStatus, PauseMode, RPC_INVALID_PARAMS, RpcError, SetOverrideParams,
-    SetPauseParams, UpdateConfigParams,
+    MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode, RPC_INVALID_PARAMS, RpcError,
+    SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -1351,9 +1351,9 @@ fn handle_cli_rule(action: RuleAction) -> ExitCode {
 }
 
 #[derive(Debug, Serialize)]
-struct MergedMonitorView<'a> {
-    id: &'a str,
-    friendly_name: &'a str,
+struct MergedMonitorView {
+    id: String,
+    friendly_name: String,
     connected: bool,
     is_primary: bool,
     hdr_active: bool,
@@ -1364,7 +1364,7 @@ struct MergedMonitorView<'a> {
     current_kelvin: u32,
     software_brightness: f32,
     hardware_brightness: Option<u8>,
-    override_source: &'a OverrideSource,
+    override_source: OverrideSource,
     active_backend: ColorBackendKind,
     sync_with_master: bool,
     kelvin_offset: i32,
@@ -1374,12 +1374,84 @@ struct MergedMonitorView<'a> {
     hardware_rgb_gain: RgbGainPercent,
     /// User rename override from config (`""` = none; `friendly_name`
     /// above already applies rename precedence).
-    display_name: &'a str,
+    display_name: String,
     /// Hidden monitors stay listed here, flagged (#49).
     hidden: bool,
     skip_auto_apply: bool,
     block_ddcci: bool,
-    connection_type: &'a str,
+    connection_type: String,
+}
+
+/// Builds the daemon-backed merged monitor view: live status merged with
+/// persisted per-monitor config, with rename precedence routed through
+/// [`MonitorConfig::effective_display_name`] (#49).
+fn build_merged_monitor_view(mon: &MonitorStatus, cfg: &LumosConfig) -> MergedMonitorView {
+    let default_cfg = MonitorConfig::default();
+    let mc = cfg.monitors.get(&mon.id).unwrap_or(&default_cfg);
+    MergedMonitorView {
+        id: mon.id.clone(),
+        friendly_name: mc.effective_display_name(&mon.friendly_name, &mon.id),
+        connected: true,
+        is_primary: mon.is_primary,
+        hdr_active: mon.hdr_active,
+        acm_active: mon.acm_active,
+        color_mode: mon.color_mode().label(),
+        supports_ddcci: mon.supports_ddcci,
+        supports_wmi_brightness: mon.supports_wmi_brightness,
+        current_kelvin: mon.current_kelvin,
+        software_brightness: mon.software_brightness,
+        hardware_brightness: mon.hardware_brightness,
+        override_source: mon.override_source.clone(),
+        active_backend: mon.active_backend,
+        sync_with_master: mc.sync_with_master,
+        kelvin_offset: mc.kelvin_offset,
+        brightness_offset: mc.brightness_offset,
+        backend_override: mc.backend_override,
+        custom_tint: mc.custom_tint.clone(),
+        hardware_rgb_gain: mc.hardware_rgb_gain,
+        display_name: mc.display_name.clone(),
+        hidden: mon.hidden || mc.hidden,
+        skip_auto_apply: mc.skip_auto_apply,
+        block_ddcci: mc.block_ddcci,
+        connection_type: mon.connection_type.clone(),
+    }
+}
+
+/// Builds the same merged view for the backend-direct `cli monitors` path
+/// from a topology [`lumos_display::MonitorInfo`]: live kelvin/brightness
+/// fields are placeholders (the backend path reports topology/hardware
+/// directly), while the config-merged fields (effective display name,
+/// rename, hidden/skip/block flags, connection) match the daemon path.
+fn backend_direct_merged_view(
+    info: &lumos_display::MonitorInfo,
+    hardware_brightness: Option<u8>,
+    connection_type: Option<String>,
+    cfg: &LumosConfig,
+) -> MergedMonitorView {
+    let synthetic = MonitorStatus {
+        id: info.id.0.clone(),
+        friendly_name: info.friendly_name.clone(),
+        is_primary: info.is_primary,
+        hdr_active: info.hdr_active,
+        acm_active: info.acm_active,
+        supports_ddcci: info.supports_ddcci,
+        supports_wmi_brightness: info.supports_wmi_brightness,
+        current_kelvin: 0,
+        software_brightness: 1.0,
+        hardware_brightness,
+        override_source: OverrideSource::Scheduled,
+        rgb_gain_capabilities: None,
+        active_backend: ColorBackendKind::None,
+        hidden: false,
+        connection_type: connection_type.unwrap_or_default(),
+        bounds: MonitorBounds {
+            left: info.bounds.left,
+            top: info.bounds.top,
+            right: info.bounds.right,
+            bottom: info.bounds.bottom,
+        },
+    };
+    build_merged_monitor_view(&synthetic, cfg)
 }
 
 #[derive(Debug, Serialize)]
@@ -1448,50 +1520,10 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 Err(code) => return code,
             };
 
-            let default_cfg = MonitorConfig::default();
-            let views: Vec<MergedMonitorView<'_>> = status
+            let views: Vec<MergedMonitorView> = status
                 .monitors
                 .iter()
-                .map(|mon| {
-                    let mc = cfg.monitors.get(&mon.id).unwrap_or(&default_cfg);
-                    MergedMonitorView {
-                        id: &mon.id,
-                        // Rename precedence (#49): user display_name >
-                        // live/daemon friendly > saved label > Monitor ID.
-                        friendly_name: if !mc.display_name.trim().is_empty() {
-                            mc.display_name.trim()
-                        } else if !mon.friendly_name.trim().is_empty() {
-                            &mon.friendly_name
-                        } else if !mc.friendly_name.trim().is_empty() {
-                            &mc.friendly_name
-                        } else {
-                            &mon.id
-                        },
-                        connected: true,
-                        is_primary: mon.is_primary,
-                        hdr_active: mon.hdr_active,
-                        acm_active: mon.acm_active,
-                        color_mode: mon.color_mode().label(),
-                        supports_ddcci: mon.supports_ddcci,
-                        supports_wmi_brightness: mon.supports_wmi_brightness,
-                        current_kelvin: mon.current_kelvin,
-                        software_brightness: mon.software_brightness,
-                        hardware_brightness: mon.hardware_brightness,
-                        override_source: &mon.override_source,
-                        active_backend: mon.active_backend,
-                        sync_with_master: mc.sync_with_master,
-                        kelvin_offset: mc.kelvin_offset,
-                        brightness_offset: mc.brightness_offset,
-                        backend_override: mc.backend_override,
-                        custom_tint: mc.custom_tint.clone(),
-                        hardware_rgb_gain: mc.hardware_rgb_gain,
-                        display_name: &mc.display_name,
-                        hidden: mon.hidden || mc.hidden,
-                        skip_auto_apply: mc.skip_auto_apply,
-                        block_ddcci: mc.block_ddcci,
-                        connection_type: &mon.connection_type,
-                    }
-                })
+                .map(|mon| build_merged_monitor_view(mon, &cfg))
                 .collect();
 
             let offline_configs: Vec<OfflineMonitorConfig<'_>> = cfg
@@ -1550,9 +1582,9 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         primary,
                         flags,
                         if m.connection_type.trim().is_empty() {
-                            "unknown"
+                            "Unknown"
                         } else {
-                            m.connection_type
+                            m.connection_type.as_str()
                         },
                         m.color_mode,
                         m.hdr_active,
@@ -2213,6 +2245,13 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
         }
     };
 
+    // Portable config resolution, matching the daemon: apply the same
+    // merged per-monitor view (rename/hidden/skip/block/connection) as the
+    // daemon-backed `cli monitor list` path. Unreadable config degrades to
+    // defaults rather than failing this diagnostic listing.
+    let cfg_path = lumos_daemon::default_config_path();
+    let cfg = LumosConfig::load_or_default(&cfg_path).unwrap_or_default();
+
     let gamma_status = read_gdi_icm_gamma_range_status();
     let hdr_installed = backend.are_hdr_profiles_installed();
     let setup_hdr_recommended =
@@ -2233,10 +2272,16 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
         let json_monitors: Vec<_> = entries
             .iter()
             .map(|(mon, hw)| {
+                let connection_type = backend.connection_type(mon);
+                let view = backend_direct_merged_view(mon, *hw, connection_type.clone(), &cfg);
                 serde_json::json!({
                     "id": mon.id,
                     "device_name": mon.device_name,
-                    "friendly_name": mon.friendly_name,
+                    "friendly_name": view.friendly_name,
+                    "display_name": view.display_name,
+                    "hidden": view.hidden,
+                    "skip_auto_apply": view.skip_auto_apply,
+                    "block_ddcci": view.block_ddcci,
                     "is_primary": mon.is_primary,
                     "is_internal_panel": mon.is_internal_panel,
                     "hdr_active": mon.hdr_active,
@@ -2246,7 +2291,7 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
                     "supports_wmi_brightness": mon.supports_wmi_brightness,
                     "hardware_brightness": hw,
                     "bounds": mon.bounds,
-                    "connection_type": backend.connection_type(mon),
+                    "connection_type": connection_type,
                 })
             })
             .collect();
@@ -2299,11 +2344,32 @@ fn handle_cli_monitors(json: bool) -> ExitCode {
                 };
                 let hdr_tag = MonitorColorMode::from_flags(mon.hdr_active, mon.acm_active).label();
                 let hw_str = hw.map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
+                let view = backend_direct_merged_view(mon, *hw, backend.connection_type(mon), &cfg);
+                let flags: Vec<&str> = [
+                    view.hidden.then_some("hidden"),
+                    view.skip_auto_apply.then_some("skip_auto_apply"),
+                    view.block_ddcci.then_some("block_ddcci"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let flags = if flags.is_empty() {
+                    "-".to_owned()
+                } else {
+                    flags.join(",")
+                };
+                let conn = if view.connection_type.trim().is_empty() {
+                    "Unknown"
+                } else {
+                    view.connection_type.as_str()
+                };
                 println!(
-                    "- {} ({}){} | {} | {} | gdi={} ddcci={} wmi={} | hw_brightness={} | {}x{}+{}+{}",
+                    "- {} ({}){} | flags={} | conn={} | {} | {} | gdi={} ddcci={} wmi={} | hw_brightness={} | {}x{}+{}+{}",
                     mon.id.0,
-                    mon.friendly_name,
+                    view.friendly_name,
                     primary_tag,
+                    flags,
+                    conn,
                     panel_tag,
                     hdr_tag,
                     mon.supports_gdi_gamma,
@@ -2435,6 +2501,7 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: true,
             hotkey_errors: Default::default(),
+            has_manual_offset: false,
             monitors: vec![mon],
         };
         let mut cfg = plan_test_config(CustomTintConfig {
@@ -2456,5 +2523,52 @@ mod tests {
         let plan = plan_custom_mhc2_install_for_profile(Some(&status), &cfg, &profile, |_| false)
             .expect("tinted profile on HDR must produce an install plan");
         assert_eq!(plan.key, CustomMhc2Key::from_state([0.9, 0.68, 0.35], 0.80));
+    }
+
+    #[test]
+    fn backend_direct_merged_view_applies_rename_and_identity_flags() {
+        let info = lumos_display::MonitorInfo {
+            id: lumos_display::MonitorId("M1".to_owned()),
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            friendly_name: "Live Friendly".to_owned(),
+            is_primary: true,
+            is_internal_panel: false,
+            hdr_active: false,
+            acm_active: false,
+            supports_gdi_gamma: true,
+            supports_ddcci: true,
+            supports_wmi_brightness: false,
+            bounds: lumos_display::RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        };
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                display_name: "Desk Left".to_owned(),
+                friendly_name: "Saved Label".to_owned(),
+                hidden: true,
+                skip_auto_apply: true,
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+
+        let view = backend_direct_merged_view(&info, Some(80), Some("HDMI".to_owned()), &cfg);
+        assert_eq!(view.friendly_name, "Desk Left");
+        assert_eq!(view.display_name, "Desk Left");
+        assert!(view.hidden);
+        assert!(view.skip_auto_apply);
+        assert!(view.block_ddcci);
+        assert_eq!(view.connection_type, "HDMI");
+
+        let bare = backend_direct_merged_view(&info, None, None, &LumosConfig::default());
+        assert_eq!(bare.friendly_name, "Live Friendly");
+        assert_eq!(bare.connection_type, "");
+        assert!(!bare.hidden && !bare.skip_auto_apply && !bare.block_ddcci);
     }
 }

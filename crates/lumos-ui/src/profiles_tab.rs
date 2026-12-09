@@ -19,13 +19,13 @@ use lumos_core::config::{
     default_builtin_profile,
 };
 pub use lumos_core::config_intent::{
-    build_delete_profile_patch, build_restore_all_builtins_patch,
-    build_restore_builtin_profile_patch, build_save_profile_patch,
+    build_delete_profile_patch, build_profile_pinned_to_tray_patch,
+    build_restore_all_builtins_patch, build_restore_builtin_profile_patch,
+    build_save_profile_patch,
 };
 use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, UpdateConfigParams};
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
 
-#[cfg(test)]
 use serde_json::Value;
 
 use crate::app_state::{CustomMhc2InstallTarget, UacReactivateTarget, UiSharedState};
@@ -233,6 +233,18 @@ pub fn validate_profile_draft(
             pinned_to_tray,
         },
     ))
+}
+
+/// Builds the patch for the per-profile "Pin to tray" toggle, via the
+/// core intent builder. Returns `None` when already in the desired state
+/// or the profile is unknown (toggle is a no-op in both cases).
+#[must_use]
+pub fn profile_pinned_toggle_patch(
+    config: &LumosConfig,
+    profile_name: &str,
+    pinned: bool,
+) -> Option<Value> {
+    build_profile_pinned_to_tray_patch(config, profile_name, pinned)
 }
 
 /// Lists all global App Rule binding targets: `Pause`, built-in presets, then custom Preset Profiles.
@@ -893,6 +905,24 @@ impl ProfilesTabState {
         cx.notify();
     }
 
+    fn on_toggle_profile_pinned<V: ProfilesTabHost>(
+        host: &mut V,
+        name: &str,
+        pinned: bool,
+        cx: &mut Context<V>,
+    ) {
+        let Some(cfg) = host.shared_state().read(cx).config.clone() else {
+            return;
+        };
+        let Some(patch) = profile_pinned_toggle_patch(&cfg, name, pinned) else {
+            return;
+        };
+        host.shared_state()
+            .read(cx)
+            .send_ipc(UiCommand::UpdateConfig(UpdateConfigParams { patch }));
+        cx.notify();
+    }
+
     fn apply_or_toggle_profile<V: ProfilesTabHost>(
         host: &mut V,
         name: &str,
@@ -1183,6 +1213,7 @@ impl ProfilesTabState {
             .enumerate()
             .map(|(idx, item)| {
                 let item_for_apply = item.name.clone();
+                let item_for_pin = item.name.clone();
                 let item_active = item.is_active;
                 let item_for_edit = item.clone();
                 let item_for_restore = item.name.clone();
@@ -1319,6 +1350,35 @@ impl ProfilesTabState {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Tray pin"),
+                                    )
+                                    .child(
+                                        Switch::new(("prof-pin", idx))
+                                            .checked(item.config.pinned_to_tray)
+                                            .disabled(config.is_none())
+                                            .with_size(Size::Small)
+                                            .color(theme::accent_cool())
+                                            .on_change(cx.listener(
+                                                move |this, checked: &bool, _window, cx| {
+                                                    Self::on_toggle_profile_pinned(
+                                                        this,
+                                                        &item_for_pin,
+                                                        *checked,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    ),
+                            )
                             .child(
                                 Button::new(("prof-apply", idx))
                                     .compact()
@@ -2414,6 +2474,7 @@ mod tests {
             extended_gamma_unlocked: true,
             hdr_profiles_installed: true,
             hotkey_errors: Default::default(),
+            has_manual_offset: false,
             monitors: Vec::new(),
         }
     }
@@ -2506,6 +2567,35 @@ mod tests {
         let next: LumosConfig = serde_json::from_value(base).unwrap();
         next.validate().expect("patched config must validate");
         next
+    }
+
+    #[test]
+    fn profile_pinned_toggle_patch_sets_and_clears_the_tray_pin() {
+        let mut cfg = LumosConfig::default();
+        cfg.profiles.insert(
+            "Focus".to_owned(),
+            ProfileConfig {
+                kelvin: 3600,
+                software_brightness: 85,
+                hardware_brightness: None,
+                tint_rgb: None,
+                hardware_rgb_gain: None,
+                pinned_to_tray: false,
+            },
+        );
+
+        let pin = profile_pinned_toggle_patch(&cfg, "focus", true).expect("pin patch");
+        assert_eq!(
+            pin,
+            serde_json::json!({ "profiles": { "Focus": { "pinned_to_tray": true } } })
+        );
+        assert_eq!(profile_pinned_toggle_patch(&cfg, "focus", false), None);
+        assert_eq!(profile_pinned_toggle_patch(&cfg, "nope", true), None);
+
+        // Built-in without a stored entry materializes its resolved profile.
+        let builtin_pin = profile_pinned_toggle_patch(&cfg, "warm", true).expect("builtin pin");
+        assert_eq!(builtin_pin["profiles"]["warm"]["pinned_to_tray"], true);
+        assert_eq!(builtin_pin["profiles"]["warm"]["kelvin"], 3200);
     }
 
     #[test]

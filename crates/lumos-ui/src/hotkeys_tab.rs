@@ -2067,6 +2067,7 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: false,
             hotkey_errors: errors,
+            has_manual_offset: false,
             monitors: Vec::new(),
         };
 

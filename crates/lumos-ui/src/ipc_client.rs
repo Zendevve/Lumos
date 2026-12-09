@@ -618,6 +618,7 @@ mod tests {
                                 extended_gamma_unlocked: true,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
+                                has_manual_offset: false,
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
                                     friendly_name: "Test Display".to_owned(),
@@ -771,6 +772,7 @@ mod tests {
                                 extended_gamma_unlocked: false,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
+                                has_manual_offset: false,
                                 monitors: vec![],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -794,6 +796,7 @@ mod tests {
                                 extended_gamma_unlocked: false,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
+                                has_manual_offset: false,
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),
                                     friendly_name: "Disp".to_owned(),

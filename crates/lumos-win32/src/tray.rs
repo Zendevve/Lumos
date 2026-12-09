@@ -619,7 +619,13 @@ impl LumosTray {
         let current_names: Vec<&str> = current.iter().map(|(name, _)| name.as_str()).collect();
         if current_names != desired_names {
             while !self.profiles_submenu.items().is_empty() {
-                let _ = self.profiles_submenu.remove_at(0);
+                // `remove_at` returns `None` on failure (no `Result` to
+                // mirror from the append path); break instead of spinning
+                // the message-pump thread on a submenu that never shrinks.
+                if self.profiles_submenu.remove_at(0).is_none() {
+                    tracing::warn!("Failed to remove pinned profile from tray submenu");
+                    break;
+                }
             }
             current.clear();
             for entry in entries {

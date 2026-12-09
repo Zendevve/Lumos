@@ -786,6 +786,7 @@ mod tests {
             extended_gamma_unlocked: false,
             hdr_profiles_installed: true,
             hotkey_errors: hk_errors,
+            has_manual_offset: false,
             monitors: vec![MonitorStatus {
                 id: "MON_A".to_string(),
                 friendly_name: "Monitor A".to_string(),

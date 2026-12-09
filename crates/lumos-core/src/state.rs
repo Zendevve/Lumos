@@ -298,10 +298,7 @@ impl StateMachine {
         // Block-DDC (#49): hardware brightness folds into the software path
         // (multiplicatively, matching the sw floor in `from_kelvin`) and RGB
         // gain never targets a panel write.
-        let block_ddcci = config
-            .monitors
-            .get(monitor_id)
-            .is_some_and(|m| m.block_ddcci);
+        let block_ddcci = config.monitor_block_ddcci(monitor_id);
         if block_ddcci {
             if let Some(hw) = resolved.target.hw_brightness.take() {
                 let folded = resolved.target.sw_brightness * (f32::from(hw) / 100.0);
@@ -332,7 +329,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::MonitorDisabled,
-                    target: neutral_target_with_gain(mon_cfg),
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: 0,
                 },
             );
@@ -344,7 +341,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::SystemExit,
-                    target: neutral_target_with_gain(mon_cfg),
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: 0,
                 },
             );
@@ -356,7 +353,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::ManualPause,
-                    target: neutral_target_with_gain(mon_cfg),
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: config.automation.transition_on_pause_ms,
                 },
             );
@@ -380,7 +377,7 @@ impl StateMachine {
                                     process_name: proc_exe.to_string(),
                                     profile_name: None,
                                 },
-                                target: neutral_target_with_gain(mon_cfg),
+                                target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                                 transition_ms: config.automation.transition_on_pause_ms,
                             },
                         );
@@ -404,7 +401,12 @@ impl StateMachine {
                                             ),
                                             mon_cfg,
                                         ),
-                                        effective_rgb_gain(mon_cfg, profile_gain),
+                                        effective_rgb_gain(
+                                            config,
+                                            monitor_id,
+                                            mon_cfg,
+                                            profile_gain,
+                                        ),
                                     ),
                                     transition_ms: config.automation.transition_on_pause_ms,
                                 },
@@ -427,7 +429,7 @@ impl StateMachine {
                         source: OverrideSource::FullscreenPause {
                             process_name: proc_exe.to_string(),
                         },
-                        target: neutral_target_with_gain(mon_cfg),
+                        target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                         transition_ms: config.automation.transition_on_pause_ms,
                     },
                 );
@@ -472,7 +474,7 @@ impl StateMachine {
             };
             let base = TargetDisplayState::from_kelvin(kelvin, sw, hw);
             let target = apply_monitor_tint(
-                with_rgb_gain(base, effective_rgb_gain(mon_cfg, None)),
+                with_rgb_gain(base, effective_rgb_gain(config, monitor_id, mon_cfg, None)),
                 mon_cfg,
             );
             return (
@@ -503,7 +505,7 @@ impl StateMachine {
                             apply_profile_calibration_offsets(target, has_tint, mon_cfg),
                             mon_cfg,
                         ),
-                        effective_rgb_gain(mon_cfg, profile_gain),
+                        effective_rgb_gain(config, monitor_id, mon_cfg, profile_gain),
                     ),
                     transition_ms: 400,
                 },
@@ -536,7 +538,7 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::SkipAutoApply,
-                    target: neutral_target_with_gain(mon_cfg),
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: 0,
                 },
             );
@@ -663,12 +665,14 @@ fn apply_monitor_offsets(
 /// Effective Hardware RGB Gain: an explicit Preset Profile gain wins,
 /// otherwise the Monitor's saved gain (neutral when unsaved).
 fn effective_rgb_gain(
+    config: &LumosConfig,
+    monitor_id: &str,
     mon_cfg: Option<&MonitorConfig>,
     profile_gain: Option<RgbGainPercent>,
 ) -> RgbGainPercent {
     // Block-DDC monitors never write panel gains (#49); defence in depth for
     // tiers that compute a gain before the `resolve_monitor` wrapper runs.
-    if mon_cfg.is_some_and(|m| m.block_ddcci) {
+    if config.monitor_block_ddcci(monitor_id) {
         return RgbGainPercent::NEUTRAL;
     }
     profile_gain.unwrap_or_else(|| mon_cfg.map_or(RgbGainPercent::NEUTRAL, |m| m.hardware_rgb_gain))
@@ -681,10 +685,14 @@ fn with_rgb_gain(mut state: TargetDisplayState, gain: RgbGainPercent) -> TargetD
 
 /// Neutral software target carrying the Monitor's saved Hardware RGB Gain,
 /// so Pause/exit tiers never rewrite panel gains.
-fn neutral_target_with_gain(mon_cfg: Option<&MonitorConfig>) -> TargetDisplayState {
+fn neutral_target_with_gain(
+    config: &LumosConfig,
+    monitor_id: &str,
+    mon_cfg: Option<&MonitorConfig>,
+) -> TargetDisplayState {
     with_rgb_gain(
         TargetDisplayState::neutral(),
-        effective_rgb_gain(mon_cfg, None),
+        effective_rgb_gain(config, monitor_id, mon_cfg, None),
     )
 }
 
