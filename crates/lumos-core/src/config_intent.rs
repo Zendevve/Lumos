@@ -239,6 +239,48 @@ pub fn build_hotkey_reset_defaults_patch() -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Reset-all intent
+// ---------------------------------------------------------------------------
+
+/// Builds a full-replace JSON Merge Patch that resets the entire configuration
+/// to [`LumosConfig::default()`].
+///
+/// A plain serialized-defaults patch is not enough: RFC 7396 merging recurses
+/// into objects, so surplus keys in the `monitors`/`profiles` maps would
+/// survive. This patch therefore nulls every key present in `current` but
+/// absent from the defaults (and clears optional fields the defaults leave
+/// unset), so applying it through the daemon's existing `update_config` path
+/// yields exactly the default configuration.
+#[must_use]
+pub fn build_reset_all_patch(current: &LumosConfig) -> Value {
+    let current_value = serde_json::to_value(current).unwrap_or_else(|_| json!({}));
+    let default_value = serde_json::to_value(LumosConfig::default()).unwrap_or_else(|_| json!({}));
+    full_replace_merge_patch(&current_value, &default_value)
+}
+
+fn full_replace_merge_patch(current: &Value, target: &Value) -> Value {
+    match (current, target) {
+        (Value::Object(current_map), Value::Object(target_map)) => {
+            let mut patch = Map::new();
+            for (key, target_value) in target_map {
+                let patch_value = match current_map.get(key) {
+                    Some(current_value) => full_replace_merge_patch(current_value, target_value),
+                    None => target_value.clone(),
+                };
+                patch.insert(key.clone(), patch_value);
+            }
+            for key in current_map.keys() {
+                if !target_map.contains_key(key) {
+                    patch.insert(key.clone(), Value::Null);
+                }
+            }
+            Value::Object(patch)
+        }
+        _ => target.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // App Rule intents
 // ---------------------------------------------------------------------------
 
@@ -694,6 +736,64 @@ mod tests {
 
         let removed = remove_app_rule(&updated, "CODE.EXE");
         assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn reset_all_patch_replaces_entire_config_with_defaults() {
+        // RFC 7396 merge, written from the spec (null removes a key, objects
+        // recurse, everything else replaces) so the builder is checked against
+        // independent semantics rather than daemon internals.
+        fn merge(target: &mut Value, patch: &Value) {
+            match (target, patch) {
+                (Value::Object(t), Value::Object(p)) => {
+                    for (k, v) in p {
+                        if v.is_null() {
+                            t.remove(k);
+                        } else if let Some(existing) = t.get_mut(k)
+                            && existing.is_object()
+                            && v.is_object()
+                        {
+                            merge(existing, v);
+                        } else {
+                            t.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                (slot, p) => *slot = p.clone(),
+            }
+        }
+
+        let mut cfg = LumosConfig::default();
+        cfg.general.autostart = false;
+        cfg.schedule.night_kelvin = 2700;
+        cfg.schedule.latitude = Some(14.2783);
+        cfg.schedule.longitude = Some(121.4150);
+        cfg.hotkeys.toggle_pause = "Ctrl+Shift+F9".to_owned();
+        cfg.profiles.insert("custom".to_owned(), profile(3600));
+        cfg.profiles.insert("darkroom".to_owned(), profile(2900));
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+        cfg.app_rules.push(AppRule {
+            process_name: "Code.exe".to_owned(),
+            action: AppRuleAction::Profile,
+            profile_name: Some("custom".to_owned()),
+        });
+
+        let patch = build_reset_all_patch(&cfg);
+        assert_eq!(patch["monitors"]["M1"], Value::Null);
+        assert_eq!(patch["profiles"]["custom"], Value::Null);
+        assert_eq!(patch["schedule"]["latitude"], Value::Null);
+
+        let mut merged = serde_json::to_value(&cfg).expect("serialize current");
+        merge(&mut merged, &patch);
+        let reset: LumosConfig = serde_json::from_value(merged).expect("reset config");
+        assert_eq!(reset, LumosConfig::default());
     }
 
     #[test]
