@@ -891,7 +891,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
     assert!(list_json_out.status.success());
     let list_val: serde_json::Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
     let slots = list_val["hotkeys"].as_array().unwrap();
-    assert_eq!(slots.len(), 5);
+    assert_eq!(slots.len(), 9);
     assert_eq!(slots[0]["action"], "toggle_pause");
     assert!(
         slots[0]["error"]
