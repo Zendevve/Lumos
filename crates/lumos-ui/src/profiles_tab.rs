@@ -216,6 +216,7 @@ pub fn validate_profile_draft(
             hardware_brightness,
             tint_rgb,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         },
     ))
 }
@@ -2419,6 +2420,7 @@ mod tests {
                 hardware_brightness: Some(55),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.profiles.insert(
@@ -2429,6 +2431,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: Some([1.0, 0.85, 0.7]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -2639,6 +2642,7 @@ mod tests {
                 hardware_brightness: Some(20),
                 tint_rgb: Some([1.0, 0.2, 0.1]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg = apply_rfc7396_for_test(&cfg, &dark_patch);
@@ -2654,6 +2658,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg = apply_rfc7396_for_test(&cfg, &keep_patch);
@@ -2697,6 +2702,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: Some([1.0, 0.85, 0.70]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
 

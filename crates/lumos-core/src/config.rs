@@ -326,6 +326,9 @@ pub struct ProfileConfig {
     /// (absent = panel gains unchanged), mirroring `hardware_brightness`.
     #[serde(default)]
     pub hardware_rgb_gain: Option<RgbGainPercent>,
+    /// Whether this profile appears in the tray Profiles submenu (default off).
+    #[serde(default)]
+    pub pinned_to_tray: bool,
 }
 
 fn default_software_brightness() -> u8 {
@@ -357,6 +360,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: None,
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "reading" => Some(ProfileConfig {
             kelvin: 4100,
@@ -364,6 +368,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: Some(65),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "darkroom" => Some(ProfileConfig {
             kelvin: 1900,
@@ -371,6 +376,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: Some(15),
             tint_rgb: Some([1.0, 0.12, 0.05]),
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "movie" => Some(ProfileConfig {
             kelvin: 5600,
@@ -378,6 +384,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: Some(80),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         "neutral" => Some(ProfileConfig {
             kelvin: 6500,
@@ -385,6 +392,7 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_brightness: None,
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         }),
         _ => None,
     }
@@ -508,6 +516,18 @@ impl LumosConfig {
             return default_builtin_profile(canonical);
         }
         None
+    }
+
+    /// Lists the stored profile names flagged `pinned_to_tray`, in config
+    /// (BTreeMap) order. Built-in presets appear only once pinned via a
+    /// stored `[profiles]` entry.
+    #[must_use]
+    pub fn pinned_profile_names(&self) -> Vec<String> {
+        self.profiles
+            .iter()
+            .filter(|(_, profile)| profile.pinned_to_tray)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Returns `true` when `name` is a built-in preset whose persisted `[profiles]` entry
@@ -956,6 +976,7 @@ latitude = 14.2783
                 hardware_brightness: Some(50),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         let custom_warm = cfg.resolve_profile("warm").expect("user warm override");
@@ -1008,6 +1029,7 @@ backend_override = "overlay"
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1018,6 +1040,7 @@ backend_override = "overlay"
                 hardware_brightness: Some(65),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1028,6 +1051,7 @@ backend_override = "overlay"
                 hardware_brightness: Some(15),
                 tint_rgb: Some([1.0, 0.12, 0.05]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1038,6 +1062,7 @@ backend_override = "overlay"
                 hardware_brightness: Some(80),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             })
         );
         assert_eq!(
@@ -1059,6 +1084,7 @@ backend_override = "overlay"
             hardware_brightness: Some(75),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         };
         cfg.profiles
             .insert("neutral".to_string(), custom_neutral.clone());
@@ -1106,6 +1132,7 @@ profile_name = "color_accurate_neutral"
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -1129,12 +1156,38 @@ profile_name = "color_accurate_neutral"
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         assert!(matches!(
             empty_name_cfg.validate(),
             Err(ConfigError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn pinned_to_tray_defaults_false_and_pinned_names_follow_config_order() {
+        // Old configs without the additive flag load unpinned.
+        let legacy = r#"
+schema_version = 1
+[profiles.focus]
+kelvin = 3600
+"#;
+        let cfg = LumosConfig::from_toml_str(legacy).expect("legacy profile loads");
+        assert!(!cfg.profiles["focus"].pinned_to_tray);
+        assert!(cfg.pinned_profile_names().is_empty());
+
+        let pinned = r#"
+schema_version = 1
+[profiles.focus]
+kelvin = 3600
+pinned_to_tray = true
+[profiles.calm]
+kelvin = 4200
+pinned_to_tray = false
+"#;
+        let cfg = LumosConfig::from_toml_str(pinned).expect("pinned profile loads");
+        assert_eq!(cfg.pinned_profile_names(), vec!["focus".to_string()]);
     }
 
     #[test]

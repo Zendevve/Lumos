@@ -991,6 +991,7 @@ fn handle_cli_profiles(action: ProfilesAction) -> ExitCode {
                     hardware_brightness: None,
                     tint_rgb: None,
                     hardware_rgb_gain: None,
+                    pinned_to_tray: false,
                 }
             };
 
@@ -2394,6 +2395,7 @@ mod tests {
             hardware_brightness: None,
             tint_rgb: Some([1.0, 0.85, 0.70]),
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         };
 
         let plan = plan_custom_mhc2_install_for_profile(Some(&status), &cfg, &profile, |_| false)

@@ -1282,6 +1282,7 @@ impl Coordinator {
 
     fn handle_tray_action(&mut self, action: TrayAction) {
         let mut gain_interactive = false;
+        let mut interactive: InteractiveHwMode<'static> = InteractiveHwMode::None;
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1299,14 +1300,22 @@ impl Coordinator {
                 }
                 return;
             }
-            TrayAction::Pause15m => {
-                self.state_machine
-                    .set_pause(PauseMode::Minutes(15), now, &self.last_schedule_eval);
+            TrayAction::PauseForMinutes(minutes) => {
+                self.state_machine.set_pause(
+                    PauseMode::Minutes(minutes),
+                    now,
+                    &self.last_schedule_eval,
+                );
             }
-            TrayAction::Pause1h => {
-                self.state_machine
-                    .set_pause(PauseMode::Minutes(60), now, &self.last_schedule_eval);
-            }
+            TrayAction::ActivateProfile(name) => match self.activate_manual_profile(&name) {
+                Ok((mode, gain)) => {
+                    interactive = mode;
+                    gain_interactive = gain;
+                }
+                Err(err) => {
+                    warn!(profile = %name, error = %err.message, "Tray profile activation ignored");
+                }
+            },
             TrayAction::PauseUntilSunrise => {
                 self.state_machine.set_pause(
                     PauseMode::UntilSunrise,
@@ -1345,7 +1354,7 @@ impl Coordinator {
         // `muda::CheckMenuItem` toggles its native checkmark immediately upon click;
         // clear cached tray state so `sync_tray_and_events()` always pushes authoritative state.
         self.last_tray_state = None;
-        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, gain_interactive);
+        self.reconcile_monitors_inner(false, true, interactive, gain_interactive);
         self.sync_tray_and_events();
     }
 
@@ -1630,18 +1639,29 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
-    fn rpc_apply_profile(&mut self, params: ApplyProfileParams) -> Result<Value, RpcError> {
-        let Some(prof) = self.config.resolve_profile(&params.name) else {
-            return Err(invalid_params(format!("unknown profile '{}'", params.name)));
+    /// Applies a manual-tier Preset Profile activation, shared by the
+    /// `apply_profile` RPC and tray Profiles submenu clicks. Unknown names
+    /// error without mutating state. Returns the interactive hardware mode
+    /// and RGB-gain flag for the caller's reconcile.
+    fn activate_manual_profile(
+        &mut self,
+        name: &str,
+    ) -> Result<(InteractiveHwMode<'static>, bool), RpcError> {
+        let Some(prof) = self.config.resolve_profile(name) else {
+            return Err(invalid_params(format!("unknown profile '{name}'")));
         };
 
-        self.state_machine.apply_profile(params.name);
+        self.state_machine.apply_profile(name.to_owned());
         let interactive = if prof.hardware_brightness.is_some() {
             InteractiveHwMode::MasterCommit
         } else {
             InteractiveHwMode::None
         };
-        let gain_interactive = prof.hardware_rgb_gain.is_some();
+        Ok((interactive, prof.hardware_rgb_gain.is_some()))
+    }
+
+    fn rpc_apply_profile(&mut self, params: ApplyProfileParams) -> Result<Value, RpcError> {
+        let (interactive, gain_interactive) = self.activate_manual_profile(&params.name)?;
 
         self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
         self.sync_tray_and_events();
@@ -1856,6 +1876,8 @@ impl Coordinator {
             tooltip,
             pause_mode,
             is_manual_override,
+            pinned_profiles: self.config.pinned_profile_names(),
+            active_profile: self.state_machine.active_profile.clone(),
         }
     }
 
@@ -2263,7 +2285,7 @@ mod tests {
         assert_eq!(live_cfg.schedule.night_kelvin, 3400);
 
         win32_tx
-            .send(Win32Event::TrayAction(TrayAction::Pause15m))
+            .send(Win32Event::TrayAction(TrayAction::PauseForMinutes(15)))
             .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), GammaRamp::neutral());
@@ -2274,6 +2296,22 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let warm_3400 = build_gamma_ramp(kelvin_to_rgb(3400.0), 1.0, false).ramp;
         assert_eq!(backend.read_gamma_ramp(&mon).unwrap(), warm_3400);
+
+        // Tray Profiles submenu click activates at the manual tier.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::ActivateProfile(
+                "reading".to_string(),
+            )))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st_json = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let st: DaemonStatus = serde_json::from_value(st_json).unwrap();
+        assert_eq!(
+            st.active_source,
+            OverrideSource::ManualProfile {
+                name: "reading".to_string()
+            }
+        );
 
         // 7. EndSessionRequested must restore neutral gamma BEFORE signaling ack
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
@@ -3054,6 +3092,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {

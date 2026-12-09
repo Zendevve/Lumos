@@ -422,6 +422,7 @@ fn cli_profiles_crud_apply_and_app_rule_referential_integrity_work_end_to_end() 
             hardware_brightness: Some(60),
             tint_rgb: None,
             hardware_rgb_gain: None,
+            pinned_to_tray: false,
         },
     );
     initial.app_rules.push(AppRule {

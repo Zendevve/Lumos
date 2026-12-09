@@ -4,8 +4,11 @@ use std::cell::{Cell, RefCell};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use lumos_core::config::canonical_builtin_profile_name;
 use lumos_core::ipc::PauseMode;
-use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use muda::{
+    CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::Win32Error;
@@ -169,15 +172,15 @@ fn is_taskbar_present() -> bool {
 }
 
 /// User action triggered from the system tray icon or context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     OpenUi,
     OpenDashboard,
-    Pause15m,
-    Pause1h,
+    PauseForMinutes(u32),
     PauseUntilSunrise,
     TogglePause,
     ReturnToAuto,
+    ActivateProfile(String),
     Exit,
 }
 
@@ -187,6 +190,10 @@ pub struct TrayStateUpdate {
     pub tooltip: String,
     pub pause_mode: PauseMode,
     pub is_manual_override: bool,
+    /// Profile names flagged `pinned_to_tray`, in config order.
+    pub pinned_profiles: Vec<String>,
+    /// Active manual-tier Preset Profile name, when one is active.
+    pub active_profile: Option<String>,
 }
 
 impl Default for TrayStateUpdate {
@@ -195,7 +202,123 @@ impl Default for TrayStateUpdate {
             tooltip: "Lumos — Starting...".to_string(),
             pause_mode: PauseMode::None,
             is_manual_override: false,
+            pinned_profiles: Vec::new(),
+            active_profile: None,
         }
+    }
+}
+
+/// Minutes values offered by the tray pause-preset ladder.
+pub const PAUSE_LADDER_MINUTES: [u32; 9] = [1, 5, 15, 30, 60, 180, 360, 720, 1440];
+
+/// Which pause preset a tray ladder entry applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayPauseEntryKind {
+    Minutes(u32),
+    UntilSunrise,
+}
+
+/// One entry of the pure tray pause ladder (minutes presets plus until-sunrise).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayPauseMenuEntry {
+    pub kind: TrayPauseEntryKind,
+    pub label: String,
+    pub menu_id: String,
+    pub checked: bool,
+}
+
+impl TrayPauseMenuEntry {
+    #[must_use]
+    pub fn action(&self) -> TrayAction {
+        match self.kind {
+            TrayPauseEntryKind::Minutes(minutes) => TrayAction::PauseForMinutes(minutes),
+            TrayPauseEntryKind::UntilSunrise => TrayAction::PauseUntilSunrise,
+        }
+    }
+}
+
+/// One entry of the pure tray Profiles submenu (a pinned profile).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayProfileMenuEntry {
+    pub name: String,
+    pub menu_id: String,
+    pub checked: bool,
+}
+
+/// Pure tray menu model: pause ladder plus pinned-profile submenu state,
+/// derived from the coordinator's pause mode, pinned profiles, and active
+/// manual profile. No Win32/muda types, so it is unit-testable headlessly.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrayMenuModel {
+    pub pause_entries: Vec<TrayPauseMenuEntry>,
+    pub profile_entries: Vec<TrayProfileMenuEntry>,
+}
+
+fn pause_preset_label(minutes: u32) -> String {
+    if minutes == 1440 {
+        "Pause 1d".to_string()
+    } else if minutes >= 60 && minutes.is_multiple_of(60) {
+        format!("Pause {}h", minutes / 60)
+    } else {
+        format!("Pause {minutes}m")
+    }
+}
+
+/// Escapes a profile name for muda display text (`&` starts a mnemonic).
+fn tray_profile_label(name: &str) -> String {
+    name.replace('&', "&&")
+}
+
+fn profile_names_match(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    a.eq_ignore_ascii_case(b)
+        || match (
+            canonical_builtin_profile_name(a),
+            canonical_builtin_profile_name(b),
+        ) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+}
+
+/// Builds the tray menu model from coordinator state.
+///
+/// A ladder entry is checked only when `pause_mode` equals that preset
+/// exactly (`Indefinite`, `None`, and off-ladder minutes check no entry);
+/// a profile entry is checked only when it names the active manual profile.
+#[must_use]
+pub fn build_tray_menu_model(
+    pause_mode: PauseMode,
+    pinned_profiles: &[String],
+    active_profile: Option<&str>,
+) -> TrayMenuModel {
+    let mut pause_entries: Vec<TrayPauseMenuEntry> = PAUSE_LADDER_MINUTES
+        .iter()
+        .map(|&minutes| TrayPauseMenuEntry {
+            kind: TrayPauseEntryKind::Minutes(minutes),
+            label: pause_preset_label(minutes),
+            menu_id: format!("lumos_pause_{minutes}m"),
+            checked: pause_mode == PauseMode::Minutes(minutes),
+        })
+        .collect();
+    pause_entries.push(TrayPauseMenuEntry {
+        kind: TrayPauseEntryKind::UntilSunrise,
+        label: "Pause until Sunrise".to_string(),
+        menu_id: "lumos_pause_sunrise".to_string(),
+        checked: pause_mode == PauseMode::UntilSunrise,
+    });
+    let profile_entries = pinned_profiles
+        .iter()
+        .enumerate()
+        .map(|(index, name)| TrayProfileMenuEntry {
+            name: name.clone(),
+            menu_id: format!("lumos_profile_{index}"),
+            checked: active_profile.is_some_and(|active| profile_names_match(active, name)),
+        })
+        .collect();
+    TrayMenuModel {
+        pause_entries,
+        profile_entries,
     }
 }
 
@@ -310,9 +433,9 @@ pub struct LumosTray {
     tray: TrayIcon,
     open_id: MenuId,
     dashboard_id: MenuId,
-    pause_15m: CheckMenuItem,
-    pause_1h: CheckMenuItem,
-    pause_sunrise: CheckMenuItem,
+    pause_items: Vec<(TrayPauseEntryKind, CheckMenuItem)>,
+    profiles_submenu: Submenu,
+    profile_items: RefCell<Vec<(String, CheckMenuItem)>>,
     toggle_pause: CheckMenuItem,
     return_to_auto: MenuItem,
     exit_id: MenuId,
@@ -328,15 +451,48 @@ impl LumosTray {
         let open_item = MenuItem::with_id("lumos_open_ui", "Open Lumos", true, None);
         let dashboard_item =
             MenuItem::with_id("lumos_open_dashboard", "Open Dashboard", true, None);
-        let pause_15m = CheckMenuItem::with_id("lumos_pause_15m", "Pause 15m", true, false, None);
-        let pause_1h = CheckMenuItem::with_id("lumos_pause_1h", "Pause 1h", true, false, None);
-        let pause_sunrise = CheckMenuItem::with_id(
-            "lumos_pause_sunrise",
-            "Pause until Sunrise",
-            true,
-            false,
-            None,
+        let model = build_tray_menu_model(
+            initial.pause_mode,
+            &initial.pinned_profiles,
+            initial.active_profile.as_deref(),
         );
+        let pause_items: Vec<(TrayPauseEntryKind, CheckMenuItem)> = model
+            .pause_entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.kind,
+                    CheckMenuItem::with_id(&entry.menu_id, &entry.label, true, entry.checked, None),
+                )
+            })
+            .collect();
+
+        let profile_items: Vec<(String, CheckMenuItem)> = model
+            .profile_entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    CheckMenuItem::with_id(
+                        &entry.menu_id,
+                        tray_profile_label(&entry.name),
+                        true,
+                        entry.checked,
+                        None,
+                    ),
+                )
+            })
+            .collect();
+        let profiles_submenu =
+            Submenu::with_id("lumos_profiles", "Profiles", !profile_items.is_empty());
+        for (name, item) in &profile_items {
+            profiles_submenu.append(item).map_err(|e| {
+                Win32Error::Platform(format!(
+                    "failed to add pinned profile '{name}' to tray submenu: {e}"
+                ))
+            })?;
+        }
+
         let toggle_pause =
             CheckMenuItem::with_id("lumos_toggle_pause", "Pause Lumos", true, false, None);
         let return_to_auto =
@@ -346,19 +502,17 @@ impl LumosTray {
         let sep1 = PredefinedMenuItem::separator();
         let sep2 = PredefinedMenuItem::separator();
 
-        menu.append_items(&[
-            &open_item,
-            &dashboard_item,
-            &sep1,
-            &pause_15m,
-            &pause_1h,
-            &pause_sunrise,
-            &toggle_pause,
-            &return_to_auto,
-            &sep2,
-            &exit_item,
-        ])
-        .map_err(|e| Win32Error::Platform(format!("failed to construct tray menu: {e}")))?;
+        let mut menu_items: Vec<&dyn IsMenuItem> = vec![&open_item, &dashboard_item, &sep1];
+        for (_, item) in &pause_items {
+            menu_items.push(item);
+        }
+        menu_items.push(&profiles_submenu);
+        menu_items.push(&toggle_pause);
+        menu_items.push(&return_to_auto);
+        menu_items.push(&sep2);
+        menu_items.push(&exit_item);
+        menu.append_items(&menu_items)
+            .map_err(|e| Win32Error::Platform(format!("failed to construct tray menu: {e}")))?;
 
         let open_id = open_item.id().clone();
         let dashboard_id = dashboard_item.id().clone();
@@ -384,9 +538,9 @@ impl LumosTray {
             tray,
             open_id,
             dashboard_id,
-            pause_15m,
-            pause_1h,
-            pause_sunrise,
+            pause_items,
+            profiles_submenu,
+            profile_items: RefCell::new(profile_items),
             toggle_pause,
             return_to_auto,
             exit_id,
@@ -426,13 +580,15 @@ impl LumosTray {
     }
 
     fn apply_menu_state(&self, update: &TrayStateUpdate) {
+        let model = build_tray_menu_model(
+            update.pause_mode,
+            &update.pinned_profiles,
+            update.active_profile.as_deref(),
+        );
+        for ((_, item), entry) in self.pause_items.iter().zip(&model.pause_entries) {
+            item.set_checked(entry.checked);
+        }
         let is_paused = update.pause_mode != PauseMode::None;
-        self.pause_15m
-            .set_checked(update.pause_mode == PauseMode::Minutes(15));
-        self.pause_1h
-            .set_checked(update.pause_mode == PauseMode::Minutes(60));
-        self.pause_sunrise
-            .set_checked(update.pause_mode == PauseMode::UntilSunrise);
         self.toggle_pause.set_checked(is_paused);
         self.toggle_pause.set_text(if is_paused {
             "Resume Lumos"
@@ -441,6 +597,44 @@ impl LumosTray {
         });
         self.return_to_auto
             .set_enabled(is_paused || update.is_manual_override);
+        self.sync_profile_items(&model.profile_entries);
+    }
+
+    /// Rebuilds the Profiles submenu when the pinned set changes; otherwise
+    /// only re-applies the active-profile checkmark.
+    fn sync_profile_items(&self, entries: &[TrayProfileMenuEntry]) {
+        let mut current = self.profile_items.borrow_mut();
+        let desired_names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        let current_names: Vec<&str> = current.iter().map(|(name, _)| name.as_str()).collect();
+        if current_names != desired_names {
+            while !self.profiles_submenu.items().is_empty() {
+                let _ = self.profiles_submenu.remove_at(0);
+            }
+            current.clear();
+            for entry in entries {
+                let item = CheckMenuItem::with_id(
+                    &entry.menu_id,
+                    tray_profile_label(&entry.name),
+                    true,
+                    entry.checked,
+                    None,
+                );
+                if let Err(err) = self.profiles_submenu.append(&item) {
+                    tracing::warn!(
+                        error = %err,
+                        profile = %entry.name,
+                        "Failed to add pinned profile to tray submenu"
+                    );
+                    continue;
+                }
+                current.push((entry.name.clone(), item));
+            }
+        } else {
+            for ((_, item), entry) in current.iter().zip(entries) {
+                item.set_checked(entry.checked);
+            }
+        }
+        self.profiles_submenu.set_enabled(!entries.is_empty());
     }
 
     fn request_tray_reregister(&self) {
@@ -589,12 +783,20 @@ impl LumosTray {
                 self.record_open_ui(&mut actions);
             } else if id == &self.dashboard_id {
                 self.record_open_dashboard(&mut actions);
-            } else if id == self.pause_15m.id() {
-                actions.push(TrayAction::Pause15m);
-            } else if id == self.pause_1h.id() {
-                actions.push(TrayAction::Pause1h);
-            } else if id == self.pause_sunrise.id() {
-                actions.push(TrayAction::PauseUntilSunrise);
+            } else if let Some((kind, _)) =
+                self.pause_items.iter().find(|(_, item)| item.id() == id)
+            {
+                actions.push(match kind {
+                    TrayPauseEntryKind::Minutes(minutes) => TrayAction::PauseForMinutes(*minutes),
+                    TrayPauseEntryKind::UntilSunrise => TrayAction::PauseUntilSunrise,
+                });
+            } else if let Some((name, _)) = self
+                .profile_items
+                .borrow()
+                .iter()
+                .find(|(_, item)| item.id() == id)
+            {
+                actions.push(TrayAction::ActivateProfile(name.clone()));
             } else if id == self.toggle_pause.id() {
                 actions.push(TrayAction::TogglePause);
             } else if id == self.return_to_auto.id() {
@@ -779,6 +981,7 @@ mod tests {
                 tooltip: "Lumos — 3400K (scheduled)".to_string(),
                 pause_mode: PauseMode::Minutes(15),
                 is_manual_override: false,
+                ..TrayStateUpdate::default()
             });
 
             assert_eq!(tray.has_pending_tooltip(), !is_taskbar_present());
@@ -802,12 +1005,146 @@ mod tests {
     }
 
     #[test]
+    fn tray_menu_model_pause_ladder_labels_kinds_and_actions() {
+        assert_eq!(
+            PAUSE_LADDER_MINUTES,
+            [1, 5, 15, 30, 60, 180, 360, 720, 1440]
+        );
+        let model = build_tray_menu_model(PauseMode::None, &[], None);
+        let labels: Vec<&str> = model
+            .pause_entries
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Pause 1m",
+                "Pause 5m",
+                "Pause 15m",
+                "Pause 30m",
+                "Pause 1h",
+                "Pause 3h",
+                "Pause 6h",
+                "Pause 12h",
+                "Pause 1d",
+                "Pause until Sunrise",
+            ]
+        );
+        assert_eq!(model.pause_entries[3].kind, TrayPauseEntryKind::Minutes(30));
+        assert_eq!(
+            model.pause_entries[3].action(),
+            TrayAction::PauseForMinutes(30)
+        );
+        assert_eq!(
+            model.pause_entries[9].kind,
+            TrayPauseEntryKind::UntilSunrise
+        );
+        assert_eq!(
+            model.pause_entries[9].action(),
+            TrayAction::PauseUntilSunrise
+        );
+        assert!(model.pause_entries.iter().all(|entry| !entry.checked));
+        assert!(model.profile_entries.is_empty());
+    }
+
+    #[test]
+    fn tray_menu_model_check_states_follow_pause_mode() {
+        let checked_labels = |mode: PauseMode| {
+            build_tray_menu_model(mode, &[], None)
+                .pause_entries
+                .iter()
+                .filter(|entry| entry.checked)
+                .map(|entry| entry.label.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(checked_labels(PauseMode::None), Vec::<String>::new());
+        assert_eq!(checked_labels(PauseMode::Indefinite), Vec::<String>::new());
+        assert_eq!(checked_labels(PauseMode::Minutes(15)), ["Pause 15m"]);
+        assert_eq!(checked_labels(PauseMode::Minutes(60)), ["Pause 1h"]);
+        assert_eq!(checked_labels(PauseMode::Minutes(1440)), ["Pause 1d"]);
+        assert_eq!(
+            checked_labels(PauseMode::UntilSunrise),
+            ["Pause until Sunrise"]
+        );
+        // A minutes value outside the ladder (set via RPC/CLI) checks nothing.
+        assert_eq!(checked_labels(PauseMode::Minutes(45)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn tray_menu_model_profile_entries_check_only_the_active_manual_profile() {
+        let pinned = ["warm".to_string(), "Focus".to_string()];
+        let model = build_tray_menu_model(PauseMode::None, &pinned, Some("focus"));
+        let names: Vec<&str> = model
+            .profile_entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["warm", "Focus"]);
+        let checked: Vec<bool> = model
+            .profile_entries
+            .iter()
+            .map(|entry| entry.checked)
+            .collect();
+        assert_eq!(checked, [false, true]);
+
+        // Canonical built-in aliases match the active profile name.
+        let model = build_tray_menu_model(
+            PauseMode::None,
+            &["neutral".to_string()],
+            Some("color_accurate_neutral"),
+        );
+        assert!(model.profile_entries[0].checked);
+
+        // No active profile, or an active profile that is not pinned, checks nothing.
+        let model = build_tray_menu_model(PauseMode::None, &pinned, None);
+        assert!(model.profile_entries.iter().all(|entry| !entry.checked));
+        let model = build_tray_menu_model(PauseMode::None, &pinned, Some("reading"));
+        assert!(model.profile_entries.iter().all(|entry| !entry.checked));
+    }
+
+    #[test]
     fn ui_launch_args_route_flyout_and_dashboard() {
         assert_eq!(ui_launch_args(UiWakeTarget::Flyout), &["--ui"]);
         assert_eq!(
             ui_launch_args(UiWakeTarget::Dashboard),
             &["--ui", "--dashboard"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_profiles_submenu_syncs_pinned_items_dynamically() {
+        let tray = LumosTray::new(&TrayStateUpdate::default()).expect("create tray");
+        assert!(tray.profile_items.borrow().is_empty());
+        assert!(!tray.profiles_submenu.is_enabled());
+
+        tray.apply_state(&TrayStateUpdate {
+            pinned_profiles: vec!["warm".to_string(), "R&D Focus".to_string()],
+            active_profile: Some("R&D Focus".to_string()),
+            ..TrayStateUpdate::default()
+        });
+        {
+            let items = tray.profile_items.borrow();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].0, "warm");
+            assert!(!items[0].1.is_checked());
+            assert_eq!(items[1].0, "R&D Focus");
+            assert!(items[1].1.is_checked());
+            assert_eq!(items[1].1.text(), "R&&D Focus");
+        }
+        assert!(tray.profiles_submenu.is_enabled());
+
+        tray.apply_state(&TrayStateUpdate {
+            pinned_profiles: vec!["warm".to_string()],
+            ..TrayStateUpdate::default()
+        });
+        assert_eq!(tray.profile_items.borrow().len(), 1);
+        assert!(tray.profiles_submenu.is_enabled());
+
+        tray.apply_state(&TrayStateUpdate::default());
+        assert!(tray.profile_items.borrow().is_empty());
+        assert!(!tray.profiles_submenu.is_enabled());
     }
 
     #[cfg(windows)]
