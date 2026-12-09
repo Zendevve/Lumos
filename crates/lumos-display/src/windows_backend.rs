@@ -27,6 +27,7 @@ use crate::{
 #[derive(Debug, Clone)]
 struct CachedMonitorMeta {
     info: MonitorInfo,
+    connection_type: Option<String>,
     target_index_on_gdi: usize,
     wmi_instance_name: Option<String>,
     adapter_id: Option<LUID>,
@@ -51,6 +52,7 @@ pub struct WindowsDisplayBackend {
     guard: Mutex<HardwareBrightnessGuard>,
     rgb_gain_guard: Mutex<HardwareRgbGainGuard>,
     rgb_gain_caps: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
+    raw_capabilities: Mutex<BTreeMap<MonitorId, String>>,
     cache: Mutex<BTreeMap<MonitorId, CachedMonitorMeta>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     wcs_snapshots: Mutex<BTreeMap<MonitorId, ActiveWcsProfileState>>,
@@ -75,6 +77,7 @@ impl WindowsDisplayBackend {
             guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config.clone())),
             rgb_gain_guard: Mutex::new(HardwareRgbGainGuard::new(ddcci_config)),
             rgb_gain_caps: Mutex::new(BTreeMap::new()),
+            raw_capabilities: Mutex::new(BTreeMap::new()),
             cache: Mutex::new(BTreeMap::new()),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
             wcs_snapshots: Mutex::new(BTreeMap::new()),
@@ -114,7 +117,16 @@ impl WindowsDisplayBackend {
                         .ddc_worker
                         .read_capabilities_string(&meta.info.device_name, meta.target_index_on_gdi)
                     {
-                        Ok(caps_str) => parse_rgb_gain_capabilities(&caps_str),
+                        Ok(caps_str) => {
+                            // Retain the raw string additively for the
+                            // read-only diagnostics probe (#48); parse
+                            // behaviour is unchanged.
+                            self.raw_capabilities
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(monitor.id.clone(), caps_str.clone());
+                            parse_rgb_gain_capabilities(&caps_str)
+                        }
                         Err(err) => {
                             warn!(
                                 monitor_id = %monitor.id.0,
@@ -135,6 +147,70 @@ impl WindowsDisplayBackend {
             .unwrap_or_else(|p| p.into_inner())
             .insert(monitor.id.clone(), caps);
         caps
+    }
+
+    /// Returns the retained raw MCCS capabilities string for `monitor`,
+    /// reading it (read-only, via the DDC worker) on first use. Must only
+    /// be called off the UI/message-pump thread (DDC/CI I2C can block).
+    /// Diagnostics probe path (#48): never issues hardware writes.
+    pub fn capabilities_string(&self, monitor: &MonitorInfo) -> Option<String> {
+        if let Some(cached) = self
+            .raw_capabilities
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&monitor.id)
+            .cloned()
+        {
+            return Some(cached);
+        }
+        if !monitor.supports_ddcci {
+            return None;
+        }
+        let meta = self.resolve_meta(monitor).ok()?;
+        if !meta.info.supports_ddcci {
+            return None;
+        }
+        match self
+            .ddc_worker
+            .read_capabilities_string(&meta.info.device_name, meta.target_index_on_gdi)
+        {
+            Ok(caps_str) => {
+                self.raw_capabilities
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(monitor.id.clone(), caps_str.clone());
+                self.rgb_gain_caps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(monitor.id.clone(), parse_rgb_gain_capabilities(&caps_str));
+                Some(caps_str)
+            }
+            Err(err) => {
+                warn!(
+                    monitor_id = %monitor.id.0,
+                    error = %err,
+                    "Failed to read DDC capabilities for diagnostics probe"
+                );
+                None
+            }
+        }
+    }
+
+    /// Returns the connection type retained from topology enumeration.
+    pub fn connection_type(&self, monitor: &MonitorInfo) -> Option<String> {
+        {
+            let cache = self.cache.lock().expect("topology cache mutex poisoned");
+            if let Some(meta) = cache.get(&monitor.id)
+                && let Some(found) = &meta.connection_type
+            {
+                return Some(found.clone());
+            }
+        }
+        if monitor.is_internal_panel {
+            Some("Internal".to_owned())
+        } else {
+            None
+        }
     }
 
     /// Applies Hardware RGB Gain through its own EEPROM guard (ADR-0007).
@@ -276,11 +352,16 @@ impl WindowsDisplayBackend {
             existing.info.supports_gdi_gamma = found.supports_gdi_gamma;
             existing.info.bounds = found.bounds;
             existing.info.is_primary = found.is_primary;
+            existing.connection_type = Some(found_entry.connection_type.clone());
             existing.adapter_id = found_entry.adapter_id;
             existing.source_id = found_entry.source_id;
         }
         // Panel identity may have changed under the same Monitor ID.
         self.rgb_gain_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        self.raw_capabilities
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
@@ -415,6 +496,7 @@ impl DisplayBackend for WindowsDisplayBackend {
             new_cache.insert(
                 entry.info.id.clone(),
                 CachedMonitorMeta {
+                    connection_type: Some(entry.connection_type.clone()),
                     info: entry.info,
                     target_index_on_gdi: entry.target_index_on_gdi,
                     wmi_instance_name: wmi_match,
@@ -596,6 +678,14 @@ impl DisplayBackend for WindowsDisplayBackend {
 
     fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities {
         WindowsDisplayBackend::rgb_gain_capabilities(self, monitor)
+    }
+
+    fn capabilities_string(&self, monitor: &MonitorInfo) -> Option<String> {
+        WindowsDisplayBackend::capabilities_string(self, monitor)
+    }
+
+    fn connection_type(&self, monitor: &MonitorInfo) -> Option<String> {
+        WindowsDisplayBackend::connection_type(self, monitor)
     }
 
     fn set_rgb_gain_with_policy(

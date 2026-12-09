@@ -13,7 +13,7 @@ use gpui_kit::gpui::{
     Context, Div, Keystroke, ParentElement, SharedString, Styled, Window, div, px,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig};
-use lumos_core::ipc::DaemonStatus;
+use lumos_core::ipc::{DaemonStatus, DiagnosticsReport};
 use lumos_display::registry::GammaRangeStatus;
 use lumos_win32::hotkey::parse_hotkey_binding;
 use serde_json::Value;
@@ -176,6 +176,7 @@ pub enum ResetAllClickOutcome {
 pub struct HotkeysTabState {
     capturing_slot: Option<HotkeySlot>,
     capture_hint: Option<(String, bool)>,
+    operation_log_visible: bool,
     reset_all_armed_at: Option<Instant>,
     reset_all_generation: u64,
 }
@@ -213,6 +214,21 @@ impl HotkeysTabState {
 
     pub fn clear_hint(&mut self) {
         self.capture_hint = None;
+    }
+
+    /// Whether the diagnostics operation log is shown. Visibility only:
+    /// toggling never mutates the report or any display-control behaviour.
+    #[must_use]
+    pub fn operation_log_visible(&self) -> bool {
+        self.operation_log_visible
+    }
+
+    pub fn set_operation_log_visible(&mut self, visible: bool) {
+        self.operation_log_visible = visible;
+    }
+
+    pub fn toggle_operation_log(&mut self) {
+        self.operation_log_visible = !self.operation_log_visible;
     }
 
     pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -496,6 +512,7 @@ pub(crate) struct HotkeysTabProps<'a> {
     pub uac_in_progress: bool,
     pub gamma_notice: Option<&'a str>,
     pub rpc_feedback: Option<&'a (String, bool)>,
+    pub diagnostics: Option<&'a DiagnosticsReport>,
 }
 
 pub(crate) struct HotkeysTabCallbacks<V: 'static> {
@@ -513,6 +530,10 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_set_ddcci_delta: fn(&mut V, u8, &mut Window, &mut Context<V>),
     pub on_set_ddcci_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
     pub on_unlock_gamma: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_fetch_diagnostics: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_rescan_monitors: fn(&mut V, &mut Window, &mut Context<V>),
+    pub on_copy_diagnostics_text: fn(&mut V, String, &mut Window, &mut Context<V>),
+    pub on_toggle_operation_log: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_reset_all: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_cancel_reset_all: fn(&mut V, &mut Window, &mut Context<V>),
 }
@@ -843,6 +864,13 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let on_set_ddcci_delta = cb.on_set_ddcci_delta;
     let on_set_ddcci_interval = cb.on_set_ddcci_interval;
     let on_unlock_gamma = cb.on_unlock_gamma;
+    let on_fetch_diagnostics = cb.on_fetch_diagnostics;
+    let on_rescan_monitors = cb.on_rescan_monitors;
+    let on_copy_diagnostics_text = cb.on_copy_diagnostics_text;
+    let on_toggle_operation_log = cb.on_toggle_operation_log;
+    let operation_log_visible = props.state.operation_log_visible();
+    let diagnostics_text = props.diagnostics.map(|r| r.render_text());
+    let operation_log_text = props.diagnostics.map(|r| r.operation_log_text());
     let on_reset_all = cb.on_reset_all;
     let on_cancel_reset_all = cb.on_cancel_reset_all;
     let (danger_style, danger_border) = if reset_all_armed {
@@ -912,6 +940,183 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                 }))
         })
         .collect();
+
+    // 3. System Diagnostics Card (#48): read-only probe report, rescan via
+    // the existing topology refresh, operation-log toggle/copy. Rendering
+    // and copying here never issue hardware writes.
+    let diagnostics_copy_text = diagnostics_text.clone();
+    let operation_log_copy_text = operation_log_text.clone();
+    let diagnostics_card = div()
+        .p(px(14.0))
+        .rounded(px(10.0))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("System Diagnostics"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Read-only probe report (capabilities, Monitor ID, connection, backend). Assembling it makes zero hardware writes."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("dash-diag-fetch")
+                                .compact()
+                                .xsmall()
+                                .custom(reset_style)
+                                .border_1()
+                                .border_color(reset_border)
+                                .label("Fetch diagnostics")
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    on_fetch_diagnostics(this, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("dash-diag-rescan")
+                                .compact()
+                                .xsmall()
+                                .custom(reset_style)
+                                .border_1()
+                                .border_color(reset_border)
+                                .icon(IconName::RotateCw)
+                                .label("Rescan")
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    on_rescan_monitors(this, window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+        .when(diagnostics_text.is_none(), |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("No diagnostics loaded yet. Fetch diagnostics or Rescan to assemble the read-only probe report."),
+            )
+        })
+        .when_some(diagnostics_text, |this, text| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child(SharedString::from(text)),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("Operation log"),
+                        )
+                        .child(
+                            Switch::new("dash-diag-op-log")
+                                .checked(operation_log_visible)
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(
+                                    move |this, checked: &bool, window, cx| {
+                                        on_toggle_operation_log(this, *checked, window, cx);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(diagnostics_copy_text.clone(), |this, text| {
+                            this.child(
+                                Button::new("dash-diag-copy")
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_style)
+                                    .border_1()
+                                    .border_color(reset_border)
+                                    .label("Copy report")
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        on_copy_diagnostics_text(this, text.clone(), window, cx);
+                                    })),
+                            )
+                        })
+                        .when(operation_log_visible, |this| {
+                            this.when_some(operation_log_copy_text.clone(), |this, text| {
+                                this.child(
+                                    Button::new("dash-diag-copy-log")
+                                        .compact()
+                                        .xsmall()
+                                        .custom(reset_style)
+                                        .border_1()
+                                        .border_color(reset_border)
+                                        .label("Copy log")
+                                        .on_click(cx.listener(
+                                            move |this, _ev, window, cx| {
+                                                on_copy_diagnostics_text(
+                                                    this,
+                                                    text.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                )
+                            })
+                        }),
+                ),
+        )
+        .when(operation_log_visible, |this| {
+            this.when_some(operation_log_text, |this, text| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(if text.is_empty() {
+                            "No operations recorded yet.".to_owned()
+                        } else {
+                            text
+                        })),
+                )
+            })
+        });
 
     div()
         .flex()
@@ -1408,7 +1613,9 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                         .children(interval_chips),
                                 ),
                         ),
-                ),
+                )
+        // 3. System Diagnostics Card (#48)
+        .child(diagnostics_card)
         )
         // 3. Danger Zone Card: reset all settings behind inline two-step confirmation
         .child(
@@ -1807,6 +2014,41 @@ mod tests {
             build_ddcci_eeprom_interval_patch(15),
             json!({ "ddcci": { "eeprom_min_interval_secs": 60 } })
         );
+    }
+
+    #[test]
+    fn operation_log_toggle_only_changes_visibility_not_report_text() {
+        use lumos_core::ipc::{ColorBackendKind, DiagnosticsReport, MonitorDiagnostics};
+
+        let mut state = HotkeysTabState::new();
+        assert!(!state.operation_log_visible());
+        state.set_operation_log_visible(true);
+        assert!(state.operation_log_visible());
+        state.toggle_operation_log();
+        assert!(!state.operation_log_visible());
+        state.toggle_operation_log();
+        assert!(state.operation_log_visible());
+
+        let report = DiagnosticsReport {
+            monitors: vec![MonitorDiagnostics {
+                monitor_id: "DEL_41A2_SN123".to_owned(),
+                friendly_name: "Dell U2723QE".to_owned(),
+                connection_type: Some("HDMI".to_owned()),
+                capabilities_string: Some("vcp(10 16(0 255))".to_owned()),
+                active_backend: ColorBackendKind::Gdi,
+            }],
+            operation_log: vec![
+                "2026-12-09T00:00:00Z get_diagnostics".to_owned(),
+                "2026-12-09T00:01:00Z rescan".to_owned(),
+            ],
+        };
+        // Toggling visibility must never mutate the copyable log text.
+        assert_eq!(
+            report.operation_log_text(),
+            "2026-12-09T00:00:00Z get_diagnostics\n2026-12-09T00:01:00Z rescan"
+        );
+        assert!(report.render_text().contains("vcp(10 16(0 255))"));
+        assert!(report.render_text().contains("DEL_41A2_SN123"));
     }
 
     #[test]
