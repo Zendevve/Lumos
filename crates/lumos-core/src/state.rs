@@ -1160,6 +1160,7 @@ mod tests {
                 hardware_brightness: Some(50),
                 tint_rgb: None,
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.profiles.insert(
@@ -1170,6 +1171,7 @@ mod tests {
                 hardware_brightness: Some(50),
                 tint_rgb: Some([1.0, 0.5, 0.25]),
                 hardware_rgb_gain: None,
+                pinned_to_tray: false,
             },
         );
         cfg.app_rules.push(AppRule {
@@ -1532,6 +1534,7 @@ mod tests {
                 hardware_brightness: None,
                 tint_rgb: None,
                 hardware_rgb_gain: Some(RgbGainPercent::new([70, 60, 50])),
+                pinned_to_tray: false,
             },
         );
         let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
