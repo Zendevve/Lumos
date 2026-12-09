@@ -9,8 +9,18 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
-    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
-    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL,
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
@@ -51,6 +61,9 @@ pub struct DiscoveredTopologyEntry {
     pub target_index_on_gdi: usize,
     pub adapter_id: Option<LUID>,
     pub source_id: Option<u32>,
+    /// DISPLAYCONFIG output-technology label (`""` when unknown, e.g. the
+    /// GDI-only fallback path).
+    pub connection_type: String,
 }
 
 struct RegKeyGuard(HKEY);
@@ -146,6 +159,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
                     target_index_on_gdi: 0,
                     adapter_id: None,
                     source_id: None,
+                    connection_type: String::new(),
                 }
             })
             .collect();
@@ -273,6 +287,7 @@ pub fn enumerate_display_topology() -> Result<Vec<DiscoveredTopologyEntry>, Disp
             target_index_on_gdi,
             adapter_id: Some(path.sourceInfo.adapterId),
             source_id: Some(path.sourceInfo.id),
+            connection_type: output_technology_label(output_tech).to_owned(),
         });
     }
 
@@ -495,6 +510,55 @@ fn query_advanced_color_state(path: &DISPLAYCONFIG_PATH_INFO) -> AdvancedColorSt
     parse_advanced_color_info_v1(raw_flags)
 }
 
+/// Human-readable label for a DISPLAYCONFIG output technology (#49
+/// connection-type display). Unknown values degrade to `"Unknown"`.
+#[must_use]
+pub fn output_technology_label(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> &'static str {
+    if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL {
+        "Internal"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS {
+        "LVDS"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED {
+        "eDP"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED {
+        "UDI Embedded"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI {
+        "HDMI"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL {
+        "DisplayPort"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL {
+        "DisplayPort (USB-C tunnel)"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI {
+        "DVI"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 {
+        "VGA (HD15)"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO {
+        "S-Video"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO {
+        "Composite"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO {
+        "Component"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN {
+        "D-JPN"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI {
+        "SDI"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL {
+        "UDI"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE {
+        "SDTV Dongle"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST {
+        "Miracast"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED {
+        "Indirect Wired"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL {
+        "Virtual"
+    } else if tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER {
+        "Other"
+    } else {
+        "Unknown"
+    }
+}
+
 fn is_internal_output_technology(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
     tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
         || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
@@ -630,6 +694,26 @@ mod tests {
         assert!(!is_internal_output_technology(
             windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
         ));
+    }
+
+    #[test]
+    fn output_technology_labels_cover_common_connection_types() {
+        assert_eq!(
+            output_technology_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI),
+            "HDMI"
+        );
+        assert_eq!(
+            output_technology_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL),
+            "DisplayPort"
+        );
+        assert_eq!(
+            output_technology_label(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+            "Internal"
+        );
+        assert_eq!(
+            output_technology_label(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY(999)),
+            "Unknown"
+        );
     }
 
     #[test]

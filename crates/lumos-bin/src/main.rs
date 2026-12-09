@@ -769,6 +769,9 @@ mod tests {
                 override_source: OverrideSource::Scheduled,
                 rgb_gain_capabilities: None,
                 active_backend: ColorBackendKind::Gdi,
+                hidden: false,
+                connection_type: String::new(),
+                bounds: lumos_core::ipc::MonitorBounds::default(),
             }],
         };
 

@@ -171,6 +171,14 @@ pub trait DisplayBackend: Send + Sync {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
 
+    /// Returns the DISPLAYCONFIG output-technology label for `monitor`
+    /// (e.g. `"HDMI"`, `"DisplayPort"`, `"Internal"`), or `None` when this
+    /// backend does not track connection types. Must be cheap and cached:
+    /// callers query it while building status reports.
+    fn connection_type(&self, _monitor: &MonitorInfo) -> Option<String> {
+        None
+    }
+
     /// Updates the stored DDC/CI EEPROM protection configuration.
     fn update_ddcci_config(&self, _config: DdcciConfig) {}
 

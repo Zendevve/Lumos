@@ -589,6 +589,9 @@ mod tests {
                                     override_source: OverrideSource::Scheduled,
                                     active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                     rgb_gain_capabilities: None,
+                                    hidden: false,
+                                    connection_type: String::new(),
+                                    bounds: lumos_core::ipc::MonitorBounds::default(),
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -762,6 +765,9 @@ mod tests {
                                     override_source: OverrideSource::ManualInteractive,
                                     active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                     rgb_gain_capabilities: None,
+                                    hidden: false,
+                                    connection_type: String::new(),
+                                    bounds: lumos_core::ipc::MonitorBounds::default(),
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())

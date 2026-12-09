@@ -31,6 +31,7 @@ struct CachedMonitorMeta {
     wmi_instance_name: Option<String>,
     adapter_id: Option<LUID>,
     source_id: Option<u32>,
+    connection_type: String,
 }
 
 #[derive(Debug, Clone)]
@@ -420,6 +421,7 @@ impl DisplayBackend for WindowsDisplayBackend {
                     wmi_instance_name: wmi_match,
                     adapter_id: entry.adapter_id,
                     source_id: entry.source_id,
+                    connection_type: entry.connection_type,
                 },
             );
         }
@@ -614,6 +616,16 @@ impl DisplayBackend for WindowsDisplayBackend {
             is_interactive_commit,
             config_override,
         )
+    }
+
+    fn connection_type(&self, monitor: &MonitorInfo) -> Option<String> {
+        // Cache-only lookup: status building must never trigger a fresh
+        // topology enumeration (WMI scan) as a side effect.
+        let cache = self.cache.lock().expect("topology cache mutex poisoned");
+        cache
+            .get(&monitor.id)
+            .map(|meta| meta.connection_type.clone())
+            .filter(|label| !label.is_empty())
     }
 
     fn update_ddcci_config(&self, config: DdcciConfig) {
