@@ -1,7 +1,7 @@
 //! Persistent resizable `880x580` Lumos Dashboard window with live status header,
 //! 4-tab sidebar navigation, and interactive 24-hour circadian Schedule tab.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -30,8 +30,9 @@ use crate::app_state::{CustomMhc2InstallTarget, UacReactivateTarget, UiSharedSta
 use crate::displays_tab::DisplaysTabState;
 use crate::hotkeys_tab::{
     HotkeySlot, HotkeysTabCallbacks, HotkeysTabKeyResult, HotkeysTabProps, HotkeysTabState,
-    build_ddcci_eeprom_delta_patch, build_ddcci_eeprom_interval_patch, build_ddcci_enabled_patch,
-    build_gamma_watchdog_interval_patch, build_restore_gamma_on_exit_patch,
+    RESET_ALL_CONFIRM_TIMEOUT, ResetAllClickOutcome, build_ddcci_eeprom_delta_patch,
+    build_ddcci_eeprom_interval_patch, build_ddcci_enabled_patch,
+    build_gamma_watchdog_interval_patch, build_reset_all_patch, build_restore_gamma_on_exit_patch,
     render_hotkeys_and_system_tab,
 };
 use crate::ipc_client::{ConnectionState, UiCommand};
@@ -241,6 +242,13 @@ impl LumosDashboardView {
             this.on_shared_state_updated(shared, window, cx);
         }));
 
+        // Window blur abandons a pending Reset All Settings confirmation.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.hotkeys_tab.disarm_reset_all() {
+                cx.notify();
+            }
+        }));
+
         let shared_close = shared.clone();
         window.on_window_should_close(cx, move |window, cx| {
             shared_close.update(cx, |state, cx| {
@@ -436,6 +444,7 @@ impl LumosDashboardView {
     fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
         if tab != DashboardTab::HotkeysAndSystem {
             self.hotkeys_tab.cancel_capture();
+            self.hotkeys_tab.disarm_reset_all();
         }
         self.active_tab = tab;
         self.shared.update(cx, |s, _| {
@@ -1717,6 +1726,7 @@ impl LumosDashboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hotkeys_tab.disarm_reset_all();
         self.hotkeys_tab.begin_capture(slot);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -1739,6 +1749,28 @@ impl LumosDashboardView {
         self.apply_hotkey_binding_patch(slot, String::new(), slot.build_patch(""), cx);
     }
 
+    fn on_set_activate_profile_name(
+        &mut self,
+        name: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.hotkeys_tab.set_notice(
+            format!("Activate-profile shortcut will apply '{name}'"),
+            false,
+        );
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.hotkeys.activate_profile_name = name.trim().to_owned();
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_hotkey_activate_profile_name_patch(&name),
+            cx,
+        );
+    }
+
     fn on_reset_hotkeys_defaults(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.hotkeys_tab.cancel_capture();
         self.hotkeys_tab
@@ -1752,6 +1784,44 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(HotkeySlot::build_reset_defaults_patch(), cx);
+    }
+
+    fn on_reset_all_click(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        match self.hotkeys_tab.click_reset_all(Instant::now()) {
+            ResetAllClickOutcome::Armed => {
+                let generation = self.hotkeys_tab.reset_all_generation();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(RESET_ALL_CONFIRM_TIMEOUT)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.hotkeys_tab.disarm_reset_all_if_generation(generation) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+            }
+            ResetAllClickOutcome::Execute => {
+                let current = self.shared.read(cx).config.clone().unwrap_or_default();
+                self.hotkeys_tab.cancel_capture();
+                self.hotkeys_tab
+                    .set_notice("Restored all settings to factory defaults", false);
+                self.shared.update(cx, |s, _| {
+                    s.config = Some(LumosConfig::default());
+                    if let Some(st) = s.status.as_mut() {
+                        st.hotkey_errors.clear();
+                    }
+                });
+                self.send_config_patch(build_reset_all_patch(&current), cx);
+            }
+        }
+    }
+
+    fn on_cancel_reset_all(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.disarm_reset_all();
+        cx.notify();
     }
 
     fn on_toggle_autostart(&mut self, checked: bool, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1896,6 +1966,7 @@ impl LumosDashboardView {
                 on_begin_capture: Self::on_begin_hotkey_capture,
                 on_cancel_capture: Self::on_cancel_hotkey_capture,
                 on_clear_slot: Self::on_clear_hotkey_slot,
+                on_set_activate_profile_name: Self::on_set_activate_profile_name,
                 on_reset_hotkeys: Self::on_reset_hotkeys_defaults,
                 on_toggle_autostart: Self::on_toggle_autostart,
                 on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
@@ -1906,6 +1977,8 @@ impl LumosDashboardView {
                 on_set_ddcci_delta: Self::on_set_ddcci_delta,
                 on_set_ddcci_interval: Self::on_set_ddcci_interval,
                 on_unlock_gamma: |this, _window, cx| this.on_unlock_gamma(cx),
+                on_reset_all: Self::on_reset_all_click,
+                on_cancel_reset_all: Self::on_cancel_reset_all,
             },
         )
     }

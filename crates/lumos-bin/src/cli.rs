@@ -277,6 +277,14 @@ pub(crate) enum HotkeyActionArg {
     BrightnessUp,
     #[value(name = "brightness_down", alias = "brightness-down")]
     BrightnessDown,
+    #[value(name = "toggle_window", alias = "toggle-window")]
+    ToggleWindow,
+    #[value(name = "reset_offset", alias = "reset-offset")]
+    ResetOffset,
+    #[value(name = "quick_profile_cycle", alias = "quick-profile-cycle")]
+    QuickProfileCycle,
+    #[value(name = "activate_profile", alias = "activate-profile")]
+    ActivateProfile,
 }
 
 impl From<HotkeyActionArg> for HotkeyAction {
@@ -287,13 +295,17 @@ impl From<HotkeyActionArg> for HotkeyAction {
             HotkeyActionArg::TempCooler => Self::TempCooler,
             HotkeyActionArg::BrightnessUp => Self::BrightnessUp,
             HotkeyActionArg::BrightnessDown => Self::BrightnessDown,
+            HotkeyActionArg::ToggleWindow => Self::ToggleWindow,
+            HotkeyActionArg::ResetOffset => Self::ResetOffset,
+            HotkeyActionArg::QuickProfileCycle => Self::QuickProfileCycle,
+            HotkeyActionArg::ActivateProfile => Self::ActivateProfile,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HotkeyActionSub {
-    /// List all 5 Hotkey Binding slots and any active OS conflict/parse errors.
+    /// List all 9 Hotkey Binding slots and any active OS conflict/parse errors.
     List {
         #[arg(long)]
         json: bool,

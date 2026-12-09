@@ -168,6 +168,9 @@ pub enum LumosCommand {
     SetPause(SetPauseParams),
     ApplyProfile(ApplyProfileParams),
     ReturnToAuto,
+    /// Clears only manual temperature/brightness overrides (see
+    /// [`crate::state::StateMachine::reset_offset`]).
+    ResetOffset,
     UpdateConfig(UpdateConfigParams),
     SubscribeEvents,
     Shutdown,
@@ -182,6 +185,7 @@ impl LumosCommand {
             Self::SetPause(p) => ("set_pause", serde_json::to_value(p)?),
             Self::ApplyProfile(p) => ("apply_profile", serde_json::to_value(p)?),
             Self::ReturnToAuto => ("return_to_auto", serde_json::json!({})),
+            Self::ResetOffset => ("reset_offset", serde_json::json!({})),
             Self::UpdateConfig(p) => ("update_config", serde_json::to_value(p)?),
             Self::SubscribeEvents => ("subscribe_events", serde_json::json!({})),
             Self::Shutdown => ("shutdown", serde_json::json!({})),
@@ -224,6 +228,7 @@ impl LumosCommand {
                 .map(Self::ApplyProfile)
                 .map_err(|e| invalid_params(e.to_string())),
             "return_to_auto" => Ok(Self::ReturnToAuto),
+            "reset_offset" => Ok(Self::ResetOffset),
             "update_config" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::UpdateConfig)
                 .map_err(|e| invalid_params(e.to_string())),
@@ -463,6 +468,13 @@ mod tests {
         let cfg_json = serde_json::to_string(&cfg_req).unwrap();
         let decoded_cfg: JsonRpcRequest = serde_json::from_str(&cfg_json).unwrap();
         assert_eq!(LumosCommand::from_request(&decoded_cfg).unwrap(), get_cfg);
+
+        let reset = LumosCommand::ResetOffset;
+        let reset_req = reset.clone().into_request(Some(RpcId::Number(44))).unwrap();
+        assert_eq!(reset_req.method, "reset_offset");
+        let reset_json = serde_json::to_string(&reset_req).unwrap();
+        let decoded_reset: JsonRpcRequest = serde_json::from_str(&reset_json).unwrap();
+        assert_eq!(LumosCommand::from_request(&decoded_reset).unwrap(), reset);
     }
 
     #[test]

@@ -248,6 +248,20 @@ impl StateMachine {
         self.monitor_overrides.clear();
     }
 
+    /// Clears only manual temperature/brightness overrides (master and
+    /// per-monitor), preserving Pause, active Preset Profile, and foreground
+    /// (App Rules) context. Unlike [`Self::return_to_auto`], nothing else resets.
+    pub fn reset_offset(&mut self) {
+        self.master_override = None;
+        self.monitor_overrides.clear();
+    }
+
+    /// Returns `true` when any manual temperature/brightness override is stored.
+    #[must_use]
+    pub fn has_manual_offset(&self) -> bool {
+        self.master_override.is_some() || !self.monitor_overrides.is_empty()
+    }
+
     /// Expires any time-bounded pauses or boundary-scoped manual overrides.
     pub fn expire_timers(&mut self, now: DateTime<Utc>) {
         if let Some(pause) = &self.pause
@@ -1670,6 +1684,43 @@ mod tests {
         let (_, paused) = sm.resolve_monitor("MON_2", &cfg, night, 0);
         assert_eq!(paused.target.rgb_gain, RgbGainPercent::new([80, 90, 100]));
         assert!((paused.target.kelvin - NEUTRAL_KELVIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reset_offset_clears_manual_overrides_only() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(30), night, &eval);
+        sm.apply_profile("warm");
+        sm.set_override(Some("MON_2"), Some(4000), None, None, None);
+        // Master set_override clears active_profile by design; restore it directly
+        // to prove reset_offset preserves profile + pause + foreground together.
+        sm.master_override = Some(ManualOverride {
+            kelvin: Some(4200),
+            sw_brightness: Some(0.5),
+            hw_brightness: Some(40),
+            clear_at_next_transition: None,
+        });
+        sm.active_profile = Some("warm".to_string());
+        sm.foreground = ForegroundContext {
+            process_name: Some("code.exe".to_string()),
+            is_fullscreen: true,
+        };
+
+        sm.reset_offset();
+
+        assert!(sm.master_override.is_none());
+        assert!(sm.monitor_overrides.is_empty());
+        assert!(!sm.has_manual_offset());
+        assert_eq!(
+            sm.pause.as_ref().map(|p| p.mode),
+            Some(PauseMode::Minutes(30))
+        );
+        assert_eq!(sm.active_profile.as_deref(), Some("warm"));
+        assert_eq!(sm.foreground.process_name.as_deref(), Some("code.exe"));
+        assert!(sm.foreground.is_fullscreen);
     }
 
     #[test]
