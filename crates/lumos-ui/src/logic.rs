@@ -28,6 +28,46 @@ pub use lumos_core::coordinates::{
 pub const MIN_KELVIN: u16 = 1000;
 pub const MAX_KELVIN: u16 = 10000;
 pub const HARDWARE_DEBOUNCE_MS: u64 = lumos_core::state::EEPROM_SLIDER_DEBOUNCE_MS_FLOOR;
+
+/// Quick-chip durations (minutes) for Dashboard timed profile activation (#58).
+pub const TIMED_PROFILE_QUICK_MINUTES: [u32; 3] = [30, 60, 150];
+
+/// Parses/validates a custom timed-profile duration in minutes (#58), using
+/// the core bounds so UI, CLI, and IPC agree.
+pub fn parse_timed_minutes(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let minutes: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("Enter whole minutes (digits only): '{trimmed}'"))?;
+    if !(lumos_core::state::TIMED_PROFILE_MIN_MINUTES
+        ..=lumos_core::state::TIMED_PROFILE_MAX_MINUTES)
+        .contains(&minutes)
+    {
+        return Err(format!(
+            "Minutes must be within {}..={}",
+            lumos_core::state::TIMED_PROFILE_MIN_MINUTES,
+            lumos_core::state::TIMED_PROFILE_MAX_MINUTES
+        ));
+    }
+    Ok(minutes)
+}
+
+/// Flyout/Dashboard countdown label while a timed profile is active (#58):
+/// `"<Name> timed • 1h 30m left"`. Keyed on the status fields (not the
+/// resolved source) so the countdown survives Pause/App-Rule masking.
+#[must_use]
+pub fn timed_profile_label(status: &DaemonStatus) -> Option<String> {
+    let secs = status.timed_profile_remaining_secs?;
+    let who = status
+        .timed_profile_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .map_or_else(
+            || "Timed profile".to_owned(),
+            |n| format!("{} timed", format_profile_display_name(n)),
+        );
+    Some(format!("{who} • {} left", format_short_duration(secs)))
+}
 pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
 pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
 
@@ -703,6 +743,15 @@ fn extract_profile_name(active_source: &OverrideSource) -> Option<String> {
         _ => None,
     }
 }
+
+/// Timed-profile name from the resolved source (pill display only; the
+/// countdown label keys on status fields instead — see [`timed_profile_label`]).
+fn extract_timed_profile_name(active_source: &OverrideSource) -> Option<String> {
+    match active_source {
+        OverrideSource::TimedProfile { name } if !name.is_empty() => Some(name.clone()),
+        _ => None,
+    }
+}
 /// Returns `true` when the daemon is currently paused (manual, fullscreen, or app pause rule).
 #[must_use]
 pub fn is_status_paused(status: &DaemonStatus) -> bool {
@@ -752,6 +801,17 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
 
     if let Some(app_rule) = extract_app_rule_profile_label(&status.active_source) {
         return (format!("App • {app_rule}"), StatusTone::Override);
+    }
+
+    if let Some(profile) = extract_timed_profile_name(&status.active_source) {
+        let title = format_profile_display_name(&profile);
+        return match status.timed_profile_remaining_secs {
+            Some(secs) => (
+                format!("Timed • {title} • {} left", format_short_duration(secs)),
+                StatusTone::Override,
+            ),
+            None => (format!("Timed • {title}"), StatusTone::Override),
+        };
     }
 
     if let Some(profile) = extract_profile_name(&status.active_source) {
@@ -1352,6 +1412,8 @@ mod tests {
                 target_kelvin: 3200,
             }),
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: false,
             hotkey_errors: Default::default(),
@@ -1657,6 +1719,59 @@ mod tests {
         );
         assert_eq!(format_solar_time_at(now, None), None);
         assert_eq!(format_solar_time_at(now, Some(f64::NAN)), None);
+    }
+
+    #[test]
+    fn timed_profile_status_and_parser_behave() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut status = sample_status(vec![], now);
+
+        // Quick chips + custom input share one parser with the core bounds.
+        assert_eq!(parse_timed_minutes("30"), Ok(30));
+        assert_eq!(parse_timed_minutes(" 150 "), Ok(150));
+        assert!(parse_timed_minutes("0").is_err());
+        assert!(parse_timed_minutes("1441").is_err());
+        assert!(parse_timed_minutes("abc").is_err());
+        assert!(parse_timed_minutes("").is_err());
+        assert_eq!(TIMED_PROFILE_QUICK_MINUTES, [30, 60, 150]);
+
+        // Unsuffixed timed source: pill shows remaining, chip label too.
+        status.active_source = OverrideSource::TimedProfile {
+            name: "movie".to_string(),
+        };
+        status.timed_profile_name = Some("movie".to_string());
+        status.timed_profile_remaining_secs = Some(5400);
+        assert_eq!(
+            format_status_pill(&status),
+            (
+                "Timed • Movie • 1h 30m left".to_owned(),
+                StatusTone::Override
+            )
+        );
+        assert_eq!(
+            timed_profile_label(&status),
+            Some("Movie timed • 1h 30m left".to_owned())
+        );
+        assert_eq!(active_profile_name(&status), None);
+
+        // Masked by Pause: pill stays Paused, but the countdown survives.
+        status.active_source = OverrideSource::ManualPause;
+        status.pause_remaining_secs = Some(300);
+        assert_eq!(format_status_pill(&status).1, StatusTone::Paused);
+        assert_eq!(
+            timed_profile_label(&status),
+            Some("Movie timed • 1h 30m left".to_owned())
+        );
+        status.pause_remaining_secs = None;
+
+        // Remaining without a name (older daemon) still reads generically.
+        status.timed_profile_name = None;
+        assert_eq!(
+            timed_profile_label(&status),
+            Some("Timed profile • 1h 30m left".to_owned())
+        );
+        status.timed_profile_remaining_secs = None;
+        assert_eq!(timed_profile_label(&status), None);
     }
 
     #[test]

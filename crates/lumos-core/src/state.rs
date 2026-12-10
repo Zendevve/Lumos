@@ -87,6 +87,11 @@ pub enum OverrideSource {
     ManualProfile {
         name: String,
     },
+    /// Timed manual-profile tier (#58): same tier as `ManualProfile`, expires
+    /// back to whatever source would otherwise win.
+    TimedProfile {
+        name: String,
+    },
     ManualInteractive,
     MonitorIndependent,
     MonitorDisabled,
@@ -112,6 +117,7 @@ impl OverrideSource {
             } => format!("app_pause:{process_name}"),
             Self::FullscreenPause { process_name } => format!("fullscreen_pause:{process_name}"),
             Self::ManualProfile { name } => format!("profile:{name}"),
+            Self::TimedProfile { name } => format!("timed_profile:{name}"),
             Self::ManualInteractive => "manual_override".to_string(),
             Self::MonitorIndependent => "monitor_independent".to_string(),
             Self::MonitorDisabled => "disabled".to_string(),
@@ -142,6 +148,20 @@ pub struct ForegroundContext {
     pub is_fullscreen: bool,
 }
 
+/// Runtime-only timed profile activation (#58): a Preset Profile applied at
+/// the manual-profile tier until `expires_at` (injected-now expiry, mirroring
+/// [`PauseState`]). Never persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedProfileState {
+    pub name: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Inclusive bounds for timed profile activation minutes (#58), enforced at
+/// the core setter and re-validated by IPC/CLI callers.
+pub const TIMED_PROFILE_MIN_MINUTES: u32 = 1;
+pub const TIMED_PROFILE_MAX_MINUTES: u32 = 1440;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedMonitorState {
     pub source: OverrideSource,
@@ -156,6 +176,7 @@ pub struct StateMachine {
     pub exiting: bool,
     pub pause: Option<PauseState>,
     pub active_profile: Option<String>,
+    pub timed_profile: Option<TimedProfileState>,
     pub master_override: Option<ManualOverride>,
     pub monitor_overrides: BTreeMap<String, ManualOverride>,
     pub foreground: ForegroundContext,
@@ -187,6 +208,7 @@ impl StateMachine {
             exiting: false,
             pause: None,
             active_profile: None,
+            timed_profile: None,
             master_override: None,
             monitor_overrides: BTreeMap::new(),
             foreground: ForegroundContext::default(),
@@ -225,6 +247,35 @@ impl StateMachine {
     pub fn apply_profile(&mut self, profile_name: impl Into<String>) {
         self.active_profile = Some(profile_name.into());
         self.master_override = None;
+        // Manual activation cancels any timed profile (#58). Living here (not
+        // in the RPC helper) covers tray/hotkey paths that call this directly.
+        self.timed_profile = None;
+    }
+
+    /// Starts a timed profile activation (#58) at the manual-profile tier.
+    /// Unknown profiles and out-of-range minutes are a no-op returning
+    /// `false` (existing state untouched). On success the manual profile and
+    /// master override are cleared, mirroring `apply_profile`/`set_override`.
+    pub fn set_timed_profile(
+        &mut self,
+        config: &LumosConfig,
+        profile_name: impl Into<String>,
+        minutes: u32,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let name = profile_name.into();
+        if !(TIMED_PROFILE_MIN_MINUTES..=TIMED_PROFILE_MAX_MINUTES).contains(&minutes)
+            || config.resolve_profile(&name).is_none()
+        {
+            return false;
+        }
+        self.timed_profile = Some(TimedProfileState {
+            name,
+            expires_at: now + Duration::minutes(i64::from(minutes)),
+        });
+        self.active_profile = None;
+        self.master_override = None;
+        true
     }
 
     pub fn set_override(
@@ -248,6 +299,9 @@ impl StateMachine {
             }
             None => {
                 self.active_profile = None;
+                // Master manual override cancels any timed profile (#58);
+                // per-monitor overrides preserve it (active-profile precedent).
+                self.timed_profile = None;
                 let prev = self.master_override.as_ref();
                 self.master_override = Some(ManualOverride {
                     kelvin: kelvin.or_else(|| prev.and_then(|p| p.kelvin)),
@@ -262,6 +316,7 @@ impl StateMachine {
     pub fn return_to_auto(&mut self) {
         self.pause = None;
         self.active_profile = None;
+        self.timed_profile = None;
         self.master_override = None;
         self.monitor_overrides.clear();
     }
@@ -287,6 +342,12 @@ impl StateMachine {
             && now >= exp
         {
             self.pause = None;
+        }
+
+        if let Some(timed) = &self.timed_profile
+            && now >= timed.expires_at
+        {
+            self.timed_profile = None;
         }
 
         if let Some(ov) = &self.master_override
@@ -490,7 +551,9 @@ impl StateMachine {
         let sync_with_master = mon_cfg.is_none_or(|m| m.sync_with_master);
         if let Some(mon_ov) = self.monitor_overrides.get(monitor_id)
             && (!sync_with_master
-                || (self.master_override.is_none() && self.active_profile.is_none()))
+                || (self.master_override.is_none()
+                    && self.active_profile.is_none()
+                    && self.timed_profile.is_none()))
         {
             let kelvin = match mon_ov.kelvin {
                 Some(k) => f64::from(k),
@@ -525,6 +588,31 @@ impl StateMachine {
                     source: OverrideSource::MonitorIndependent,
                     target,
                     transition_ms: 250,
+                },
+            );
+        }
+
+        // Tier 4b': Timed profile (#58) at the manual-profile tier, below
+        // Pause/AppRule above. Unknown (deleted) names fall through.
+        if !skip_auto_apply
+            && let Some(timed) = &self.timed_profile
+            && let Some((target, has_tint, profile_gain)) =
+                resolve_profile_target(config, &timed.name)
+        {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::TimedProfile {
+                        name: timed.name.clone(),
+                    },
+                    target: with_rgb_gain(
+                        apply_monitor_tint(
+                            apply_profile_calibration_offsets(target, has_tint, mon_cfg),
+                            mon_cfg,
+                        ),
+                        effective_rgb_gain(config, monitor_id, mon_cfg, profile_gain),
+                    ),
+                    transition_ms: 400,
                 },
             );
         }
@@ -1274,6 +1362,153 @@ mod tests {
                 .1
                 .source,
             OverrideSource::Scheduled
+        );
+    }
+
+    #[test]
+    fn timed_profile_expires_back_to_scheduled() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(10), 0)
+                .1
+                .source,
+            OverrideSource::TimedProfile {
+                name: "movie".to_string()
+            }
+        );
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(30), 0)
+                .1
+                .source,
+            OverrideSource::Scheduled
+        );
+        assert!(sm.timed_profile.is_none());
+    }
+
+    #[test]
+    fn timed_profile_yields_to_app_rule_and_pause_then_resumes() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
+        sm.foreground = ForegroundContext {
+            process_name: Some("Obsidian.exe".to_string()),
+            is_fullscreen: false,
+        };
+        // App Rule (tier 3) wins over the timed profile (manual-profile tier).
+        assert!(matches!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(5), 0)
+                .1
+                .source,
+            OverrideSource::AppRule { .. }
+        ));
+        // After timed expiry the App Rule is still the winning source.
+        assert!(matches!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(31), 0)
+                .1
+                .source,
+            OverrideSource::AppRule { .. }
+        ));
+        sm.foreground = ForegroundContext::default();
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(31), 0)
+                .1
+                .source,
+            OverrideSource::Scheduled
+        );
+
+        // Pause dominates but does not cancel: timed resumes when Pause expires.
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(15), night, &eval);
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(5), 0)
+                .1
+                .source,
+            OverrideSource::ManualPause
+        );
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(20), 0)
+                .1
+                .source,
+            OverrideSource::TimedProfile {
+                name: "movie".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn timed_profile_cancellation_paths() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+
+        // Manual profile activation cancels (shared `apply_profile` path).
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
+        sm.apply_profile("warm");
+        assert!(sm.timed_profile.is_none());
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night, 0).1.source,
+            OverrideSource::ManualProfile {
+                name: "warm".to_string()
+            }
+        );
+
+        // Master manual override cancels.
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
+        sm.set_override(None, Some(4200), None, None, None);
+        assert!(sm.timed_profile.is_none());
+
+        // Return to Auto cancels.
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
+        sm.return_to_auto();
+        assert!(sm.timed_profile.is_none());
+
+        // Per-monitor override and reset_offset preserve it (mirrors the
+        // active-profile precedent: local offsets never clear global state).
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
+        sm.set_override(Some("MON_2"), Some(5000), None, None, None);
+        assert!(sm.timed_profile.is_some());
+        sm.reset_offset();
+        assert!(sm.timed_profile.is_some());
+    }
+
+    #[test]
+    fn timed_profile_unknown_or_out_of_range_is_no_op() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        sm.apply_profile("warm");
+        assert!(!sm.set_timed_profile(&cfg, "no_such_profile", 30, night));
+        assert!(!sm.set_timed_profile(&cfg, "movie", 0, night));
+        assert!(!sm.set_timed_profile(&cfg, "movie", TIMED_PROFILE_MAX_MINUTES + 1, night));
+        assert!(sm.timed_profile.is_none());
+        assert_eq!(sm.active_profile.as_deref(), Some("warm"));
+    }
+
+    #[test]
+    fn timed_profile_set_clears_manual_profile_and_master_override() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        sm.apply_profile("warm");
+        assert!(sm.set_timed_profile(&cfg, "movie", 60, night));
+        assert!(sm.active_profile.is_none());
+        assert!(sm.master_override.is_none());
+        assert_eq!(
+            sm.timed_profile.as_ref().map(|t| t.name.as_str()),
+            Some("movie")
+        );
+        assert_eq!(
+            sm.timed_profile.as_ref().map(|t| t.expires_at),
+            Some(night + Duration::minutes(60))
         );
     }
 

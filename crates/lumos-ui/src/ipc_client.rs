@@ -14,7 +14,8 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
     ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, IPC_PIPE_NAME, LumosCommand,
-    MonitorStatus, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams, UpdateConfigParams,
+    MonitorStatus, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
+    SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -40,6 +41,7 @@ pub enum UiCommand {
     SetOverride(SetOverrideParams),
     SetPause(SetPauseParams),
     ApplyProfile(ApplyProfileParams),
+    SetTimedProfile(SetTimedProfileParams),
     ReturnToAuto,
     ResetOffset,
     UpdateConfig(UpdateConfigParams),
@@ -403,6 +405,9 @@ async fn dispatch_command(
         UiCommand::ApplyProfile(params) => {
             call_status_rpc(rpc_client, LumosCommand::ApplyProfile(params), event_tx).await
         }
+        UiCommand::SetTimedProfile(params) => {
+            call_status_rpc(rpc_client, LumosCommand::SetTimedProfile(params), event_tx).await
+        }
         UiCommand::ReturnToAuto => {
             call_status_rpc(rpc_client, LumosCommand::ReturnToAuto, event_tx).await
         }
@@ -630,6 +635,8 @@ mod tests {
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
+                                timed_profile_name: None,
+                                timed_profile_remaining_secs: None,
                                 extended_gamma_unlocked: true,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
@@ -785,6 +792,8 @@ mod tests {
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
+                                timed_profile_name: None,
+                                timed_profile_remaining_secs: None,
                                 extended_gamma_unlocked: false,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
@@ -810,6 +819,8 @@ mod tests {
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
+                                timed_profile_name: None,
+                                timed_profile_remaining_secs: None,
                                 extended_gamma_unlocked: false,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
