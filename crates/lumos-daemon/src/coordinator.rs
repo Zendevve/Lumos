@@ -14,13 +14,13 @@ use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
     RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
-    UpdateConfigParams,
+    SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::state::{
     DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, ResolvedMonitorState,
-    StateMachine, TargetDisplayState,
+    StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES, TargetDisplayState,
 };
 use lumos_display::guard::{HardwareWriteStatus, utc_now};
 use lumos_display::mhc2::{CustomMhc2Key, QuantizedMhc2Key};
@@ -127,6 +127,7 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::SetOverride(_) => "set_override",
         LumosCommand::SetPause(_) => "set_pause",
         LumosCommand::ApplyProfile(_) => "apply_profile",
+        LumosCommand::SetTimedProfile(_) => "set_timed_profile",
         LumosCommand::ReturnToAuto => "return_to_auto",
         LumosCommand::ResetOffset => "reset_offset",
         LumosCommand::UpdateConfig(_) => "update_config",
@@ -570,6 +571,7 @@ impl Coordinator {
                 OverrideSource::ManualInteractive
                     | OverrideSource::MonitorIndependent
                     | OverrideSource::ManualProfile { .. }
+                    | OverrideSource::TimedProfile { .. }
             );
             // Block-DDC (#49): a commit debounced before the block was enabled is dropped.
             let block_ddcci = self
@@ -977,6 +979,7 @@ impl Coordinator {
                             resolved.source,
                             OverrideSource::ManualInteractive
                                 | OverrideSource::ManualProfile { .. }
+                                | OverrideSource::TimedProfile { .. }
                         ) && let Some(pct) = resolved.target.hw_brightness
                         {
                             self.monitors[idx].pending_hw_commit = None;
@@ -1796,6 +1799,7 @@ impl Coordinator {
             LumosCommand::SetOverride(params) => self.rpc_set_override(params),
             LumosCommand::SetPause(params) => self.rpc_set_pause(params),
             LumosCommand::ApplyProfile(params) => self.rpc_apply_profile(params),
+            LumosCommand::SetTimedProfile(params) => self.rpc_set_timed_profile(params),
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
             LumosCommand::ResetOffset => self.rpc_reset_offset(),
             LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
@@ -1972,6 +1976,48 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
+    /// Timed profile activation (#58): validates minutes/profile, delegates
+    /// to the core setter (absolute floor), then reconciles like a manual
+    /// profile activation. Runtime-only — never persisted to config.
+    fn rpc_set_timed_profile(&mut self, params: SetTimedProfileParams) -> Result<Value, RpcError> {
+        if !(TIMED_PROFILE_MIN_MINUTES..=TIMED_PROFILE_MAX_MINUTES).contains(&params.minutes) {
+            return Err(invalid_params(format!(
+                "minutes ({}) must be within {TIMED_PROFILE_MIN_MINUTES}..={TIMED_PROFILE_MAX_MINUTES}",
+                params.minutes
+            )));
+        }
+        let Some(prof) = self.config.resolve_profile(&params.name) else {
+            return Err(invalid_params(format!("unknown profile '{}'", params.name)));
+        };
+        let interactive = if prof.hardware_brightness.is_some() {
+            InteractiveHwMode::MasterCommit
+        } else {
+            InteractiveHwMode::None
+        };
+        let gain_interactive = prof.hardware_rgb_gain.is_some();
+
+        let now = utc_now();
+        if !self.state_machine.set_timed_profile(
+            &self.config,
+            params.name.clone(),
+            params.minutes,
+            now,
+        ) {
+            warn!(
+                profile = %params.name,
+                minutes = params.minutes,
+                "Timed profile activation rejected by state machine; no-op"
+            );
+            return Err(invalid_params(format!(
+                "unknown profile '{}' or minutes out of range",
+                params.name
+            )));
+        }
+        self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
     fn rpc_return_to_auto(&mut self) -> Result<Value, RpcError> {
         self.schedule_preview_at = None;
         let gain_interactive = self
@@ -2060,6 +2106,14 @@ impl Coordinator {
             && new_cfg.resolve_profile(active).is_none()
         {
             self.state_machine.active_profile = None;
+        }
+
+        // A deleted/renamed timed-profile target must not resurrect (#58,
+        // mirroring the active_profile stale-name guard above).
+        if let Some(timed) = &self.state_machine.timed_profile
+            && new_cfg.resolve_profile(&timed.name).is_none()
+        {
+            self.state_machine.timed_profile = None;
         }
 
         self.config = new_cfg;
@@ -2156,6 +2210,10 @@ impl Coordinator {
             OverrideSource::SystemExit
         } else if self.state_machine.pause.is_some() {
             OverrideSource::ManualPause
+        } else if let Some(timed) = &self.state_machine.timed_profile {
+            OverrideSource::TimedProfile {
+                name: timed.name.clone(),
+            }
         } else if let Some(prof) = &self.state_machine.active_profile {
             OverrideSource::ManualProfile { name: prof.clone() }
         } else if self.state_machine.master_override.is_some() {
@@ -2168,6 +2226,16 @@ impl Coordinator {
             p.expires_at
                 .map(|exp| u64::try_from((exp - now).num_seconds().max(0)).unwrap_or(0))
         });
+        let timed_profile_name = self
+            .state_machine
+            .timed_profile
+            .as_ref()
+            .map(|t| t.name.clone());
+        let timed_profile_remaining_secs = self
+            .state_machine
+            .timed_profile
+            .as_ref()
+            .map(|t| u64::try_from((t.expires_at - now).num_seconds().max(0)).unwrap_or(0));
 
         DaemonStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2175,6 +2243,8 @@ impl Coordinator {
             solar_phase: self.last_schedule_eval.phase,
             next_event: self.last_schedule_eval.next_event.clone(),
             pause_remaining_secs,
+            timed_profile_name,
+            timed_profile_remaining_secs,
             extended_gamma_unlocked: self.hw_runner.backend().is_extended_gamma_unlocked(),
             hdr_profiles_installed: self.hw_runner.backend().are_hdr_profiles_installed(),
             hotkey_errors: self.hotkey_errors.clone(),
@@ -2191,6 +2261,7 @@ impl Coordinator {
             .as_ref()
             .map_or(PauseMode::None, |p| p.mode);
         let is_manual_override = self.state_machine.active_profile.is_some()
+            || self.state_machine.timed_profile.is_some()
             || self.state_machine.master_override.is_some()
             || !self.state_machine.monitor_overrides.is_empty();
 
@@ -2221,7 +2292,12 @@ impl Coordinator {
             pause_mode,
             is_manual_override,
             pinned_profiles: self.config.pinned_profile_names(),
-            active_profile: self.state_machine.active_profile.clone(),
+            active_profile: self.state_machine.active_profile.clone().or_else(|| {
+                self.state_machine
+                    .timed_profile
+                    .as_ref()
+                    .map(|t| t.name.clone())
+            }),
         }
     }
 
@@ -2452,6 +2528,112 @@ mod tests {
             .await
             .unwrap();
         reply_rx.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_set_timed_profile_validates_activates_and_cancels() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_timed_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // Unknown profile and out-of-range minutes error without mutation.
+        for params in [
+            SetTimedProfileParams {
+                name: "nonexistent".to_string(),
+                minutes: 30,
+            },
+            SetTimedProfileParams {
+                name: "movie".to_string(),
+                minutes: 0,
+            },
+            SetTimedProfileParams {
+                name: "movie".to_string(),
+                minutes: 1441,
+            },
+        ] {
+            let err = call_rpc(&rpc_tx, LumosCommand::SetTimedProfile(params))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RPC_INVALID_PARAMS);
+        }
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        assert_eq!(status["timed_profile_name"], serde_json::Value::Null);
+
+        // Valid activation surfaces in status with a bounded countdown.
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetTimedProfile(SetTimedProfileParams {
+                name: "movie".to_string(),
+                minutes: 30,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["timed_profile_name"], "movie");
+        let remaining = status["timed_profile_remaining_secs"].as_u64().unwrap();
+        assert!((1..=1800).contains(&remaining), "remaining={remaining}");
+        assert_eq!(status["active_source"]["timed_profile"]["name"], "movie");
+
+        // Manual profile activation cancels the timed profile.
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "warm".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["timed_profile_name"], serde_json::Value::Null);
+
+        // Return to Auto cancels a fresh timed activation.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetTimedProfile(SetTimedProfileParams {
+                name: "movie".to_string(),
+                minutes: 30,
+            }),
+        )
+        .await
+        .unwrap();
+        let status = call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        assert_eq!(status["timed_profile_name"], serde_json::Value::Null);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

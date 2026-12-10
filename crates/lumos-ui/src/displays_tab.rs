@@ -379,7 +379,8 @@ pub fn monitor_supports_extended_gamma(
 
 fn extract_active_profile_from_source(source: &lumos_core::state::OverrideSource) -> Option<&str> {
     match source {
-        lumos_core::state::OverrideSource::ManualProfile { name } => Some(name),
+        lumos_core::state::OverrideSource::ManualProfile { name }
+        | lumos_core::state::OverrideSource::TimedProfile { name } => Some(name),
         lumos_core::state::OverrideSource::AppRule {
             profile_name: Some(name),
             ..
@@ -2697,6 +2698,8 @@ mod tests {
             solar_phase: SolarPhase::Night,
             next_event: None,
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: hdr_installed,
             hotkey_errors: BTreeMap::new(),

@@ -58,7 +58,7 @@ use crate::logic::{
     monitor_display_name_for, normalize_hhmm, parse_coordinates, remove_app_rule,
     resolve_brightness_for_target, resolve_color_temp_control,
     resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
-    upsert_app_rule, visible_monitors,
+    timed_profile_label, upsert_app_rule, visible_monitors,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -1314,6 +1314,36 @@ impl LumosFlyoutView {
             )
     }
 
+    /// Display-only timed-profile countdown chip (#58, ADR-0008: no Flyout motion).
+    fn render_timed_profile_chip(&self, label: &str) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Timed profile active"),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme::text_primary())
+                            .child(SharedString::from(label.to_owned())),
+                    ),
+            )
+    }
+
     fn render_reset_offset_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (chip_style, chip_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
         div()
@@ -2027,6 +2057,12 @@ impl Render for LumosFlyoutView {
                                     cx,
                                 ))
                                 .child(self.render_presets_row(status.as_ref(), cx))
+                                .when_some(
+                                    status.as_ref().and_then(timed_profile_label),
+                                    |this, label| {
+                                        this.child(self.render_timed_profile_chip(&label))
+                                    },
+                                )
                                 .when(status.as_ref().is_some_and(manual_offset_active), |this| {
                                     this.child(self.render_reset_offset_chip(cx))
                                 }),

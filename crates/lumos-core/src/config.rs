@@ -15,8 +15,23 @@ use thiserror::Error;
 /// Current configuration schema version supported by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-/// Canonical built-in Preset Profile names supported by Lumos.
-pub const BUILTIN_PROFILE_NAMES: [&str; 5] = ["warm", "reading", "darkroom", "movie", "neutral"];
+/// Canonical built-in Preset Profile names supported by Lumos, in canonical
+/// (cycling/catalog) order: the original five first, then the lighting-type
+/// built-ins (`ember` through `sunlight`) in ascending Kelvin order.
+pub const BUILTIN_PROFILE_NAMES: [&str; 12] = [
+    "warm",
+    "reading",
+    "darkroom",
+    "movie",
+    "neutral",
+    "ember",
+    "candle",
+    "warm_incandescent",
+    "incandescent",
+    "halogen",
+    "fluorescent",
+    "sunlight",
+];
 
 /// Minimum allowed per-monitor color temperature calibration offset in Kelvin.
 pub const MIN_KELVIN_OFFSET: i32 = -2000;
@@ -487,7 +502,7 @@ fn default_software_brightness() -> u8 {
     100
 }
 
-/// Returns the canonical built-in preset name (`warm`, `reading`, `darkroom`, `movie`, `neutral`)
+/// Returns the canonical built-in preset name (see [`BUILTIN_PROFILE_NAMES`])
 /// if `name` matches a built-in Preset Profile or its legacy alias (`color_accurate_neutral`).
 #[must_use]
 pub fn canonical_builtin_profile_name(name: &str) -> Option<&'static str> {
@@ -498,6 +513,13 @@ pub fn canonical_builtin_profile_name(name: &str) -> Option<&'static str> {
         "darkroom" => Some("darkroom"),
         "movie" => Some("movie"),
         "neutral" | "color_accurate_neutral" => Some("neutral"),
+        "ember" => Some("ember"),
+        "candle" => Some("candle"),
+        "warm_incandescent" => Some("warm_incandescent"),
+        "incandescent" => Some("incandescent"),
+        "halogen" => Some("halogen"),
+        "fluorescent" => Some("fluorescent"),
+        "sunlight" => Some("sunlight"),
         _ => None,
     }
 }
@@ -546,7 +568,29 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_rgb_gain: None,
             pinned_to_tray: false,
         }),
+        // Lighting-type built-ins (#57): kelvin-only, software brightness
+        // 100, with no hardware brightness, tint, or gain.
+        "ember" => Some(kelvin_only_profile(1200)),
+        "candle" => Some(kelvin_only_profile(1900)),
+        "warm_incandescent" => Some(kelvin_only_profile(2300)),
+        "incandescent" => Some(kelvin_only_profile(2700)),
+        "halogen" => Some(kelvin_only_profile(3400)),
+        "fluorescent" => Some(kelvin_only_profile(4200)),
+        "sunlight" => Some(kelvin_only_profile(5500)),
         _ => None,
+    }
+}
+
+/// Kelvin-only Preset Profile at full Software Brightness with no Hardware
+/// Brightness, Custom Tint, or Hardware RGB Gain (lighting-type built-ins).
+fn kelvin_only_profile(kelvin: u32) -> ProfileConfig {
+    ProfileConfig {
+        kelvin,
+        software_brightness: 100,
+        hardware_brightness: None,
+        tint_rgb: None,
+        hardware_rgb_gain: None,
+        pinned_to_tray: false,
     }
 }
 
@@ -660,7 +704,7 @@ impl LumosConfig {
     }
 
     /// Resolves a profile by name from user-defined `[profiles]` first,
-    /// falling back to built-in presets (`warm`, `reading`, `darkroom`, `movie`, `neutral`).
+    /// falling back to built-in presets (see [`BUILTIN_PROFILE_NAMES`]).
     pub fn resolve_profile(&self, name: &str) -> Option<ProfileConfig> {
         if let Some(found) = self.profiles.get(name) {
             return Some(found.clone());
@@ -1435,13 +1479,28 @@ backend_override = "overlay"
 
     #[test]
     fn canonical_builtin_defaults_and_override_precedence() {
+        // Canonical order (#57): the original five first (preserving existing
+        // cycling), then the seven lighting-type built-ins in kelvin order.
         assert_eq!(
             BUILTIN_PROFILE_NAMES,
-            ["warm", "reading", "darkroom", "movie", "neutral"]
+            [
+                "warm",
+                "reading",
+                "darkroom",
+                "movie",
+                "neutral",
+                "ember",
+                "candle",
+                "warm_incandescent",
+                "incandescent",
+                "halogen",
+                "fluorescent",
+                "sunlight"
+            ]
         );
 
         let defaults = default_builtin_profiles();
-        assert_eq!(defaults.len(), 5);
+        assert_eq!(defaults.len(), 12);
         assert_eq!(
             default_builtin_profile("warm"),
             Some(ProfileConfig {
@@ -1490,6 +1549,40 @@ backend_override = "overlay"
             default_builtin_profile(" color_accurate_neutral "),
             default_builtin_profile("neutral")
         );
+
+        // Lighting-type built-ins (#57): kelvin-only at software brightness
+        // 100, with no hardware brightness, tint, or gain.
+        for (name, kelvin) in [
+            ("ember", 1200),
+            ("candle", 1900),
+            ("warm_incandescent", 2300),
+            ("incandescent", 2700),
+            ("halogen", 3400),
+            ("fluorescent", 4200),
+            ("sunlight", 5500),
+        ] {
+            assert_eq!(
+                default_builtin_profile(name),
+                Some(ProfileConfig {
+                    kelvin,
+                    software_brightness: 100,
+                    hardware_brightness: None,
+                    tint_rgb: None,
+                    hardware_rgb_gain: None,
+                    pinned_to_tray: false,
+                }),
+                "lighting-type built-in {name}"
+            );
+            assert_eq!(
+                canonical_builtin_profile_name(&format!(" {name} ")),
+                Some(name),
+                "canonical lighting-type built-in {name}"
+            );
+        }
+        assert_eq!(
+            default_builtin_profile("SUNLIGHT"),
+            default_builtin_profile("sunlight")
+        );
         assert_eq!(default_builtin_profile("unknown_custom"), None);
         assert_eq!(
             canonical_builtin_profile_name("color_accurate_neutral"),
@@ -1514,6 +1607,22 @@ backend_override = "overlay"
             cfg.resolve_profile("color_accurate_neutral"),
             Some(custom_neutral)
         );
+
+        // Lighting-type built-ins (#57) follow the same override semantics:
+        // a stored `[profiles]` entry wins over the canonical default.
+        let custom_ember = ProfileConfig {
+            kelvin: 1300,
+            software_brightness: 90,
+            hardware_brightness: Some(40),
+            tint_rgb: None,
+            hardware_rgb_gain: None,
+            pinned_to_tray: false,
+        };
+        cfg.profiles
+            .insert("ember".to_string(), custom_ember.clone());
+        assert_eq!(cfg.resolve_profile("EMBER"), Some(custom_ember));
+        assert!(cfg.is_builtin_profile_overridden("ember"));
+        assert!(!cfg.is_builtin_profile_overridden("candle"));
     }
 
     #[test]
@@ -1742,10 +1851,25 @@ brightness_down = "Ctrl+Alt+Left"
         cfg.profiles.insert("zeta".to_string(), prof(3000));
         cfg.profiles.insert("alpha".to_string(), prof(3100));
         cfg.profiles.insert("Warm".to_string(), prof(3200));
+        // Canonical order (#57): all twelve built-ins in
+        // `BUILTIN_PROFILE_NAMES` order, then customs alphabetically.
         assert_eq!(
             cfg.profile_cycle_order(),
             vec![
-                "warm", "reading", "darkroom", "movie", "neutral", "alpha", "zeta"
+                "warm",
+                "reading",
+                "darkroom",
+                "movie",
+                "neutral",
+                "ember",
+                "candle",
+                "warm_incandescent",
+                "incandescent",
+                "halogen",
+                "fluorescent",
+                "sunlight",
+                "alpha",
+                "zeta"
             ]
         );
     }
@@ -1767,8 +1891,14 @@ brightness_down = "Ctrl+Alt+Left"
             cfg.next_profile_in_cycle(Some("Warm")).as_deref(),
             Some("reading")
         );
+        // `#57` extension: cycling continues past `neutral` into the
+        // lighting-type built-ins; the last built-in wraps to customs.
         assert_eq!(
             cfg.next_profile_in_cycle(Some("neutral")).as_deref(),
+            Some("ember")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("Sunlight")).as_deref(),
             Some("alpha")
         );
         assert_eq!(

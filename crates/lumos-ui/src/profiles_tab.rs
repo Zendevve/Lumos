@@ -23,7 +23,9 @@ pub use lumos_core::config_intent::{
     build_restore_all_builtins_patch, build_restore_builtin_profile_patch,
     build_save_profile_patch,
 };
-use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, UpdateConfigParams};
+use lumos_core::ipc::{
+    ApplyProfileParams, DaemonStatus, SetTimedProfileParams, UpdateConfigParams,
+};
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
 
 use serde_json::Value;
@@ -31,8 +33,9 @@ use serde_json::Value;
 use crate::app_state::{CustomMhc2InstallTarget, UacReactivateTarget, UiSharedState};
 use crate::ipc_client::UiCommand;
 use crate::logic::{
-    MAX_KELVIN, MIN_KELVIN, active_app_rule_process, active_profile_name, build_app_rules_patch,
-    build_pause_on_fullscreen_patch, format_profile_display_name, normalize_app_exe,
+    MAX_KELVIN, MIN_KELVIN, TIMED_PROFILE_QUICK_MINUTES, active_app_rule_process,
+    active_profile_name, build_app_rules_patch, build_pause_on_fullscreen_patch,
+    format_profile_display_name, format_short_duration, normalize_app_exe, parse_timed_minutes,
     remove_app_rule,
 };
 use crate::{icon_surface_variant, pill_button_variant, theme};
@@ -510,6 +513,8 @@ pub(crate) struct ProfilesTabState {
     tint_g_slider: Entity<SliderState>,
     tint_b_slider: Entity<SliderState>,
     app_rule_input: Entity<InputState>,
+    timed_minutes_input: Entity<InputState>,
+    timed_for_profile: Option<String>,
     pending_rule_target: AppRuleTarget,
     expanded_rule_exe: Option<String>,
     feedback: Option<(String, bool)>,
@@ -565,6 +570,7 @@ impl ProfilesTabState {
         });
         let app_rule_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("app.exe (e.g. Code.exe)"));
+        let timed_minutes_input = cx.new(|cx| InputState::new(window, cx).placeholder("Minutes"));
 
         let mut subs = Vec::new();
 
@@ -587,6 +593,15 @@ impl ProfilesTabState {
             },
         ));
 
+        subs.push(cx.subscribe_in(
+            &timed_minutes_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    Self::start_timed_from_custom(this, cx);
+                }
+            },
+        ));
         subs.push(cx.subscribe_in(
             &kelvin_slider,
             window,
@@ -665,6 +680,8 @@ impl ProfilesTabState {
                 tint_g_slider,
                 tint_b_slider,
                 app_rule_input,
+                timed_minutes_input,
+                timed_for_profile: None,
                 pending_rule_target: AppRuleTarget::Pause,
                 expanded_rule_exe: None,
                 feedback: None,
@@ -681,6 +698,11 @@ impl ProfilesTabState {
         self.name_input.read(cx).focus_handle(cx).is_focused(window)
             || self
                 .app_rule_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .timed_minutes_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -920,6 +942,72 @@ impl ProfilesTabState {
         host.shared_state()
             .read(cx)
             .send_ipc(UiCommand::UpdateConfig(UpdateConfigParams { patch }));
+        cx.notify();
+    }
+
+    /// Starts a timed activation (#58) for `name` lasting `minutes` (#58
+    /// quick chips / custom). Validation failures surface as tab feedback
+    /// without sending IPC.
+    fn start_timed_profile<V: ProfilesTabHost>(
+        host: &mut V,
+        name: &str,
+        minutes: u32,
+        cx: &mut Context<V>,
+    ) {
+        match parse_timed_minutes(&minutes.to_string()) {
+            Ok(m) => {
+                host.shared_state()
+                    .read(cx)
+                    .send_ipc(UiCommand::SetTimedProfile(SetTimedProfileParams {
+                        name: name.to_owned(),
+                        minutes: m,
+                    }));
+                host.profiles_tab_mut().set_feedback(
+                    format!(
+                        "{} timed for {}.",
+                        format_profile_display_name(name),
+                        format_short_duration(u64::from(m) * 60)
+                    ),
+                    false,
+                );
+            }
+            Err(err) => host.profiles_tab_mut().set_feedback(err, true),
+        }
+        cx.notify();
+    }
+
+    /// Starts a timed activation from the per-row custom-minutes input (#58).
+    fn start_timed_from_custom<V: ProfilesTabHost>(host: &mut V, cx: &mut Context<V>) {
+        let (Some(name), raw) = (
+            host.profiles_tab().timed_for_profile.clone(),
+            host.profiles_tab()
+                .timed_minutes_input
+                .read(cx)
+                .value()
+                .to_string(),
+        ) else {
+            return;
+        };
+        match parse_timed_minutes(&raw) {
+            Ok(m) => Self::start_timed_profile(host, &name, m, cx),
+            Err(err) => {
+                host.profiles_tab_mut().set_feedback(err, true);
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_timed_row<V: ProfilesTabHost>(host: &mut V, name: &str, cx: &mut Context<V>) {
+        let tab = host.profiles_tab_mut();
+        tab.timed_for_profile = if tab
+            .timed_for_profile
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        {
+            None
+        } else {
+            Some(name.to_owned())
+        };
         cx.notify();
     }
 
@@ -1213,6 +1301,7 @@ impl ProfilesTabState {
             .enumerate()
             .map(|(idx, item)| {
                 let item_for_apply = item.name.clone();
+                let item_for_timed_row = item.name.clone();
                 let item_for_pin = item.name.clone();
                 let item_active = item.is_active;
                 let item_for_edit = item.clone();
@@ -1260,7 +1349,17 @@ impl ProfilesTabState {
                     pill_button_variant(editing_this, Some(theme::accent_cool()), cx);
                 let (restore_style, restore_border) =
                     pill_button_variant(false, Some(theme::accent_warm()), cx);
+                let (timed_style, timed_border) =
+                    pill_button_variant(false, Some(theme::accent_cool()), cx);
                 let (del_style, del_border) = icon_surface_variant(false, cx);
+                let timed_expanded = self
+                    .timed_for_profile
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&item.name));
+                let item_for_timed_chip: Vec<String> = TIMED_PROFILE_QUICK_MINUTES
+                    .iter()
+                    .map(|_| item.name.clone())
+                    .collect();
                 let has_refs = !item.referencing_apps.is_empty();
 
                 div()
@@ -1343,7 +1442,57 @@ impl ProfilesTabState {
                                     .text_color(theme::text_muted())
                                     .truncate()
                                     .child(SharedString::from(summary)),
-                            ),
+                            )
+                            .when(timed_expanded, |this| {
+                                let chips: Vec<_> = TIMED_PROFILE_QUICK_MINUTES
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(chip_idx, &mins)| {
+                                        let chip_name = item_for_timed_chip[chip_idx].clone();
+                                        let chip_label =
+                                            format_short_duration(u64::from(mins) * 60);
+                                        let (chip_style, chip_border) = pill_button_variant(
+                                            false,
+                                            Some(theme::accent_cool()),
+                                            cx,
+                                        );
+                                        Button::new(format!("prof-timed-chip-{idx}-{chip_idx}"))
+                                            .compact()
+                                            .xsmall()
+                                            .custom(chip_style)
+                                            .border_1()
+                                            .border_color(chip_border)
+                                            .label(chip_label)
+                                            .disabled(status.is_none())
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                Self::start_timed_profile(
+                                                    this, &chip_name, mins, cx,
+                                                );
+                                            }))
+                                    })
+                                    .collect();
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(Input::new(&self.timed_minutes_input).xsmall())
+                                        .child(
+                                            Button::new(("prof-timed-custom", idx))
+                                                .compact()
+                                                .xsmall()
+                                                .custom(timed_style)
+                                                .border_1()
+                                                .border_color(timed_border)
+                                                .label("Start timed")
+                                                .disabled(status.is_none())
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    Self::start_timed_from_custom(this, cx);
+                                                })),
+                                        )
+                                        .children(chips),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1395,6 +1544,19 @@ impl ProfilesTabState {
                                             item_active,
                                             cx,
                                         );
+                                    })),
+                            )
+                            .child(
+                                Button::new(("prof-timed", idx))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(timed_style)
+                                    .border_1()
+                                    .border_color(timed_border)
+                                    .label("Timed")
+                                    .disabled(status.is_none())
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        Self::toggle_timed_row(this, &item_for_timed_row, cx);
                                     })),
                             )
                             .child(
@@ -2471,6 +2633,8 @@ mod tests {
             solar_phase: SolarPhase::Day,
             next_event: None,
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: true,
             hdr_profiles_installed: true,
             hotkey_errors: Default::default(),
@@ -2523,7 +2687,8 @@ mod tests {
             name: "focus_warm".to_owned(),
         });
         let catalog = build_profile_catalog(Some(&cfg), Some(&status));
-        assert_eq!(catalog.len(), 6);
+        // Twelve canonical built-ins (#57) followed by the one custom profile.
+        assert_eq!(catalog.len(), 13);
 
         assert_eq!(catalog[0].name, "warm");
         assert!(catalog[0].is_builtin);
@@ -2535,7 +2700,7 @@ mod tests {
         assert!(catalog[2].is_builtin);
         assert!(!catalog[2].is_overridden);
 
-        let custom = &catalog[5];
+        let custom = &catalog[12];
         assert_eq!(custom.name, "focus_warm");
         assert!(!custom.is_builtin);
         assert!(!custom.is_overridden);
@@ -2831,6 +2996,13 @@ mod tests {
                 AppRuleTarget::Profile("darkroom".to_owned()),
                 AppRuleTarget::Profile("movie".to_owned()),
                 AppRuleTarget::Profile("neutral".to_owned()),
+                AppRuleTarget::Profile("ember".to_owned()),
+                AppRuleTarget::Profile("candle".to_owned()),
+                AppRuleTarget::Profile("warm_incandescent".to_owned()),
+                AppRuleTarget::Profile("incandescent".to_owned()),
+                AppRuleTarget::Profile("halogen".to_owned()),
+                AppRuleTarget::Profile("fluorescent".to_owned()),
+                AppRuleTarget::Profile("sunlight".to_owned()),
                 AppRuleTarget::Profile("focus_warm".to_owned()),
             ]
         );
