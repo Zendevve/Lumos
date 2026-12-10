@@ -845,6 +845,7 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
             ("Active • Sunrise Ramp".to_owned(), StatusTone::ActiveCool)
         }
         SolarPhase::Static => ("Active • Static".to_owned(), StatusTone::ActiveCool),
+        SolarPhase::Bedtime => ("Active • Bedtime".to_owned(), StatusTone::ActiveWarm),
     }
 }
 
@@ -859,6 +860,7 @@ pub fn format_solar_phase_label(phase: SolarPhase) -> &'static str {
         SolarPhase::PolarDay => "Polar Day",
         SolarPhase::PolarNight => "Polar Night",
         SolarPhase::Static => "Static",
+        SolarPhase::Bedtime => "Bedtime",
     }
 }
 
