@@ -21,6 +21,10 @@ pub use lumos_core::config_intent::{
     build_manual_times_patch, build_monitor_sync_patch, build_pause_on_fullscreen_patch,
     build_schedule_mode_patch, remove_app_rule, upsert_app_rule,
 };
+pub use lumos_core::coordinates::{
+    CoordinateKind, CoordinateParseError, build_map_search_url,
+    parse_latitude as parse_latitude_field, parse_longitude as parse_longitude_field,
+};
 pub const MIN_KELVIN: u16 = 1000;
 pub const MAX_KELVIN: u16 = 10000;
 pub const HARDWARE_DEBOUNCE_MS: u64 = lumos_core::state::EEPROM_SLIDER_DEBOUNCE_MS_FLOOR;
@@ -1202,23 +1206,19 @@ pub fn build_brightness_override(
 }
 
 /// Validates and parses latitude and longitude strings.
+///
+/// Delegates to the pure core parser (#55): signed decimal and suffixed
+/// (`41.25°N`, `120.9762°W`) forms, degree symbol tolerated.
 pub fn parse_coordinates(lat_str: &str, lon_str: &str) -> Result<(f64, f64), String> {
-    let lat: f64 = lat_str
-        .trim()
-        .parse()
-        .map_err(|_| "Latitude must be a number (-90 to 90)".to_owned())?;
-    let lon: f64 = lon_str
-        .trim()
-        .parse()
-        .map_err(|_| "Longitude must be a number (-180 to 180)".to_owned())?;
+    lumos_core::coordinates::parse_coordinates(lat_str, lon_str).map_err(|err| err.to_string())
+}
 
-    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
-        return Err("Latitude must be between -90 and 90".to_owned());
-    }
-    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
-        return Err("Longitude must be between -180 and 180".to_owned());
-    }
-    Ok((lat, lon))
+/// Builds the browser map-search URL for a typed place query (#55).
+/// The URL is handed to the OS browser via `cx.open_url`; Lumos itself
+/// makes no network call for this.
+#[must_use]
+pub fn build_place_search_url(query: &str) -> Option<String> {
+    lumos_core::coordinates::build_map_search_url(query)
 }
 
 /// Validates `HH:MM` 24-hour clock strings.
@@ -1759,6 +1759,24 @@ mod tests {
         assert_eq!(rules[0].action, AppRuleAction::Profile);
         assert_eq!(rules[0].profile_name.as_deref(), Some("neutral"));
         assert!(remove_app_rule(&rules, "photoshop.exe").is_empty());
+    }
+
+    #[test]
+    fn friendly_coordinate_entry_delegates_to_core_parser() {
+        // Suffixed/degree forms accepted through the UI seam (#55).
+        assert_eq!(
+            parse_coordinates("41.25°N", "120.9762°W"),
+            Ok((41.25, -120.9762))
+        );
+        assert_eq!(parse_latitude_field(" 33.86°S "), Ok(-33.86));
+        assert_eq!(parse_longitude_field("151.21°E"), Ok(151.21));
+        assert!(parse_latitude_field("95").is_err());
+        assert!(parse_longitude_field("-180.5").is_err());
+        assert_eq!(
+            build_place_search_url("Paris"),
+            Some("https://www.openstreetmap.org/search?query=Paris".to_owned())
+        );
+        assert_eq!(build_place_search_url("  "), None);
     }
 
     #[test]
