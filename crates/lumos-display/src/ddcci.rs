@@ -329,6 +329,19 @@ enum DdcWorkerMsg {
         target_index: usize,
         reply: SyncSender<Result<(), DisplayError>>,
     },
+    ReadVcpFeature {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        reply: SyncSender<Result<u32, DisplayError>>,
+    },
+    SetVcpFeature {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        value: u8,
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
     Shutdown,
 }
 
@@ -432,6 +445,40 @@ impl DdcCiWorker {
         })?
     }
 
+    /// Reads one raw VCP feature value on the DDC worker thread (#66).
+    /// Callers must capability-gate (`reports_code`) before queueing.
+    pub fn read_vcp_feature(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+    ) -> Result<u32, DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::ReadVcpFeature {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            reply,
+        })?
+    }
+
+    /// Writes one discrete VCP feature value on the DDC worker thread
+    /// (#66). Callers must capability- and value-gate before queueing.
+    pub fn set_vcp_feature(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+        value: u8,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetVcpFeature {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            value,
+            reply,
+        })?
+    }
+
     pub fn set_brightness(
         &self,
         device_name: &str,
@@ -520,6 +567,23 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
                 reply,
             } => {
                 let _ = reply.send(set_power_off_blocking(&device_name, target_index));
+            }
+            DdcWorkerMsg::ReadVcpFeature {
+                device_name,
+                target_index,
+                code,
+                reply,
+            } => {
+                let _ = reply.send(read_vcp_blocking(&device_name, target_index, code));
+            }
+            DdcWorkerMsg::SetVcpFeature {
+                device_name,
+                target_index,
+                code,
+                value,
+                reply,
+            } => {
+                let _ = reply.send(set_vcp_blocking(&device_name, target_index, code, value));
             }
             DdcWorkerMsg::Shutdown => break,
         }
@@ -689,6 +753,58 @@ fn set_power_off_blocking(device_name: &str, target_index: usize) -> Result<(), 
     if ok == 0 {
         return Err(DisplayError::BackendFailure(format!(
             "SetVCPFeature(0xE1) failed for '{device_name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn read_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+) -> Result<u32, DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let mut current = 0u32;
+    let mut maximum = 0u32;
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`; out
+    // pointers target stack storage for the call duration.
+    let ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut current, Some(&mut maximum))
+    };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x{code:02X}) failed for '{device_name}'"
+        )));
+    }
+    Ok(current)
+}
+
+fn set_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+    value: u8,
+) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let ok = unsafe { SetVCPFeature(handle, code, u32::from(value)) };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
         )));
     }
     Ok(())

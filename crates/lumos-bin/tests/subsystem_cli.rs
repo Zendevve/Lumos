@@ -988,6 +988,8 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         override_source: OverrideSource::Scheduled,
         rgb_gain_capabilities: None,
         ddc_capabilities: None,
+        input_source: None,
+        color_preset: None,
         active_backend: ColorBackendKind::Mhc2,
         hidden: false,
         connection_type: String::new(),

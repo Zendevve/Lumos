@@ -15,9 +15,10 @@ use lumos_core::config::{
 };
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
-    LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
-    RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
-    SetTimedProfileParams, UpdateConfigParams,
+    GetDiscreteVcpResponse, LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus,
+    PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetDiscreteVcpResponse,
+    SetOverrideParams, SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams,
+    UpdateConfigParams,
 };
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
@@ -27,7 +28,7 @@ use lumos_core::state::{
 };
 use lumos_display::guard::{HardwareWriteStatus, utc_now};
 use lumos_display::mhc2::{CustomMhc2Key, QuantizedMhc2Key};
-use lumos_display::{DisplayBackend, DisplayCommand, MonitorId, MonitorInfo};
+use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
 use lumos_win32::host::{Win32Control, Win32Event, Win32HostHandle};
 use lumos_win32::hotkey::HotkeyAction;
 use lumos_win32::pipe::IncomingRpc;
@@ -41,7 +42,8 @@ use tracing::{debug, info, warn};
 
 use crate::DaemonOptions;
 use crate::hardware::{
-    HardwareRunner, HwWriteOutcome, PowerOffOutcome, RgbGainWorkerOutcome, WatchdogFinding,
+    DiscreteVcpKind, DiscreteWorkerOutcome, HardwareRunner, HwWriteOutcome, PowerOffOutcome,
+    RgbGainWorkerOutcome, WatchdogFinding,
 };
 use crate::patch::apply_config_patch;
 
@@ -143,6 +145,10 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::Shutdown => "shutdown",
         LumosCommand::GetDiagnostics => "get_diagnostics",
         LumosCommand::Rescan => "rescan",
+        LumosCommand::GetInputSource(_) => "get_input_source",
+        LumosCommand::SetInputSource(_) => "set_input_source",
+        LumosCommand::GetColorPreset(_) => "get_color_preset",
+        LumosCommand::SetColorPreset(_) => "set_color_preset",
     }
 }
 
@@ -209,6 +215,10 @@ struct MonitorRuntime {
     pending_rgb_gain: Option<PendingRgbGain>,
     in_flight_rgb_gain: Option<(u64, RgbGainPercent)>,
     in_flight_power_off: Option<u64>,
+    /// Last-known discrete panel values (#66), refreshed only by
+    /// successful one-shot reads/writes through Lumos.
+    current_input_source: Option<u8>,
+    current_color_preset: Option<u8>,
 }
 
 impl MonitorRuntime {
@@ -235,6 +245,8 @@ impl MonitorRuntime {
             pending_rgb_gain: None,
             in_flight_rgb_gain: None,
             in_flight_power_off: None,
+            current_input_source: None,
+            current_color_preset: None,
         }
     }
 }
@@ -249,6 +261,7 @@ pub(crate) struct Coordinator {
     hw_outcome_rx: mpsc::UnboundedReceiver<HwWriteOutcome>,
     rgb_gain_outcome_rx: mpsc::UnboundedReceiver<RgbGainWorkerOutcome>,
     power_off_outcome_rx: mpsc::UnboundedReceiver<PowerOffOutcome>,
+    discrete_outcome_rx: mpsc::UnboundedReceiver<DiscreteWorkerOutcome>,
     monitor_power_off_signal: Arc<dyn Fn() + Send + Sync>,
     next_hw_seq: u64,
     win32_host: Option<Win32HostHandle>,
@@ -288,11 +301,13 @@ impl Coordinator {
         let (hw_outcome_tx, hw_outcome_rx) = mpsc::unbounded_channel();
         let (rgb_gain_outcome_tx, rgb_gain_outcome_rx) = mpsc::unbounded_channel();
         let (power_off_outcome_tx, power_off_outcome_rx) = mpsc::unbounded_channel();
+        let (discrete_outcome_tx, discrete_outcome_rx) = mpsc::unbounded_channel();
         let hw_runner = HardwareRunner::spawn(
             backend,
             hw_outcome_tx,
             rgb_gain_outcome_tx,
             power_off_outcome_tx,
+            discrete_outcome_tx,
         );
         let monitor_power_off_signal = options
             .monitor_power_off_signal
@@ -329,6 +344,7 @@ impl Coordinator {
             hw_outcome_rx,
             rgb_gain_outcome_rx,
             power_off_outcome_rx,
+            discrete_outcome_rx,
             monitor_power_off_signal,
             next_hw_seq: 1,
             win32_host,
@@ -399,6 +415,9 @@ impl Coordinator {
                 }
                 Some(outcome) = self.power_off_outcome_rx.recv() => {
                     self.handle_power_off_outcome(outcome);
+                }
+                Some(outcome) = self.discrete_outcome_rx.recv() => {
+                    self.handle_discrete_outcome(outcome);
                 }
                 Some(ev) = self.win32_rx.recv() => {
                     self.handle_win32_event(ev).await;
@@ -1596,6 +1615,85 @@ impl Coordinator {
         }
     }
 
+    /// Mirrors successful discrete reads/writes (#66) into runtime
+    /// current values, which `MonitorStatus` publishes. The awaiting RPC
+    /// handler already updated its own reply; this keeps status
+    /// broadcasts consistent for every observer.
+    fn handle_discrete_outcome(&mut self, outcome: DiscreteWorkerOutcome) {
+        match outcome {
+            DiscreteWorkerOutcome::Read {
+                monitor_id,
+                kind,
+                result,
+            } => match result {
+                Ok(value) => {
+                    if let Some(mon) = self.monitors.iter_mut().find(|m| m.info.id == monitor_id) {
+                        match kind {
+                            DiscreteVcpKind::InputSource => {
+                                mon.current_input_source = Some(value);
+                            }
+                            DiscreteVcpKind::ColorPreset => {
+                                mon.current_color_preset = Some(value);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    debug!(
+                        monitor_id = %monitor_id.0,
+                        kind = kind.label(),
+                        error = %err,
+                        "Discrete VCP read failed"
+                    );
+                }
+            },
+            DiscreteWorkerOutcome::Write {
+                monitor_id,
+                kind,
+                requested_value,
+                result,
+                ..
+            } => match result {
+                Ok(HardwareWriteStatus::Written { attempts }) => {
+                    debug!(
+                        monitor_id = %monitor_id.0,
+                        kind = kind.label(),
+                        value = format!("0x{requested_value:02X}"),
+                        attempts,
+                        "Committed discrete VCP write"
+                    );
+                    if let Some(mon) = self.monitors.iter_mut().find(|m| m.info.id == monitor_id) {
+                        match kind {
+                            DiscreteVcpKind::InputSource => {
+                                mon.current_input_source = Some(requested_value);
+                            }
+                            DiscreteVcpKind::ColorPreset => {
+                                mon.current_color_preset = Some(requested_value);
+                            }
+                        }
+                    }
+                }
+                Ok(HardwareWriteStatus::SkippedByGuard) => {
+                    debug!(
+                        monitor_id = %monitor_id.0,
+                        kind = kind.label(),
+                        value = format!("0x{requested_value:02X}"),
+                        "Discrete VCP write skipped by EEPROM guard"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        monitor_id = %monitor_id.0,
+                        kind = kind.label(),
+                        value = format!("0x{requested_value:02X}"),
+                        error = %err,
+                        "Discrete VCP write failed"
+                    );
+                }
+            },
+        }
+    }
+
     fn handle_tray_action(&mut self, action: TrayAction) {
         // Mutating tray arms exit any preview via `clear_schedule_preview`
         // (which reconciles the restore immediately); OpenUi/OpenDashboard
@@ -1966,6 +2064,30 @@ impl Coordinator {
             LumosCommand::SetSchedulePreview(params) => self.rpc_set_schedule_preview(params),
             LumosCommand::ClearSchedulePreview => self.rpc_clear_schedule_preview(),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
+            LumosCommand::GetInputSource(params) => {
+                self.rpc_get_discrete(DiscreteVcpKind::InputSource, &params.monitor_id)
+                    .await
+            }
+            LumosCommand::SetInputSource(params) => {
+                self.rpc_set_discrete(
+                    DiscreteVcpKind::InputSource,
+                    &params.monitor_id,
+                    params.value,
+                )
+                .await
+            }
+            LumosCommand::GetColorPreset(params) => {
+                self.rpc_get_discrete(DiscreteVcpKind::ColorPreset, &params.monitor_id)
+                    .await
+            }
+            LumosCommand::SetColorPreset(params) => {
+                self.rpc_set_discrete(
+                    DiscreteVcpKind::ColorPreset,
+                    &params.monitor_id,
+                    params.value,
+                )
+                .await
+            }
             LumosCommand::GetDiagnostics => self.rpc_get_diagnostics().await,
             LumosCommand::Rescan => {
                 // Existing topology refresh path only (#48): no new probe path.
@@ -2013,6 +2135,161 @@ impl Coordinator {
             data: None,
         })?;
         serde_json::to_value(&report).map_err(internal_err)
+    }
+
+    /// Validates a discrete-verb target (#66) before any hardware access:
+    /// unknown monitors, Block-DDC monitors, and (when capabilities have
+    /// probed) unreported codes / unenumerated set values all fail here
+    /// with zero writes. When capabilities have not probed yet, the
+    /// backend re-checks on the worker and its `Unsupported` maps to the
+    /// same class of error. Returns the monitor index and the
+    /// caps-enumerated valid values (empty when unprobed/bare).
+    fn validate_discrete_target(
+        &self,
+        kind: DiscreteVcpKind,
+        monitor_id: &str,
+        set_value: Option<u8>,
+    ) -> Result<(usize, Vec<u8>), RpcError> {
+        let Some(idx) = self.monitors.iter().position(|m| m.info.id.0 == monitor_id) else {
+            return Err(invalid_params(format!("unknown monitor_id '{monitor_id}'")));
+        };
+        if self.config.monitor_block_ddcci(monitor_id) {
+            return Err(invalid_params(format!(
+                "DDC/CI is blocked for monitor '{monitor_id}'; {} switching is disabled",
+                kind.label()
+            )));
+        }
+        let mut valid_values = Vec::new();
+        if let Some(caps) = &self.monitors[idx].ddc_capabilities {
+            if !caps.reports_code(kind.code()) {
+                return Err(invalid_params(format!(
+                    "monitor '{monitor_id}' does not report {} (0x{:02X}) in its DDC/CI capabilities",
+                    kind.label(),
+                    kind.code()
+                )));
+            }
+            valid_values = match kind {
+                DiscreteVcpKind::InputSource => caps.input_sources.clone(),
+                DiscreteVcpKind::ColorPreset => caps.color_presets.clone(),
+            };
+            if let Some(value) = set_value
+                && !valid_values.contains(&value)
+            {
+                let listed = valid_values
+                    .iter()
+                    .map(|v| format!("0x{v:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(invalid_params(format!(
+                    "{} value 0x{value:02X} is not reported by monitor '{monitor_id}' (valid: {listed})",
+                    kind.label()
+                )));
+            }
+        }
+        Ok((idx, valid_values))
+    }
+
+    fn discrete_unsupported_error(
+        kind: DiscreteVcpKind,
+        monitor_id: &str,
+        err: DisplayError,
+    ) -> RpcError {
+        match err {
+            DisplayError::Unsupported(_) | DisplayError::MonitorNotFound(_) => {
+                invalid_params(format!(
+                    "monitor '{monitor_id}' does not support {} over DDC/CI",
+                    kind.label()
+                ))
+            }
+            other => internal_err(other),
+        }
+    }
+
+    /// One-shot discrete read (#66): queued on the hardware worker (never
+    /// the coordinator loop), reply awaited per-request. Reads are not
+    /// guard-checked (no EEPROM write occurs).
+    async fn rpc_get_discrete(
+        &mut self,
+        kind: DiscreteVcpKind,
+        monitor_id: &str,
+    ) -> Result<Value, RpcError> {
+        let (idx, valid_values) = self.validate_discrete_target(kind, monitor_id, None)?;
+        let monitor = self.monitors[idx].info.clone();
+        let rx = self.hw_runner.queue_discrete_read(kind, monitor);
+        let result = rx
+            .await
+            .map_err(|_| internal_err("discrete read worker dropped its reply"))?;
+        let value =
+            result.map_err(|err| Self::discrete_unsupported_error(kind, monitor_id, err))?;
+        match kind {
+            DiscreteVcpKind::InputSource => {
+                self.monitors[idx].current_input_source = Some(value);
+            }
+            DiscreteVcpKind::ColorPreset => {
+                self.monitors[idx].current_color_preset = Some(value);
+            }
+        }
+        self.sync_tray_and_events();
+        serde_json::to_value(GetDiscreteVcpResponse {
+            monitor_id: monitor_id.to_owned(),
+            value,
+            label: kind.value_label(value),
+            valid_values,
+        })
+        .map_err(internal_err)
+    }
+
+    /// One-shot discrete write (#66): interactive-class, queued on the
+    /// hardware worker behind the shared discrete EEPROM floors. Panel
+    /// internal only — Lumos Kelvin/brightness targets are untouched and
+    /// nothing is persisted, so reconcile never re-applies this verb.
+    async fn rpc_set_discrete(
+        &mut self,
+        kind: DiscreteVcpKind,
+        monitor_id: &str,
+        value: u8,
+    ) -> Result<Value, RpcError> {
+        let (idx, valid_values) = self.validate_discrete_target(kind, monitor_id, Some(value))?;
+        let monitor = self.monitors[idx].info.clone();
+        let seq = self.alloc_hw_seq();
+        let rx = self.hw_runner.queue_discrete_write(
+            seq,
+            kind,
+            monitor,
+            value,
+            utc_now(),
+            true,
+            self.config.ddcci.clone(),
+        );
+        let result = rx
+            .await
+            .map_err(|_| internal_err("discrete write worker dropped its reply"))?;
+        let status =
+            result.map_err(|err| Self::discrete_unsupported_error(kind, monitor_id, err))?;
+        let (status, attempts) = match status {
+            HardwareWriteStatus::Written { attempts } => ("written", Some(attempts)),
+            HardwareWriteStatus::SkippedByGuard => ("skipped_by_guard", None),
+        };
+        if status == "written" {
+            match kind {
+                DiscreteVcpKind::InputSource => {
+                    self.monitors[idx].current_input_source = Some(value);
+                }
+                DiscreteVcpKind::ColorPreset => {
+                    self.monitors[idx].current_color_preset = Some(value);
+                }
+            }
+            self.sync_tray_and_events();
+        }
+        serde_json::to_value(SetDiscreteVcpResponse {
+            monitor_id: monitor_id.to_owned(),
+            value,
+            label: kind.value_label(value),
+            valid_values,
+            status: status.to_owned(),
+            attempts,
+        })
+        .map_err(internal_err)
     }
 
     /// Applies (or advances) the transient synthetic-time preview (#59).
@@ -2346,6 +2623,8 @@ impl Coordinator {
                     override_source: m.resolved.source.clone(),
                     rgb_gain_capabilities: m.rgb_gain_capabilities,
                     ddc_capabilities: m.ddc_capabilities.clone(),
+                    input_source: m.current_input_source,
+                    color_preset: m.current_color_preset,
                     active_backend: m.active_backend,
                     hidden: mon_cfg.is_some_and(|c| c.hidden),
                     connection_type: self
@@ -2656,6 +2935,9 @@ mod tests {
     use chrono::TimeZone as _;
     use lumos_core::color::{GammaRamp, build_gamma_ramp, kelvin_to_rgb};
     use lumos_core::config::{AppRule, AppRuleAction, MonitorConfig, ScheduleMode};
+    use lumos_core::ipc::{
+        GetColorPresetParams, GetInputSourceParams, SetColorPresetParams, SetInputSourceParams,
+    };
     use lumos_core::state::ForegroundContext;
     use lumos_display::{MockDisplayBackend, RectI32};
     use tokio::sync::oneshot;
@@ -5125,6 +5407,202 @@ mod tests {
         cfg.general.gamma_watchdog_interval_secs = 0;
         cfg.automation.transition_on_pause_ms = 0;
         cfg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discrete_rpc_get_set_input_and_preset_with_caps_and_guard() {
+        let cfg = identity_test_config();
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_ddc_capabilities(
+            &mon.id,
+            DdcCapabilities {
+                color_presets: vec![0x01, 0x08],
+                input_sources: vec![0x0F, 0x11, 0x12],
+                vcp_codes: vec![0x14, 0x60],
+                ..DdcCapabilities::default()
+            },
+        );
+        backend.seed_input_source(&mon.id, 0x11);
+        backend.seed_color_preset(&mon.id, 0x08);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        // Wait for the async capabilities probe to land in status.
+        let mut probed = false;
+        for _ in 0..100 {
+            let status: DaemonStatus =
+                serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                    .unwrap();
+            if status.monitors[0].ddc_capabilities.is_some()
+                && status.monitors[0].input_source.is_none()
+            {
+                probed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(probed, "ddc capabilities probe never landed");
+
+        // Reads return current value, standard label, and valid list.
+        let got = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetInputSource(GetInputSourceParams {
+                monitor_id: mon.id.0.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got["value"], 0x11);
+        assert_eq!(got["label"], "HDMI 1");
+        assert_eq!(got["valid_values"], serde_json::json!([0x0F, 0x11, 0x12]));
+
+        let got = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetColorPreset(GetColorPresetParams {
+                monitor_id: mon.id.0.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got["value"], 0x08);
+        assert_eq!(got["label"], "6500K");
+
+        // Unenumerated set value: invalid params, zero writes.
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetInputSource(SetInputSourceParams {
+                monitor_id: mon.id.0.clone(),
+                value: 0x10,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+        assert_eq!(backend.set_input_source_call_count(), 0);
+
+        // Unknown monitor: invalid params, zero writes.
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetColorPreset(SetColorPresetParams {
+                monitor_id: "NOPE".to_owned(),
+                value: 0x01,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+        assert_eq!(backend.set_color_preset_call_count(), 0);
+
+        // Valid writes land once through the worker guard.
+        let set = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetInputSource(SetInputSourceParams {
+                monitor_id: mon.id.0.clone(),
+                value: 0x12,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(set["status"], "written");
+        assert_eq!(set["attempts"], 1);
+        assert_eq!(backend.set_input_source_call_count(), 1);
+
+        let set = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetColorPreset(SetColorPresetParams {
+                monitor_id: mon.id.0.clone(),
+                value: 0x01,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(set["status"], "written");
+        assert_eq!(backend.set_color_preset_call_count(), 1);
+
+        // Same-value rewrite is guard-skipped without another write.
+        let set = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetColorPreset(SetColorPresetParams {
+                monitor_id: mon.id.0.clone(),
+                value: 0x01,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(set["status"], "skipped_by_guard");
+        assert_eq!(backend.set_color_preset_call_count(), 1);
+
+        // Status publishes the last-known currents.
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].input_source, Some(0x12));
+        assert_eq!(status.monitors[0].color_preset, Some(0x01));
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discrete_rpc_on_block_ddcci_monitor_performs_zero_writes() {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_ddc_capabilities(
+            &mon.id,
+            DdcCapabilities {
+                input_sources: vec![0x11],
+                color_presets: vec![0x01],
+                vcp_codes: vec![0x14, 0x60],
+                ..DdcCapabilities::default()
+            },
+        );
+        backend.seed_input_source(&mon.id, 0x11);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetInputSource(SetInputSourceParams {
+                monitor_id: mon.id.0.clone(),
+                value: 0x11,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+        assert!(err.message.contains("blocked"), "err: {err:?}");
+
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetColorPreset(GetColorPresetParams {
+                monitor_id: mon.id.0.clone(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+
+        assert_eq!(backend.set_input_source_call_count(), 0);
+        assert_eq!(backend.set_color_preset_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].input_source, None);
+        assert_eq!(status.monitors[0].color_preset, None);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

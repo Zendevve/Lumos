@@ -73,12 +73,69 @@ struct PendingPowerWrite {
     ddcci_config: DdcciConfig,
 }
 
+/// Which discrete DDC/CI quantity a one-shot verb addresses (#66).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscreteVcpKind {
+    InputSource,
+    ColorPreset,
+}
+
+impl DiscreteVcpKind {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::InputSource => lumos_display::VCP_CODE_INPUT_SOURCE,
+            Self::ColorPreset => lumos_display::VCP_CODE_COLOR_PRESET,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InputSource => "input source (0x60)",
+            Self::ColorPreset => "colour preset (0x14)",
+        }
+    }
+
+    #[must_use]
+    pub fn value_label(self, value: u8) -> String {
+        match self {
+            Self::InputSource => lumos_display::input_source_label(value),
+            Self::ColorPreset => lumos_display::color_preset_label(value),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingDiscreteWrite {
+    seq: u64,
+    kind: DiscreteVcpKind,
+    monitor: MonitorInfo,
+    value: u8,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+    reply: Option<oneshot::Sender<Result<HardwareWriteStatus, DisplayError>>>,
+}
+
+#[derive(Debug)]
+struct PendingDiscreteRead {
+    kind: DiscreteVcpKind,
+    monitor: MonitorInfo,
+    reply: Option<oneshot::Sender<Result<u8, DisplayError>>>,
+}
+
 #[derive(Debug, Default)]
 struct PendingHwState {
     hw_writes: BTreeMap<MonitorId, PendingHwWrite>,
     rgb_gain_writes: BTreeMap<MonitorId, PendingRgbGainWrite>,
     rgb_gain_capability_queries: BTreeMap<MonitorId, MonitorInfo>,
     power_writes: BTreeMap<MonitorId, PendingPowerWrite>,
+    // Discrete one-shot verbs (#66) are FIFO queues, never coalesced:
+    // each RPC request owns its reply channel and must hear its own
+    // outcome, unlike the coalescing continuous-quantity writes.
+    discrete_writes: Vec<PendingDiscreteWrite>,
+    discrete_reads: Vec<PendingDiscreteRead>,
     shutdown: bool,
 }
 
@@ -118,6 +175,24 @@ pub struct PowerOffOutcome {
     pub result: Result<HardwareWriteStatus, DisplayError>,
 }
 
+/// Outcome of a discrete input/preset worker operation (#66) reported
+/// back to the coordinator (in addition to the per-request reply).
+#[derive(Debug)]
+pub enum DiscreteWorkerOutcome {
+    Read {
+        monitor_id: MonitorId,
+        kind: DiscreteVcpKind,
+        result: Result<u8, DisplayError>,
+    },
+    Write {
+        seq: u64,
+        monitor_id: MonitorId,
+        kind: DiscreteVcpKind,
+        requested_value: u8,
+        result: Result<HardwareWriteStatus, DisplayError>,
+    },
+}
+
 /// Outcome of reading back a monitor's GDI gamma LUT during the watchdog pass.
 #[derive(Debug)]
 pub enum WatchdogFinding {
@@ -146,6 +221,7 @@ impl HardwareRunner {
         outcome_tx: mpsc::UnboundedSender<HwWriteOutcome>,
         rgb_gain_outcome_tx: mpsc::UnboundedSender<RgbGainWorkerOutcome>,
         power_off_outcome_tx: mpsc::UnboundedSender<PowerOffOutcome>,
+        discrete_outcome_tx: mpsc::UnboundedSender<DiscreteWorkerOutcome>,
     ) -> Self {
         let pending_color = Arc::new(Mutex::new(PendingColorState::default()));
         let color_notify = Arc::new(Notify::new());
@@ -266,13 +342,31 @@ impl HardwareRunner {
         let hw_wake = Arc::clone(&hw_notify);
         let hw_handle = tokio::spawn(async move {
             loop {
-                let (hw_writes, rgb_gain_writes, caps_queries, power_writes, should_stop) = {
+                let (
+                    hw_writes,
+                    rgb_gain_writes,
+                    caps_queries,
+                    power_writes,
+                    discrete_writes,
+                    discrete_reads,
+                    should_stop,
+                ) = {
                     let mut st = hw_state.lock().unwrap_or_else(|p| p.into_inner());
                     let writes = std::mem::take(&mut st.hw_writes);
                     let gains = std::mem::take(&mut st.rgb_gain_writes);
                     let caps = std::mem::take(&mut st.rgb_gain_capability_queries);
                     let powers = std::mem::take(&mut st.power_writes);
-                    (writes, gains, caps, powers, st.shutdown)
+                    let disc_writes = std::mem::take(&mut st.discrete_writes);
+                    let disc_reads = std::mem::take(&mut st.discrete_reads);
+                    (
+                        writes,
+                        gains,
+                        caps,
+                        powers,
+                        disc_writes,
+                        disc_reads,
+                        st.shutdown,
+                    )
                 };
 
                 if should_stop {
@@ -283,6 +377,8 @@ impl HardwareRunner {
                     && rgb_gain_writes.is_empty()
                     && caps_queries.is_empty()
                     && power_writes.is_empty()
+                    && discrete_writes.is_empty()
+                    && discrete_reads.is_empty()
                 {
                     hw_wake.notified().await;
                     continue;
@@ -292,6 +388,7 @@ impl HardwareRunner {
                 let tx = outcome_tx.clone();
                 let gain_tx = rgb_gain_outcome_tx.clone();
                 let power_tx = power_off_outcome_tx.clone();
+                let discrete_tx = discrete_outcome_tx.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     for (id, mon) in caps_queries {
                         let capabilities = b.rgb_gain_capabilities(&mon);
@@ -346,6 +443,48 @@ impl HardwareRunner {
                             monitor_id: id,
                             result: res,
                         });
+                    }
+                    for req in discrete_reads {
+                        let res = match req.kind {
+                            DiscreteVcpKind::InputSource => b.read_input_source(&req.monitor),
+                            DiscreteVcpKind::ColorPreset => b.read_color_preset(&req.monitor),
+                        };
+                        let _ = discrete_tx.send(DiscreteWorkerOutcome::Read {
+                            monitor_id: req.monitor.id.clone(),
+                            kind: req.kind,
+                            result: res.clone(),
+                        });
+                        if let Some(reply) = req.reply {
+                            let _ = reply.send(res);
+                        }
+                    }
+                    for req in discrete_writes {
+                        let res = match req.kind {
+                            DiscreteVcpKind::InputSource => b.set_input_source_with_policy(
+                                &req.monitor,
+                                req.value,
+                                req.now,
+                                req.is_interactive_commit,
+                                Some(&req.ddcci_config),
+                            ),
+                            DiscreteVcpKind::ColorPreset => b.set_color_preset_with_policy(
+                                &req.monitor,
+                                req.value,
+                                req.now,
+                                req.is_interactive_commit,
+                                Some(&req.ddcci_config),
+                            ),
+                        };
+                        let _ = discrete_tx.send(DiscreteWorkerOutcome::Write {
+                            seq: req.seq,
+                            monitor_id: req.monitor.id.clone(),
+                            kind: req.kind,
+                            requested_value: req.value,
+                            result: res.clone(),
+                        });
+                        if let Some(reply) = req.reply {
+                            let _ = reply.send(res);
+                        }
                     }
                 })
                 .await;
@@ -519,6 +658,60 @@ impl HardwareRunner {
         self.hw_notify.notify_one();
     }
 
+    /// Enqueues a discrete read (#66) on the hardware worker and returns
+    /// the per-request reply receiver. Never coalesced: concurrent reads
+    /// each hear their own outcome.
+    pub fn queue_discrete_read(
+        &self,
+        kind: DiscreteVcpKind,
+        monitor: MonitorInfo,
+    ) -> oneshot::Receiver<Result<u8, DisplayError>> {
+        let (tx, rx) = oneshot::channel();
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return rx;
+        }
+        st.discrete_reads.push(PendingDiscreteRead {
+            kind,
+            monitor,
+            reply: Some(tx),
+        });
+        self.hw_notify.notify_one();
+        rx
+    }
+
+    /// Enqueues a discrete write (#66) on the hardware worker behind the
+    /// shared EEPROM floors and returns the per-request reply receiver.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_discrete_write(
+        &self,
+        seq: u64,
+        kind: DiscreteVcpKind,
+        monitor: MonitorInfo,
+        value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) -> oneshot::Receiver<Result<HardwareWriteStatus, DisplayError>> {
+        let (tx, rx) = oneshot::channel();
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return rx;
+        }
+        st.discrete_writes.push(PendingDiscreteWrite {
+            seq,
+            kind,
+            monitor,
+            value,
+            now,
+            is_interactive_commit,
+            ddcci_config,
+            reply: Some(tx),
+        });
+        self.hw_notify.notify_one();
+        rx
+    }
+
     /// Enumerates monitors and probes initial hardware brightness off the Tokio loop.
     pub async fn enumerate_with_initial_brightness(
         &self,
@@ -611,6 +804,11 @@ impl HardwareRunner {
             st.shutdown = true;
             st.hw_writes.clear();
             st.power_writes.clear();
+            // Clearing drops the per-request reply senders, so any RPC
+            // waiter queued at teardown resolves with a closed-channel
+            // error instead of hanging.
+            st.discrete_writes.clear();
+            st.discrete_reads.clear();
         }
         self.hw_notify.notify_one();
 

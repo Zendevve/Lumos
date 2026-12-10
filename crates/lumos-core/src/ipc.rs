@@ -175,6 +175,57 @@ pub struct UpdateConfigParams {
     pub patch: serde_json::Value,
 }
 
+/// Read one discrete DDC/CI value (#66): input source (`0x60`) or
+/// colour preset (`0x14`) for one monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetInputSourceParams {
+    pub monitor_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetColorPresetParams {
+    pub monitor_id: String,
+}
+
+/// Write one caps-enumerated discrete DDC/CI value (#66). One-shot
+/// panel verbs: never persisted and never re-applied by reconcile, so
+/// they cannot fight the panel OSD state or Lumos's Kelvin path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetInputSourceParams {
+    pub monitor_id: String,
+    pub value: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetColorPresetParams {
+    pub monitor_id: String,
+    pub value: u8,
+}
+
+/// Result payload for discrete-value reads (#66).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetDiscreteVcpResponse {
+    pub monitor_id: String,
+    pub value: u8,
+    pub label: String,
+    /// Caps-enumerated valid values; empty for bare-code panels
+    /// (present-but-unenumerated: reads allowed, sets not).
+    pub valid_values: Vec<u8>,
+}
+
+/// Result payload for discrete-value writes (#66).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDiscreteVcpResponse {
+    pub monitor_id: String,
+    pub value: u8,
+    pub label: String,
+    pub valid_values: Vec<u8>,
+    /// `"written"` or `"skipped_by_guard"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+}
+
 /// Strongly typed Lumos IPC commands mapped to JSON-RPC method names.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LumosCommand {
@@ -199,6 +250,15 @@ pub enum LumosCommand {
     GetDiagnostics,
     /// Re-run the existing topology refresh, then return a fresh diagnostics report.
     Rescan,
+    /// Read the panel input source (`0x60`) for one monitor (#66).
+    GetInputSource(GetInputSourceParams),
+    /// Switch the panel input source (`0x60`) to a caps-valid value (#66).
+    SetInputSource(SetInputSourceParams),
+    /// Read the panel colour preset (`0x14`) for one monitor (#66).
+    GetColorPreset(GetColorPresetParams),
+    /// Write one caps-valid panel colour preset (`0x14`, #66). Panel
+    /// internal only; Lumos Kelvin targets are untouched.
+    SetColorPreset(SetColorPresetParams),
 }
 
 impl LumosCommand {
@@ -219,6 +279,10 @@ impl LumosCommand {
             Self::ClearSchedulePreview => ("clear_schedule_preview", serde_json::json!({})),
             Self::GetDiagnostics => ("get_diagnostics", serde_json::json!({})),
             Self::Rescan => ("rescan", serde_json::json!({})),
+            Self::GetInputSource(p) => ("get_input_source", serde_json::to_value(p)?),
+            Self::SetInputSource(p) => ("set_input_source", serde_json::to_value(p)?),
+            Self::GetColorPreset(p) => ("get_color_preset", serde_json::to_value(p)?),
+            Self::SetColorPreset(p) => ("set_color_preset", serde_json::to_value(p)?),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -273,6 +337,18 @@ impl LumosCommand {
             "clear_schedule_preview" => Ok(Self::ClearSchedulePreview),
             "get_diagnostics" => Ok(Self::GetDiagnostics),
             "rescan" => Ok(Self::Rescan),
+            "get_input_source" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetInputSource)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_input_source" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetInputSource)
+                .map_err(|e| invalid_params(e.to_string())),
+            "get_color_preset" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetColorPreset)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_color_preset" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetColorPreset)
+                .map_err(|e| invalid_params(e.to_string())),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -418,6 +494,15 @@ pub struct MonitorStatus {
     /// capabilities probe has landed for this Monitor.
     #[serde(default)]
     pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
+    /// Last-known current input source (`0x60`, #66) from a successful
+    /// read/write through Lumos; `None` until then (never probed on the
+    /// status path, to keep status builds free of DDC traffic).
+    #[serde(default)]
+    pub input_source: Option<u8>,
+    /// Last-known current colour preset (`0x14`, #66), same lifecycle
+    /// as [`Self::input_source`].
+    #[serde(default)]
+    pub color_preset: Option<u8>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
     /// Hidden from Flyout/Dashboard lists (presentation only; CLI listings
@@ -674,6 +759,63 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
             assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
         }
+    }
+
+    #[test]
+    fn discrete_vcp_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (
+                LumosCommand::GetInputSource(GetInputSourceParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                }),
+                "get_input_source",
+            ),
+            (
+                LumosCommand::SetInputSource(SetInputSourceParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                    value: 0x12,
+                }),
+                "set_input_source",
+            ),
+            (
+                LumosCommand::GetColorPreset(GetColorPresetParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                }),
+                "get_color_preset",
+            ),
+            (
+                LumosCommand::SetColorPreset(SetColorPresetParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                    value: 0x08,
+                }),
+                "set_color_preset",
+            ),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn monitor_status_discrete_fields_default_from_v1_json() {
+        let v1_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": false,
+            "supports_ddcci": true,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "scheduled"
+        });
+        let decoded: MonitorStatus = serde_json::from_value(v1_json).expect("decode v1 monitor");
+        assert_eq!(decoded.input_source, None);
+        assert_eq!(decoded.color_preset, None);
     }
 
     #[test]

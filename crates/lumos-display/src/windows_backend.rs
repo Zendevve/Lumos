@@ -19,7 +19,8 @@ use crate::ddcci::{
 };
 use crate::gdi_gamma::GdiGammaWorker;
 use crate::guard::{
-    HardwareBrightnessGuard, HardwarePowerGuard, HardwareRgbGainGuard, HardwareWriteStatus, utc_now,
+    HardwareBrightnessGuard, HardwareDiscreteGuard, HardwarePowerGuard, HardwareRgbGainGuard,
+    HardwareWriteStatus, utc_now,
 };
 use crate::registry::is_extended_gamma_unlocked;
 use crate::topology::enumerate_display_topology;
@@ -57,6 +58,7 @@ pub struct WindowsDisplayBackend {
     guard: Mutex<HardwareBrightnessGuard>,
     rgb_gain_guard: Mutex<HardwareRgbGainGuard>,
     power_guard: Mutex<HardwarePowerGuard>,
+    discrete_guard: Mutex<HardwareDiscreteGuard>,
     rgb_gain_caps: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
     ddc_caps: Mutex<BTreeMap<MonitorId, DdcCapabilities>>,
     raw_capabilities: Mutex<BTreeMap<MonitorId, String>>,
@@ -84,7 +86,8 @@ impl WindowsDisplayBackend {
             wmi_worker,
             guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config.clone())),
             rgb_gain_guard: Mutex::new(HardwareRgbGainGuard::new(ddcci_config.clone())),
-            power_guard: Mutex::new(HardwarePowerGuard::new(ddcci_config)),
+            power_guard: Mutex::new(HardwarePowerGuard::new(ddcci_config.clone())),
+            discrete_guard: Mutex::new(HardwareDiscreteGuard::new(ddcci_config)),
             rgb_gain_caps: Mutex::new(BTreeMap::new()),
             ddc_caps: Mutex::new(BTreeMap::new()),
             raw_capabilities: Mutex::new(BTreeMap::new()),
@@ -108,7 +111,13 @@ impl WindowsDisplayBackend {
         rgb_guard.set_config(config.clone());
         drop(rgb_guard);
         let mut power_guard = self.power_guard.lock().unwrap_or_else(|p| p.into_inner());
-        power_guard.set_config(config);
+        power_guard.set_config(config.clone());
+        drop(power_guard);
+        let mut discrete_guard = self
+            .discrete_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        discrete_guard.set_config(config);
     }
 
     /// Returns `true` when the cached MCCS capabilities string for `monitor`
@@ -164,6 +173,110 @@ impl WindowsDisplayBackend {
             || {
                 self.ddc_worker
                     .set_power_off(&meta.info.device_name, meta.target_index_on_gdi)
+            },
+        )
+    }
+
+    /// Reads one discrete VCP value (`0x60`/`0x14`, #66) via the DDC
+    /// worker. Must only be called off the UI/message-pump thread.
+    /// Bare-code panels (reported, unenumerated) read successfully;
+    /// panels that do not report the code are unsupported.
+    fn read_discrete_vcp(&self, monitor: &MonitorInfo, code: u8) -> Result<u8, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let meta = self.resolve_meta(monitor)?;
+        if !meta.info.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        if !self.ddc_capabilities(&meta.info).reports_code(code) {
+            warn!(
+                monitor_id = %monitor.id.0,
+                code = format!("0x{code:02X}"),
+                "Discrete VCP code not reported by panel; skipping read"
+            );
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let raw = self.ddc_worker.read_vcp_feature(
+            &meta.info.device_name,
+            meta.target_index_on_gdi,
+            code,
+        )?;
+        u8::try_from(raw).map_err(|_| {
+            warn!(
+                monitor_id = %monitor.id.0,
+                code = format!("0x{code:02X}"),
+                raw,
+                "Discrete VCP read returned a value wider than u8"
+            );
+            DisplayError::BackendFailure(format!(
+                "GetVCPFeatureAndVCPFeatureReply(0x{code:02X}) returned {raw}, wider than u8"
+            ))
+        })
+    }
+
+    /// Writes one discrete VCP value through the shared discrete guard
+    /// (#66). Values the panel's capabilities did not enumerate are
+    /// rejected with zero writes. Must only be called from hardware
+    /// worker tasks.
+    fn set_discrete_vcp_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        code: u8,
+        value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let meta = self.resolve_meta(monitor)?;
+        if !meta.info.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let caps = self.ddc_capabilities(&meta.info);
+        if !caps.reports_code(code) {
+            warn!(
+                monitor_id = %monitor.id.0,
+                code = format!("0x{code:02X}"),
+                "Discrete VCP code not reported by panel; skipping write"
+            );
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let enumerated = match code {
+            crate::VCP_CODE_INPUT_SOURCE => caps.is_valid_input_source(value),
+            crate::VCP_CODE_COLOR_PRESET => caps.is_valid_color_preset(value),
+            _ => false,
+        };
+        if !enumerated {
+            warn!(
+                monitor_id = %monitor.id.0,
+                code = format!("0x{code:02X}"),
+                value = format!("0x{value:02X}"),
+                "Discrete VCP value not enumerated by panel capabilities; skipping write"
+            );
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self
+            .discrete_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.write_guarded_with_config(
+            &monitor.id,
+            code,
+            value,
+            now,
+            is_interactive_commit,
+            config_override,
+            |v| {
+                self.ddc_worker.set_vcp_feature(
+                    &meta.info.device_name,
+                    meta.target_index_on_gdi,
+                    code,
+                    v,
+                )
             },
         )
     }
@@ -543,6 +656,10 @@ impl WindowsDisplayBackend {
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
         self.raw_capabilities
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        self.ddc_caps
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
@@ -938,6 +1055,50 @@ impl DisplayBackend for WindowsDisplayBackend {
         WindowsDisplayBackend::set_display_power_off_with_policy(
             self,
             monitor,
+            now,
+            is_interactive_commit,
+            config_override,
+        )
+    }
+
+    fn read_input_source(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        self.read_discrete_vcp(monitor, crate::VCP_CODE_INPUT_SOURCE)
+    }
+
+    fn read_color_preset(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        self.read_discrete_vcp(monitor, crate::VCP_CODE_COLOR_PRESET)
+    }
+
+    fn set_input_source_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        self.set_discrete_vcp_with_policy(
+            monitor,
+            crate::VCP_CODE_INPUT_SOURCE,
+            value,
+            now,
+            is_interactive_commit,
+            config_override,
+        )
+    }
+
+    fn set_color_preset_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        self.set_discrete_vcp_with_policy(
+            monitor,
+            crate::VCP_CODE_COLOR_PRESET,
+            value,
             now,
             is_interactive_commit,
             config_override,
