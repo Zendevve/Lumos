@@ -7,7 +7,8 @@ use chrono::{DateTime, Utc};
 use lumos_core::color_backend::RgbGainPercent;
 use lumos_core::config::DdcciConfig;
 use lumos_core::state::{
-    ContrastGuardState, DisplayPowerGuardState, EepromGuardState, RgbGainGuardState,
+    ContrastGuardState, DiscreteVcpGuardState, DisplayPowerGuardState, EepromGuardState,
+    RgbGainGuardState,
 };
 use tracing::warn;
 
@@ -328,6 +329,80 @@ impl HardwarePowerGuard {
         let attempts =
             execute_guarded_write(cfg, "Display power off", monitor_id, "0xE1", write_fn)?;
         guard.record_write(now);
+        Ok(HardwareWriteStatus::Written { attempts })
+    }
+}
+
+/// Manages per-monitor, per-quantity [`DiscreteVcpGuardState`] clocks and
+/// retry budgets around discrete DDC/CI writes (#66: input source `0x60`,
+/// colour preset `0x14`). Keying state by `(monitor, code)` gives every
+/// quantity its own cooldown/debounce clock — an input switch never
+/// suppresses a preset write — while one guard struct owns the shared
+/// EEPROM-floor config for both verbs.
+#[derive(Debug, Clone)]
+pub struct HardwareDiscreteGuard {
+    config: DdcciConfig,
+    per_monitor_code: BTreeMap<(MonitorId, u8), DiscreteVcpGuardState>,
+}
+
+impl Default for HardwareDiscreteGuard {
+    fn default() -> Self {
+        Self::new(DdcciConfig::default())
+    }
+}
+
+impl HardwareDiscreteGuard {
+    pub fn new(config: DdcciConfig) -> Self {
+        Self {
+            config,
+            per_monitor_code: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &DdcciConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: DdcciConfig) {
+        self.config = config;
+    }
+
+    /// Executes `write_fn` only if the `(monitor, code)` discrete guard
+    /// permits, retrying transient failures and recording only on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_guarded_with_config<F>(
+        &mut self,
+        monitor_id: &MonitorId,
+        code: u8,
+        target_value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+        mut write_fn: F,
+    ) -> Result<HardwareWriteStatus, DisplayError>
+    where
+        F: FnMut(u8) -> Result<(), DisplayError>,
+    {
+        let cfg = config_override.unwrap_or(&self.config);
+        let guard = self
+            .per_monitor_code
+            .entry((monitor_id.clone(), code))
+            .or_default();
+
+        if !guard.should_write(target_value, now, is_interactive_commit, cfg) {
+            return Ok(HardwareWriteStatus::SkippedByGuard);
+        }
+
+        let operation = match code {
+            0x14 => "Colour preset",
+            0x60 => "Input source",
+            _ => "Discrete VCP",
+        };
+        let target_str = format!("0x{target_value:02X}");
+        let attempts = execute_guarded_write(cfg, operation, monitor_id, &target_str, || {
+            write_fn(target_value)
+        })?;
+        guard.record_write(target_value, now);
         Ok(HardwareWriteStatus::Written { attempts })
     }
 }
@@ -665,6 +740,117 @@ mod tests {
         assert_eq!(res_disabled, HardwareWriteStatus::SkippedByGuard);
         assert_eq!(guard.config(), &cfg);
         assert_eq!(writes, vec![80, 81, 60]);
+    }
+
+    #[test]
+    fn discrete_guard_keeps_per_quantity_clocks_on_shared_floors() {
+        let cfg = DdcciConfig::default();
+        let mut guard = HardwareDiscreteGuard::new(cfg.clone());
+        let mon = MonitorId("MON_DISC".to_string());
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+
+        let mut writes: Vec<(u8, u8)> = Vec::new();
+        // Input write at t0.
+        let res = guard
+            .write_guarded_with_config(&mon, 0x60, 0x11, t0, true, None, |v| {
+                writes.push((0x60, v));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::Written { attempts: 1 });
+
+        // A preset write in the same instant is NOT suppressed: each
+        // quantity carries its own clock (per-quantity guard precedent).
+        let res = guard
+            .write_guarded_with_config(&mon, 0x14, 0x08, t0, true, None, |v| {
+                writes.push((0x14, v));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(writes, vec![(0x60, 0x11), (0x14, 0x08)]);
+
+        // Same-value rewrite suppressed in both classes.
+        let res = guard
+            .write_guarded_with_config(&mon, 0x60, 0x11, t0 + Duration::hours(1), true, None, |v| {
+                writes.push((0x60, v));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::SkippedByGuard);
+
+        // Interactive change inside the debounce floor suppressed; at the
+        // floor it writes.
+        let res = guard
+            .write_guarded_with_config(
+                &mon,
+                0x60,
+                0x12,
+                t0 + Duration::milliseconds(100),
+                true,
+                None,
+                |v| {
+                    writes.push((0x60, v));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::SkippedByGuard);
+        let res = guard
+            .write_guarded_with_config(
+                &mon,
+                0x60,
+                0x12,
+                t0 + Duration::milliseconds(250),
+                true,
+                None,
+                |v| {
+                    writes.push((0x60, v));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::Written { attempts: 1 });
+
+        // Scheduled class respects the 60 s cooldown on its own clock.
+        let res = guard
+            .write_guarded_with_config(
+                &mon,
+                0x14,
+                0x01,
+                t0 + Duration::seconds(30),
+                false,
+                None,
+                |v| {
+                    writes.push((0x14, v));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::SkippedByGuard);
+
+        // Disabled override suppresses without mutating stored config.
+        let disabled = DdcciConfig {
+            enabled: false,
+            ..cfg.clone()
+        };
+        let res = guard
+            .write_guarded_with_config(
+                &mon,
+                0x14,
+                0x01,
+                t0 + Duration::seconds(120),
+                true,
+                Some(&disabled),
+                |v| {
+                    writes.push((0x14, v));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(guard.config(), &cfg);
+        assert_eq!(writes, vec![(0x60, 0x11), (0x14, 0x08), (0x60, 0x12)]);
     }
 
     #[test]

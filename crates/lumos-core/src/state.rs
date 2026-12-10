@@ -1238,6 +1238,67 @@ impl DisplayPowerGuardState {
     }
 }
 
+/// Per-monitor discrete-VCP protection state for one quantity (#66:
+/// input source `0x60` or colour preset `0x14`), following the
+/// [`DisplayPowerGuardState`] precedent: these are discrete codes, not
+/// percents, so the delta floor cannot apply — a different code is
+/// simply a different target. The Rule 4 time floors do apply, at their
+/// effective `max(configured, floor)` values: interactive repeats
+/// respect the slider-debounce floor (double-fire protection) and
+/// scheduled-class writes respect the cooldown floor. Rewriting the
+/// last-written value is always a no-op.
+///
+/// One state instance per quantity per monitor: input and preset writes
+/// each carry their own clock (mirroring per-quantity guards, ADR-0007)
+/// so switching input never suppresses a preset write and vice versa,
+/// and neither consumes the brightness/RGB-gain windows.
+#[derive(Debug, Clone, Default)]
+pub struct DiscreteVcpGuardState {
+    last_written_value: Option<u8>,
+    last_written_at: Option<DateTime<Utc>>,
+}
+
+impl DiscreteVcpGuardState {
+    pub fn should_write(
+        &self,
+        target_value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        cfg: &DdcciConfig,
+    ) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        if self.last_written_value == Some(target_value) {
+            return false;
+        }
+        let Some(prev_at) = self.last_written_at else {
+            return true;
+        };
+        let elapsed = if now >= prev_at {
+            now - prev_at
+        } else {
+            prev_at - now
+        };
+        if is_interactive_commit {
+            let debounce_ms = cfg.slider_debounce_ms.max(EEPROM_SLIDER_DEBOUNCE_MS_FLOOR);
+            return elapsed.num_milliseconds() >= i64::try_from(debounce_ms).unwrap_or(0);
+        }
+        let (_, min_interval) = effective_eeprom_floors(cfg);
+        u64::try_from(elapsed.num_seconds()).unwrap_or(0) >= min_interval
+    }
+
+    pub fn record_write(&mut self, value: u8, now: DateTime<Utc>) {
+        self.last_written_value = Some(value);
+        self.last_written_at = Some(now);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_written_value = None;
+        self.last_written_at = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -1754,6 +1815,48 @@ mod tests {
         assert!(!guard.should_write(t0 + Duration::seconds(120), true, &disabled));
         guard.invalidate();
         assert!(guard.should_write(t0 + Duration::milliseconds(1), true, &cfg));
+    }
+
+    #[test]
+    fn discrete_vcp_guard_enforces_value_and_time_floors_for_both_classes() {
+        let cfg = DdcciConfig::default();
+        let mut guard = DiscreteVcpGuardState::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+
+        // First discrete write (e.g. input 0x11) allowed in either class.
+        assert!(guard.should_write(0x11, t0, true, &cfg));
+        guard.record_write(0x11, t0);
+
+        // Same-value writes are no-ops in both classes, however late.
+        assert!(!guard.should_write(0x11, t0 + Duration::hours(1), true, &cfg));
+        assert!(!guard.should_write(0x11, t0 + Duration::hours(1), false, &cfg));
+
+        // Interactive changes respect the 250 ms debounce floor (double-fire
+        // protection, mirroring the power guard) but not the scheduled cooldown.
+        assert!(!guard.should_write(0x12, t0 + Duration::milliseconds(100), true, &cfg));
+        assert!(guard.should_write(0x12, t0 + Duration::milliseconds(250), true, &cfg));
+
+        // Scheduled-class changes respect the 60 s cooldown floor.
+        assert!(!guard.should_write(0x12, t0 + Duration::seconds(30), false, &cfg));
+        assert!(guard.should_write(0x12, t0 + Duration::seconds(60), false, &cfg));
+
+        // Weakened config cannot drop below the Rule 4 floors.
+        let weak_cfg = DdcciConfig {
+            eeprom_min_interval_secs: 5,
+            slider_debounce_ms: 0,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(0x12, t0 + Duration::milliseconds(100), true, &weak_cfg));
+        assert!(!guard.should_write(0x12, t0 + Duration::seconds(30), false, &weak_cfg));
+
+        // Disabled DDC/CI blocks every class; invalidate re-arms.
+        let disabled = DdcciConfig {
+            enabled: false,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(0x12, t0 + Duration::seconds(120), true, &disabled));
+        guard.invalidate();
+        assert!(guard.should_write(0x11, t0 + Duration::milliseconds(1), true, &cfg));
     }
 
     #[test]

@@ -15,14 +15,18 @@ use gpui_kit::gpui::{
 };
 use lumos_core::color::kelvin_to_rgb;
 use lumos_core::color_backend::{
-    ColorBackendFacts, RgbChannel, RgbGainPercent, select_color_backend,
+    ColorBackendFacts, DdcCapabilities, RgbChannel, RgbGainPercent, color_preset_label,
+    input_source_label, select_color_backend,
 };
 use lumos_core::config::{
     BackendOverride, CustomTintConfig, LumosConfig, MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET,
     MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET, MonitorConfig, clamp_brightness_offset,
     clamp_kelvin_offset,
 };
-use lumos_core::ipc::{ColorBackendKind, DaemonStatus, MonitorStatus};
+use lumos_core::ipc::{
+    ColorBackendKind, DaemonStatus, GetColorPresetParams, GetInputSourceParams, MonitorStatus,
+    SetColorPresetParams, SetInputSourceParams,
+};
 use lumos_core::mapping::{CurvePoint, MAX_CURVE_POINTS, MIN_CURVE_POINTS, sanitize_curve_points};
 use lumos_display::mhc2::CustomMhc2Key;
 use lumos_display::registry::GammaRangeStatus;
@@ -38,6 +42,7 @@ pub use lumos_core::config_intent::{
 
 use crate::app_state::UiSharedState;
 use crate::dashboard::LumosDashboardView;
+use crate::ipc_client::UiCommand;
 use crate::logic::{
     SliderSyncGuard, build_monitor_sync_patch, hidden_monitors, monitor_display_name_for,
     visible_monitors,
@@ -717,6 +722,47 @@ fn snap_brightness_offset(raw: f32) -> i32 {
         return 0;
     }
     clamp_brightness_offset(raw.round() as i32)
+}
+
+/// Visibility/setability of one discrete DDC section (#66) derived from
+/// the panel capabilities: hidden entirely when the code is not reported
+/// (or capabilities have not probed); present-but-unenumerated (bare
+/// code, empty value list) shows reads only, with set controls hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscreteControlState {
+    pub present: bool,
+    pub settable: bool,
+}
+
+fn discrete_control_state(reported: bool, valid_values: &[u8]) -> DiscreteControlState {
+    DiscreteControlState {
+        present: reported,
+        settable: reported && !valid_values.is_empty(),
+    }
+}
+
+/// Input-source (`0x60`) section state for one monitor.
+#[must_use]
+pub fn input_source_control_state(caps: Option<&DdcCapabilities>) -> DiscreteControlState {
+    caps.map_or(
+        DiscreteControlState {
+            present: false,
+            settable: false,
+        },
+        |c| discrete_control_state(c.reports_input_source(), &c.input_sources),
+    )
+}
+
+/// Colour-preset (`0x14`) section state for one monitor.
+#[must_use]
+pub fn color_preset_control_state(caps: Option<&DdcCapabilities>) -> DiscreteControlState {
+    caps.map_or(
+        DiscreteControlState {
+            present: false,
+            settable: false,
+        },
+        |c| discrete_control_state(c.reports_color_preset(), &c.color_presets),
+    )
 }
 
 fn snap_tint_channel(raw: f32) -> f32 {
@@ -1528,6 +1574,66 @@ impl DisplaysTabState {
         let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
         updated.hardware_rgb_gain = RgbGainPercent::NEUTRAL;
         Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    /// One-shot discrete reads (#66): forwarded to the daemon IPC worker;
+    /// the daemon queues the read on its hardware worker, so no DDC/CI
+    /// traffic ever touches this UI thread.
+    fn on_read_input_source(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        view.shared_entity().update(cx, |s, _| {
+            s.send_ipc(UiCommand::GetInputSource(GetInputSourceParams {
+                monitor_id: monitor_id.to_owned(),
+            }));
+        });
+        cx.notify();
+    }
+
+    fn on_set_input_source(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        value: u8,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        view.shared_entity().update(cx, |s, _| {
+            s.send_ipc(UiCommand::SetInputSource(SetInputSourceParams {
+                monitor_id: monitor_id.to_owned(),
+                value,
+            }));
+        });
+        cx.notify();
+    }
+
+    fn on_read_color_preset(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        view.shared_entity().update(cx, |s, _| {
+            s.send_ipc(UiCommand::GetColorPreset(GetColorPresetParams {
+                monitor_id: monitor_id.to_owned(),
+            }));
+        });
+        cx.notify();
+    }
+
+    fn on_set_color_preset(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        value: u8,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        view.shared_entity().update(cx, |s, _| {
+            s.send_ipc(UiCommand::SetColorPreset(SetColorPresetParams {
+                monitor_id: monitor_id.to_owned(),
+                value,
+            }));
+        });
+        cx.notify();
+        cx.notify();
     }
 
     fn on_hw_range_slider_event(
@@ -2457,6 +2563,84 @@ impl DisplaysTabState {
         };
         let contrast_disabled = !online || block_ddcci_flag;
 
+        // Discrete sections (#66): hidden unless caps report the code;
+        // set buttons only for enumerated values on unblocked monitors.
+        let input_state = input_source_control_state(mon.ddc_capabilities.as_ref());
+        let preset_state = color_preset_control_state(mon.ddc_capabilities.as_ref());
+        let discrete_set_disabled = !online || block_ddcci_flag;
+        let input_caption = if block_ddcci_flag {
+            "DDC/CI blocked for this monitor: input switching is disabled."
+        } else if input_state.settable {
+            "Panel input (VCP 0x60); switching is immediate."
+        } else {
+            "Panel reports input switching but lists no valid values; sets are unavailable."
+        };
+        let preset_caption = if block_ddcci_flag {
+            "DDC/CI blocked for this monitor: colour presets are disabled."
+        } else if preset_state.settable {
+            "Panel-internal preset (VCP 0x14); does not change Lumos Kelvin."
+        } else {
+            "Panel reports colour presets but lists no valid values; sets are unavailable."
+        };
+        let input_current_text = mon.input_source.map_or_else(
+            || "Current: unknown".to_owned(),
+            |v| format!("Current: {} (0x{v:02X})", input_source_label(v)),
+        );
+        let preset_current_text = mon.color_preset.map_or_else(
+            || "Current: unknown".to_owned(),
+            |v| format!("Current: {} (0x{v:02X})", color_preset_label(v)),
+        );
+        let input_buttons: Vec<_> = mon.ddc_capabilities.as_ref().map_or_else(Vec::new, |caps| {
+            caps.input_sources
+                .iter()
+                .copied()
+                .map(|value| {
+                    let mon_id = mon.id.clone();
+                    let selected = mon.input_source == Some(value);
+                    let (style, border) = pill_button_variant(selected, None, cx);
+                    Button::new(SharedString::from(format!(
+                        "disp-input-{value:02X}-{}",
+                        mon.id
+                    )))
+                    .compact()
+                    .xsmall()
+                    .custom(style)
+                    .border_1()
+                    .border_color(border)
+                    .label(input_source_label(value))
+                    .disabled(discrete_set_disabled || selected)
+                    .on_click(cx.listener(move |view, _ev, _window, cx| {
+                        Self::on_set_input_source(view, &mon_id, value, cx);
+                    }))
+                })
+                .collect()
+        });
+        let preset_buttons: Vec<_> = mon.ddc_capabilities.as_ref().map_or_else(Vec::new, |caps| {
+            caps.color_presets
+                .iter()
+                .copied()
+                .map(|value| {
+                    let mon_id = mon.id.clone();
+                    let selected = mon.color_preset == Some(value);
+                    let (style, border) = pill_button_variant(selected, None, cx);
+                    Button::new(SharedString::from(format!(
+                        "disp-preset-{value:02X}-{}",
+                        mon.id
+                    )))
+                    .compact()
+                    .xsmall()
+                    .custom(style)
+                    .border_1()
+                    .border_color(border)
+                    .label(color_preset_label(value))
+                    .disabled(discrete_set_disabled || selected)
+                    .on_click(cx.listener(move |view, _ev, _window, cx| {
+                        Self::on_set_color_preset(view, &mon_id, value, cx);
+                    }))
+                })
+                .collect()
+        });
+
         // Hardware-brightness output mapping (#68): range remap with an
         // optional calibration curve that wins when active.
         let hw_mapping_disabled = !online || block_ddcci_flag;
@@ -2526,6 +2710,8 @@ impl DisplaysTabState {
         let mon_id_tint_toggle = mon.id.clone();
         let mon_id_tint_reset = mon.id.clone();
         let mon_id_gain_reset = mon.id.clone();
+        let mon_id_input_read = mon.id.clone();
+        let mon_id_preset_read = mon.id.clone();
         let mon_id_curve_add = mon.id.clone();
         let mon_id_curve_clear = mon.id.clone();
         let mon_id_range_reset = mon.id.clone();
@@ -3331,6 +3517,50 @@ impl DisplaysTabState {
                         )),
                 )
             })
+            .when(input_state.present, |this| {
+                this.child(render_discrete_section(
+                    "Input Source",
+                    input_caption,
+                    &input_current_text,
+                    Button::new(SharedString::from(format!(
+                        "disp-input-read-{}",
+                        mon.id
+                    )))
+                    .compact()
+                    .xsmall()
+                    .custom(reset_tint_style)
+                    .border_1()
+                    .border_color(reset_tint_border)
+                    .label("Read current")
+                    .disabled(discrete_set_disabled)
+                    .on_click(cx.listener(move |view, _ev, _window, cx| {
+                        Self::on_read_input_source(view, &mon_id_input_read, cx);
+                    })),
+                    input_buttons,
+                ))
+            })
+            .when(preset_state.present, |this| {
+                this.child(render_discrete_section(
+                    "Colour Preset",
+                    preset_caption,
+                    &preset_current_text,
+                    Button::new(SharedString::from(format!(
+                        "disp-preset-read-{}",
+                        mon.id
+                    )))
+                    .compact()
+                    .xsmall()
+                    .custom(reset_tint_style)
+                    .border_1()
+                    .border_color(reset_tint_border)
+                    .label("Read current")
+                    .disabled(discrete_set_disabled)
+                    .on_click(cx.listener(move |view, _ev, _window, cx| {
+                        Self::on_read_color_preset(view, &mon_id_preset_read, cx);
+                    })),
+                    preset_buttons,
+                ))
+            })
             .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
             // 6. Hardware Brightness Output Mapping (#68)
             .child(
@@ -3614,6 +3844,59 @@ fn render_tint_channel_row(
         )
 }
 
+/// One discrete DDC section (#66): title/caption, current-value line,
+/// a read button, and the enumerated set buttons (empty for
+/// bare-code panels, which therefore show reads only).
+#[allow(clippy::too_many_arguments)]
+fn render_discrete_section(
+    title: &'static str,
+    caption: &str,
+    current_text: &str,
+    read_button: Button,
+    set_buttons: Vec<Button>,
+) -> gpui_kit::gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(caption.to_owned())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(SharedString::from(current_text.to_owned())),
+                        ),
+                )
+                .child(read_button),
+        )
+        .when(!set_buttons.is_empty(), |this| {
+            this.child(div().flex().flex_wrap().gap(px(6.0)).children(set_buttons))
+        })
+}
+
 /// Pushes the draft curve points into the (fixed-size) curve slider
 /// entities; rows past the point count rest at the neutral midpoint.
 fn refresh_curve_sliders(
@@ -3720,6 +4003,8 @@ mod tests {
             rgb_gain_capabilities: None,
             ddc_capabilities: None,
             hardware_contrast_percent: None,
+            input_source: None,
+            color_preset: None,
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),
@@ -3742,6 +4027,41 @@ mod tests {
             schedule_preview_active: false,
             monitors,
         }
+    }
+
+    #[test]
+    fn discrete_sections_hidden_unless_caps_report_the_code() {
+        // Unprobed capabilities: both sections hidden.
+        assert!(!input_source_control_state(None).present);
+        assert!(!color_preset_control_state(None).present);
+
+        // Caps without the codes: still hidden.
+        let caps = DdcCapabilities {
+            vcp_codes: vec![0x10, 0x12],
+            ..DdcCapabilities::default()
+        };
+        assert!(!input_source_control_state(Some(&caps)).present);
+        assert!(!color_preset_control_state(Some(&caps)).present);
+
+        // Bare codes: present for reads, but set controls hidden.
+        let bare = DdcCapabilities {
+            vcp_codes: vec![0x14, 0x60],
+            ..DdcCapabilities::default()
+        };
+        let input = input_source_control_state(Some(&bare));
+        assert!(input.present && !input.settable);
+        let preset = color_preset_control_state(Some(&bare));
+        assert!(preset.present && !preset.settable);
+
+        // Enumerated values: settable.
+        let enumerated = DdcCapabilities {
+            color_presets: vec![0x08],
+            input_sources: vec![0x11],
+            vcp_codes: vec![0x14, 0x60],
+            ..DdcCapabilities::default()
+        };
+        assert!(input_source_control_state(Some(&enumerated)).settable);
+        assert!(color_preset_control_state(Some(&enumerated)).settable);
     }
 
     #[test]

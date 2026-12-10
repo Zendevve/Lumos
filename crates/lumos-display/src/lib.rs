@@ -40,7 +40,8 @@ pub mod wmi;
 pub use windows_backend::WindowsDisplayBackend;
 
 pub use lumos_core::color_backend::{
-    DdcCapabilities, ReportedVcpRange, RgbGainCapabilities, RgbGainPercent, VcpRange,
+    DdcCapabilities, ReportedVcpRange, RgbGainCapabilities, RgbGainPercent, VCP_CODE_COLOR_PRESET,
+    VCP_CODE_INPUT_SOURCE, VcpRange, color_preset_label, input_source_label,
 };
 
 /// Stable display identifier derived from EDID or Windows device path.
@@ -121,7 +122,7 @@ impl Mhc2ColorMode {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum DisplayError {
     #[error("monitor not found: {0}")]
     MonitorNotFound(String),
@@ -215,6 +216,53 @@ pub trait DisplayBackend: Send + Sync {
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
+
+    /// Reads the current input source (`0x60`, #66) for `monitor`.
+    /// Capability-gated by implementers: a panel that does not report the
+    /// code yields [`DisplayError::Unsupported`]. Bare-code panels (code
+    /// reported, no value list) still read successfully. Must only be
+    /// called from hardware worker tasks. Default: unsupported.
+    fn read_input_source(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        Err(DisplayError::Unsupported(monitor.id.0.clone()))
+    }
+
+    /// Reads the current colour-temperature preset (`0x14`, #66) for
+    /// `monitor`, with the same gating as [`Self::read_input_source`].
+    /// Independent of Lumos's continuous Kelvin path (panel-internal
+    /// preset only). Default: unsupported.
+    fn read_color_preset(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        Err(DisplayError::Unsupported(monitor.id.0.clone()))
+    }
+
+    /// Writes an input-source (`0x60`) value enforcing the EEPROM
+    /// protection policy and retries (#66). Implementers must reject
+    /// values the panel's capabilities did not enumerate (zero writes).
+    /// Must only be called from hardware worker tasks. Default:
+    /// unsupported (no bypass).
+    fn set_input_source_with_policy(
+        &self,
+        _monitor: &MonitorInfo,
+        _value: u8,
+        _now: DateTime<Utc>,
+        _is_interactive_commit: bool,
+        _config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        Err(DisplayError::Unsupported(_monitor.id.0.clone()))
+    }
+
+    /// Writes a colour-preset (`0x14`) value with the same policy and
+    /// caps-validation contract as [`Self::set_input_source_with_policy`].
+    /// Default: unsupported (no bypass).
+    fn set_color_preset_with_policy(
+        &self,
+        _monitor: &MonitorInfo,
+        _value: u8,
+        _now: DateTime<Utc>,
+        _is_interactive_commit: bool,
+        _config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        Err(DisplayError::Unsupported(_monitor.id.0.clone()))
+    }
 
     /// Returns `true` when `monitor` reports DDC/CI power (`0xE1`)
     /// standby/off capability. Cheap/cached: safe to call from the
@@ -355,6 +403,9 @@ pub struct MockDisplayBackend {
     contrast_guard: Mutex<crate::guard::HardwareContrastGuard>,
     rgb_gain_guard: Mutex<crate::guard::HardwareRgbGainGuard>,
     power_guard: Mutex<crate::guard::HardwarePowerGuard>,
+    discrete_guard: Mutex<crate::guard::HardwareDiscreteGuard>,
+    input_sources: Mutex<BTreeMap<MonitorId, u8>>,
+    color_presets: Mutex<BTreeMap<MonitorId, u8>>,
     ddc_power_capable: Mutex<BTreeMap<MonitorId, bool>>,
     power_off_calls: Mutex<BTreeMap<MonitorId, usize>>,
     sdr_white_path_available: Mutex<BTreeMap<MonitorId, bool>>,
@@ -375,6 +426,8 @@ pub struct MockDisplayBackend {
     set_contrast_calls: AtomicUsize,
     set_rgb_gain_calls: AtomicUsize,
     set_power_off_calls: AtomicUsize,
+    set_input_source_calls: AtomicUsize,
+    set_color_preset_calls: AtomicUsize,
     sdr_white_attempts: AtomicUsize,
     sdr_white_writes: AtomicUsize,
 }
@@ -420,6 +473,9 @@ impl MockDisplayBackend {
             contrast_guard: Mutex::new(crate::guard::HardwareContrastGuard::default()),
             rgb_gain_guard: Mutex::new(crate::guard::HardwareRgbGainGuard::default()),
             power_guard: Mutex::new(crate::guard::HardwarePowerGuard::default()),
+            discrete_guard: Mutex::new(crate::guard::HardwareDiscreteGuard::default()),
+            input_sources: Mutex::new(BTreeMap::new()),
+            color_presets: Mutex::new(BTreeMap::new()),
             ddc_power_capable: Mutex::new(BTreeMap::new()),
             power_off_calls: Mutex::new(BTreeMap::new()),
             sdr_white_path_available: Mutex::new(BTreeMap::new()),
@@ -440,6 +496,8 @@ impl MockDisplayBackend {
             set_contrast_calls: AtomicUsize::new(0),
             set_rgb_gain_calls: AtomicUsize::new(0),
             set_power_off_calls: AtomicUsize::new(0),
+            set_input_source_calls: AtomicUsize::new(0),
+            set_color_preset_calls: AtomicUsize::new(0),
             sdr_white_attempts: AtomicUsize::new(0),
             sdr_white_writes: AtomicUsize::new(0),
         }
@@ -645,6 +703,48 @@ impl MockDisplayBackend {
             .get(id)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Seeds the mock's current input-source (`0x60`) value for `id`
+    /// without counting a write (simulates panel state set via its OSD).
+    pub fn seed_input_source(&self, id: &MonitorId, value: u8) {
+        self.input_sources
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), value);
+    }
+
+    pub fn input_source(&self, id: &MonitorId) -> Option<u8> {
+        self.input_sources
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+    }
+
+    pub fn set_input_source_call_count(&self) -> usize {
+        self.set_input_source_calls.load(Ordering::SeqCst)
+    }
+
+    /// Seeds the mock's current colour-preset (`0x14`) value for `id`
+    /// without counting a write.
+    pub fn seed_color_preset(&self, id: &MonitorId, value: u8) {
+        self.color_presets
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), value);
+    }
+
+    pub fn color_preset(&self, id: &MonitorId) -> Option<u8> {
+        self.color_presets
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+    }
+
+    pub fn set_color_preset_call_count(&self) -> usize {
+        self.set_color_preset_calls.load(Ordering::SeqCst)
     }
 
     pub fn last_command(&self, id: &MonitorId) -> Option<DisplayCommand> {
@@ -1091,6 +1191,104 @@ impl DisplayBackend for MockDisplayBackend {
         )
     }
 
+    fn read_input_source(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        if !monitor.supports_ddcci || !self.ddc_capabilities(monitor).reports_input_source() {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        self.input_sources
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .ok_or_else(|| DisplayError::Unsupported(monitor.id.0.clone()))
+    }
+
+    fn read_color_preset(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        if !monitor.supports_ddcci || !self.ddc_capabilities(monitor).reports_color_preset() {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        self.color_presets
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .ok_or_else(|| DisplayError::Unsupported(monitor.id.0.clone()))
+    }
+
+    fn set_input_source_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+        // Zero writes unless the panel reports 0x60 AND enumerates `value`
+        // (bare-code panels are read-only for sets, #66).
+        if !monitor.supports_ddcci || !self.ddc_capabilities(monitor).is_valid_input_source(value) {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self.discrete_guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            VCP_CODE_INPUT_SOURCE,
+            value,
+            now,
+            is_interactive_commit,
+            config_override,
+            |v| {
+                self.set_input_source_calls.fetch_add(1, Ordering::SeqCst);
+                self.input_sources
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .insert(monitor.id.clone(), v);
+                Ok(())
+            },
+        )
+    }
+
+    fn set_color_preset_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+        if !monitor.supports_ddcci || !self.ddc_capabilities(monitor).is_valid_color_preset(value) {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self.discrete_guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            VCP_CODE_COLOR_PRESET,
+            value,
+            now,
+            is_interactive_commit,
+            config_override,
+            |v| {
+                self.set_color_preset_calls.fetch_add(1, Ordering::SeqCst);
+                self.color_presets
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .insert(monitor.id.clone(), v);
+                Ok(())
+            },
+        )
+    }
+
     fn update_ddcci_config(&self, config: DdcciConfig) {
         self.guard
             .lock()
@@ -1105,6 +1303,10 @@ impl DisplayBackend for MockDisplayBackend {
             .expect("mock lock poisoned")
             .set_config(config.clone());
         self.power_guard
+            .lock()
+            .expect("mock lock poisoned")
+            .set_config(config.clone());
+        self.discrete_guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config);
@@ -1415,6 +1617,105 @@ mod tests {
         assert_eq!(backend.sdr_white_write_count(), 1);
         assert_eq!(backend.set_hardware_call_count(), 0);
         assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 45);
+    }
+
+    #[test]
+    fn mock_discrete_input_and_preset_are_caps_gated_guarded_and_counted() {
+        use chrono::{Duration, TimeZone as _};
+        let mon = sample_monitor();
+        let mut bare = sample_monitor();
+        bare.id = MonitorId("BARE_MON".to_string());
+        let mut wmi_only = sample_monitor();
+        wmi_only.id = MonitorId("WMI_ONLY_DISC".to_string());
+        wmi_only.supports_ddcci = false;
+        wmi_only.supports_wmi_brightness = true;
+        let backend =
+            MockDisplayBackend::with_monitors(vec![mon.clone(), bare.clone(), wmi_only.clone()]);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        // Enumerated panel: reads require caps reporting the code, and a
+        // seeded current value.
+        let enumerated = DdcCapabilities {
+            color_presets: vec![0x01, 0x08],
+            input_sources: vec![0x0F, 0x11, 0x12],
+            vcp_codes: vec![0x14, 0x60],
+            ..DdcCapabilities::default()
+        };
+        backend.set_ddc_capabilities(&mon.id, enumerated);
+        assert!(matches!(
+            backend.read_input_source(&mon),
+            Err(DisplayError::Unsupported(_))
+        ));
+        backend.seed_input_source(&mon.id, 0x11);
+        backend.seed_color_preset(&mon.id, 0x08);
+        assert_eq!(backend.read_input_source(&mon).unwrap(), 0x11);
+        assert_eq!(backend.read_color_preset(&mon).unwrap(), 0x08);
+
+        // Unenumerated value: zero writes.
+        assert!(matches!(
+            backend.set_input_source_with_policy(&mon, 0x10, t0, true, None),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert_eq!(backend.set_input_source_call_count(), 0);
+
+        // Valid interactive write lands once and reads back.
+        let status = backend
+            .set_input_source_with_policy(&mon, 0x12, t0, true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.set_input_source_call_count(), 1);
+        assert_eq!(backend.read_input_source(&mon).unwrap(), 0x12);
+
+        // Same-value rewrite is guard-skipped (no extra write).
+        let status = backend
+            .set_input_source_with_policy(&mon, 0x12, t0 + Duration::hours(1), true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.set_input_source_call_count(), 1);
+
+        // Preset clock is independent: writing a preset at the same
+        // instant as the input write still lands.
+        let status = backend
+            .set_color_preset_with_policy(&mon, 0x01, t0, true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.set_color_preset_call_count(), 1);
+        assert_eq!(backend.read_color_preset(&mon).unwrap(), 0x01);
+
+        // Scheduled-class preset change inside the cooldown is deferred.
+        let status = backend
+            .set_color_preset_with_policy(&mon, 0x08, t0 + Duration::seconds(30), false, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.set_color_preset_call_count(), 1);
+
+        // Bare-code panel: get allowed, set rejected with zero writes.
+        backend.set_ddc_capabilities(
+            &bare.id,
+            DdcCapabilities {
+                vcp_codes: vec![0x14, 0x60],
+                ..DdcCapabilities::default()
+            },
+        );
+        backend.seed_input_source(&bare.id, 0x0F);
+        assert_eq!(backend.read_input_source(&bare).unwrap(), 0x0F);
+        assert!(matches!(
+            backend.set_input_source_with_policy(&bare, 0x11, t0, true, None),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert_eq!(backend.set_input_source_call_count(), 1);
+
+        // Non-DDC monitor and unreported caps: zero writes either way.
+        assert!(matches!(
+            backend.set_input_source_with_policy(&wmi_only, 0x11, t0, true, None),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.read_color_preset(&wmi_only),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert_eq!(backend.set_input_source_call_count(), 1);
+        assert_eq!(backend.set_color_preset_call_count(), 1);
     }
 
     #[test]

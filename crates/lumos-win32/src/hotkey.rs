@@ -372,6 +372,24 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_surface_has_no_input_source_or_color_preset_action() {
+        // #66: input-source switching (and colour presets) are explicit
+        // Displays/CLI verbs only — deliberately no hotkey binding, so
+        // neither the registry keys nor config lookups may name them.
+        for action in HotkeyAction::ALL {
+            let key = action.config_key();
+            assert!(
+                !key.contains("input") && !key.contains("preset"),
+                "hotkey surface must not offer an input/preset action, got {key}"
+            );
+        }
+        assert_eq!(HotkeyAction::from_config_key("input_source"), None);
+        assert_eq!(HotkeyAction::from_config_key("set_input"), None);
+        assert_eq!(HotkeyAction::from_config_key("color_preset"), None);
+        assert_eq!(HotkeyAction::from_config_key("colour_preset"), None);
+    }
+
+    #[test]
     fn parse_hotkey_binding_rejects_bare_keys_without_modifier() {
         for bare in ["F5", "Ctrl", "P", "f5"] {
             let err = match parse_hotkey_binding(bare) {

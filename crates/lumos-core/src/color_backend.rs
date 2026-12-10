@@ -193,6 +193,86 @@ pub struct DdcCapabilities {
     pub vcp_ranges: Vec<ReportedVcpRange>,
 }
 
+/// Colour-temperature preset VCP code (MCCS `0x14`): discrete values.
+pub const VCP_CODE_COLOR_PRESET: u8 = 0x14;
+/// Input-source VCP code (MCCS `0x60`): discrete values.
+pub const VCP_CODE_INPUT_SOURCE: u8 = 0x60;
+
+/// Standard MCCS input-source (`0x60`) values with their conventional
+/// labels. Panels report subsets of these (plus vendor-specific values,
+/// which fall back to a hex label); `0x1B` USB-C is the widely used
+/// Dell-style enumeration rather than a strict MCCS assignment.
+const INPUT_SOURCE_LABELS: &[(u8, &str)] = &[
+    (0x01, "Analog (VGA)"),
+    (0x03, "DVI 1"),
+    (0x04, "DVI 2"),
+    (0x0F, "DisplayPort 1"),
+    (0x10, "DisplayPort 2"),
+    (0x11, "HDMI 1"),
+    (0x12, "HDMI 2"),
+    (0x1B, "USB-C"),
+];
+
+/// Human label for an input-source (`0x60`) value: the standard name when
+/// known, otherwise a hex fallback carrying the raw code.
+#[must_use]
+pub fn input_source_label(value: u8) -> String {
+    INPUT_SOURCE_LABELS
+        .iter()
+        .find(|(code, _)| *code == value)
+        .map_or_else(
+            || format!("Input 0x{value:02X}"),
+            |(_, label)| (*label).to_owned(),
+        )
+}
+
+/// Human label for a colour-preset (`0x14`) value. Only the assignments
+/// that are stable across MCCS tables (sRGB, the 5000–9300K ladder) get
+/// names; every other vendor value falls back to its hex code.
+#[must_use]
+pub fn color_preset_label(value: u8) -> String {
+    match value {
+        0x01 => "sRGB".to_owned(),
+        0x07 => "5000K".to_owned(),
+        0x08 => "6500K".to_owned(),
+        0x09 => "7500K".to_owned(),
+        0x0A => "9300K".to_owned(),
+        _ => format!("Preset 0x{value:02X}"),
+    }
+}
+
+/// Resolves a user-typed input-source label (`"hdmi-1"`, `"DisplayPort 2"`,
+/// `"usb_c"`, `"thunderbolt"`) to its standard `0x60` value. Matching is
+/// case-insensitive and ignores `-`/`_`/space separators. `None` when the
+/// text names no standard input.
+#[must_use]
+pub fn input_source_from_label(raw: &str) -> Option<u8> {
+    fn normalize(text: &str) -> String {
+        text.trim()
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .collect::<String>()
+            .to_ascii_lowercase()
+    }
+    let needle = normalize(raw);
+    if needle.is_empty() {
+        return None;
+    }
+    for (code, label) in INPUT_SOURCE_LABELS {
+        if normalize(label) == needle {
+            return Some(*code);
+        }
+    }
+    match needle.as_str() {
+        "displayport" | "dp" | "dp1" => Some(0x0F),
+        "dp2" => Some(0x10),
+        "hdmi" | "hdmi1" => Some(0x11),
+        "hdmi2" => Some(0x12),
+        "usbc" | "thunderbolt" => Some(0x1B),
+        _ => None,
+    }
+}
+
 impl DdcCapabilities {
     /// Whether the panel reported any VCP code at all.
     #[must_use]
@@ -204,6 +284,34 @@ impl DdcCapabilities {
     #[must_use]
     pub fn reports_code(&self, code: u8) -> bool {
         self.vcp_codes.contains(&code)
+    }
+
+    /// Whether the panel reported the input-source code (`0x60`). A bare
+    /// code with an empty value list still counts as present: the current
+    /// value may be read, but sets stay hidden/invalid (#66).
+    #[must_use]
+    pub fn reports_input_source(&self) -> bool {
+        self.reports_code(VCP_CODE_INPUT_SOURCE)
+    }
+
+    /// Whether the panel reported the colour-preset code (`0x14`), with
+    /// the same bare-code semantics as [`Self::reports_input_source`].
+    #[must_use]
+    pub fn reports_color_preset(&self) -> bool {
+        self.reports_code(VCP_CODE_COLOR_PRESET)
+    }
+
+    /// Whether `value` is a caps-enumerated input source. Empty lists
+    /// (bare/absent codes) validate nothing, so sets never pass.
+    #[must_use]
+    pub fn is_valid_input_source(&self, value: u8) -> bool {
+        self.input_sources.contains(&value)
+    }
+
+    /// Whether `value` is a caps-enumerated colour preset.
+    #[must_use]
+    pub fn is_valid_color_preset(&self, value: u8) -> bool {
+        self.color_presets.contains(&value)
     }
 
     /// Reported `(min, max)` for a range-style `code`, when present.
@@ -464,6 +572,57 @@ mod tests {
         assert_eq!(range.raw_to_percent(999), 100);
         // Degenerate reversed range normalized by `new` to a single point.
         assert_eq!(VcpRange::new(80, 10).percent_to_raw(50), 80);
+    }
+
+    #[test]
+    fn ddc_capabilities_distinguish_reported_inputs_and_presets_from_valid_values() {
+        // Bare codes report presence with an empty value list (#66):
+        // present-but-unenumerated, so reads are allowed but sets are not.
+        let bare = DdcCapabilities {
+            color_presets: Vec::new(),
+            input_sources: Vec::new(),
+            vcp_codes: vec![0x14, 0x60],
+            ..DdcCapabilities::default()
+        };
+        assert!(bare.reports_color_preset());
+        assert!(bare.reports_input_source());
+        assert!(!bare.is_valid_color_preset(0x08));
+        assert!(!bare.is_valid_input_source(0x11));
+
+        let enumerated = DdcCapabilities {
+            color_presets: vec![0x01, 0x08],
+            input_sources: vec![0x0F, 0x11, 0x12],
+            vcp_codes: vec![0x14, 0x60],
+            ..DdcCapabilities::default()
+        };
+        assert!(enumerated.is_valid_color_preset(0x08));
+        assert!(!enumerated.is_valid_color_preset(0x05));
+        assert!(enumerated.is_valid_input_source(0x11));
+        assert!(!enumerated.is_valid_input_source(0x10));
+
+        let absent = DdcCapabilities::default();
+        assert!(!absent.reports_color_preset());
+        assert!(!absent.reports_input_source());
+    }
+
+    #[test]
+    fn input_and_preset_labels_use_standard_names_with_hex_fallback() {
+        assert_eq!(input_source_label(0x0F), "DisplayPort 1");
+        assert_eq!(input_source_label(0x10), "DisplayPort 2");
+        assert_eq!(input_source_label(0x11), "HDMI 1");
+        assert_eq!(input_source_label(0x12), "HDMI 2");
+        assert_eq!(input_source_label(0x1B), "USB-C");
+        assert_eq!(input_source_label(0x2A), "Input 0x2A");
+
+        assert_eq!(color_preset_label(0x01), "sRGB");
+        assert_eq!(color_preset_label(0x08), "6500K");
+        assert_eq!(color_preset_label(0x05), "Preset 0x05");
+
+        assert_eq!(input_source_from_label("hdmi-1"), Some(0x11));
+        assert_eq!(input_source_from_label("DisplayPort 2"), Some(0x10));
+        assert_eq!(input_source_from_label("usb_c"), Some(0x1B));
+        assert_eq!(input_source_from_label("thunderbolt"), Some(0x1B));
+        assert_eq!(input_source_from_label("scart"), None);
     }
 
     #[test]
