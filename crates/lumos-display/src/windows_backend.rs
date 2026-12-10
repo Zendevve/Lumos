@@ -2,7 +2,7 @@
 //! worker-threaded GDI gamma ramps, `dxva2` DDC/CI with EEPROM protection,
 //! WMI laptop backlight, and `GdiIcmGammaRange` registry integration.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,6 +57,7 @@ pub struct WindowsDisplayBackend {
     cache: Mutex<BTreeMap<MonitorId, CachedMonitorMeta>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     wcs_snapshots: Mutex<BTreeMap<MonitorId, ActiveWcsProfileState>>,
+    sdr_white_failed: Mutex<BTreeSet<MonitorId>>,
     wcs_op_lock: Mutex<()>,
     hdr_profiles_installed: AtomicBool,
 }
@@ -83,6 +84,7 @@ impl WindowsDisplayBackend {
             cache: Mutex::new(BTreeMap::new()),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
             wcs_snapshots: Mutex::new(BTreeMap::new()),
+            sdr_white_failed: Mutex::new(BTreeSet::new()),
             wcs_op_lock: Mutex::new(()),
             hdr_profiles_installed: AtomicBool::new(hdr_installed),
         })
@@ -317,6 +319,62 @@ impl WindowsDisplayBackend {
         }
     }
 
+    fn sdr_white_is_failed(&self, id: &MonitorId) -> bool {
+        self.sdr_white_failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+    }
+
+    /// SDR-white route decision for an enumerated monitor: HDR active, not a
+    /// WMI panel, OS build supports the path, DisplayConfig source IDs are
+    /// cached, and no prior SDR-white failure was recorded for the monitor.
+    fn sdr_white_route(&self, meta: &CachedMonitorMeta) -> bool {
+        lumos_core::color_backend::sdr_white_route_eligible(
+            meta.info.hdr_active,
+            meta.info.supports_wmi_brightness,
+            crate::sdr_white::os_supports_sdr_white(),
+            meta.adapter_id.is_some()
+                && meta.source_id.is_some()
+                && !self.sdr_white_is_failed(&meta.info.id),
+        )
+    }
+
+    /// Attempts one SDR-white write; on failure warns, records the monitor
+    /// as SDR-white-failed (capability loss sticks until the next topology
+    /// enumeration), and returns the error so the caller falls back to DDC.
+    fn try_set_sdr_white(&self, meta: &CachedMonitorMeta, percent: u8) -> Result<(), DisplayError> {
+        let (Some(adapter_id), Some(source_id)) = (meta.adapter_id, meta.source_id) else {
+            return Err(DisplayError::Unsupported(format!(
+                "{} missing DisplayConfig sourceInfo IDs for SDR-white route",
+                meta.info.id.0
+            )));
+        };
+        crate::sdr_white::set_sdr_white_level(adapter_id, source_id, percent).map_err(|err| {
+            warn!(
+                monitor_id = %meta.info.id.0,
+                percent = percent.min(100),
+                error = %err,
+                "SDR-white write failed; falling back to DDC/CI luminance"
+            );
+            self.sdr_white_failed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(meta.info.id.clone());
+            err
+        })
+    }
+
+    /// Cheap cached capability probe for the coordinator loop: enumerated
+    /// monitors only (no enumeration, no FFI on this path).
+    pub fn sdr_white_capable(&self, monitor: &MonitorInfo) -> bool {
+        let meta = {
+            let cache = self.cache.lock().expect("topology cache mutex poisoned");
+            cache.get(&monitor.id).cloned()
+        };
+        meta.as_ref().is_some_and(|meta| self.sdr_white_route(meta))
+    }
+
     /// Applies hardware brightness through the EEPROM guard and retry controller.
     ///
     /// When `config_override` is provided, it applies only to this invocation without
@@ -329,12 +387,18 @@ impl WindowsDisplayBackend {
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError> {
-        if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
+        if !monitor.supports_ddcci
+            && !monitor.supports_wmi_brightness
+            && !self.sdr_white_capable(monitor)
+        {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
 
         let meta = self.resolve_meta(monitor)?;
-        if !meta.info.supports_ddcci && !meta.info.supports_wmi_brightness {
+        if !meta.info.supports_ddcci
+            && !meta.info.supports_wmi_brightness
+            && !self.sdr_white_route(&meta)
+        {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
 
@@ -346,10 +410,23 @@ impl WindowsDisplayBackend {
             is_interactive_commit,
             config_override,
             |pct| {
+                // Exactly one route per attempt (no double-dim): WMI panels
+                // keep their route; capable HDR monitors prefer SDR-white
+                // and fall back to DDC/CI luminance in the same attempt.
                 if meta.info.supports_wmi_brightness
                     && let Some(instance_name) = &meta.wmi_instance_name
                 {
                     return self.wmi_worker.set_brightness(instance_name, pct);
+                }
+                if self.sdr_white_route(&meta) {
+                    match self.try_set_sdr_white(&meta, pct) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            if !meta.info.supports_ddcci {
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
                 if meta.info.supports_ddcci {
                     return self.ddc_worker.set_brightness(
@@ -544,6 +621,11 @@ impl DisplayBackend for WindowsDisplayBackend {
         }
 
         *self.cache.lock().expect("topology cache mutex poisoned") = new_cache;
+        // Fresh topology earns SDR-white one new chance per monitor.
+        self.sdr_white_failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         let _ = self.refresh_hdr_profiles_installed();
         Ok(monitors)
     }
@@ -605,7 +687,10 @@ impl DisplayBackend for WindowsDisplayBackend {
     }
 
     fn read_hardware_brightness(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
-        if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
+        if !monitor.supports_ddcci
+            && !monitor.supports_wmi_brightness
+            && !self.sdr_white_capable(monitor)
+        {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
 
@@ -614,6 +699,27 @@ impl DisplayBackend for WindowsDisplayBackend {
             && let Some(instance_name) = &meta.wmi_instance_name
         {
             return self.wmi_worker.read_brightness(instance_name);
+        }
+        if self.sdr_white_route(&meta)
+            && let (Some(adapter_id), Some(source_id)) = (meta.adapter_id, meta.source_id)
+        {
+            match crate::sdr_white::get_sdr_white_level(adapter_id, source_id) {
+                Ok(raw) => return Ok(crate::sdr_white::sdr_white_percent_for_raw(raw)),
+                Err(err) => {
+                    warn!(
+                        monitor_id = %meta.info.id.0,
+                        error = %err,
+                        "SDR-white read failed; falling back to DDC/CI luminance read"
+                    );
+                    self.sdr_white_failed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(meta.info.id.clone());
+                    if !meta.info.supports_ddcci {
+                        return Err(err);
+                    }
+                }
+            }
         }
         if meta.info.supports_ddcci {
             return self
@@ -711,6 +817,10 @@ impl DisplayBackend for WindowsDisplayBackend {
             is_interactive_commit,
             config_override,
         )
+    }
+
+    fn sdr_white_capable(&self, monitor: &MonitorInfo) -> bool {
+        WindowsDisplayBackend::sdr_white_capable(self, monitor)
     }
 
     fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities {

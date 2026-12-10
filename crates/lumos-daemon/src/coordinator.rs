@@ -564,6 +564,16 @@ impl Coordinator {
         }
     }
 
+    /// True when `info` has any hardware-brightness route: DDC/CI luminance,
+    /// WMI backlight, or the HDR SDR-white route (`DisplayBackend::sdr_white_capable`
+    /// is a cheap cached probe safe for this loop). Block-DDC is applied by
+    /// callers on top of this (#64, #49 semantics).
+    fn hw_route_capable(&self, info: &MonitorInfo) -> bool {
+        info.supports_ddcci
+            || info.supports_wmi_brightness
+            || self.hw_runner.backend().sdr_white_capable(info)
+    }
+
     fn alloc_hw_seq(&mut self) -> u64 {
         let seq = self.next_hw_seq;
         self.next_hw_seq = self.next_hw_seq.saturating_add(1);
@@ -596,11 +606,8 @@ impl Coordinator {
             let block_ddcci = self
                 .config
                 .monitor_block_ddcci(&self.monitors[idx].info.id.0);
-            if interactive_allowed
-                && !block_ddcci
-                && (self.monitors[idx].info.supports_ddcci
-                    || self.monitors[idx].info.supports_wmi_brightness)
-            {
+            let hw_ok = self.hw_route_capable(&self.monitors[idx].info);
+            if interactive_allowed && !block_ddcci && hw_ok {
                 let seq = self.alloc_hw_seq();
                 let mon = &mut self.monitors[idx];
                 mon.in_flight_hw = Some((seq, pct));
@@ -938,9 +945,7 @@ impl Coordinator {
             let block_ddcci = self
                 .config
                 .monitor_block_ddcci(&self.monitors[idx].info.id.0);
-            let hw_capable = !block_ddcci
-                && (self.monitors[idx].info.supports_ddcci
-                    || self.monitors[idx].info.supports_wmi_brightness);
+            let hw_capable = !block_ddcci && self.hw_route_capable(&self.monitors[idx].info);
             if hw_capable {
                 match interactive {
                     InteractiveHwMode::None => {}
@@ -1704,10 +1709,7 @@ impl Coordinator {
                 } else {
                     -HOTKEY_BRIGHTNESS_STEP
                 };
-                let any_hw = self
-                    .monitors
-                    .iter()
-                    .any(|m| m.info.supports_ddcci || m.info.supports_wmi_brightness);
+                let any_hw = self.monitors.iter().any(|m| self.hw_route_capable(&m.info));
                 if any_hw {
                     let cur_hw = self
                         .state_machine
@@ -1725,7 +1727,7 @@ impl Coordinator {
                             self.monitors
                                 .iter()
                                 .find(|m| {
-                                    (m.info.supports_ddcci || m.info.supports_wmi_brightness)
+                                    self.hw_route_capable(&m.info)
                                         && self
                                             .config
                                             .monitors
@@ -1733,9 +1735,9 @@ impl Coordinator {
                                             .is_none_or(|c| c.sync_with_master)
                                 })
                                 .or_else(|| {
-                                    self.monitors.iter().find(|m| {
-                                        m.info.supports_ddcci || m.info.supports_wmi_brightness
-                                    })
+                                    self.monitors
+                                        .iter()
+                                        .find(|m| self.hw_route_capable(&m.info))
                                 })
                                 .and_then(|m| {
                                     let offset = self
@@ -5146,6 +5148,158 @@ mod tests {
             .last_command(&mon.id)
             .expect("software fallback applied");
         assert!((cmd.software_brightness - 0.30).abs() < 1e-3);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    async fn manual_hw_commit(
+        rpc_tx: &mpsc::Sender<IncomingRpc>,
+        monitor_id: &str,
+        pct: u8,
+    ) -> Result<(), RpcError> {
+        call_rpc(
+            rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(monitor_id.to_string()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: Some(pct),
+                commit_hardware: false,
+            }),
+        )
+        .await?;
+        call_rpc(
+            rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(monitor_id.to_string()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hdr_sdr_capable_monitor_prefers_sdr_white_without_ddc_double_dim() {
+        let cfg = identity_test_config();
+        let mon = test_mon(true, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let sdr0 = backend.sdr_white_write_count();
+        let attempts0 = backend.sdr_white_attempt_count();
+        let hw0 = backend.set_hardware_call_count();
+
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        // MonitorIndependent transition runs 250 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(backend.sdr_white_write_count() - sdr0, 1);
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.set_hardware_call_count() - hw0, 0);
+        assert_eq!(backend.sdr_white_percent(&mon.id), Some(55));
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hdr_sdr_failure_falls_back_to_ddc_and_sticks() {
+        let cfg = identity_test_config();
+        let mon = test_mon(true, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Fail the SDR path only after startup settles, so the capability
+        // loss is observed on the manual commit below.
+        backend.set_sdr_white_fails(&mon.id, true);
+        let attempts0 = backend.sdr_white_attempt_count();
+        let writes0 = backend.sdr_white_write_count();
+        let hw0 = backend.set_hardware_call_count();
+
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        // One SDR attempt, then DDC/CI carries the same target value.
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.sdr_white_write_count() - writes0, 0);
+        assert_eq!(backend.set_hardware_call_count() - hw0, 1);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        // Capability loss sticks: the next commit goes straight to DDC.
+        manual_hw_commit(&rpc_tx, &mon.id.0, 45).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.set_hardware_call_count() - hw0, 2);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_block_ddcci_suppresses_hdr_sdr_white_route() {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        // HDR-only monitor: SDR-white would be its only hardware route.
+        let mon = test_mon(true, false);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(backend.sdr_white_attempt_count(), 0);
+        assert_eq!(backend.sdr_white_write_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hdr_only_sdr_capable_monitor_gets_hardware_writes() {
+        let cfg = identity_test_config();
+        // HDR-only monitor: no DDC/CI, no WMI — SDR-white is the only route.
+        let mon = test_mon(true, false);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let attempts0 = backend.sdr_white_attempt_count();
+        let writes0 = backend.sdr_white_write_count();
+
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.sdr_white_write_count() - writes0, 1);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.sdr_white_percent(&mon.id), Some(55));
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
