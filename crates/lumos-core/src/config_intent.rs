@@ -706,6 +706,40 @@ pub fn build_monitor_block_ddcci_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Builds a patch setting a Monitor's hardware-brightness range remap
+/// (#68). The pair is clamped to `0..=100` and ordered (`low <= high`) so
+/// the builder never emits a config the daemon validation would reject.
+#[must_use]
+pub fn build_monitor_hw_range_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    range_low: u8,
+    range_high: u8,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    let low = range_low.min(100);
+    let high = range_high.min(100);
+    entry.hardware_brightness_range_low = low.min(high);
+    entry.hardware_brightness_range_high = low.max(high);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's hardware-brightness calibration
+/// curve (#68). Points are sanitized (clamped, sorted, strictly monotonic,
+/// at most 5); an empty result clears the curve back to the range remap.
+#[must_use]
+pub fn build_monitor_hw_curve_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    curve: &[crate::mapping::CurvePoint],
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_brightness_curve = crate::mapping::sanitize_curve_points(curve);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 // ---------------------------------------------------------------------------
 // Preset Profile intents
 // ---------------------------------------------------------------------------
@@ -1034,6 +1068,49 @@ mod tests {
 
         let block = build_monitor_block_ddcci_patch(&cfg, "M1", "Primary", true);
         assert_eq!(block["monitors"]["M1"]["block_ddcci"], true);
+    }
+
+    #[test]
+    fn monitor_hw_mapping_patches_normalize_and_preserve_entry() {
+        use crate::mapping::CurvePoint;
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+
+        // Inverted/clamped range input normalizes to an ordered pair.
+        let range = build_monitor_hw_range_patch(&cfg, "M1", "Primary", 90, 10);
+        let entry = &range["monitors"]["M1"];
+        assert_eq!(entry["hardware_brightness_range_low"], 10);
+        assert_eq!(entry["hardware_brightness_range_high"], 90);
+        assert_eq!(entry["sync_with_master"], false);
+
+        // Curve patches sanitize: non-monotonic points drop out.
+        let curve_patch = build_monitor_hw_curve_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            &[
+                CurvePoint::new(0, 0),
+                CurvePoint::new(50, 90),
+                CurvePoint::new(100, 40),
+            ],
+        );
+        let curve_entry = &curve_patch["monitors"]["M1"];
+        assert_eq!(
+            curve_entry["hardware_brightness_curve"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(curve_entry["hardware_brightness_curve"][1]["input"], 50);
+        assert_eq!(curve_entry["sync_with_master"], false);
     }
 
     #[test]
