@@ -22,6 +22,7 @@ use gpui_kit::gpui::{
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
 use lumos_core::config_intent::{SchedulePreset, build_schedule_preset_patch};
+use lumos_core::coordinates::build_map_search_url;
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
 use lumos_core::state::OverrideSource;
@@ -42,8 +43,8 @@ use crate::logic::{
     StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, dashboard_tab_crossfade_duration,
     dashboard_window_fade_in_duration, format_solar_countdown_at, format_solar_phase_label,
-    format_status_pill, is_status_paused, normalize_hhmm, parse_coordinates,
-    should_show_hdr_setup_banner,
+    format_status_pill, is_status_paused, normalize_hhmm, parse_latitude_field,
+    parse_longitude_field, should_show_hdr_setup_banner,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
@@ -118,10 +119,15 @@ pub(crate) struct LumosDashboardView {
     pub(crate) displays: DisplaysTabState,
     hotkeys_tab: HotkeysTabState,
     local_feedback: Option<(String, bool)>,
+    /// Per-field coordinate parse errors (#55), shown inline under the
+    /// lat/lon fields and cleared on the next successful apply.
+    lat_error: Option<String>,
+    lon_error: Option<String>,
     seen_saved_revision: u64,
 
     lat_input: Entity<InputState>,
     lon_input: Entity<InputState>,
+    place_input: Entity<InputState>,
     sunrise_input: Entity<InputState>,
     sunset_input: Entity<InputState>,
     transition_input: Entity<InputState>,
@@ -175,8 +181,11 @@ impl LumosDashboardView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let lat_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 14.5995"));
-        let lon_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 120.9842"));
+        let lat_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 14.5995 or 14.5995°N"));
+        let lon_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 120.9842 or 120.9842°E"));
+        let place_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Paris"));
         let sunrise_input = cx.new(|cx| InputState::new(window, cx).placeholder("06:30"));
         let sunset_input = cx.new(|cx| InputState::new(window, cx).placeholder("18:00"));
         let transition_input = cx.new(|cx| InputState::new(window, cx).placeholder("45"));
@@ -200,6 +209,16 @@ impl LumosDashboardView {
                 },
             ));
         }
+
+        subscriptions.push(cx.subscribe_in(
+            &place_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.on_place_search(cx);
+                }
+            },
+        ));
 
         for manual_input in [&sunrise_input, &sunset_input] {
             subscriptions.push(cx.subscribe_in(
@@ -294,9 +313,12 @@ impl LumosDashboardView {
             displays: DisplaysTabState::new(),
             hotkeys_tab: HotkeysTabState::new(),
             local_feedback: None,
+            lat_error: None,
+            lon_error: None,
             seen_saved_revision: initial_saved_rev,
             lat_input,
             lon_input,
+            place_input,
             sunrise_input,
             sunset_input,
             transition_input,
@@ -392,6 +414,7 @@ impl LumosDashboardView {
         [
             &self.lat_input,
             &self.lon_input,
+            &self.place_input,
             &self.sunrise_input,
             &self.sunset_input,
             &self.transition_input,
@@ -556,19 +579,50 @@ impl LumosDashboardView {
     fn on_apply_solar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let lat = self.lat_input.read(cx).value();
         let lon = self.lon_input.read(cx).value();
-        match parse_coordinates(&lat, &lon) {
-            Ok((lat_val, lon_val)) => {
-                self.shared.update(cx, |s, _| {
-                    if let Some(cfg) = s.config.as_mut() {
-                        cfg.schedule.mode = ScheduleMode::Solar;
-                        cfg.schedule.latitude = Some(lat_val);
-                        cfg.schedule.longitude = Some(lon_val);
-                    }
-                });
-                self.send_config_patch(build_coordinates_patch(lat_val, lon_val), cx);
+        // Parse each field independently so errors attach to the offending
+        // field (#55 inline errors). Any failure aborts before the config
+        // patch is sent — no config write on invalid input.
+        let lat_val = match parse_latitude_field(&lat) {
+            Ok(v) => {
+                self.lat_error = None;
+                v
             }
             Err(err) => {
-                self.local_feedback = Some((err, true));
+                self.lat_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let lon_val = match parse_longitude_field(&lon) {
+            Ok(v) => {
+                self.lon_error = None;
+                v
+            }
+            Err(err) => {
+                self.lon_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.mode = ScheduleMode::Solar;
+                cfg.schedule.latitude = Some(lat_val);
+                cfg.schedule.longitude = Some(lon_val);
+            }
+        });
+        self.send_config_patch(build_coordinates_patch(lat_val, lon_val), cx);
+    }
+
+    /// Opens the OS browser on a map search for the typed place query (#55).
+    /// `cx.open_url` spawns the platform handler (ShellExecute) on a
+    /// background executor; Lumos itself makes no network call.
+    fn on_place_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.place_input.read(cx).value();
+        match build_map_search_url(&query) {
+            Some(url) => cx.open_url(&url),
+            None => {
+                self.local_feedback = Some(("Type a place to search, e.g. Paris".to_owned(), true));
                 cx.notify();
             }
         }
@@ -1116,6 +1170,7 @@ impl LumosDashboardView {
         let (static_style, static_border) =
             pill_button_variant(schedule_mode == ScheduleMode::Static, None, cx);
         let (apply_style, apply_border) = icon_surface_variant(false, cx);
+        let (search_style, search_border) = icon_surface_variant(false, cx);
         let (apply_manual_style, apply_manual_border) = icon_surface_variant(false, cx);
         let (apply_trans_style, apply_trans_border) = icon_surface_variant(false, cx);
         let (apply_levels_style, apply_levels_border) = icon_surface_variant(false, cx);
@@ -1444,19 +1499,23 @@ impl LumosDashboardView {
                             .child(labeled_input_field(
                                 "Day Kelvin (1000–10000)",
                                 &self.day_kelvin_input,
+                                None,
                             ))
                             .child(labeled_input_field(
                                 "Day Brightness (10–100)",
                                 &self.day_brightness_input,
+                                None,
                             ))
                             .when(preview_schedule.mode != ScheduleMode::Static, |this| {
                                 this.child(labeled_input_field(
                                     "Night Kelvin (1000–10000)",
                                     &self.night_kelvin_input,
+                                    None,
                                 ))
                                 .child(labeled_input_field(
                                     "Night Brightness (10–100)",
                                     &self.night_brightness_input,
+                                    None,
                                 ))
                             })
                             .child(
@@ -1547,22 +1606,63 @@ impl LumosDashboardView {
                         this.child(
                             div()
                                 .flex()
-                                .items_end()
-                                .gap(px(8.0))
-                                .child(labeled_input_field("Latitude (-90..90)", &self.lat_input))
-                                .child(labeled_input_field("Longitude (-180..180)", &self.lon_input))
+                                .flex_col()
+                                .gap(px(6.0))
                                 .child(
-                                    Button::new("dash-apply-solar")
-                                        .compact()
-                                        .small()
-                                        .custom(apply_style)
-                                        .border_1()
-                                        .border_color(apply_border)
-                                        .label("Apply Coordinates")
-                                        .disabled(config.is_none())
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.on_apply_solar(window, cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(8.0))
+                                        .child(labeled_input_field(
+                                            "Latitude (-90..90)",
+                                            &self.lat_input,
+                                            self.lat_error.as_deref(),
+                                        ))
+                                        .child(labeled_input_field(
+                                            "Longitude (-180..180)",
+                                            &self.lon_input,
+                                            self.lon_error.as_deref(),
+                                        ))
+                                        .child(
+                                            Button::new("dash-apply-solar")
+                                                .compact()
+                                                .small()
+                                                .custom(apply_style)
+                                                .border_1()
+                                                .border_color(apply_border)
+                                                .label("Apply Coordinates")
+                                                .disabled(config.is_none())
+                                                .on_click(cx.listener(
+                                                    |this, _ev, window, cx| {
+                                                        this.on_apply_solar(window, cx);
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(8.0))
+                                        .child(labeled_input_field(
+                                            "Find your place (opens browser)",
+                                            &self.place_input,
+                                            None,
+                                        ))
+                                        .child(
+                                            Button::new("dash-place-search")
+                                                .compact()
+                                                .small()
+                                                .custom(search_style)
+                                                .border_1()
+                                                .border_color(search_border)
+                                                .label("Search Maps")
+                                                .on_click(cx.listener(
+                                                    |this, _ev, _window, cx| {
+                                                        this.on_place_search(cx);
+                                                    },
+                                                )),
+                                        ),
                                 ),
                         )
                         .when(
@@ -1583,8 +1683,8 @@ impl LumosDashboardView {
                                 .flex()
                                 .items_end()
                                 .gap(px(8.0))
-                                .child(labeled_input_field("Manual Sunrise (HH:MM)", &self.sunrise_input))
-                                .child(labeled_input_field("Manual Sunset (HH:MM)", &self.sunset_input))
+                                .child(labeled_input_field("Manual Sunrise (HH:MM)", &self.sunrise_input, None))
+                                .child(labeled_input_field("Manual Sunset (HH:MM)", &self.sunset_input, None))
                                 .child(
                                     Button::new("dash-apply-manual")
                                         .compact()
@@ -1702,6 +1802,7 @@ impl LumosDashboardView {
                                             .child(labeled_input_field(
                                                 "Transition Minutes (0–180)",
                                                 &self.transition_input,
+                                                None,
                                             )),
                                     )
                                     .child(
@@ -2289,15 +2390,28 @@ impl Render for LumosDashboardView {
     }
 }
 
-fn labeled_input_field(label: &'static str, state: &Entity<InputState>) -> impl IntoElement {
-    div()
+fn labeled_input_field(
+    label: &'static str,
+    state: &Entity<InputState>,
+    error: Option<&str>,
+) -> impl IntoElement {
+    let mut field = div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(4.0))
         .child(div().text_xs().text_color(theme::text_muted()).child(label))
-        .child(Input::new(state).xsmall())
+        .child(Input::new(state).xsmall());
+    if let Some(error) = error {
+        field = field.child(
+            div()
+                .text_xs()
+                .text_color(theme::status_alert())
+                .child(SharedString::from(error.to_owned())),
+        );
+    }
+    field
 }
 
 fn level_readout_chip(
