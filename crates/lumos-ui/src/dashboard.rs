@@ -493,6 +493,12 @@ impl LumosDashboardView {
             }
         }
 
+        // Daemon preview authority: an inactive report force-exits a
+        // locally-active tracker/playback (externally cleared preview).
+        if let Some(st) = &st {
+            self.sync_curve_preview_with_daemon(st.schedule_preview_active);
+        }
+
         if let Some(cfg) = &cfg {
             self.profiles.reconcile_with_config(cfg);
             let any_focused = self.any_schedule_input_focused(window, cx)
@@ -541,7 +547,11 @@ impl LumosDashboardView {
             .unwrap_or_default();
         let sunrise_text = config.schedule.manual_sunrise.clone();
         let sunset_text = config.schedule.manual_sunset.clone();
-        let transition_text = config.schedule.transition_minutes.to_string();
+        // Hydrate the legacy minutes field from the resolved duration:
+        // when `transition_seconds` is present it wins, so show its
+        // rounded minute equivalent instead of the stale minutes value
+        // (applying minutes still clears the seconds override).
+        let transition_text = config.schedule.resolved_transition_minutes().to_string();
         let minute_offset_text = config.schedule.minute_offset.to_string();
         let wake_time_text = config.schedule.wake_time.clone().unwrap_or_default();
         let sleep_hours_text = format!("{}", config.schedule.sleep_hours);
@@ -698,8 +708,8 @@ impl LumosDashboardView {
     }
 
     /// Applies a named schedule preset bundle (#57) through the existing
-    /// schedule patch path. Classic restores the default schedule levels,
-    /// so Working-late is visibly reversible from this tab.
+    /// schedule patch path. Classic returns to Solar at 6500/3400K, so
+    /// Working-late is visibly reversible from this tab.
     fn on_schedule_preset(&mut self, preset: SchedulePreset, cx: &mut Context<Self>) {
         self.shared.update(cx, |s, _| {
             if let Some(cfg) = s.config.as_mut() {
@@ -945,6 +955,16 @@ impl LumosDashboardView {
         }
     }
 
+    /// Force-exits the local tracker when the daemon reports its preview
+    /// inactive (cleared externally): badge off and the playback
+    /// generation bumped so pending timer steps die — but no clear is
+    /// re-sent, the daemon is already inactive.
+    fn sync_curve_preview_with_daemon(&mut self, daemon_active: bool) {
+        if self.curve_preview.sync_daemon_preview(daemon_active) {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+        }
+    }
+
     /// Toggles the clicked-minute preview (#59). A click while playing
     /// interrupts playback and restores (tracker semantics); the applied
     /// synthetic time anchors at the sampled local midnight.
@@ -997,7 +1017,12 @@ impl LumosDashboardView {
                 cx.background_executor().timer(PLAYBACK_STEP_INTERVAL).await;
                 let alive = this
                     .update(cx, |this, cx| {
+                        // Tracker-active check before every step send: a
+                        // daemon-side clear syncs into the tracker (see
+                        // `sync_curve_preview_with_daemon`), and a dead
+                        // tracker must never resurrect the preview.
                         if this.playback_generation != generation
+                            || !this.curve_preview.is_active()
                             || !this.curve_preview.is_playing()
                         {
                             return false;

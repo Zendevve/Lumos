@@ -251,6 +251,16 @@ impl ScheduleConfig {
             .min(MAX_RESOLVED_TRANSITION_SECONDS)
     }
 
+    /// Resolved transition duration expressed in whole minutes, rounded
+    /// from [`Self::resolved_transition_seconds`]. Used to hydrate the
+    /// legacy minutes field when an explicit `transition_seconds` wins,
+    /// so the Dashboard never shows a stale minutes value (applying
+    /// minutes still clears the seconds override, as before).
+    #[must_use]
+    pub fn resolved_transition_minutes(&self) -> u32 {
+        ((f64::from(self.resolved_transition_seconds()) / 60.0).round()) as u32
+    }
+
     /// Sanitized transition offset in `0.0..=1.0` (non-finite → centred).
     #[must_use]
     pub fn resolved_transition_offset(&self) -> f64 {
@@ -1188,6 +1198,19 @@ latitude = 95.0
         assert_eq!(cfg.schedule.resolved_transition_seconds(), 20);
         cfg.schedule.transition_seconds = Some(0);
         assert_eq!(cfg.schedule.resolved_transition_seconds(), 0);
+        cfg.schedule.transition_seconds = None;
+        // Dashboard minutes display: the resolved duration rounded to
+        // whole minutes (seconds win when present; harmless otherwise).
+        cfg.schedule.transition_minutes = 45;
+        assert_eq!(cfg.schedule.resolved_transition_minutes(), 45);
+        for (seconds, minutes) in [(0, 0), (20, 0), (89, 1), (90, 2), (120, 2), (2700, 45)] {
+            cfg.schedule.transition_seconds = Some(seconds);
+            assert_eq!(
+                cfg.schedule.resolved_transition_minutes(),
+                minutes,
+                "seconds {seconds}"
+            );
+        }
         cfg.schedule.transition_seconds = None;
 
         for bad_offset in [-0.1, 1.1, f64::NAN, f64::INFINITY] {

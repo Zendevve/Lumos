@@ -751,6 +751,22 @@ impl SchedulePreviewTracker {
         self.mode.take().is_some()
     }
 
+    /// Reconciles local state with the daemon's
+    /// `schedule_preview_active` report: when the daemon says inactive
+    /// while the tracker thinks a preview/playback is running (the
+    /// preview was cleared externally, e.g. by a hotkey, tray action, or
+    /// foreground switch), force-exit locally — badge off, playback
+    /// dead — without asking the daemon to clear again. Returns `true`
+    /// when this forced the tracker out of an active state (the caller
+    /// bumps its playback generation so pending steps cannot re-send).
+    pub fn sync_daemon_preview(&mut self, daemon_active: bool) -> bool {
+        if !daemon_active {
+            self.exit_preview()
+        } else {
+            false
+        }
+    }
+
     fn playback_at(local_midnight_utc: DateTime<Utc>, step: u32) -> DateTime<Utc> {
         local_midnight_utc + Duration::minutes(i64::from(step) * PLAYBACK_STEP_MINUTES)
     }
@@ -1398,6 +1414,48 @@ mod tests {
         let _ = tracker.start_playback(midnight);
         assert!(tracker.on_escape());
         assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn preview_tracker_syncs_to_daemon_inactive_report_without_staying_active() {
+        let midnight = Utc.with_ymd_and_hms(2026, 6, 15, 0, 0, 0).unwrap();
+        let evening = midnight + Duration::minutes(1290);
+        let mut tracker = SchedulePreviewTracker::new();
+
+        // Idle + daemon inactive: no transition.
+        assert!(!tracker.sync_daemon_preview(false));
+        assert!(!tracker.is_active());
+
+        // Active preview + daemon still active: unchanged.
+        tracker.enter_preview(evening, 1290.0);
+        assert!(!tracker.sync_daemon_preview(true));
+        assert!(tracker.is_previewing());
+        assert_eq!(tracker.badge_label().as_deref(), Some("Previewing 21:30"));
+
+        // Daemon reports inactive (externally cleared): force-exit.
+        assert!(tracker.sync_daemon_preview(false));
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.badge_label(), None);
+        assert_eq!(tracker.preview_at(), None);
+        // Playback advance after a forced exit cannot resurrect a step.
+        assert_eq!(tracker.advance_playback(), None);
+
+        // Playing + daemon inactive: force-exit, badge off.
+        let _ = tracker.start_playback(midnight);
+        assert!(tracker.is_playing());
+        assert!(tracker.sync_daemon_preview(false));
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.playback_progress(), None);
+        assert_eq!(tracker.advance_playback(), None);
+
+        // Playing + daemon active: playback continues untouched.
+        let _ = tracker.start_playback(midnight);
+        assert!(!tracker.sync_daemon_preview(true));
+        assert!(tracker.is_playing());
+        assert_eq!(
+            tracker.advance_playback(),
+            Some(midnight + Duration::minutes(5))
+        );
     }
 
     #[test]

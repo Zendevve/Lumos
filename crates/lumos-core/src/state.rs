@@ -288,6 +288,11 @@ impl StateMachine {
     ) {
         match monitor_id {
             Some(id) => {
+                // Any manual override cancels a timed profile (spec:
+                // manual overrides cancel), per-monitor included. Pause
+                // still dominates without cancelling (see
+                // `timed_profile_yields_to_app_rule_and_pause_then_resumes`).
+                self.timed_profile = None;
                 let prev = self.monitor_overrides.get(id);
                 let entry = ManualOverride {
                     kelvin: kelvin.or_else(|| prev.and_then(|p| p.kelvin)),
@@ -299,8 +304,7 @@ impl StateMachine {
             }
             None => {
                 self.active_profile = None;
-                // Master manual override cancels any timed profile (#58);
-                // per-monitor overrides preserve it (active-profile precedent).
+                // Master manual override cancels any timed profile (#58).
                 self.timed_profile = None;
                 let prev = self.master_override.as_ref();
                 self.master_override = Some(ManualOverride {
@@ -321,12 +325,14 @@ impl StateMachine {
         self.monitor_overrides.clear();
     }
 
-    /// Clears only manual temperature/brightness overrides (master and
-    /// per-monitor), preserving Pause, active Preset Profile, and foreground
+    /// Clears manual temperature/brightness overrides (master and
+    /// per-monitor) and cancels any timed profile (spec: manual overrides
+    /// cancel), preserving Pause, active Preset Profile, and foreground
     /// (App Rules) context. Unlike [`Self::return_to_auto`], nothing else resets.
     pub fn reset_offset(&mut self) {
         self.master_override = None;
         self.monitor_overrides.clear();
+        self.timed_profile = None;
     }
 
     /// Returns `true` when any manual temperature/brightness override is stored.
@@ -411,8 +417,17 @@ impl StateMachine {
                     clamped_offset,
                     self.schedule_eval_context.as_ref(),
                 );
-                self.schedule_eval_context =
-                    Some(ScheduleEvalContext::new(now, clamped_offset, &evaluated));
+                // `successor` retains an in-flight DST blend across ticks
+                // (anchored at the pre-change factor/time/duration) until
+                // its duration elapses, instead of stepping to raw on the
+                // first stable-offset tick after a change.
+                self.schedule_eval_context = Some(ScheduleEvalContext::successor(
+                    self.schedule_eval_context.as_ref(),
+                    now,
+                    clamped_offset,
+                    &config.schedule,
+                    &evaluated,
+                ));
                 self.last_schedule_tick = Some((
                     now,
                     clamped_offset,
@@ -1470,14 +1485,19 @@ mod tests {
         sm.return_to_auto();
         assert!(sm.timed_profile.is_none());
 
-        // Per-monitor override and reset_offset preserve it (mirrors the
-        // active-profile precedent: local offsets never clear global state).
+        // Per-monitor manual override cancels it too (spec: manual
+        // overrides cancel a timed profile).
         let mut sm = StateMachine::new();
         assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
         sm.set_override(Some("MON_2"), Some(5000), None, None, None);
-        assert!(sm.timed_profile.is_some());
+        assert!(sm.timed_profile.is_none());
+
+        // Resetting offsets also cancels it (while preserving Pause,
+        // which dominates but does not cancel — see the yields test).
+        let mut sm = StateMachine::new();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, night));
         sm.reset_offset();
-        assert!(sm.timed_profile.is_some());
+        assert!(sm.timed_profile.is_none());
     }
 
     #[test]
@@ -2015,6 +2035,12 @@ mod tests {
             clear_at_next_transition: None,
         });
         sm.active_profile = Some("warm".to_string());
+        // Direct timed assignment (the setter would clear active_profile):
+        // reset_offset cancels the timed profile but preserves the rest.
+        sm.timed_profile = Some(TimedProfileState {
+            name: "movie".to_string(),
+            expires_at: night + Duration::minutes(30),
+        });
         sm.foreground = ForegroundContext {
             process_name: Some("code.exe".to_string()),
             is_fullscreen: true,
@@ -2024,6 +2050,7 @@ mod tests {
 
         assert!(sm.master_override.is_none());
         assert!(sm.monitor_overrides.is_empty());
+        assert!(sm.timed_profile.is_none());
         assert!(!sm.has_manual_offset());
         assert_eq!(
             sm.pause.as_ref().map(|p| p.mode),
