@@ -23,6 +23,7 @@ use lumos_core::config::{
     clamp_kelvin_offset,
 };
 use lumos_core::ipc::{ColorBackendKind, DaemonStatus, MonitorStatus};
+use lumos_core::mapping::{CurvePoint, MAX_CURVE_POINTS, MIN_CURVE_POINTS, sanitize_curve_points};
 use lumos_display::mhc2::CustomMhc2Key;
 use lumos_display::registry::GammaRangeStatus;
 use serde_json::Value;
@@ -31,8 +32,8 @@ pub use lumos_core::config_intent::{
     build_monitor_backend_override_patch, build_monitor_block_ddcci_patch,
     build_monitor_brightness_offset_patch, build_monitor_custom_tint_patch,
     build_monitor_display_name_patch, build_monitor_entry_patch, build_monitor_hidden_patch,
-    build_monitor_kelvin_offset_patch, build_monitor_skip_auto_apply_patch, monitor_config_base,
-    sanitize_custom_tint,
+    build_monitor_hw_curve_patch, build_monitor_hw_range_patch, build_monitor_kelvin_offset_patch,
+    build_monitor_skip_auto_apply_patch, monitor_config_base, sanitize_custom_tint,
 };
 
 use crate::app_state::UiSharedState;
@@ -43,6 +44,166 @@ use crate::logic::{
 };
 use crate::{cap_badge, color_mode_accent, pill_button_variant, theme};
 
+fn snap_percent(raw: f32) -> u8 {
+    if !raw.is_finite() {
+        return 0;
+    }
+    raw.round().clamp(0.0, 100.0) as u8
+}
+
+/// Pure calibration-curve editor model (#68): holds 0-5 strictly monotonic
+/// points and enforces monotonicity on every move by clamping each axis
+/// between its neighbouring points. A model with fewer than
+/// [`MIN_CURVE_POINTS`] points is inactive (identity/range mapping).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CurveEditorModel {
+    points: Vec<CurvePoint>,
+}
+
+impl CurveEditorModel {
+    #[must_use]
+    pub fn new(points: Vec<CurvePoint>) -> Self {
+        Self {
+            points: sanitize_curve_points(&points),
+        }
+    }
+
+    #[must_use]
+    pub fn points(&self) -> &[CurvePoint] {
+        &self.points
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.points.len() >= MIN_CURVE_POINTS
+    }
+
+    #[must_use]
+    pub fn can_add(&self) -> bool {
+        self.points.len() < MAX_CURVE_POINTS
+    }
+
+    fn input_bounds(&self, idx: usize) -> (u8, u8) {
+        let low = self
+            .points
+            .get(idx.wrapping_sub(1))
+            .map_or(0, |p| p.input + 1);
+        let high = self
+            .points
+            .get(idx + 1)
+            .map_or(100, |p| p.input.saturating_sub(1));
+        (low, high)
+    }
+
+    fn output_bounds(&self, idx: usize) -> (u8, u8) {
+        let low = self
+            .points
+            .get(idx.wrapping_sub(1))
+            .map_or(0, |p| p.output + 1);
+        let high = self
+            .points
+            .get(idx + 1)
+            .map_or(100, |p| p.output.saturating_sub(1));
+        (low, high)
+    }
+
+    /// Moves a point's input, clamped strictly between its neighbours so
+    /// monotonicity always holds. Returns the applied value.
+    pub fn set_point_input(&mut self, idx: usize, raw: f32) -> Option<u8> {
+        let current = self.points.get(idx)?.input;
+        let (low, high) = self.input_bounds(idx);
+        if low > high {
+            return Some(current);
+        }
+        let value = snap_percent(raw).clamp(low, high);
+        self.points[idx].input = value;
+        Some(value)
+    }
+
+    /// Moves a point's output, clamped strictly between its neighbours.
+    /// Returns the applied value.
+    pub fn set_point_output(&mut self, idx: usize, raw: f32) -> Option<u8> {
+        let current = self.points.get(idx)?.output;
+        let (low, high) = self.output_bounds(idx);
+        if low > high {
+            return Some(current);
+        }
+        let value = snap_percent(raw).clamp(low, high);
+        self.points[idx].output = value;
+        Some(value)
+    }
+
+    /// Adds a point: seeds an identity curve when empty, completes a lone
+    /// point, otherwise inserts the midpoint of the widest segment that
+    /// has room on both axes. Returns whether a point was added.
+    pub fn add_point(&mut self) -> bool {
+        if !self.can_add() {
+            return false;
+        }
+        match self.points.len() {
+            0 => {
+                self.points = vec![
+                    CurvePoint::new(0, 0),
+                    CurvePoint::new(50, 50),
+                    CurvePoint::new(100, 100),
+                ];
+                true
+            }
+            1 => {
+                let point = self.points[0];
+                if point.input < 100 && point.output < 100 {
+                    self.points.push(CurvePoint::new(100, 100));
+                    true
+                } else if point.input > 0 && point.output > 0 {
+                    self.points.insert(0, CurvePoint::new(0, 0));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                let mut best: Option<(i32, usize)> = None;
+                for idx in 0..self.points.len() - 1 {
+                    let a = self.points[idx];
+                    let b = self.points[idx + 1];
+                    let input_gap = i32::from(b.input) - i32::from(a.input);
+                    let output_gap = i32::from(b.output) - i32::from(a.output);
+                    if input_gap >= 2 && output_gap >= 2 {
+                        let score = input_gap.min(output_gap);
+                        if best.is_none_or(|(best_score, _)| score > best_score) {
+                            best = Some((score, idx));
+                        }
+                    }
+                }
+                let Some((_, idx)) = best else {
+                    return false;
+                };
+                let a = self.points[idx];
+                let b = self.points[idx + 1];
+                let mid = CurvePoint::new(
+                    ((u16::from(a.input) + u16::from(b.input)) / 2) as u8,
+                    ((u16::from(a.output) + u16::from(b.output)) / 2) as u8,
+                );
+                self.points.insert(idx + 1, mid);
+                true
+            }
+        }
+    }
+
+    pub fn remove_point(&mut self, idx: usize) -> bool {
+        if idx < self.points.len() {
+            self.points.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.points.clear();
+    }
+}
+
 /// Per-monitor pure calibration & Custom Tint draft state enforcing release-only config commits.
 #[derive(Debug)]
 pub struct MonitorCalibrationDraft {
@@ -50,10 +211,19 @@ pub struct MonitorCalibrationDraft {
     pub brightness_offset: i32,
     pub custom_tint: CustomTintConfig,
     pub hardware_rgb_gain: RgbGainPercent,
+    /// Hardware-brightness range remap endpoints (#68), `low <= high`.
+    pub hw_range_low: u8,
+    pub hw_range_high: u8,
+    /// Hardware-brightness calibration curve editor (#68).
+    pub hw_curve: CurveEditorModel,
     kelvin_guard: SliderSyncGuard,
     brightness_guard: SliderSyncGuard,
     tint_guards: [SliderSyncGuard; 3],
     gain_guards: [SliderSyncGuard; 3],
+    range_low_guard: SliderSyncGuard,
+    range_high_guard: SliderSyncGuard,
+    curve_input_guards: [SliderSyncGuard; MAX_CURVE_POINTS],
+    curve_output_guards: [SliderSyncGuard; MAX_CURVE_POINTS],
 }
 
 impl Default for MonitorCalibrationDraft {
@@ -63,10 +233,17 @@ impl Default for MonitorCalibrationDraft {
             brightness_offset: 0,
             custom_tint: CustomTintConfig::default(),
             hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+            hw_range_low: 0,
+            hw_range_high: 100,
+            hw_curve: CurveEditorModel::default(),
             kelvin_guard: SliderSyncGuard::default(),
             brightness_guard: SliderSyncGuard::default(),
             tint_guards: Default::default(),
             gain_guards: Default::default(),
+            range_low_guard: SliderSyncGuard::default(),
+            range_high_guard: SliderSyncGuard::default(),
+            curve_input_guards: Default::default(),
+            curve_output_guards: Default::default(),
         }
     }
 }
@@ -106,6 +283,11 @@ impl MonitorCalibrationDraft {
             draft.brightness_offset = clamp_brightness_offset(c.brightness_offset);
             draft.custom_tint = sanitize_custom_tint(c.custom_tint.clone());
             draft.hardware_rgb_gain = RgbGainPercent::new(c.hardware_rgb_gain.0);
+            let low = c.hardware_brightness_range_low.min(100);
+            let high = c.hardware_brightness_range_high.min(100);
+            draft.hw_range_low = low.min(high);
+            draft.hw_range_high = low.max(high);
+            draft.hw_curve = CurveEditorModel::new(c.hardware_brightness_curve.clone());
         }
         draft
     }
@@ -153,6 +335,29 @@ impl MonitorCalibrationDraft {
             now,
             |a, b| a != b,
         ) {
+            changed = true;
+        }
+        let cfg_low = cfg.map_or(0, |c| c.hardware_brightness_range_low.min(100));
+        let cfg_high = cfg.map_or(100, |c| c.hardware_brightness_range_high.min(100));
+        let target_low = cfg_low.min(cfg_high);
+        let target_high = cfg_low.max(cfg_high);
+        if !self.range_low_guard.should_suppress_external_sync(now)
+            && self.hw_range_low != target_low
+        {
+            self.hw_range_low = target_low;
+            changed = true;
+        }
+        if !self.range_high_guard.should_suppress_external_sync(now)
+            && self.hw_range_high != target_high
+        {
+            self.hw_range_high = target_high;
+            changed = true;
+        }
+        let target_curve = CurveEditorModel::new(
+            cfg.map_or_else(Vec::new, |c| c.hardware_brightness_curve.clone()),
+        );
+        if !self.is_hw_curve_suppressed(now) && self.hw_curve != target_curve {
+            self.hw_curve = target_curve;
             changed = true;
         }
         changed
@@ -261,6 +466,115 @@ impl MonitorCalibrationDraft {
         )
     }
 
+    /// Drag preview for one range endpoint: previews clamp so
+    /// `low <= high` always holds in the draft.
+    pub fn on_hw_range_change(&mut self, is_low: bool, raw: f32, now: Instant) -> u8 {
+        let value = snap_percent(raw);
+        if is_low {
+            self.hw_range_low = value.min(self.hw_range_high);
+            self.range_low_guard.on_change(now);
+            self.hw_range_low
+        } else {
+            self.hw_range_high = value.max(self.hw_range_low);
+            self.range_high_guard.on_change(now);
+            self.hw_range_high
+        }
+    }
+
+    pub fn on_hw_range_release(
+        &mut self,
+        is_low: bool,
+        raw: f32,
+        now: Instant,
+        config: &LumosConfig,
+        monitor_id: &str,
+        friendly_name: &str,
+    ) -> Value {
+        self.on_hw_range_change(is_low, raw, now);
+        if is_low {
+            self.range_low_guard.on_release(now);
+        } else {
+            self.range_high_guard.on_release(now);
+        }
+        build_monitor_hw_range_patch(
+            config,
+            monitor_id,
+            friendly_name,
+            self.hw_range_low,
+            self.hw_range_high,
+        )
+    }
+
+    pub fn on_hw_curve_point_change(
+        &mut self,
+        idx: usize,
+        is_input: bool,
+        raw: f32,
+        now: Instant,
+    ) -> Option<u8> {
+        let value = if is_input {
+            self.hw_curve.set_point_input(idx, raw)
+        } else {
+            self.hw_curve.set_point_output(idx, raw)
+        }?;
+        if let Some(guard) = if is_input {
+            self.curve_input_guards.get_mut(idx)
+        } else {
+            self.curve_output_guards.get_mut(idx)
+        } {
+            guard.on_change(now);
+        }
+        Some(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_hw_curve_point_release(
+        &mut self,
+        idx: usize,
+        is_input: bool,
+        raw: f32,
+        now: Instant,
+        config: &LumosConfig,
+        monitor_id: &str,
+        friendly_name: &str,
+    ) -> Value {
+        self.on_hw_curve_point_change(idx, is_input, raw, now);
+        if let Some(guard) = if is_input {
+            self.curve_input_guards.get_mut(idx)
+        } else {
+            self.curve_output_guards.get_mut(idx)
+        } {
+            guard.on_release(now);
+        }
+        build_monitor_hw_curve_patch(config, monitor_id, friendly_name, self.hw_curve.points())
+    }
+
+    /// Button actions on the curve editor (immediate-commit controls).
+    pub fn hw_curve_add(&mut self) -> bool {
+        self.hw_curve.add_point()
+    }
+
+    pub fn hw_curve_remove(&mut self, idx: usize) -> bool {
+        self.hw_curve.remove_point(idx)
+    }
+
+    pub fn hw_curve_clear(&mut self) {
+        self.hw_curve.clear();
+    }
+
+    pub fn hw_range_reset(&mut self) {
+        self.hw_range_low = 0;
+        self.hw_range_high = 100;
+    }
+
+    #[must_use]
+    pub fn is_hw_curve_suppressed(&self, now: Instant) -> bool {
+        self.curve_input_guards
+            .iter()
+            .chain(self.curve_output_guards.iter())
+            .any(|g| g.should_suppress_external_sync(now))
+    }
+
     pub fn reset_guards(&mut self) {
         self.kelvin_guard.reset();
         self.brightness_guard.reset();
@@ -268,6 +582,14 @@ impl MonitorCalibrationDraft {
             g.reset();
         }
         for g in &mut self.gain_guards {
+            g.reset();
+        }
+        self.range_low_guard.reset();
+        self.range_high_guard.reset();
+        for g in &mut self.curve_input_guards {
+            g.reset();
+        }
+        for g in &mut self.curve_output_guards {
             g.reset();
         }
     }
@@ -489,6 +811,10 @@ struct MonitorControlEntry {
     brightness_offset_slider: Entity<SliderState>,
     tint_sliders: [Entity<SliderState>; 3],
     rgb_gain_sliders: [Entity<SliderState>; 3],
+    hw_range_low_slider: Entity<SliderState>,
+    hw_range_high_slider: Entity<SliderState>,
+    hw_curve_input_sliders: [Entity<SliderState>; MAX_CURVE_POINTS],
+    hw_curve_output_sliders: [Entity<SliderState>; MAX_CURVE_POINTS],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -540,6 +866,8 @@ impl DisplaysTabState {
                 let prev_b = entry.draft.brightness_offset;
                 let prev_tint = entry.draft.custom_tint.clone();
                 let prev_gain = entry.draft.hardware_rgb_gain;
+                let prev_range = (entry.draft.hw_range_low, entry.draft.hw_range_high);
+                let prev_curve = entry.draft.hw_curve.clone();
                 if entry.draft.sync_from_config(mon_cfg, now) {
                     if entry.draft.kelvin_offset != prev_k {
                         let val = entry.draft.kelvin_offset as f32;
@@ -572,6 +900,21 @@ impl DisplaysTabState {
                             entry.rgb_gain_sliders[ch]
                                 .update(cx, |s, cx| s.set_value(val, window, cx));
                         }
+                    }
+                    if entry.draft.hw_range_low != prev_range.0 {
+                        let val = f32::from(entry.draft.hw_range_low);
+                        entry
+                            .hw_range_low_slider
+                            .update(cx, |s, cx| s.set_value(val, window, cx));
+                    }
+                    if entry.draft.hw_range_high != prev_range.1 {
+                        let val = f32::from(entry.draft.hw_range_high);
+                        entry
+                            .hw_range_high_slider
+                            .update(cx, |s, cx| s.set_value(val, window, cx));
+                    }
+                    if entry.draft.hw_curve != prev_curve {
+                        refresh_curve_sliders(entry, window, cx);
                     }
                 }
             } else {
@@ -674,6 +1017,48 @@ impl DisplaysTabState {
         let rgb_gain_sliders: [Entity<SliderState>; 3] =
             rgb_gain_sliders.try_into().expect("three gain sliders");
 
+        let hw_range_low_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(f32::from(draft.hw_range_low))
+        });
+        let hw_range_high_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(f32::from(draft.hw_range_high))
+        });
+        let mut hw_curve_input_sliders = Vec::with_capacity(MAX_CURVE_POINTS);
+        let mut hw_curve_output_sliders = Vec::with_capacity(MAX_CURVE_POINTS);
+        for idx in 0..MAX_CURVE_POINTS {
+            let point = draft.hw_curve.points().get(idx).copied();
+            hw_curve_input_sliders.push(cx.new(move |_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(point.map_or(50.0, |p| f32::from(p.input)))
+            }));
+            hw_curve_output_sliders.push(cx.new(move |_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(point.map_or(50.0, |p| f32::from(p.output)))
+            }));
+        }
+        let hw_curve_input_sliders: [Entity<SliderState>; MAX_CURVE_POINTS] =
+            hw_curve_input_sliders
+                .try_into()
+                .expect("five curve input sliders");
+        let hw_curve_output_sliders: [Entity<SliderState>; MAX_CURVE_POINTS] =
+            hw_curve_output_sliders
+                .try_into()
+                .expect("five curve output sliders");
+
         let mut subscriptions = Vec::new();
 
         let id_k = monitor_id.to_owned();
@@ -716,6 +1101,44 @@ impl DisplaysTabState {
             ));
         }
 
+        let id_rl = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &hw_range_low_slider,
+            window,
+            move |view, _, event: &SliderEvent, _window, cx| {
+                Self::on_hw_range_slider_event(view, &id_rl, true, event, cx);
+            },
+        ));
+        let id_rh = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &hw_range_high_slider,
+            window,
+            move |view, _, event: &SliderEvent, _window, cx| {
+                Self::on_hw_range_slider_event(view, &id_rh, false, event, cx);
+            },
+        ));
+
+        for (idx, slider) in hw_curve_input_sliders.iter().enumerate() {
+            let id_ci = monitor_id.to_owned();
+            subscriptions.push(cx.subscribe_in(
+                slider,
+                window,
+                move |view, _, event: &SliderEvent, _window, cx| {
+                    Self::on_hw_curve_slider_event(view, &id_ci, idx, true, event, cx);
+                },
+            ));
+        }
+        for (idx, slider) in hw_curve_output_sliders.iter().enumerate() {
+            let id_co = monitor_id.to_owned();
+            subscriptions.push(cx.subscribe_in(
+                slider,
+                window,
+                move |view, _, event: &SliderEvent, _window, cx| {
+                    Self::on_hw_curve_slider_event(view, &id_co, idx, false, event, cx);
+                },
+            ));
+        }
+
         let tint_sliders = [tint_r, tint_g, tint_b];
         for (channel, slider) in tint_sliders.iter().enumerate() {
             let id_t = monitor_id.to_owned();
@@ -735,6 +1158,10 @@ impl DisplaysTabState {
             brightness_offset_slider,
             tint_sliders,
             rgb_gain_sliders,
+            hw_range_low_slider,
+            hw_range_high_slider,
+            hw_curve_input_sliders,
+            hw_curve_output_sliders,
             _subscriptions: subscriptions,
         }
     }
@@ -947,6 +1374,205 @@ impl DisplaysTabState {
         );
         let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
         updated.hardware_rgb_gain = RgbGainPercent::NEUTRAL;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_hw_range_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        is_low: bool,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry.draft.on_hw_range_change(is_low, val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let Some((cfg, friendly_name)) =
+                    Self::load_monitor_config_and_name(view, monitor_id, cx)
+                else {
+                    return;
+                };
+                let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                    return;
+                };
+                let patch = entry.draft.on_hw_range_release(
+                    is_low,
+                    val.start(),
+                    now,
+                    &cfg,
+                    monitor_id,
+                    &friendly_name,
+                );
+                let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+                updated.hardware_brightness_range_low = entry.draft.hw_range_low;
+                updated.hardware_brightness_range_high = entry.draft.hw_range_high;
+                Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+            }
+        }
+    }
+
+    fn on_hw_curve_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        idx: usize,
+        is_input: bool,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry
+                        .draft
+                        .on_hw_curve_point_change(idx, is_input, val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let Some((cfg, friendly_name)) =
+                    Self::load_monitor_config_and_name(view, monitor_id, cx)
+                else {
+                    return;
+                };
+                let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                    return;
+                };
+                let patch = entry.draft.on_hw_curve_point_release(
+                    idx,
+                    is_input,
+                    val.start(),
+                    now,
+                    &cfg,
+                    monitor_id,
+                    &friendly_name,
+                );
+                let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+                updated.hardware_brightness_curve =
+                    sanitize_curve_points(entry.draft.hw_curve.points());
+                Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+            }
+        }
+    }
+
+    fn on_hw_curve_add(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let mut added = false;
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            added = entry.draft.hw_curve_add();
+            if added {
+                entry.draft.reset_guards();
+                refresh_curve_sliders(entry, window, cx);
+            }
+        }
+        if !added {
+            return;
+        }
+        let points = view
+            .displays
+            .monitors
+            .get(monitor_id)
+            .map(|e| e.draft.hw_curve.points().to_vec())
+            .unwrap_or_default();
+        let patch = build_monitor_hw_curve_patch(&cfg, monitor_id, &friendly_name, &points);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.hardware_brightness_curve = sanitize_curve_points(&points);
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_hw_curve_remove(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let mut removed = false;
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            removed = entry.draft.hw_curve_remove(idx);
+            if removed {
+                entry.draft.reset_guards();
+                refresh_curve_sliders(entry, window, cx);
+            }
+        }
+        if !removed {
+            return;
+        }
+        let points = view
+            .displays
+            .monitors
+            .get(monitor_id)
+            .map(|e| e.draft.hw_curve.points().to_vec())
+            .unwrap_or_default();
+        let patch = build_monitor_hw_curve_patch(&cfg, monitor_id, &friendly_name, &points);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.hardware_brightness_curve = sanitize_curve_points(&points);
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_hw_curve_clear(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.hw_curve_clear();
+            entry.draft.reset_guards();
+            refresh_curve_sliders(entry, window, cx);
+        }
+        let patch = build_monitor_hw_curve_patch(&cfg, monitor_id, &friendly_name, &[]);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.hardware_brightness_curve = Vec::new();
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_reset_hw_range(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.hw_range_reset();
+            entry.draft.reset_guards();
+            entry
+                .hw_range_low_slider
+                .update(cx, |s, cx| s.set_value(0.0, window, cx));
+            entry
+                .hw_range_high_slider
+                .update(cx, |s, cx| s.set_value(100.0, window, cx));
+        }
+        let patch = build_monitor_hw_range_patch(&cfg, monitor_id, &friendly_name, 0, 100);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.hardware_brightness_range_low = 0;
+        updated.hardware_brightness_range_high = 100;
         Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
     }
 
@@ -1659,12 +2285,78 @@ impl DisplaysTabState {
                 || !rgb_gain_caps.is_some_and(|c| c.max_for(RgbChannel::ALL[ch]).is_some())
         };
 
+        // Hardware-brightness output mapping (#68): range remap with an
+        // optional calibration curve that wins when active.
+        let hw_mapping_disabled = !online || block_ddcci_flag;
+        let hw_range_low = entry.draft.hw_range_low;
+        let hw_range_high = entry.draft.hw_range_high;
+        let hw_range_is_identity = hw_range_low == 0 && hw_range_high == 100;
+        let hw_curve_active = entry.draft.hw_curve.is_active();
+        let hw_mapping_caption = if block_ddcci_flag {
+            "DDC/CI blocked for this monitor: hardware output mapping is disabled."
+        } else if hw_curve_active {
+            "Calibration curve active: it wins over the range remap. Points stay strictly increasing."
+        } else {
+            "Range remap: slider/hotkey input 0-100% maps linearly to Low-High%. Add a curve to override."
+        };
+        let curve_rows: Vec<_> = entry
+            .draft
+            .hw_curve
+            .points()
+            .iter()
+            .enumerate()
+            .map(|(idx, point)| {
+                let mon_id_remove = mon.id.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(render_rgb_gain_row(
+                        "In",
+                        point.input,
+                        theme::accent_cool(),
+                        &entry.hw_curve_input_sliders[idx],
+                        hw_mapping_disabled,
+                    ))
+                    .child(render_rgb_gain_row(
+                        "Out",
+                        point.output,
+                        theme::accent_warm(),
+                        &entry.hw_curve_output_sliders[idx],
+                        hw_mapping_disabled,
+                    ))
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new(SharedString::from(format!(
+                                "disp-curve-remove-{}-{idx}",
+                                mon.id
+                            )))
+                            .compact()
+                            .xsmall()
+                            .custom(reset_tint_style)
+                            .border_1()
+                            .border_color(reset_tint_border)
+                            .label("Remove point")
+                            .disabled(hw_mapping_disabled)
+                            .on_click(cx.listener(
+                                move |view, _ev, window, cx| {
+                                    Self::on_hw_curve_remove(view, &mon_id_remove, idx, window, cx);
+                                },
+                            )),
+                        ),
+                    )
+            })
+            .collect();
+
         let mon_id_sync = mon.id.clone();
         let mon_id_reset_k = mon.id.clone();
         let mon_id_reset_b = mon.id.clone();
         let mon_id_tint_toggle = mon.id.clone();
         let mon_id_tint_reset = mon.id.clone();
         let mon_id_gain_reset = mon.id.clone();
+        let mon_id_curve_add = mon.id.clone();
+        let mon_id_curve_clear = mon.id.clone();
+        let mon_id_range_reset = mon.id.clone();
         let mon_id_name_save = mon.id.clone();
         let mon_id_hidden = mon.id.clone();
         let mon_id_skip = mon.id.clone();
@@ -2433,6 +3125,125 @@ impl DisplaysTabState {
                         rgb_gain_ch_disabled(2),
                     )),
             )
+            .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+            // 6. Hardware Brightness Output Mapping (#68)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Hardware Brightness Output"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(hw_mapping_caption),
+                                    ),
+                            )
+                            .when(!hw_range_is_identity, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-hw-range-reset-{}",
+                                        mon.id
+                                    )))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_b_style)
+                                    .border_1()
+                                    .border_color(reset_b_border)
+                                    .label("Reset range")
+                                    .disabled(hw_mapping_disabled)
+                                    .on_click(cx.listener(
+                                        move |view, _ev, window, cx| {
+                                            Self::on_reset_hw_range(
+                                                view,
+                                                &mon_id_range_reset,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .child(render_rgb_gain_row(
+                        "Lo",
+                        hw_range_low,
+                        theme::accent_cool(),
+                        &entry.hw_range_low_slider,
+                        hw_mapping_disabled,
+                    ))
+                    .child(render_rgb_gain_row(
+                        "Hi",
+                        hw_range_high,
+                        theme::accent_warm(),
+                        &entry.hw_range_high_slider,
+                        hw_mapping_disabled,
+                    ))
+                    .children(curve_rows)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "disp-curve-add-{}",
+                                    mon.id
+                                )))
+                                .compact()
+                                .xsmall()
+                                .custom(reset_tint_style)
+                                .border_1()
+                                .border_color(reset_tint_border)
+                                .label("Add curve point")
+                                .disabled(hw_mapping_disabled || !entry.draft.hw_curve.can_add())
+                                .on_click(cx.listener(move |view, _ev, window, cx| {
+                                    Self::on_hw_curve_add(view, &mon_id_curve_add, window, cx);
+                                })),
+                            )
+                            .when(!entry.draft.hw_curve.points().is_empty(), |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-curve-clear-{}",
+                                        mon.id
+                                    )))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_tint_style)
+                                    .border_1()
+                                    .border_color(reset_tint_border)
+                                    .label("Clear curve")
+                                    .disabled(hw_mapping_disabled)
+                                    .on_click(cx.listener(move |view, _ev, window, cx| {
+                                        Self::on_hw_curve_clear(
+                                            view,
+                                            &mon_id_curve_clear,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            }),
+                    ),
+            )
     }
 }
 
@@ -2595,6 +3406,22 @@ fn render_tint_channel_row(
                 .text_color(theme::text_secondary())
                 .child(SharedString::from(format!("{value:.2}"))),
         )
+}
+
+/// Pushes the draft curve points into the (fixed-size) curve slider
+/// entities; rows past the point count rest at the neutral midpoint.
+fn refresh_curve_sliders(
+    entry: &MonitorControlEntry,
+    window: &mut Window,
+    cx: &mut Context<LumosDashboardView>,
+) {
+    for idx in 0..MAX_CURVE_POINTS {
+        let point = entry.draft.hw_curve.points().get(idx).copied();
+        let input_val = point.map_or(50.0, |p| f32::from(p.input));
+        let output_val = point.map_or(50.0, |p| f32::from(p.output));
+        entry.hw_curve_input_sliders[idx].update(cx, |s, cx| s.set_value(input_val, window, cx));
+        entry.hw_curve_output_sliders[idx].update(cx, |s, cx| s.set_value(output_val, window, cx));
+    }
 }
 
 fn render_rgb_gain_row(
@@ -2824,6 +3651,115 @@ mod tests {
                 - 0.65)
                 .abs()
                 < 1e-5
+        );
+    }
+
+    #[test]
+    fn curve_editor_enforces_monotonicity_on_move_add_remove() {
+        use lumos_core::mapping::CurvePoint;
+
+        let mut model = CurveEditorModel::new(vec![
+            CurvePoint::new(0, 10),
+            CurvePoint::new(50, 60),
+            CurvePoint::new(100, 100),
+        ]);
+        assert!(model.is_active());
+
+        // Moving the middle input past its neighbour clamps between them.
+        model.set_point_input(1, 150.0);
+        assert_eq!(model.points()[1].input, 99);
+        // Moving the middle output below the previous point clamps up.
+        model.set_point_output(1, 0.0);
+        assert_eq!(model.points()[1].output, 11);
+        // First-point input cannot reach the second point's input.
+        model.set_point_input(0, 99.0);
+        assert_eq!(model.points()[0].input, 98);
+
+        // Add inserts a midpoint; remove shrinks; clear empties.
+        let mut model =
+            CurveEditorModel::new(vec![CurvePoint::new(0, 0), CurvePoint::new(100, 100)]);
+        assert!(model.add_point());
+        assert_eq!(
+            model.points(),
+            &[
+                CurvePoint::new(0, 0),
+                CurvePoint::new(50, 50),
+                CurvePoint::new(100, 100)
+            ]
+        );
+        assert!(model.remove_point(1));
+        assert_eq!(model.points().len(), 2);
+        model.clear();
+        assert!(model.points().is_empty());
+        assert!(!model.is_active());
+
+        // Empty editor seeds an identity curve on first add; five is the cap.
+        assert!(model.add_point());
+        assert_eq!(
+            model.points(),
+            &[
+                CurvePoint::new(0, 0),
+                CurvePoint::new(50, 50),
+                CurvePoint::new(100, 100)
+            ]
+        );
+        while model.can_add() {
+            assert!(model.add_point());
+        }
+        assert_eq!(model.points().len(), 5);
+        assert!(!model.add_point());
+        // Sanitized construction drops invalid/lone points.
+        assert!(
+            CurveEditorModel::new(vec![CurvePoint::new(50, 50)])
+                .points()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn hw_range_and_curve_draft_commit_only_on_release() {
+        use lumos_core::mapping::CurvePoint;
+
+        let cfg = LumosConfig::default();
+        let mut draft = MonitorCalibrationDraft::from_config(None);
+        let t0 = Instant::now();
+
+        // Identity defaults.
+        assert_eq!(draft.hw_range_low, 0);
+        assert_eq!(draft.hw_range_high, 100);
+        assert!(!draft.hw_curve.is_active());
+
+        // Dragging the low endpoint past the high endpoint clamps; the
+        // release emits the single range patch.
+        let preview = draft.on_hw_range_change(true, 120.0, t0);
+        assert_eq!(preview, 100);
+        let patch = draft.on_hw_range_release(true, 30.0, t0, &cfg, "M1", "Desk");
+        assert_eq!(patch["monitors"]["M1"]["hardware_brightness_range_low"], 30);
+        assert_eq!(
+            patch["monitors"]["M1"]["hardware_brightness_range_high"],
+            100
+        );
+
+        let patch = draft.on_hw_range_release(false, 80.0, t0, &cfg, "M1", "Desk");
+        assert_eq!(
+            patch["monitors"]["M1"]["hardware_brightness_range_high"],
+            80
+        );
+        assert_eq!(patch["monitors"]["M1"]["hardware_brightness_range_low"], 30);
+
+        // Curve point changes preview in the model; release patches the curve.
+        draft.hw_curve =
+            CurveEditorModel::new(vec![CurvePoint::new(0, 0), CurvePoint::new(100, 100)]);
+        let moved = draft.on_hw_curve_point_change(0, false, 20.0, t0);
+        assert_eq!(moved, Some(20));
+        let curve_patch = draft.on_hw_curve_point_release(0, false, 20.0, t0, &cfg, "M1", "Desk");
+        assert_eq!(
+            curve_patch["monitors"]["M1"]["hardware_brightness_curve"][0]["output"],
+            20
+        );
+        assert_eq!(
+            curve_patch["monitors"]["M1"]["hardware_brightness_curve"][1]["input"],
+            100
         );
     }
 
