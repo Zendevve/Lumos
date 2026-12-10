@@ -154,6 +154,18 @@ pub struct ScheduleConfig {
     pub manual_sunrise: String,
     pub manual_sunset: String,
     pub transition_minutes: u32,
+    /// Optional transition duration in seconds; when set it wins over
+    /// `transition_minutes * 60` (legacy fallback). `None` = use minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_seconds: Option<u32>,
+    /// Fraction of the transition window on the day side of the event
+    /// (`0.0..=1.0`, default `0.5` centred). For sunrise `0` ends the
+    /// transition at the event and `1` starts it there; sunset is mirrored
+    /// (its day side is before the event), so `0.5` reproduces the legacy
+    /// centred windows exactly.
+    pub transition_offset: f64,
+    /// Shifts every schedule event by this many minutes (`-180..=180`).
+    pub minute_offset: i32,
     pub day_kelvin: u32,
     pub night_kelvin: u32,
     pub day_brightness: u8,
@@ -170,6 +182,9 @@ impl Default for ScheduleConfig {
             manual_sunrise: "06:30".to_string(),
             manual_sunset: "18:00".to_string(),
             transition_minutes: 45,
+            transition_seconds: None,
+            transition_offset: 0.5,
+            minute_offset: 0,
             day_kelvin: 6500,
             night_kelvin: 3400,
             day_brightness: 80,
@@ -179,7 +194,42 @@ impl Default for ScheduleConfig {
     }
 }
 
+/// Legacy evaluator cap: transition windows never exceed 24h (the
+/// pre-seconds cap of 1440 minutes).
+pub const MAX_RESOLVED_TRANSITION_SECONDS: u32 = 86_400;
+/// Default `transition_offset`: centred on the event (legacy behaviour).
+pub const DEFAULT_TRANSITION_OFFSET: f64 = 0.5;
+/// Inclusive bound for `minute_offset`.
+pub const MAX_MINUTE_OFFSET: i32 = 180;
+
 impl ScheduleConfig {
+    /// Resolved transition duration in seconds: explicit
+    /// `transition_seconds` wins, otherwise `transition_minutes * 60`.
+    /// Capped at 24h, matching the legacy evaluator cap.
+    #[must_use]
+    pub fn resolved_transition_seconds(&self) -> u32 {
+        self.transition_seconds
+            .unwrap_or_else(|| self.transition_minutes.saturating_mul(60))
+            .min(MAX_RESOLVED_TRANSITION_SECONDS)
+    }
+
+    /// Sanitized transition offset in `0.0..=1.0` (non-finite → centred).
+    #[must_use]
+    pub fn resolved_transition_offset(&self) -> f64 {
+        if self.transition_offset.is_finite() {
+            self.transition_offset.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_TRANSITION_OFFSET
+        }
+    }
+
+    /// Sanitized minute offset in `-180..=180`.
+    #[must_use]
+    pub fn resolved_minute_offset(&self) -> i32 {
+        self.minute_offset
+            .clamp(-MAX_MINUTE_OFFSET, MAX_MINUTE_OFFSET)
+    }
+
     pub fn parsed_manual_sunrise(&self) -> Result<NaiveTime, ConfigError> {
         NaiveTime::parse_from_str(self.manual_sunrise.trim(), "%H:%M").map_err(|e| {
             ConfigError::Validation(format!(
@@ -690,6 +740,24 @@ impl LumosConfig {
             )));
         }
 
+        // transition_seconds is a u32, so >= 0 by construction; the
+        // evaluator caps the effective duration at 24h.
+        if !self.schedule.transition_offset.is_finite()
+            || !(0.0..=1.0).contains(&self.schedule.transition_offset)
+        {
+            return Err(ConfigError::Validation(format!(
+                "schedule.transition_offset ({}) must be finite and within 0.0..=1.0",
+                self.schedule.transition_offset
+            )));
+        }
+
+        if !(-MAX_MINUTE_OFFSET..=MAX_MINUTE_OFFSET).contains(&self.schedule.minute_offset) {
+            return Err(ConfigError::Validation(format!(
+                "schedule.minute_offset ({}) must be within -{MAX_MINUTE_OFFSET}..={MAX_MINUTE_OFFSET}",
+                self.schedule.minute_offset
+            )));
+        }
+
         if let Some(lat) = self.schedule.latitude
             && (!lat.is_finite() || !(-90.0..=90.0).contains(&lat))
         {
@@ -979,6 +1047,56 @@ latitude = 95.0
 "#;
         let bad_lat_res = LumosConfig::from_toml_str(bad_lat);
         assert!(matches!(bad_lat_res, Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn transition_shaping_defaults_resolution_and_validation() {
+        // Legacy TOML (no new keys) loads with defaults that reproduce
+        // pre-change evaluation: minutes fallback, centred, no shift.
+        let legacy =
+            LumosConfig::from_toml_str("schema_version = 1\n[schedule]\ntransition_minutes = 45\n")
+                .expect("legacy toml");
+        assert_eq!(legacy.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(legacy.schedule.transition_seconds, None);
+        assert_eq!(legacy.schedule.transition_offset, 0.5);
+        assert_eq!(legacy.schedule.minute_offset, 0);
+        assert_eq!(legacy.schedule.resolved_transition_seconds(), 45 * 60);
+        assert!(legacy.validate().is_ok());
+
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.transition_seconds = Some(20);
+        assert_eq!(cfg.schedule.resolved_transition_seconds(), 20);
+        cfg.schedule.transition_seconds = Some(0);
+        assert_eq!(cfg.schedule.resolved_transition_seconds(), 0);
+        cfg.schedule.transition_seconds = None;
+
+        for bad_offset in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            cfg.schedule.transition_offset = bad_offset;
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "offset {bad_offset} must reject"
+            );
+        }
+        for ok_offset in [0.0, 0.5, 1.0] {
+            cfg.schedule.transition_offset = ok_offset;
+            assert!(cfg.validate().is_ok(), "offset {ok_offset} must accept");
+        }
+        assert_eq!(cfg.schedule.resolved_transition_offset(), 1.0);
+        cfg.schedule.transition_offset = f64::NAN;
+        assert_eq!(cfg.schedule.resolved_transition_offset(), 0.5);
+        cfg.schedule.transition_offset = 0.5;
+
+        cfg.schedule.minute_offset = 181;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        cfg.schedule.minute_offset = -181;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        for ok_minutes in [-180, 0, 180] {
+            cfg.schedule.minute_offset = ok_minutes;
+            assert!(
+                cfg.validate().is_ok(),
+                "minute_offset {ok_minutes} must accept"
+            );
+        }
     }
 
     #[test]

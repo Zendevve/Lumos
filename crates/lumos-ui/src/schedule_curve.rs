@@ -2,6 +2,7 @@
 //! drag-to-release config patch logic for the Dashboard Schedule tab.
 
 use chrono::{DateTime, Duration, NaiveTime, Timelike, Utc};
+// `nanosecond()` lives on the `NaiveTime` inherent impl in chrono 0.4.
 use lumos_core::config::{ScheduleConfig, ScheduleMode};
 use lumos_core::schedule::{SolarPhase, evaluate_schedule};
 use lumos_core::solar::calculate_solar_times;
@@ -11,6 +12,7 @@ use crate::logic::{MAX_KELVIN, MIN_KELVIN};
 
 pub const MINUTES_PER_DAY: f32 = 1440.0;
 pub const MAX_TRANSITION_MINUTES: u32 = lumos_core::config_intent::MAX_TRANSITION_MINUTES;
+pub const MAX_MINUTE_OFFSET: i32 = lumos_core::config::MAX_MINUTE_OFFSET;
 
 /// Compressed 24-hour playback (#59): 5-minute schedule steps across a full
 /// local day, sent at [`PLAYBACK_STEP_INTERVAL`] cadence by the Dashboard.
@@ -226,41 +228,38 @@ pub fn sample_schedule_curve_24h(
     let now_x_frac = (now_minute / MINUTES_PER_DAY).clamp(0.0, 1.0);
     let now_eval = evaluate_schedule(config, now, clamped_offset);
 
+    // Labels show the effective (minute-offset-shifted) event times,
+    // matching what the evaluator runs.
+    let minute_shift = Duration::minutes(i64::from(config.resolved_minute_offset()));
+    let format_event =
+        |dt: DateTime<Utc>| (dt + minute_shift + offset_dur).format("%H:%M").to_string();
+    let shifted_hhmm = |t: NaiveTime| {
+        let shifted = NaiveTime::from_num_seconds_from_midnight_opt(
+            (i64::from(t.num_seconds_from_midnight())
+                + i64::from(config.resolved_minute_offset()) * 60)
+                .rem_euclid(86_400) as u32,
+            t.nanosecond(),
+        )
+        .unwrap_or(t);
+        shifted.format("%H:%M").to_string()
+    };
+    let manual_labels = (
+        config.parsed_manual_sunrise().ok().map(shifted_hhmm),
+        config.parsed_manual_sunset().ok().map(shifted_hhmm),
+    );
     let (sunrise_label, sunset_label) = match config.mode {
         ScheduleMode::Static => (None, None),
         ScheduleMode::Solar => match (config.latitude, config.longitude) {
             (Some(lat), Some(lon)) => {
                 let times = calculate_solar_times(local_date, clamped_offset, lat, lon);
                 (
-                    times
-                        .sunrise
-                        .map(|dt| (dt + offset_dur).format("%H:%M").to_string()),
-                    times
-                        .sunset
-                        .map(|dt| (dt + offset_dur).format("%H:%M").to_string()),
+                    times.sunrise.map(format_event),
+                    times.sunset.map(format_event),
                 )
             }
-            _ => (
-                config
-                    .parsed_manual_sunrise()
-                    .ok()
-                    .map(|t| t.format("%H:%M").to_string()),
-                config
-                    .parsed_manual_sunset()
-                    .ok()
-                    .map(|t| t.format("%H:%M").to_string()),
-            ),
+            _ => manual_labels.clone(),
         },
-        ScheduleMode::Manual => (
-            config
-                .parsed_manual_sunrise()
-                .ok()
-                .map(|t| t.format("%H:%M").to_string()),
-            config
-                .parsed_manual_sunset()
-                .ok()
-                .map(|t| t.format("%H:%M").to_string()),
-        ),
+        ScheduleMode::Manual => manual_labels,
     };
 
     let handles = compute_curve_handles(config, &phase_bands);
@@ -799,6 +798,51 @@ pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
     lumos_core::config_intent::build_schedule_hardware_brightness_patch(enabled)
 }
 
+/// Parses and validates `schedule.transition_offset` (`0.0..=1.0`).
+pub fn parse_transition_offset(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| "Transition offset must be a number (0–1)".to_owned())?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err("Transition offset must be between 0 and 1".to_owned());
+    }
+    Ok(value)
+}
+
+/// Parses and validates `schedule.minute_offset` (`-180..=180`).
+pub fn parse_minute_offset(raw: &str) -> Result<i32, String> {
+    let value: i32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| "Minute offset must be a whole number (-180–180)".to_owned())?;
+    if !(-MAX_MINUTE_OFFSET..=MAX_MINUTE_OFFSET).contains(&value) {
+        return Err(format!(
+            "Minute offset must be between -{MAX_MINUTE_OFFSET} and {MAX_MINUTE_OFFSET}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_seconds`
+/// (fast-transition presets; takes precedence over `transition_minutes`).
+#[must_use]
+pub fn build_transition_seconds_patch(seconds: u32) -> Value {
+    lumos_core::config_intent::build_transition_seconds_patch(seconds)
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_offset`.
+#[must_use]
+pub fn build_transition_offset_patch(offset: f64) -> Value {
+    lumos_core::config_intent::build_transition_offset_patch(offset)
+}
+
+/// Builds a JSON Merge Patch updating `schedule.minute_offset`.
+#[must_use]
+pub fn build_minute_offset_patch(minute_offset: i32) -> Value {
+    lumos_core::config_intent::build_minute_offset_patch(minute_offset)
+}
+
 /// Validated Day/Night Kelvin + Brightness levels from the Schedule tab numeric inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DayNightLevels {
@@ -875,6 +919,9 @@ mod tests {
             manual_sunrise: "06:30".to_string(),
             manual_sunset: "18:00".to_string(),
             transition_minutes: 60,
+            transition_seconds: None,
+            transition_offset: 0.5,
+            minute_offset: 0,
             day_kelvin: 6500,
             night_kelvin: 3200,
             day_brightness: 80,
@@ -915,6 +962,16 @@ mod tests {
 
         // All 4 handles exist in Manual/Solar mode and have distinct X coordinates on Day/Night plateaus.
         assert_eq!(curve.handles.len(), 4);
+    }
+
+    #[test]
+    fn minute_offset_shifts_curve_labels_and_evaluation() {
+        let mut cfg = sample_manual_schedule();
+        cfg.minute_offset = 30;
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let curve = sample_schedule_curve_24h(&cfg, now, 0, 5);
+        assert_eq!(curve.sunrise_label.as_deref(), Some("07:00"));
+        assert_eq!(curve.sunset_label.as_deref(), Some("18:30"));
     }
 
     #[test]
@@ -1022,6 +1079,40 @@ mod tests {
 
         let hw_patch = build_schedule_hardware_brightness_patch(false);
         assert_eq!(hw_patch["schedule"]["schedule_hardware_brightness"], false);
+    }
+
+    #[test]
+    fn transition_shaping_parsers_and_patches_validate_and_delegate() {
+        assert_eq!(parse_transition_offset("0.5"), Ok(0.5));
+        assert_eq!(parse_transition_offset(" 0 "), Ok(0.0));
+        assert_eq!(parse_transition_offset("1"), Ok(1.0));
+        assert!(parse_transition_offset("-0.1").is_err());
+        assert!(parse_transition_offset("1.1").is_err());
+        assert!(parse_transition_offset("abc").is_err());
+
+        assert_eq!(parse_minute_offset("-180"), Ok(-180));
+        assert_eq!(parse_minute_offset(" 30 "), Ok(30));
+        assert!(parse_minute_offset("181").is_err());
+        assert!(parse_minute_offset("-181").is_err());
+        assert!(parse_minute_offset("1.5").is_err());
+
+        // Legacy minutes apply clears the seconds override so the minutes
+        // slider reflects the resolved duration again.
+        let minutes_patch = build_transition_minutes_patch(30);
+        assert_eq!(minutes_patch["schedule"]["transition_minutes"], 30);
+        assert!(minutes_patch["schedule"]["transition_seconds"].is_null());
+
+        let seconds_patch = build_transition_seconds_patch(20);
+        assert_eq!(seconds_patch["schedule"]["transition_seconds"], 20);
+
+        let offset_patch = build_transition_offset_patch(7.5);
+        assert_eq!(offset_patch["schedule"]["transition_offset"], 1.0);
+
+        let minute_patch = build_minute_offset_patch(-999);
+        assert_eq!(
+            minute_patch["schedule"]["minute_offset"],
+            -MAX_MINUTE_OFFSET
+        );
     }
 
     #[test]

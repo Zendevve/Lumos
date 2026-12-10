@@ -13,7 +13,9 @@ use crate::config::{
     clamp_brightness_offset, clamp_kelvin_offset,
 };
 use crate::ipc::PauseMode;
-use crate::schedule::{ScheduleEvaluation, evaluate_schedule, smooth_cosine};
+use crate::schedule::{
+    ScheduleEvalContext, ScheduleEvaluation, evaluate_schedule_with_context, smooth_cosine,
+};
 
 const CONVERGENCE_EPSILON: f32 = 0.001;
 
@@ -157,6 +159,20 @@ pub struct StateMachine {
     pub master_override: Option<ManualOverride>,
     pub monitor_overrides: BTreeMap<String, ManualOverride>,
     pub foreground: ForegroundContext,
+    /// Previous distinct-timestamp schedule evaluation, threaded into the
+    /// next evaluation for DST-offset smoothing (#56).
+    pub schedule_eval_context: Option<ScheduleEvalContext>,
+    /// Last computed schedule evaluation keyed by (timestamp, offset,
+    /// schedule config). `resolve_monitor` runs once per monitor per tick
+    /// at the same timestamp; without this cache the first monitor would
+    /// consume the previous context and later monitors at the same tick
+    /// would see a stable offset and return the raw (stepped) target.
+    last_schedule_tick: Option<(
+        DateTime<Utc>,
+        i32,
+        crate::config::ScheduleConfig,
+        ScheduleEvaluation,
+    )>,
 }
 
 impl Default for StateMachine {
@@ -174,6 +190,8 @@ impl StateMachine {
             master_override: None,
             monitor_overrides: BTreeMap::new(),
             foreground: ForegroundContext::default(),
+            schedule_eval_context: None,
+            last_schedule_tick: None,
         }
     }
 
@@ -318,7 +336,31 @@ impl StateMachine {
         utc_offset_seconds: i32,
     ) -> (ScheduleEvaluation, ResolvedMonitorState) {
         self.expire_timers(now);
-        let schedule_eval = evaluate_schedule(&config.schedule, now, utc_offset_seconds);
+        let clamped_offset = utc_offset_seconds.clamp(-86_400, 86_400);
+        let schedule_eval = match &self.last_schedule_tick {
+            Some((at, offset, schedule, cached))
+                if *at == now && *offset == clamped_offset && *schedule == config.schedule =>
+            {
+                cached.clone()
+            }
+            _ => {
+                let evaluated = evaluate_schedule_with_context(
+                    &config.schedule,
+                    now,
+                    clamped_offset,
+                    self.schedule_eval_context.as_ref(),
+                );
+                self.schedule_eval_context =
+                    Some(ScheduleEvalContext::new(now, clamped_offset, &evaluated));
+                self.last_schedule_tick = Some((
+                    now,
+                    clamped_offset,
+                    config.schedule.clone(),
+                    evaluated.clone(),
+                ));
+                evaluated
+            }
+        };
         let mon_cfg = config.monitors.get(monitor_id);
         let skip_auto_apply = mon_cfg.is_some_and(|m| m.skip_auto_apply);
 
@@ -1029,6 +1071,29 @@ mod tests {
             },
         );
         cfg
+    }
+
+    #[test]
+    fn dst_offset_change_is_smoothed_once_and_shared_by_all_monitors_at_the_tick() {
+        let mut cfg = test_config();
+        cfg.schedule.transition_minutes = 60;
+        let mut sm = StateMachine::new();
+
+        let prev = Utc.with_ymd_and_hms(2026, 6, 15, 5, 50, 0).unwrap();
+        let (prev_eval, _) = sm.resolve_monitor("MON_1", &cfg, prev, 0);
+        assert!((prev_eval.kelvin - 3200.0).abs() < 1e-6);
+
+        // +1h offset 10 minutes later: raw schedule would step to full day
+        // (6500K). The threaded previous-evaluation context rate-limits
+        // the night-factor change to (pi/2) * 600/3600.
+        let now = prev + Duration::minutes(10);
+        let (eval_a, resolved_a) = sm.resolve_monitor("MON_1", &cfg, now, 3600);
+        let (eval_b, _) = sm.resolve_monitor("MON_2", &cfg, now, 3600);
+        assert_eq!(eval_a, eval_b);
+        let expected_nf = 1.0 - (std::f64::consts::PI / 2.0) * (600.0 / 3600.0);
+        assert!((eval_a.night_factor - expected_nf).abs() < 1e-6);
+        assert!((eval_a.kelvin - (6500.0 - 3300.0 * expected_nf)).abs() < 1e-3);
+        assert!((resolved_a.target.kelvin - eval_a.kelvin).abs() < 1e-6);
     }
 
     #[test]
