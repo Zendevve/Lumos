@@ -228,6 +228,10 @@ pub struct MonitorCalibrationDraft {
     /// Saved DDC contrast percent (`None` until first edit; the slider
     /// seeds from the live read where possible, else 50).
     pub hardware_contrast_percent: Option<u8>,
+    /// Last seeded contrast slider value synced from status (#65):
+    /// `seeded_contrast_value(saved > live > 50)` as last pushed to the
+    /// GPUI slider. `None` until the first sync/creation seed.
+    seeded_contrast_slider: Option<u8>,
     /// Hardware-brightness range remap endpoints (#68), `low <= high`.
     pub hw_range_low: u8,
     pub hw_range_high: u8,
@@ -256,6 +260,7 @@ impl Default for MonitorCalibrationDraft {
             generic_percents: BTreeMap::new(),
             brightness_vcp: None,
             hardware_contrast_percent: None,
+            seeded_contrast_slider: None,
             hw_range_low: 0,
             hw_range_high: 100,
             hw_curve: CurveEditorModel::default(),
@@ -626,9 +631,33 @@ impl MonitorCalibrationDraft {
         )
     }
 
+    /// Syncs the seeded contrast slider value from daemon status (#65),
+    /// following the per-slider sync-guard pattern: while the user is
+    /// dragging / in the post-release suppression window the slider is
+    /// left alone. Returns whether the seeded value changed (callers push
+    /// [`Self::contrast_slider_value`] into the GPUI slider).
+    pub fn sync_contrast_from_status(&mut self, mon: &MonitorStatus, now: Instant) -> bool {
+        if self.is_contrast_suppressed(now) {
+            return false;
+        }
+        let seeded = self.seeded_contrast_value(mon.hardware_contrast_percent);
+        if self.seeded_contrast_slider == Some(seeded) {
+            return false;
+        }
+        self.seeded_contrast_slider = Some(seeded);
+        true
+    }
+
+    /// The seeded contrast slider value last synced/seeded, if any.
+    #[must_use]
+    pub fn contrast_slider_value(&self) -> Option<u8> {
+        self.seeded_contrast_slider
+    }
+
     pub fn on_contrast_change(&mut self, raw: f32, now: Instant) -> u8 {
         let val = snap_contrast_percent(raw);
         self.hardware_contrast_percent = Some(val);
+        self.seeded_contrast_slider = Some(val);
         self.contrast_guard.on_change(now);
         val
     }
@@ -643,6 +672,7 @@ impl MonitorCalibrationDraft {
     ) -> Value {
         let val = snap_contrast_percent(raw);
         self.hardware_contrast_percent = Some(val);
+        self.seeded_contrast_slider = Some(val);
         self.contrast_guard.on_release(now);
         lumos_core::config_intent::build_monitor_contrast_patch(
             config,
@@ -1117,12 +1147,13 @@ impl DisplaysTabState {
                 let prev_tint = entry.draft.custom_tint.clone();
                 let prev_gain = entry.draft.hardware_rgb_gain;
                 let prev_generic = entry.draft.generic_percents.clone();
-                let prev_contrast = entry.draft.hardware_contrast_percent;
+                let prev_contrast_slider = entry.draft.contrast_slider_value();
                 let prev_range = (entry.draft.hw_range_low, entry.draft.hw_range_high);
                 let prev_curve = entry.draft.hw_curve.clone();
                 let synced = entry.draft.sync_from_config(mon_cfg, now);
                 let generic_synced = entry.draft.sync_generic_from_status(mon, now);
-                if synced || generic_synced {
+                let contrast_synced = entry.draft.sync_contrast_from_status(mon, now);
+                if synced || generic_synced || contrast_synced {
                     if entry.draft.kelvin_offset != prev_k {
                         let val = entry.draft.kelvin_offset as f32;
                         entry
@@ -1218,17 +1249,12 @@ impl DisplaysTabState {
                             .brightness_vcp_input
                             .update(cx, |s, cx| s.set_value(brightness_text, window, cx));
                     }
-                    if entry.draft.hardware_contrast_percent != prev_contrast
-                        && !entry.draft.is_contrast_suppressed(now)
+                    if entry.draft.contrast_slider_value() != prev_contrast_slider
+                        && let Some(val) = entry.draft.contrast_slider_value()
                     {
-                        let val = f32::from(
-                            entry
-                                .draft
-                                .seeded_contrast_value(mon.hardware_contrast_percent),
-                        );
                         entry
                             .contrast_slider
-                            .update(cx, |s, cx| s.set_value(val, window, cx));
+                            .update(cx, |s, cx| s.set_value(f32::from(val), window, cx));
                     }
                     if entry.draft.hw_range_low != prev_range.0 {
                         let val = f32::from(entry.draft.hw_range_low);
@@ -1299,7 +1325,7 @@ impl DisplaysTabState {
         window: &mut Window,
         cx: &mut Context<LumosDashboardView>,
     ) -> MonitorControlEntry {
-        let draft = MonitorCalibrationDraft::from_config(mon_cfg);
+        let mut draft = MonitorCalibrationDraft::from_config(mon_cfg);
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Display name (empty = friendly name)")
@@ -1354,6 +1380,7 @@ impl DisplaysTabState {
         let rgb_gain_sliders: [Entity<SliderState>; 3] =
             rgb_gain_sliders.try_into().expect("three gain sliders");
         let contrast_seed = draft.seeded_contrast_value(live_contrast_percent);
+        draft.seeded_contrast_slider = Some(contrast_seed);
         let contrast_slider = cx.new(move |_| {
             SliderState::new()
                 .min(0.0)
@@ -4948,6 +4975,50 @@ mod tests {
         let later = t0 + Duration::from_secs(10);
         assert!(draft.sync_from_config(saved_cfg.monitors.get("M1"), later));
         assert_eq!(draft.hardware_contrast_percent, Some(45));
+    }
+
+    #[test]
+    fn contrast_slider_follows_seeded_value_from_status_unless_user_modified() {
+        let t0 = Instant::now();
+        let mut draft = MonitorCalibrationDraft::from_config(None);
+        let mut mon = mk_monitor("M1", false, false, true, false);
+
+        // No saved value: the slider follows the live status percent even
+        // though the draft's saved percent never changes.
+        mon.hardware_contrast_percent = Some(33);
+        assert!(draft.sync_contrast_from_status(&mon, t0));
+        assert_eq!(draft.contrast_slider_value(), Some(33));
+        assert!(!draft.sync_contrast_from_status(&mon, t0));
+        mon.hardware_contrast_percent = Some(41);
+        assert!(draft.sync_contrast_from_status(&mon, t0));
+        assert_eq!(draft.contrast_slider_value(), Some(41));
+
+        // User drag: tracker follows the user value and external sync is
+        // suppressed while the guard window is active.
+        assert_eq!(draft.on_contrast_change(64.0, t0), 64);
+        assert_eq!(draft.contrast_slider_value(), Some(64));
+        assert!(!draft.sync_contrast_from_status(&mon, t0 + Duration::from_millis(50)));
+        assert_eq!(draft.contrast_slider_value(), Some(64));
+
+        // Saved percent beats the live read once a value is saved.
+        let mut saved_cfg = LumosConfig::default();
+        saved_cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                hardware_contrast_percent: Some(80),
+                ..MonitorConfig::default()
+            },
+        );
+        let mut saved_draft = MonitorCalibrationDraft::from_config(saved_cfg.monitors.get("M1"));
+        mon.hardware_contrast_percent = Some(33);
+        assert!(saved_draft.sync_contrast_from_status(&mon, t0));
+        assert_eq!(saved_draft.contrast_slider_value(), Some(80));
+
+        // Neither saved nor live: the 50 fallback seeds the slider.
+        let mut fresh = MonitorCalibrationDraft::from_config(None);
+        mon.hardware_contrast_percent = None;
+        assert!(fresh.sync_contrast_from_status(&mon, t0));
+        assert_eq!(fresh.contrast_slider_value(), Some(50));
     }
 
     #[test]

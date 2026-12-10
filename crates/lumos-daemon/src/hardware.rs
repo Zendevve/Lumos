@@ -200,7 +200,7 @@ pub struct GenericVcpOutcome {
 }
 
 /// Live generic VCP readback (#67): raw panel value plus its percent of the
-/// capability-reported (or `0..=100` convention) range.
+/// capability-reported range (percent reads require a parsed range).
 #[derive(Debug, Clone, Copy)]
 pub struct GenericVcpRead {
     pub raw: u16,
@@ -893,7 +893,8 @@ impl HardwareRunner {
     }
 
     /// Reads one generic VCP code live off the Tokio loop (#67): raw value
-    /// plus percent of its capability range.
+    /// plus percent of its capability range. Percent requires a parsed
+    /// range (raw reads via the backend still work without one).
     pub async fn read_generic_vcp_value(
         &self,
         monitor: MonitorInfo,
@@ -902,7 +903,19 @@ impl HardwareRunner {
         let b = Arc::clone(&self.backend);
         tokio::task::spawn_blocking(move || {
             let caps = b.ddc_capabilities(&monitor);
-            let range = lumos_core::color_backend::brightness_vcp_range(code, &caps);
+            let range = match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
+                lumos_core::color_backend::GenericVcpEligibility::Eligible { range } => range,
+                lumos_core::color_backend::GenericVcpEligibility::ReportedWithoutRange => {
+                    return Err(DisplayError::Unsupported(format!(
+                        "generic VCP 0x{code:02X} reported without a range on '{}'; percent read unavailable",
+                        monitor.id.0
+                    )));
+                }
+                lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
+                | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
+                    return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+                }
+            };
             let raw = b.read_generic_vcp(&monitor, code)?;
             let percent = lumos_core::color_backend::generic_raw_to_percent(raw, range);
             Ok(GenericVcpRead {
@@ -955,18 +968,22 @@ impl HardwareRunner {
 
     /// Reads live contrast percents for `monitors` off the Tokio loop (#65),
     /// used to seed first-edit defaults and status without a write.
+    /// Block-DDC monitors (`blocked`) are never read proactively.
     pub async fn read_initial_contrast_for(
         &self,
         monitors: Vec<MonitorInfo>,
+        blocked: &std::collections::BTreeSet<MonitorId>,
     ) -> BTreeMap<MonitorId, u8> {
         if monitors.is_empty() {
             return BTreeMap::new();
         }
+        let blocked = blocked.clone();
         let b = Arc::clone(&self.backend);
         tokio::task::spawn_blocking(move || {
             let mut out = BTreeMap::new();
             for mon in &monitors {
                 if mon.supports_ddcci
+                    && !blocked.contains(&mon.id)
                     && let Ok(pct) = b.read_hardware_contrast(mon)
                 {
                     out.insert(mon.id.clone(), pct.min(100));

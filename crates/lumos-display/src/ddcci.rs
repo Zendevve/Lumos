@@ -83,9 +83,11 @@ pub fn parse_rgb_gain_capabilities(caps: &str) -> RgbGainCapabilities {
 ///
 /// Parser branch: `0x14`/`0x60` groups are value lists; every other code
 /// is range-style, where `(min max)` is taken from the first two group
-/// values and a missing/short group degrades to `(0, 100)` (the same
-/// default the RGB-gain parser applies to bare codes). Duplicate codes
-/// keep the last entry; value lists dedupe in first-seen order. Absent
+/// values only when the group is well-formed (`min <= max`). Bare, short,
+/// or reversed groups degrade to presence WITHOUT a range (`None` in
+/// `contrast`/`vcp_ranges`, code still in `vcp_codes`) — a range is never
+/// invented. Duplicate codes keep the last entry (including its
+/// presence-only shape); value lists dedupe in first-seen order. Absent
 /// or malformed sections yield [`DdcCapabilities::default()`].
 #[must_use]
 pub fn parse_ddc_capabilities(caps: &str) -> DdcCapabilities {
@@ -101,13 +103,20 @@ pub fn parse_ddc_capabilities(caps: &str) -> DdcCapabilities {
         match entry.code {
             VCP_CODE_COLOR_PRESET => out.color_presets = value_list(&entry.group),
             VCP_CODE_INPUT_SOURCE => out.input_sources = value_list(&entry.group),
-            _ => {
-                let range = range_of(&entry.group);
-                if entry.code == VCP_CODE_CONTRAST {
-                    out.contrast = Some(range);
+            _ => match range_of(&entry.group) {
+                Some(range) => {
+                    if entry.code == VCP_CODE_CONTRAST {
+                        out.contrast = Some(range);
+                    }
+                    ranges.insert(entry.code, range);
                 }
-                ranges.insert(entry.code, range);
-            }
+                None => {
+                    ranges.remove(&entry.code);
+                    if entry.code == VCP_CODE_CONTRAST {
+                        out.contrast = None;
+                    }
+                }
+            },
         }
     }
     out.vcp_codes.sort_unstable();
@@ -123,12 +132,13 @@ pub fn parse_ddc_capabilities(caps: &str) -> DdcCapabilities {
 }
 
 /// Range interpretation of a range-style group: the first two values are
-/// `(min max)`; anything shorter degrades to the `(0, 100)` default.
-fn range_of(group: &[u16]) -> VcpRange {
-    if group.len() >= 2 {
-        VcpRange::new(group[0], group[1])
-    } else {
-        VcpRange::new(0, 100)
+/// `(min max)` when well-formed (`min <= max`). Bare, single-value, or
+/// reversed groups yield `None` (presence without a range) — never an
+/// invented `(0, 100)` and never a normalized reversed pair.
+fn range_of(group: &[u16]) -> Option<VcpRange> {
+    match group {
+        [min, max, ..] if min <= max => Some(VcpRange::new(*min, *max)),
+        _ => None,
     }
 }
 
@@ -1279,13 +1289,18 @@ mod tests {
     #[test]
     fn parse_ddc_capabilities_bare_value_list_codes_degrade_to_presence_only() {
         let parsed = parse_ddc_capabilities("vcp(10 12 14 60)");
-        assert_eq!(parsed.contrast, Some(VcpRange::new(0, 100)));
+        // Bare range-style codes are presence WITHOUT a range: never an
+        // invented (0, 100).
+        assert_eq!(parsed.contrast, None);
+        assert!(parsed.reports_code(0x12));
         assert!(parsed.color_presets.is_empty());
         assert!(parsed.input_sources.is_empty());
         assert_eq!(parsed.vcp_codes, vec![0x10, 0x12, 0x14, 0x60]);
-        assert_eq!(parsed.range_for(0x12), Some(VcpRange::new(0, 100)));
+        assert_eq!(parsed.range_for(0x12), None);
+        assert_eq!(parsed.range_for(0x10), None);
         assert_eq!(parsed.range_for(0x14), None);
         assert_eq!(parsed.range_for(0x60), None);
+        assert!(parsed.vcp_ranges.is_empty());
     }
 
     #[test]
@@ -1301,12 +1316,16 @@ mod tests {
             parse_ddc_capabilities("vcp(10 12(00 64"),
             DdcCapabilities::default()
         );
-        // Single-value range group degrades to the default (0, 100) range.
+        // Single-value range group: presence without a range, never (0, 100).
         let single = parse_ddc_capabilities("vcp(12(00))");
-        assert_eq!(single.contrast, Some(VcpRange::new(0, 100)));
-        // Reversed range normalizes so max >= min.
+        assert_eq!(single.contrast, None);
+        assert!(single.reports_code(0x12));
+        assert_eq!(single.range_for(0x12), None);
+        // Reversed range: presence without a range, never normalized/invented.
         let reversed = parse_ddc_capabilities("vcp(12(64 00))");
-        assert_eq!(reversed.contrast, Some(VcpRange::new(100, 100)));
+        assert_eq!(reversed.contrast, None);
+        assert!(reversed.reports_code(0x12));
+        assert_eq!(reversed.range_for(0x12), None);
         // Duplicate codes/values collapse; first-seen value order is kept.
         let dupes = parse_ddc_capabilities("vcp(10 60(0F 01 0F) 10)");
         assert_eq!(dupes.vcp_codes, vec![0x10, 0x60]);

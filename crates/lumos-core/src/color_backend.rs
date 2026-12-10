@@ -187,8 +187,10 @@ pub struct DdcCapabilities {
     #[serde(default)]
     pub vcp_codes: Vec<u8>,
     /// `(code, min, max)` for every reported range-style code (all codes
-    /// except the value-list codes `0x14`/`0x60`), sorted by code. Bare
-    /// codes carry the degraded default range `(0, 100)`.
+    /// except the value-list codes `0x14`/`0x60`) whose capabilities group
+    /// parsed as a well-formed `(min max)` pair, sorted by code. Bare,
+    /// short, or reversed groups carry NO entry here (presence lives in
+    /// [`Self::vcp_codes`]); ranges are never invented.
     #[serde(default)]
     pub vcp_ranges: Vec<ReportedVcpRange>,
 }
@@ -346,10 +348,14 @@ pub fn is_generic_vcp_denied(code: u8) -> bool {
 /// Eligibility classification for one generic VCP write/read (#67).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenericVcpEligibility {
-    /// Panel reports the code, it is not denylisted, and `range` is the
-    /// percent-normalization range (caps range, or the `0..=100` convention
-    /// when the panel reports no range for the code).
+    /// Panel reports the code with a parsed `(min max)` range, it is not
+    /// denylisted, and `range` is the percent-normalization range. Only
+    /// this variant may drive percent sliders/writes.
     Eligible { range: VcpRange },
+    /// Panel reports the code but its group was bare/short/reversed, so no
+    /// range was parsed. Raw get/set works without a range; percent
+    /// mapping must never invent one (no fabricated `0..=100`).
+    ReportedWithoutRange,
     /// Code has a dedicated surface; never writable via the generic system.
     DeniedDedicated,
     /// Panel capabilities do not report the code.
@@ -358,10 +364,9 @@ pub enum GenericVcpEligibility {
 
 /// Classifies a generic VCP `code` against parsed panel capabilities:
 /// denylisted codes are rejected first (even when reported), then only
-/// capability-reported codes are eligible. The range comes from
-/// `caps.vcp_ranges`; a reported code with no range entry degrades to the
-/// `0..=100` convention (the same default the caps parser applies to bare
-/// codes).
+/// capability-reported codes are eligible. The percent range comes from
+/// `caps.vcp_ranges`; a reported code with no parsed range is
+/// [`GenericVcpEligibility::ReportedWithoutRange`] (raw-only).
 #[must_use]
 pub fn generic_vcp_eligibility(code: u8, caps: &DdcCapabilities) -> GenericVcpEligibility {
     if is_generic_vcp_denied(code) {
@@ -370,10 +375,9 @@ pub fn generic_vcp_eligibility(code: u8, caps: &DdcCapabilities) -> GenericVcpEl
     if !caps.reports_code(code) {
         return GenericVcpEligibility::NotReported;
     }
-    GenericVcpEligibility::Eligible {
-        range: caps
-            .range_for(code)
-            .unwrap_or_else(|| VcpRange::new(0, 100)),
+    match caps.range_for(code) {
+        Some(range) => GenericVcpEligibility::Eligible { range },
+        None => GenericVcpEligibility::ReportedWithoutRange,
     }
 }
 
@@ -388,12 +392,40 @@ pub fn effective_brightness_vcp(override_code: Option<u16>) -> u8 {
     }
 }
 
-/// Normalization range for one brightness code (#67 remap): the caps range
-/// for `code` when the panel reports one, else the `0..=100` convention.
+/// Normalization range for one brightness code (#67 remap): the parsed
+/// caps range for `code`, or `None` when the panel reported no well-formed
+/// range for it. Never invents a range.
 #[must_use]
-pub fn brightness_vcp_range(code: u8, caps: &DdcCapabilities) -> VcpRange {
+pub fn brightness_vcp_range(code: u8, caps: &DdcCapabilities) -> Option<VcpRange> {
     caps.range_for(code)
-        .unwrap_or_else(|| VcpRange::new(0, 100))
+}
+
+/// Resolves a brightness VCP `code` against parsed caps (#67 remap):
+/// luminance `0x10` always resolves to itself (the legacy path needs no
+/// caps range — it live-reads min/max); any other code resolves to itself
+/// only when the panel reported a parsed range for it, otherwise it
+/// falls back to legacy `0x10` behavior. Documented choice: a remap to a
+/// code without a parsed range (bare/short/reversed group, absent, or
+/// not yet probed) drives luminance exactly as if no remap were set,
+/// rather than normalizing against an invented range or a reply maximum.
+#[must_use]
+pub fn resolve_brightness_vcp_code(code: u8, caps: &DdcCapabilities) -> u8 {
+    if code == VCP_CODE_LUMINANCE || caps.range_for(code).is_some() {
+        code
+    } else {
+        VCP_CODE_LUMINANCE
+    }
+}
+
+/// Effective brightness VCP code for a configured override against parsed
+/// caps: [`effective_brightness_vcp`] then
+/// [`resolve_brightness_vcp_code`] (no parsed range → legacy `0x10`).
+#[must_use]
+pub fn effective_brightness_vcp_with_caps(
+    override_code: Option<u16>,
+    caps: &DdcCapabilities,
+) -> u8 {
+    resolve_brightness_vcp_code(effective_brightness_vcp(override_code), caps)
 }
 
 /// Converts a `0..=100` percent to a raw value within `range`, clamping
@@ -726,12 +758,11 @@ mod tests {
                 range: VcpRange::new(0, 255)
             }
         );
-        // Reported bare code with no range entry uses the 0..=100 convention.
+        // Reported bare code with no parsed range: presence only — raw
+        // reads/writes work, but percent mapping must never invent (0, 100).
         assert_eq!(
             generic_vcp_eligibility(0x20, &caps),
-            GenericVcpEligibility::Eligible {
-                range: VcpRange::new(0, 100)
-            }
+            GenericVcpEligibility::ReportedWithoutRange
         );
         assert_eq!(
             generic_vcp_eligibility(0x62, &DdcCapabilities::default()),
@@ -771,8 +802,34 @@ mod tests {
             }],
             ..DdcCapabilities::default()
         };
-        assert_eq!(brightness_vcp_range(0x12, &caps), VcpRange::new(5, 95));
-        assert_eq!(brightness_vcp_range(0x10, &caps), VcpRange::new(0, 100));
+        assert_eq!(
+            brightness_vcp_range(0x12, &caps),
+            Some(VcpRange::new(5, 95))
+        );
+        // No parsed range for 0x10 in these caps: None, never an invented range.
+        assert_eq!(brightness_vcp_range(0x10, &caps), None);
+
+        // Remap to a code without a parsed range falls back to legacy 0x10.
+        assert_eq!(effective_brightness_vcp_with_caps(Some(0x12), &caps), 0x12);
+        let bare_caps = DdcCapabilities {
+            vcp_codes: vec![0x10, 0x12],
+            ..DdcCapabilities::default()
+        };
+        assert_eq!(
+            effective_brightness_vcp_with_caps(Some(0x12), &bare_caps),
+            0x10
+        );
+        assert_eq!(
+            effective_brightness_vcp_with_caps(Some(0x10), &bare_caps),
+            0x10
+        );
+        assert_eq!(effective_brightness_vcp_with_caps(None, &caps), 0x10);
+        assert_eq!(
+            resolve_brightness_vcp_code(0x62, &bare_caps),
+            0x10,
+            "bare remap code resolves to legacy luminance"
+        );
+        assert_eq!(resolve_brightness_vcp_code(0x12, &caps), 0x12);
     }
 
     #[test]
