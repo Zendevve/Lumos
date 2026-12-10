@@ -647,7 +647,7 @@ fn read_hw_for_list(
 ) -> BTreeMap<MonitorId, u8> {
     let mut hw = BTreeMap::new();
     for mon in monitors {
-        if (mon.supports_ddcci || mon.supports_wmi_brightness)
+        if (mon.supports_ddcci || mon.supports_wmi_brightness || backend.sdr_white_capable(mon))
             && let Ok(pct) = backend.read_hardware_brightness(mon)
         {
             hw.insert(mon.id.clone(), pct.min(100));
