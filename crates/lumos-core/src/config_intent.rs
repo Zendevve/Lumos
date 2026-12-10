@@ -17,6 +17,8 @@ use crate::state::{EEPROM_MIN_DELTA_PERCENT_FLOOR, EEPROM_MIN_INTERVAL_SECS_FLOO
 
 /// Upper bound for `schedule.transition_minutes`.
 pub const MAX_TRANSITION_MINUTES: u32 = 180;
+/// Inclusive bound for `schedule.minute_offset`.
+pub const MAX_MINUTE_OFFSET: i32 = crate::config::MAX_MINUTE_OFFSET;
 
 fn clamp_tint_channel(val: f32) -> f32 {
     if val.is_finite() {
@@ -96,11 +98,53 @@ pub fn build_schedule_level_patch(field: ScheduleLevelField, value: u32) -> Valu
 }
 
 /// Builds a JSON Merge Patch updating `schedule.transition_minutes`.
+/// Clears any `schedule.transition_seconds` override (JSON Merge Patch
+/// `null` removes the key) so the minutes value is the resolved duration
+/// again — the legacy slider must reflect what the evaluator runs.
 #[must_use]
 pub fn build_transition_minutes_patch(minutes: u32) -> Value {
     json!({
         "schedule": {
-            "transition_minutes": minutes.min(MAX_TRANSITION_MINUTES)
+            "transition_minutes": minutes.min(MAX_TRANSITION_MINUTES),
+            "transition_seconds": Value::Null
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_seconds`
+/// (fast-transition presets; takes precedence over `transition_minutes`).
+#[must_use]
+pub fn build_transition_seconds_patch(seconds: u32) -> Value {
+    json!({
+        "schedule": {
+            "transition_seconds": seconds
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_offset`,
+/// clamped to `0.0..=1.0` (non-finite values settle on the centred `0.5`).
+#[must_use]
+pub fn build_transition_offset_patch(offset: f64) -> Value {
+    let clamped = if offset.is_finite() {
+        offset.clamp(0.0, 1.0)
+    } else {
+        crate::config::DEFAULT_TRANSITION_OFFSET
+    };
+    json!({
+        "schedule": {
+            "transition_offset": clamped
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.minute_offset`, clamped
+/// to `-MAX_MINUTE_OFFSET..=MAX_MINUTE_OFFSET`.
+#[must_use]
+pub fn build_minute_offset_patch(minute_offset: i32) -> Value {
+    json!({
+        "schedule": {
+            "minute_offset": minute_offset.clamp(-MAX_MINUTE_OFFSET, MAX_MINUTE_OFFSET)
         }
     })
 }
@@ -987,6 +1031,26 @@ mod tests {
         assert_eq!(
             build_transition_minutes_patch(999)["schedule"]["transition_minutes"],
             MAX_TRANSITION_MINUTES
+        );
+        assert_eq!(
+            build_transition_minutes_patch(45)["schedule"]["transition_seconds"],
+            Value::Null
+        );
+        assert_eq!(
+            build_transition_seconds_patch(20)["schedule"]["transition_seconds"],
+            20
+        );
+        assert_eq!(
+            build_transition_offset_patch(2.0)["schedule"]["transition_offset"],
+            1.0
+        );
+        assert_eq!(
+            build_transition_offset_patch(f64::NAN)["schedule"]["transition_offset"],
+            0.5
+        );
+        assert_eq!(
+            build_minute_offset_patch(-999)["schedule"]["minute_offset"],
+            -MAX_MINUTE_OFFSET
         );
         assert_eq!(
             build_hotkey_patch("toggle_pause", "Ctrl+Alt+P")["hotkeys"]["toggle_pause"],

@@ -7,6 +7,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _, TitleBar,
@@ -47,9 +48,10 @@ use crate::logic::{
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
     CurveDragTarget, CurveEditLayer, CurveHitQuery, DayNightLevels, ScheduleCurve24h,
-    ScheduleCurveDragTracker, build_day_night_levels_patch,
+    ScheduleCurveDragTracker, build_day_night_levels_patch, build_minute_offset_patch,
     build_schedule_hardware_brightness_patch, build_transition_minutes_patch,
-    parse_day_night_levels, parse_transition_minutes, resolve_curve_drag_target,
+    build_transition_offset_patch, build_transition_seconds_patch, parse_day_night_levels,
+    parse_minute_offset, parse_transition_minutes, resolve_curve_drag_target,
     sample_schedule_curve_24h,
 };
 use crate::{icon_surface_variant, pill_button_variant, theme};
@@ -124,6 +126,16 @@ pub(crate) struct LumosDashboardView {
     sunrise_input: Entity<InputState>,
     sunset_input: Entity<InputState>,
     transition_input: Entity<InputState>,
+    transition_offset_slider: Entity<SliderState>,
+    /// True between a slider `Change` and its `Release`; defers external
+    /// hydration sync so a saved-config broadcast cannot snap the thumb
+    /// mid-drag (same guard pattern as the Flyout sliders).
+    transition_offset_dragging: bool,
+    /// Instant until which external hydration of the offset slider is
+    /// suppressed after a release, covering the daemon round-trip window
+    /// where the pre-change config could otherwise snap the thumb back.
+    transition_offset_sync_suppressed_until: Option<Instant>,
+    minute_offset_input: Entity<InputState>,
     day_kelvin_input: Entity<InputState>,
     night_kelvin_input: Entity<InputState>,
     day_brightness_input: Entity<InputState>,
@@ -179,6 +191,14 @@ impl LumosDashboardView {
         let sunrise_input = cx.new(|cx| InputState::new(window, cx).placeholder("06:30"));
         let sunset_input = cx.new(|cx| InputState::new(window, cx).placeholder("18:00"));
         let transition_input = cx.new(|cx| InputState::new(window, cx).placeholder("45"));
+        let transition_offset_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.05)
+                .default_value(0.5)
+        });
+        let minute_offset_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
         let day_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("6500"));
         let night_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("3400"));
         let day_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("80"));
@@ -218,6 +238,33 @@ impl LumosDashboardView {
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.on_apply_transition_minutes(window, cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &transition_offset_slider,
+            window,
+            |this, _, event: &SliderEvent, _window, cx| match event {
+                SliderEvent::Change(_) => {
+                    this.transition_offset_dragging = true;
+                }
+                SliderEvent::Release(val) => {
+                    let offset = val.start();
+                    this.transition_offset_dragging = false;
+                    this.transition_offset_sync_suppressed_until =
+                        Some(Instant::now() + Duration::from_secs(2));
+                    this.apply_transition_offset_value(offset, cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &minute_offset_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.on_apply_minute_offset(window, cx);
                 }
             },
         ));
@@ -299,6 +346,10 @@ impl LumosDashboardView {
             sunrise_input,
             sunset_input,
             transition_input,
+            transition_offset_slider,
+            transition_offset_dragging: false,
+            transition_offset_sync_suppressed_until: None,
+            minute_offset_input,
             day_kelvin_input,
             night_kelvin_input,
             day_brightness_input,
@@ -394,6 +445,7 @@ impl LumosDashboardView {
             &self.sunrise_input,
             &self.sunset_input,
             &self.transition_input,
+            &self.minute_offset_input,
             &self.day_kelvin_input,
             &self.night_kelvin_input,
             &self.day_brightness_input,
@@ -417,6 +469,7 @@ impl LumosDashboardView {
         let sunrise_text = config.schedule.manual_sunrise.clone();
         let sunset_text = config.schedule.manual_sunset.clone();
         let transition_text = config.schedule.transition_minutes.to_string();
+        let minute_offset_text = config.schedule.minute_offset.to_string();
         let day_kelvin_text = config.schedule.day_kelvin.to_string();
         let night_kelvin_text = config.schedule.night_kelvin.to_string();
         let day_brightness_text = config.schedule.day_brightness.to_string();
@@ -432,6 +485,16 @@ impl LumosDashboardView {
             .update(cx, |s, cx| s.set_value(sunset_text, window, cx));
         self.transition_input
             .update(cx, |s, cx| s.set_value(transition_text, window, cx));
+        self.minute_offset_input
+            .update(cx, |s, cx| s.set_value(minute_offset_text, window, cx));
+        let sync_suppressed = self
+            .transition_offset_sync_suppressed_until
+            .is_some_and(|until| Instant::now() < until);
+        if !self.transition_offset_dragging && !sync_suppressed {
+            let offset = config.schedule.resolved_transition_offset() as f32;
+            self.transition_offset_slider
+                .update(cx, |s, cx| s.set_value(offset, window, cx));
+        }
         self.day_kelvin_input
             .update(cx, |s, cx| s.set_value(day_kelvin_text, window, cx));
         self.night_kelvin_input
@@ -605,9 +668,50 @@ impl LumosDashboardView {
         self.shared.update(cx, |s, _| {
             if let Some(cfg) = s.config.as_mut() {
                 cfg.schedule.transition_minutes = minutes;
+                // Mirrors the patch: legacy minutes win again.
+                cfg.schedule.transition_seconds = None;
             }
         });
         self.send_config_patch(build_transition_minutes_patch(minutes), cx);
+    }
+
+    fn apply_transition_seconds_value(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.transition_seconds = Some(seconds);
+            }
+        });
+        self.send_config_patch(build_transition_seconds_patch(seconds), cx);
+    }
+
+    fn apply_transition_offset_value(&mut self, offset: f32, cx: &mut Context<Self>) {
+        let offset = f64::from(offset.clamp(0.0, 1.0));
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.transition_offset = offset;
+            }
+        });
+        self.send_config_patch(build_transition_offset_patch(offset), cx);
+    }
+
+    fn on_apply_minute_offset(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.minute_offset_input.read(cx).value();
+        match parse_minute_offset(&raw) {
+            Ok(minutes) => self.apply_minute_offset_value(minutes, cx),
+            Err(err) => {
+                self.local_feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_minute_offset_value(&mut self, minutes: i32, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.minute_offset = minutes;
+            }
+        });
+        self.send_config_patch(build_minute_offset_patch(minutes), cx);
     }
 
     fn on_apply_day_night_levels(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1121,6 +1225,12 @@ impl LumosDashboardView {
             None => "Drag Day or Night handles vertically to adjust Color Temperature & Brightness (commits on release)".to_owned(),
         };
 
+        let resolved_seconds = preview_schedule.resolved_transition_seconds();
+        let ramp_label = if resolved_seconds >= 60 {
+            format!("{}m ramp", resolved_seconds / 60)
+        } else {
+            format!("{resolved_seconds}s ramp")
+        };
         let solar_summary = match preview_schedule.mode {
             ScheduleMode::Static => "Static 24/7 Target".to_owned(),
             _ => match (&curve.sunrise_label, &curve.sunset_label) {
@@ -1130,15 +1240,11 @@ impl LumosDashboardView {
                     } else {
                         ""
                     };
-                    format!(
-                        "Sunrise {sr} • Sunset {ss}{fb} • {}m ramp",
-                        preview_schedule.transition_minutes
-                    )
+                    format!("Sunrise {sr} • Sunset {ss}{fb} • {ramp_label}")
                 }
                 _ => format!(
-                    "{} • {}m ramp",
-                    format_solar_phase_label(curve.now_phase),
-                    preview_schedule.transition_minutes
+                    "{} • {ramp_label}",
+                    format_solar_phase_label(curve.now_phase)
                 ),
             },
         };
@@ -1166,6 +1272,28 @@ impl LumosDashboardView {
                     }))
             })
             .collect();
+
+        let fast_transition_chips: Vec<_> = [(20u32, "Fast 20s"), (5, "Very fast 5s")]
+            .into_iter()
+            .map(|(secs, label)| {
+                let selected = base_schedule.resolved_transition_seconds() == secs;
+                let (st, bd) = pill_button_variant(selected, None, cx);
+                Button::new(("trans-fast-preset", secs as usize))
+                    .compact()
+                    .xsmall()
+                    .custom(st)
+                    .border_1()
+                    .border_color(bd)
+                    .label(label)
+                    .disabled(config.is_none())
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.apply_transition_seconds_value(secs, cx);
+                    }))
+            })
+            .collect();
+
+        let (apply_minute_offset_style, apply_minute_offset_border) =
+            icon_surface_variant(false, cx);
 
         div()
             .flex()
@@ -1645,7 +1773,81 @@ impl LumosDashboardView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .children(quick_transition_chips),
+                                    .children(quick_transition_chips)
+                                    .children(fast_transition_chips),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child(format!(
+                                                "Transition Offset ({:.2})",
+                                                preview_schedule.resolved_transition_offset()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("0 = ends at the event, 0.5 = centred, 1 = starts at it (sunset mirrored)."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(220.0))
+                                    .child(
+                                        Slider::new(&self.transition_offset_slider)
+                                            .horizontal()
+                                            .disabled(config.is_none())
+                                            .bg(theme::accent_cool())
+                                            .text_color(theme::text_primary()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(160.0))
+                                    .child(labeled_input_field(
+                                        "Minute Offset (-180–180)",
+                                        &self.minute_offset_input,
+                                    )),
+                            )
+                            .child(
+                                Button::new("dash-apply-minute-offset")
+                                    .compact()
+                                    .small()
+                                    .custom(apply_minute_offset_style)
+                                    .border_1()
+                                    .border_color(apply_minute_offset_border)
+                                    .label("Apply")
+                                    .disabled(config.is_none())
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.on_apply_minute_offset(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Shifts every schedule event by this many minutes."),
                             ),
                     )
                     .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))

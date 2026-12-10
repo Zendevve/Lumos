@@ -56,8 +56,97 @@ struct SolarEventPoint {
     kind: SolarEventKind,
 }
 
+/// Previous-evaluation context for DST smoothing in
+/// [`evaluate_schedule_with_context`]. Carries the previous injected UTC
+/// offset, evaluation timestamp, and resulting night factor; a bare
+/// previous offset is not enough to rate-limit because the allowed change
+/// needs the elapsed time since the previous evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScheduleEvalContext {
+    pub utc_offset_seconds: i32,
+    pub at: DateTime<Utc>,
+    pub night_factor: f64,
+}
+
+impl ScheduleEvalContext {
+    #[must_use]
+    pub fn new(
+        at: DateTime<Utc>,
+        utc_offset_seconds: i32,
+        evaluation: &ScheduleEvaluation,
+    ) -> Self {
+        Self {
+            utc_offset_seconds: utc_offset_seconds.clamp(-86_400, 86_400),
+            at,
+            night_factor: evaluation.night_factor.clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// Evaluates `config` deterministically at `now` using timezone offset `utc_offset_seconds`.
 pub fn evaluate_schedule(
+    config: &ScheduleConfig,
+    now: DateTime<Utc>,
+    utc_offset_seconds: i32,
+) -> ScheduleEvaluation {
+    evaluate_schedule_inner(config, now, utc_offset_seconds)
+}
+
+/// Like [`evaluate_schedule`], but when `previous` is present and its
+/// injected UTC offset differs from the current one (a DST-style offset
+/// change), the night-factor change (and therefore kelvin/brightness) is
+/// rate-limited to the transition-smoothed rate
+/// `pi/2 * elapsed / resolved_duration` — the maximum slope of the cosine
+/// easing — instead of stepping. A stable offset, no context, a zero
+/// resolved duration, or a non-monotonic timestamp returns the raw
+/// evaluation unchanged. Phase and next-event fields always describe the
+/// raw (current-offset) schedule.
+pub fn evaluate_schedule_with_context(
+    config: &ScheduleConfig,
+    now: DateTime<Utc>,
+    utc_offset_seconds: i32,
+    previous: Option<&ScheduleEvalContext>,
+) -> ScheduleEvaluation {
+    let mut evaluation = evaluate_schedule_inner(config, now, utc_offset_seconds);
+    let Some(previous) = previous else {
+        return evaluation;
+    };
+    let clamped_offset = utc_offset_seconds.clamp(-86_400, 86_400);
+    if previous.utc_offset_seconds.clamp(-86_400, 86_400) == clamped_offset {
+        return evaluation;
+    }
+    let duration_seconds = config.resolved_transition_seconds();
+    if duration_seconds == 0 {
+        return evaluation;
+    }
+    let elapsed_ns = (now - previous.at).num_nanoseconds().unwrap_or(i64::MIN);
+    if elapsed_ns < 0 {
+        return evaluation;
+    }
+    let allowed = ((std::f64::consts::PI / 2.0) * (elapsed_ns as f64 / 1_000_000_000.0)
+        / f64::from(duration_seconds))
+    .min(1.0);
+    let prev_night_factor = previous.night_factor.clamp(0.0, 1.0);
+    let smoothed = evaluation
+        .night_factor
+        .clamp(prev_night_factor - allowed, prev_night_factor + allowed);
+    if smoothed != evaluation.night_factor {
+        evaluation.night_factor = smoothed;
+        evaluation.kelvin = lerp(
+            f64::from(config.day_kelvin),
+            f64::from(config.night_kelvin),
+            smoothed,
+        );
+        evaluation.brightness = lerp(
+            f64::from(config.day_brightness),
+            f64::from(config.night_brightness),
+            smoothed,
+        );
+    }
+    evaluation
+}
+
+fn evaluate_schedule_inner(
     config: &ScheduleConfig,
     now: DateTime<Utc>,
     utc_offset_seconds: i32,
@@ -159,6 +248,18 @@ pub fn evaluate_schedule(
 
     events.sort_by_key(|e| e.at);
 
+    // Minute offset shifts every event in absolute time, so next_event /
+    // next_sunrise and any countdown derived from them stay consistent
+    // with the shifted schedule (unlike displacing `now`, which would
+    // leave next_event pointing at unshifted times).
+    let minute_offset = config.resolved_minute_offset();
+    if minute_offset != 0 {
+        let shift = Duration::minutes(i64::from(minute_offset));
+        for event in &mut events {
+            event.at += shift;
+        }
+    }
+
     if events.is_empty() {
         let (phase, night_factor) = match today_kind {
             SolarDayKind::PolarNight => (SolarPhase::PolarNight, 1.0),
@@ -175,8 +276,14 @@ pub fn evaluate_schedule(
         };
     }
 
-    let half_requested_ns = i64::from(config.transition_minutes.min(1440)) * 30 * 1_000_000_000;
-    let (phase, night_factor) = eval_from_events(&events, now, half_requested_ns, today_kind);
+    let duration_ns = i64::from(config.resolved_transition_seconds()) * 1_000_000_000;
+    let (phase, night_factor) = eval_from_events(
+        &events,
+        now,
+        duration_ns,
+        config.resolved_transition_offset(),
+        today_kind,
+    );
 
     let next_event = events
         .iter()
@@ -208,10 +315,16 @@ pub fn evaluate_schedule(
 fn eval_from_events(
     events: &[SolarEventPoint],
     now: DateTime<Utc>,
-    half_requested_ns: i64,
+    duration_ns: i64,
+    transition_offset: f64,
     today_kind: SolarDayKind,
 ) -> (SolarPhase, f64) {
-    // Compute non-overlapping half-transition width for each event.
+    // `transition_offset` is the fraction of the window on the day side of
+    // the event: for sunrise the day side is after the event, for sunset
+    // before it (mirrored). At 0.5 both sides get duration/2, reproducing
+    // the legacy centred windows exactly. Each side is clamped separately
+    // to half the gap to the neighbouring event so windows never overlap.
+    let offset = transition_offset.clamp(0.0, 1.0);
     for (idx, ev) in events.iter().enumerate() {
         let left_gap_ns = if idx > 0 {
             (ev.at - events[idx - 1].at)
@@ -219,7 +332,7 @@ fn eval_from_events(
                 .unwrap_or(i64::MAX)
                 / 2
         } else {
-            half_requested_ns
+            duration_ns
         };
         let right_gap_ns = if idx + 1 < events.len() {
             (events[idx + 1].at - ev.at)
@@ -227,18 +340,26 @@ fn eval_from_events(
                 .unwrap_or(i64::MAX)
                 / 2
         } else {
-            half_requested_ns
+            duration_ns
         };
 
-        let half_ns = half_requested_ns.min(left_gap_ns).min(right_gap_ns).max(0);
-        if half_ns > 0 {
-            let half_dur = Duration::nanoseconds(half_ns);
-            let start = ev.at - half_dur;
-            let end = ev.at + half_dur;
+        let (before_frac, after_frac) = match ev.kind {
+            SolarEventKind::Sunrise => (1.0 - offset, offset),
+            SolarEventKind::Sunset => (offset, 1.0 - offset),
+        };
+        let before_ns = ((duration_ns as f64 * before_frac) as i64)
+            .min(left_gap_ns)
+            .max(0);
+        let after_ns = ((duration_ns as f64 * after_frac) as i64)
+            .min(right_gap_ns)
+            .max(0);
+        let total_ns = before_ns + after_ns;
+        if total_ns > 0 {
+            let start = ev.at - Duration::nanoseconds(before_ns);
+            let end = ev.at + Duration::nanoseconds(after_ns);
             if (start..=end).contains(&now) {
                 let elapsed_ns = (now - start).num_nanoseconds().unwrap_or(0) as f64;
-                let total_ns = (2 * half_ns) as f64;
-                let u = (elapsed_ns / total_ns).clamp(0.0, 1.0);
+                let u = (elapsed_ns / total_ns as f64).clamp(0.0, 1.0);
                 let eased = smooth_cosine(u);
                 return match ev.kind {
                     SolarEventKind::Sunset => (SolarPhase::SunsetTransition, eased),
@@ -313,6 +434,9 @@ mod tests {
             manual_sunrise: "06:30".to_string(),
             manual_sunset: "18:00".to_string(),
             transition_minutes: 60,
+            transition_seconds: None,
+            transition_offset: 0.5,
+            minute_offset: 0,
             day_kelvin: 6500,
             night_kelvin: 3200,
             day_brightness: 80,
@@ -478,6 +602,191 @@ mod tests {
             eval.next_sunrise,
             Some(Utc.with_ymd_and_hms(2026, 6, 16, 6, 30, 0).unwrap())
         );
+    }
+
+    #[test]
+    fn transition_seconds_take_precedence_over_legacy_minutes_and_zero_is_instant() {
+        let mut cfg = manual_config();
+        cfg.transition_minutes = 60;
+        cfg.transition_seconds = Some(120);
+
+        let before = Utc.with_ymd_and_hms(2026, 6, 15, 17, 58, 0).unwrap();
+        let before_eval = evaluate_schedule(&cfg, before, 0);
+        assert_eq!(before_eval.phase, SolarPhase::Day);
+
+        let at_sunset = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+        let sunset_eval = evaluate_schedule(&cfg, at_sunset, 0);
+        assert_eq!(sunset_eval.phase, SolarPhase::SunsetTransition);
+        assert!((sunset_eval.night_factor - 0.5).abs() < 1e-6);
+
+        let after = Utc.with_ymd_and_hms(2026, 6, 15, 18, 1, 0).unwrap();
+        let after_eval = evaluate_schedule(&cfg, after, 0);
+        assert_eq!(after_eval.phase, SolarPhase::SunsetTransition);
+        assert!((after_eval.night_factor - 1.0).abs() < 1e-6);
+
+        let settled = Utc.with_ymd_and_hms(2026, 6, 15, 18, 2, 0).unwrap();
+        assert_eq!(evaluate_schedule(&cfg, settled, 0).phase, SolarPhase::Night);
+
+        cfg.transition_seconds = Some(0);
+        let just_before = Utc.with_ymd_and_hms(2026, 6, 15, 17, 59, 0).unwrap();
+        assert_eq!(
+            evaluate_schedule(&cfg, just_before, 0).phase,
+            SolarPhase::Day
+        );
+        assert_eq!(
+            evaluate_schedule(&cfg, at_sunset, 0).phase,
+            SolarPhase::Night
+        );
+        assert!((evaluate_schedule(&cfg, at_sunset, 0).night_factor - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transition_offset_zero_ends_sunrise_at_event_and_mirrors_sunset() {
+        let mut cfg = manual_config();
+        cfg.transition_offset = 0.0;
+
+        // Sunrise window is [05:30, 06:30] (ends at the event).
+        for (h, m, phase, nf) in [
+            (5, 29, SolarPhase::Night, 1.0),
+            (5, 30, SolarPhase::SunriseTransition, 1.0),
+            (6, 0, SolarPhase::SunriseTransition, 0.5),
+            (6, 30, SolarPhase::SunriseTransition, 0.0),
+            (6, 31, SolarPhase::Day, 0.0),
+        ] {
+            let now = Utc.with_ymd_and_hms(2026, 6, 16, h, m, 0).unwrap();
+            let eval = evaluate_schedule(&cfg, now, 0);
+            assert_eq!(eval.phase, phase, "sunrise side at {h}:{m:02}");
+            assert!((eval.night_factor - nf).abs() < 1e-6, "at {h}:{m:02}");
+        }
+
+        // Sunset mirrored window is [18:00, 19:00] (starts at the event).
+        for (h, m, phase, nf) in [
+            (17, 59, SolarPhase::Day, 0.0),
+            (18, 0, SolarPhase::SunsetTransition, 0.0),
+            (18, 30, SolarPhase::SunsetTransition, 0.5),
+            (19, 0, SolarPhase::SunsetTransition, 1.0),
+            (19, 1, SolarPhase::Night, 1.0),
+        ] {
+            let now = Utc.with_ymd_and_hms(2026, 6, 15, h, m, 0).unwrap();
+            let eval = evaluate_schedule(&cfg, now, 0);
+            assert_eq!(eval.phase, phase, "sunset side at {h}:{m:02}");
+            assert!((eval.night_factor - nf).abs() < 1e-6, "at {h}:{m:02}");
+        }
+    }
+
+    #[test]
+    fn transition_offset_one_starts_sunrise_at_event_and_mirrors_sunset() {
+        let mut cfg = manual_config();
+        cfg.transition_offset = 1.0;
+
+        // Sunrise window is [06:30, 07:30] (starts at the event).
+        for (h, m, phase, nf) in [
+            (6, 29, SolarPhase::Night, 1.0),
+            (6, 30, SolarPhase::SunriseTransition, 1.0),
+            (7, 0, SolarPhase::SunriseTransition, 0.5),
+            (7, 30, SolarPhase::SunriseTransition, 0.0),
+            (7, 31, SolarPhase::Day, 0.0),
+        ] {
+            let now = Utc.with_ymd_and_hms(2026, 6, 16, h, m, 0).unwrap();
+            let eval = evaluate_schedule(&cfg, now, 0);
+            assert_eq!(eval.phase, phase, "sunrise side at {h}:{m:02}");
+            assert!((eval.night_factor - nf).abs() < 1e-6, "at {h}:{m:02}");
+        }
+
+        // Sunset mirrored window is [17:00, 18:00] (ends at the event).
+        for (h, m, phase, nf) in [
+            (16, 59, SolarPhase::Day, 0.0),
+            (17, 0, SolarPhase::SunsetTransition, 0.0),
+            (17, 30, SolarPhase::SunsetTransition, 0.5),
+            (18, 0, SolarPhase::SunsetTransition, 1.0),
+            (18, 1, SolarPhase::Night, 1.0),
+        ] {
+            let now = Utc.with_ymd_and_hms(2026, 6, 15, h, m, 0).unwrap();
+            let eval = evaluate_schedule(&cfg, now, 0);
+            assert_eq!(eval.phase, phase, "sunset side at {h}:{m:02}");
+            assert!((eval.night_factor - nf).abs() < 1e-6, "at {h}:{m:02}");
+        }
+    }
+
+    #[test]
+    fn minute_offset_shifts_all_events_and_next_event() {
+        let mut cfg = manual_config();
+        cfg.minute_offset = 30;
+
+        let noon = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let noon_eval = evaluate_schedule(&cfg, noon, 0);
+        let next = noon_eval.next_event.expect("shifted sunset");
+        assert_eq!(next.kind, SolarEventKind::Sunset);
+        assert_eq!(
+            next.at,
+            Utc.with_ymd_and_hms(2026, 6, 15, 18, 30, 0).unwrap()
+        );
+        assert_eq!(
+            noon_eval.next_sunrise,
+            Some(Utc.with_ymd_and_hms(2026, 6, 16, 7, 0, 0).unwrap())
+        );
+
+        let shifted_sunset = Utc.with_ymd_and_hms(2026, 6, 15, 18, 30, 0).unwrap();
+        let ss_eval = evaluate_schedule(&cfg, shifted_sunset, 0);
+        assert_eq!(ss_eval.phase, SolarPhase::SunsetTransition);
+        assert!((ss_eval.night_factor - 0.5).abs() < 1e-6);
+
+        cfg.minute_offset = -30;
+        let early_sunset = Utc.with_ymd_and_hms(2026, 6, 15, 17, 30, 0).unwrap();
+        let early_eval = evaluate_schedule(&cfg, early_sunset, 0);
+        assert_eq!(early_eval.phase, SolarPhase::SunsetTransition);
+        assert!((early_eval.night_factor - 0.5).abs() < 1e-6);
+        assert_eq!(
+            evaluate_schedule(&cfg, noon, 0)
+                .next_event
+                .expect("early sunset")
+                .at,
+            Utc.with_ymd_and_hms(2026, 6, 15, 17, 30, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn dst_offset_change_rate_limits_instead_of_stepping() {
+        let cfg = manual_config();
+        let prev_now = Utc.with_ymd_and_hms(2026, 6, 15, 5, 50, 0).unwrap();
+        let prev_eval = evaluate_schedule(&cfg, prev_now, 0);
+        assert_eq!(prev_eval.phase, SolarPhase::Night);
+        assert!((prev_eval.night_factor - 1.0).abs() < 1e-6);
+        let ctx = ScheduleEvalContext::new(prev_now, 0, &prev_eval);
+
+        // +1h offset jump 10 minutes of wall time later: raw local time
+        // lands at 07:00, the exact end of the sunrise ramp (raw
+        // night_factor 0.0 — a full step from the previous 1.0).
+        let now = prev_now + Duration::minutes(10);
+        let raw = evaluate_schedule(&cfg, now, 3600);
+        assert!((raw.night_factor - 0.0).abs() < 1e-3);
+
+        let smoothed = evaluate_schedule_with_context(&cfg, now, 3600, Some(&ctx));
+        // Allowed change = (pi/2) * dt / duration = (pi/2) * 600/3600.
+        let expected_nf = 1.0 - (std::f64::consts::PI / 2.0) * (600.0 / 3600.0);
+        assert!((smoothed.night_factor - expected_nf).abs() < 1e-6);
+        assert!((smoothed.kelvin - (6500.0 - 3300.0 * expected_nf)).abs() < 1e-3);
+        assert!(smoothed.kelvin < raw.kelvin);
+        // Schedule identity stays on the shifted timeline.
+        assert_eq!(smoothed.phase, raw.phase);
+        assert_eq!(smoothed.next_event, raw.next_event);
+
+        // Stable offset: no behaviour change.
+        let stable = evaluate_schedule_with_context(&cfg, now, 0, Some(&ctx));
+        let stable_raw = evaluate_schedule(&cfg, now, 0);
+        assert_eq!(stable, stable_raw);
+
+        // Zero elapsed time: target cannot move.
+        let zero_dt = evaluate_schedule_with_context(&cfg, prev_now, 3600, Some(&ctx));
+        assert!((zero_dt.night_factor - 1.0).abs() < 1e-6);
+
+        // Long elapsed time: fully caught up with the raw target.
+        let later = prev_now + Duration::hours(3);
+        let caught_up = evaluate_schedule_with_context(&cfg, later, 3600, Some(&ctx));
+        assert_eq!(caught_up, evaluate_schedule(&cfg, later, 3600));
+
+        // No context: raw step, exactly like evaluate_schedule.
+        assert_eq!(evaluate_schedule_with_context(&cfg, now, 3600, None), raw);
     }
 
     #[test]
