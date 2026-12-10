@@ -20,6 +20,7 @@ struct DaemonHarness {
     pipe_name: String,
     config_path: PathBuf,
     temp_dir: PathBuf,
+    backend: Arc<MockDisplayBackend>,
     join: Option<JoinHandle<Result<(), lumos_daemon::DaemonError>>>,
 }
 
@@ -50,7 +51,8 @@ impl DaemonHarness {
             monitor_power_off_signal: None,
         };
         let backend = Arc::new(MockDisplayBackend::with_monitors(monitors));
-        let join = std::thread::spawn(move || run_daemon_with_backend(opts, backend));
+        let backend_thread = Arc::clone(&backend);
+        let join = std::thread::spawn(move || run_daemon_with_backend(opts, backend_thread));
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -70,6 +72,7 @@ impl DaemonHarness {
             pipe_name,
             config_path,
             temp_dir,
+            backend,
             join: Some(join),
         }
     }
@@ -789,6 +792,76 @@ fn cli_monitor_list_and_set_configure_sync_offsets_backend_and_tint_end_to_end()
 
 #[cfg(windows)]
 #[test]
+fn cli_monitor_contrast_get_set_round_trips_through_daemon() {
+    use lumos_core::color_backend::{DdcCapabilities, VcpRange};
+
+    let mut monitors = sample_monitors();
+    monitors[0].ddc_capabilities = Some(DdcCapabilities {
+        contrast: Some(VcpRange::new(0, 100)),
+        ..DdcCapabilities::default()
+    });
+    let harness = DaemonHarness::start(monitors, LumosConfig::default());
+
+    // Live read seeds at the mock panel default (50) before any saved value.
+    let get_initial = harness.run_cli(&["cli", "monitor", "contrast", "get", "MOCK_SDR_1"]);
+    assert!(
+        get_initial.status.success(),
+        "contrast get failed: {}",
+        String::from_utf8_lossy(&get_initial.stderr)
+    );
+    let get_stdout = String::from_utf8_lossy(&get_initial.stdout).into_owned();
+    assert!(
+        get_stdout.contains("Contrast for 'MOCK_SDR_1': 50%"),
+        "unexpected contrast get output: {get_stdout}"
+    );
+
+    // Set persists + queues the guarded write through the daemon.
+    let set_out = harness.run_cli(&["cli", "monitor", "contrast", "set", "MOCK_SDR_1", "66"]);
+    assert!(
+        set_out.status.success(),
+        "contrast set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_stdout = String::from_utf8_lossy(&set_out.stdout).into_owned();
+    assert!(
+        set_stdout.contains("Set contrast for 'MOCK_SDR_1' to 66%"),
+        "unexpected contrast set output: {set_stdout}"
+    );
+
+    // After the floored debounce the live read reports the new value.
+    let mon_id = MonitorId("MOCK_SDR_1".to_string());
+    for _ in 0..30 {
+        if harness.backend.contrast(&mon_id) == Some(66) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        harness.backend.contrast(&mon_id),
+        Some(66),
+        "mock panel contrast never landed (calls={})",
+        harness.backend.set_contrast_call_count()
+    );
+    let get_after = harness.run_cli(&["cli", "monitor", "contrast", "get", "MOCK_SDR_1"]);
+    assert!(get_after.status.success());
+    let last_stdout: String = String::from_utf8_lossy(&get_after.stdout).into_owned();
+    assert!(
+        last_stdout.contains("Contrast for 'MOCK_SDR_1': 66%"),
+        "contrast did not converge to 66%: {last_stdout}"
+    );
+
+    // Saved percent persisted to config; unknown monitor fails cleanly.
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    assert_eq!(
+        persisted.monitors["MOCK_SDR_1"].hardware_contrast_percent,
+        Some(66)
+    );
+    let unknown = harness.run_cli(&["cli", "monitor", "contrast", "get", "NO_SUCH_MON"]);
+    assert!(!unknown.status.success());
+}
+
+#[cfg(windows)]
+#[test]
 fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
     use lumos_core::ipc::{DaemonEvent, DaemonStatus};
     use lumos_core::schedule::SolarPhase;
@@ -988,6 +1061,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         override_source: OverrideSource::Scheduled,
         rgb_gain_capabilities: None,
         ddc_capabilities: None,
+        hardware_contrast_percent: None,
         active_backend: ColorBackendKind::Mhc2,
         hidden: false,
         connection_type: String::new(),

@@ -538,6 +538,12 @@ pub struct MonitorConfig {
     /// Block DDC/CI for this Monitor: no hardware brightness or RGB gain
     /// writes; brightness falls back to the software path.
     pub block_ddcci: bool,
+    /// Saved DDC/CI contrast (`0x12`) percent (`None` = never edited; the
+    /// panel value is left untouched until the first edit, which seeds
+    /// from a live read where possible, else 50 — see
+    /// `config_intent::seeded_contrast_percent`).
+    #[serde(default)]
+    pub hardware_contrast_percent: Option<u8>,
     /// Hardware-brightness output mapping (#68): linear range low endpoint
     /// (input `0` maps here). Default `0` = identity.
     pub hardware_brightness_range_low: u8,
@@ -600,6 +606,7 @@ impl Default for MonitorConfig {
             hidden: false,
             skip_auto_apply: false,
             block_ddcci: false,
+            hardware_contrast_percent: None,
             hardware_brightness_range_low: 0,
             hardware_brightness_range_high: 100,
             hardware_brightness_curve: Vec::new(),
@@ -1091,6 +1098,13 @@ impl LumosConfig {
                 &format!("monitors.{id}.hardware_rgb_gain"),
                 mon.hardware_rgb_gain,
             )?;
+            if let Some(contrast) = mon.hardware_contrast_percent
+                && contrast > 100
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.hardware_contrast_percent ({contrast}) must be <= 100"
+                )));
+            }
             if mon.display_name.chars().count() > MAX_MONITOR_DISPLAY_NAME_CHARS
                 || mon.display_name.chars().any(|c| c.is_control())
             {
@@ -1505,6 +1519,38 @@ friendly_name = "Desk"
             .expect("inserted")
             .display_name = "bad\nname".to_owned();
         assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn monitor_contrast_percent_defaults_none_validates_range_and_is_additive() {
+        assert_eq!(MonitorConfig::default().hardware_contrast_percent, None);
+        // Additive: persisted entries without the field deserialize to None.
+        let legacy: MonitorConfig = serde_json::from_str("{}").expect("legacy entry");
+        assert_eq!(legacy.hardware_contrast_percent, None);
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                hardware_contrast_percent: Some(101),
+                ..MonitorConfig::default()
+            },
+        );
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("hardware_contrast_percent"),
+            "unexpected validation error: {err}"
+        );
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_contrast_percent = Some(100);
+        assert!(cfg.validate().is_ok());
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_contrast_percent = Some(0);
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
