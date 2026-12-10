@@ -2068,6 +2068,7 @@ mod tests {
             hdr_profiles_installed: false,
             hotkey_errors: errors,
             has_manual_offset: false,
+            schedule_preview_active: false,
             monitors: Vec::new(),
         };
 

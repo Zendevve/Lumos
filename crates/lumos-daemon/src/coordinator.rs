@@ -13,7 +13,8 @@ use lumos_core::config::{BackendOverride, LumosConfig, MonitorConfig, ProfileCon
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
-    RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, UpdateConfigParams,
+    RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
+    UpdateConfigParams,
 };
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
@@ -63,6 +64,25 @@ impl Mhc2Target {
     }
 }
 
+/// Builds the gamma/software-only preview target for one Monitor from a
+/// synthetic schedule evaluation (#59). Scheduled brightness folds onto the
+/// software path exactly like the schedule hardware toggle off (clamped
+/// `0.10..=1.0`, matching `TargetDisplayState::from_kelvin`'s floor), and
+/// `hw_brightness` is always `None` so no EEPROM-guarded write can fire.
+/// RGB gain is *preserved* from the resolved (pre-preview) target: setting it
+/// to neutral would trigger a real panel gain-to-neutral write in the RGB
+/// block — the preview branch never touches that block, and keeping the
+/// resolved gain keeps the transition target's gain field truthful too.
+fn preview_target_from_eval(
+    eval: &ScheduleEvaluation,
+    preserved_rgb_gain: lumos_core::color_backend::RgbGainPercent,
+) -> TargetDisplayState {
+    let pct = eval.brightness.clamp(0.0, 100.0) as f32 / 100.0;
+    let mut target = TargetDisplayState::from_kelvin(eval.kelvin, pct, None);
+    target.rgb_gain = preserved_rgb_gain;
+    target
+}
+
 /// Queues a WCS restore for `mon` when an MHC2 profile is active and clears its
 /// active/target bookkeeping. Single home for the queue+clear triple used at every
 /// restore site (backend switch, pause/exit source, missing target, topology change).
@@ -110,6 +130,8 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::ReturnToAuto => "return_to_auto",
         LumosCommand::ResetOffset => "reset_offset",
         LumosCommand::UpdateConfig(_) => "update_config",
+        LumosCommand::SetSchedulePreview(_) => "set_schedule_preview",
+        LumosCommand::ClearSchedulePreview => "clear_schedule_preview",
         LumosCommand::SubscribeEvents => "subscribe_events",
         LumosCommand::Shutdown => "shutdown",
         LumosCommand::GetDiagnostics => "get_diagnostics",
@@ -228,6 +250,11 @@ pub(crate) struct Coordinator {
     hotkey_errors: BTreeMap<String, String>,
     last_anim_tick: Instant,
     operation_log: VecDeque<String>,
+    /// Transient synthetic-time schedule preview (#59): while `Some`, every
+    /// reconcile evaluates the schedule at this instant and applies
+    /// gamma/software only. Never persisted; cleared by any mutating
+    /// command/action so the next reconcile restores the live target.
+    schedule_preview_at: Option<chrono::DateTime<chrono::Utc>>,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
 }
@@ -291,6 +318,7 @@ impl Coordinator {
             hotkey_errors: BTreeMap::new(),
             last_anim_tick: Instant::now(),
             operation_log: VecDeque::new(),
+            schedule_preview_at: None,
             exiting: false,
             pending_endsession_ack: None,
         };
@@ -366,6 +394,7 @@ impl Coordinator {
     }
 
     fn begin_shutdown(&mut self) {
+        self.schedule_preview_at = None;
         self.exiting = true;
         self.state_machine.request_exit();
         for mon in &mut self.monitors {
@@ -685,6 +714,56 @@ impl Coordinator {
                 self.monitors[idx].pending_hw_commit = None;
                 self.monitors[idx].pending_mhc2 = None;
                 self.monitors[idx].pending_rgb_gain = None;
+                continue;
+            }
+
+            // Synthetic-time schedule preview (#59): gamma/software only.
+            // The schedule is evaluated at the preview instant, scheduled
+            // brightness folds onto the software path, and the hardware
+            // brightness / RGB-gain / MHC2 blocks below are skipped entirely
+            // (following the SkipAutoApply freeze pattern). RGB gain is
+            // preserved from the resolved target — never neutralized, which
+            // would fire a real gain-to-neutral panel write — and the active
+            // MHC2 profile is left installed untouched (no restore, no
+            // switch); non-GDI monitors simply keep their current profile
+            // while the preview is up. `resolved` keeps the live source so
+            // status/tray still report the underlying tier, badge aside.
+            if let Some(preview_at) = self.schedule_preview_at {
+                let preview_eval = evaluate_schedule(&self.config.schedule, preview_at, utc_offset);
+                let preview_target =
+                    preview_target_from_eval(&preview_eval, resolved.target.rgb_gain);
+                let preview_changed = !self.monitors[idx]
+                    .transition
+                    .target()
+                    .approx_eq(&preview_target, 0.0005);
+                self.monitors[idx]
+                    .transition
+                    .set_target(preview_target, chrono::Duration::zero());
+                self.monitors[idx].resolved = resolved.clone();
+                self.monitors[idx].pending_hw_commit = None;
+                self.monitors[idx].pending_mhc2 = None;
+                self.monitors[idx].pending_rgb_gain = None;
+                let backend_override = self
+                    .config
+                    .monitors
+                    .get(&self.monitors[idx].info.id.0)
+                    .map_or(BackendOverride::Auto, |c| c.backend_override);
+                if select_backend(&self.monitors[idx].info, backend_override, false, false)
+                    == ColorBackendKind::Gdi
+                    && (preview_changed || force_reapply_color)
+                {
+                    let cur = self.monitors[idx].transition.current();
+                    self.hw_runner.queue_color(
+                        self.monitors[idx].info.clone(),
+                        DisplayCommand {
+                            rgb_multiplier: cur.rgb_multiplier,
+                            software_brightness: cur.sw_brightness,
+                            hardware_brightness: None,
+                        },
+                    );
+                    self.monitors[idx].gdi_active = true;
+                    self.monitors[idx].active_backend = ColorBackendKind::Gdi;
+                }
                 continue;
             }
 
@@ -1348,6 +1427,9 @@ impl Coordinator {
             Win32Event::ForegroundChanged(ctx) => {
                 if self.state_machine.foreground != ctx {
                     debug!(?ctx, "Foreground window changed");
+                    // App-rule/fullscreen reactions exit any transient
+                    // preview (#59): the live tier decides the display.
+                    self.schedule_preview_at = None;
                     self.state_machine.foreground = ctx;
                     self.reconcile_monitors(false, false);
                     self.sync_tray_and_events();
@@ -1379,6 +1461,9 @@ impl Coordinator {
     }
 
     fn handle_tray_action(&mut self, action: TrayAction) {
+        // Tray actions that mutate display state exit any preview (#59);
+        // OpenUi/OpenDashboard return before reconciling and keep it.
+        self.schedule_preview_at = None;
         let mut gain_interactive = false;
         let mut interactive: InteractiveHwMode<'static> = InteractiveHwMode::None;
         let now = utc_now();
@@ -1479,6 +1564,9 @@ impl Coordinator {
     }
 
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
+        // Hotkey actions exit any transient preview (#59; ToggleWindow
+        // returns early below and keeps it).
+        self.schedule_preview_at = None;
         let osd_before = self.hotkey_osd_snapshot();
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
@@ -1711,6 +1799,8 @@ impl Coordinator {
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
             LumosCommand::ResetOffset => self.rpc_reset_offset(),
             LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
+            LumosCommand::SetSchedulePreview(params) => self.rpc_set_schedule_preview(params),
+            LumosCommand::ClearSchedulePreview => self.rpc_clear_schedule_preview(),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
             LumosCommand::GetDiagnostics => self.rpc_get_diagnostics().await,
             LumosCommand::Rescan => {
@@ -1761,7 +1851,34 @@ impl Coordinator {
         serde_json::to_value(&report).map_err(internal_err)
     }
 
+    /// Applies (or advances) the transient synthetic-time preview (#59).
+    /// Validation happens before any mutation: bad values error without
+    /// entering preview mode. The preview is gamma/software only — the
+    /// reconcile preview branch guarantees zero hardware/MHC2/RGB writes —
+    /// and is never persisted to config.
+    fn rpc_set_schedule_preview(
+        &mut self,
+        params: SetSchedulePreviewParams,
+    ) -> Result<Value, RpcError> {
+        self.schedule_preview_at = Some(params.at);
+        self.reconcile_monitors(false, false);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    /// Exits the preview and restores the pre-preview (live) target by
+    /// re-resolving through the normal reconcile path (#59).
+    fn rpc_clear_schedule_preview(&mut self) -> Result<Value, RpcError> {
+        self.schedule_preview_at = None;
+        self.reconcile_monitors(false, false);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
     fn rpc_set_override(&mut self, params: SetOverrideParams) -> Result<Value, RpcError> {
+        // Any explicit manual set exits a transient preview first (#59):
+        // the manual tier then owns the display, nothing to restore.
+        self.schedule_preview_at = None;
         if let Some(ref target_id) = params.monitor_id
             && !self.monitors.iter().any(|m| &m.info.id.0 == target_id)
         {
@@ -1813,6 +1930,7 @@ impl Coordinator {
     }
 
     fn rpc_set_pause(&mut self, params: SetPauseParams) -> Result<Value, RpcError> {
+        self.schedule_preview_at = None;
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1846,6 +1964,7 @@ impl Coordinator {
     }
 
     fn rpc_apply_profile(&mut self, params: ApplyProfileParams) -> Result<Value, RpcError> {
+        self.schedule_preview_at = None;
         let (interactive, gain_interactive) = self.activate_manual_profile(&params.name)?;
 
         self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
@@ -1854,6 +1973,7 @@ impl Coordinator {
     }
 
     fn rpc_return_to_auto(&mut self) -> Result<Value, RpcError> {
+        self.schedule_preview_at = None;
         let gain_interactive = self
             .state_machine
             .active_profile
@@ -1870,6 +1990,7 @@ impl Coordinator {
     }
 
     fn rpc_reset_offset(&mut self) -> Result<Value, RpcError> {
+        self.schedule_preview_at = None;
         self.state_machine.reset_offset();
         for mon in &mut self.monitors {
             mon.pending_hw_commit = None;
@@ -1880,6 +2001,10 @@ impl Coordinator {
     }
 
     fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
+        // Editing settings exits any transient preview first (#59): the
+        // edit then applies to the live target, never the synthetic one.
+        // (Validation failures below still restore via the reconcile.)
+        self.schedule_preview_at = None;
         let gain_interactive = patch_touches_rgb_gain(&params.patch);
         let new_cfg = apply_config_patch(&self.config, &params.patch)?;
         if let Err(err) = new_cfg.save_atomic(&self.options.config_path) {
@@ -2054,6 +2179,7 @@ impl Coordinator {
             hdr_profiles_installed: self.hw_runner.backend().are_hdr_profiles_installed(),
             hotkey_errors: self.hotkey_errors.clone(),
             has_manual_offset: self.state_machine.has_manual_offset(),
+            schedule_preview_active: self.schedule_preview_at.is_some(),
             monitors,
         }
     }
@@ -2283,6 +2409,7 @@ fn internal_err(err: impl std::fmt::Display) -> RpcError {
 
 #[cfg(all(test, windows))]
 mod tests {
+    use chrono::TimeZone as _;
     use lumos_core::color::{GammaRamp, build_gamma_ramp, kelvin_to_rgb};
     use lumos_core::config::{AppRule, AppRuleAction, MonitorConfig, ScheduleMode};
     use lumos_core::state::ForegroundContext;
@@ -4790,6 +4917,234 @@ mod tests {
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_schedule_preview_writes_gamma_only_and_restores_on_exit() {
+        let mut cfg = identity_test_config();
+        // Day (12:00) is ahead of the test wall-clock night potential; the
+        // synthetic target must still be gamma-only, never the scheduled HW.
+        cfg.schedule.schedule_hardware_brightness = true;
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let color0 = backend.apply_color_call_count();
+        let hw0 = backend.set_hardware_call_count();
+        let gain0 = backend.set_rgb_gain_call_count();
+        let mhc2_0 = backend.apply_mhc2_call_count();
+        let pre = backend.last_command(&mon.id).expect("startup color");
+        let pre_kelvin_ramp = backend.read_gamma_ramp(&mon).unwrap();
+
+        // Local 21:30 (offset 0) is night plateau: 3200K, 35% brightness.
+        let night_at = chrono::Utc
+            .with_ymd_and_hms(2026, 6, 15, 21, 30, 0)
+            .unwrap();
+        let st: DaemonStatus = serde_json::from_value(
+            call_rpc(
+                &rpc_tx,
+                LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at: night_at }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(st.schedule_preview_active);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert!(
+            backend.apply_color_call_count() > color0,
+            "preview must queue gamma/software color"
+        );
+        assert_eq!(
+            backend.set_hardware_call_count(),
+            hw0,
+            "zero DDC/WMI writes"
+        );
+        assert_eq!(
+            backend.set_rgb_gain_call_count(),
+            gain0,
+            "zero RGB-gain writes"
+        );
+        assert_eq!(backend.apply_mhc2_call_count(), mhc2_0, "zero MHC2 writes");
+        let previewed = backend.last_command(&mon.id).expect("preview color");
+        assert!((previewed.software_brightness - 0.35).abs() < 1e-3);
+        assert_eq!(
+            backend.read_gamma_ramp(&mon).unwrap(),
+            build_gamma_ramp(kelvin_to_rgb(3200.0), 0.35, false).ramp
+        );
+
+        // Config is never written by previewing.
+        let cfg_json = call_rpc(&rpc_tx, LumosCommand::GetConfig).await.unwrap();
+        let live_cfg: LumosConfig = serde_json::from_value(cfg_json).unwrap();
+        assert_eq!(live_cfg.schedule.night_kelvin, 3200);
+        assert_eq!(live_cfg.schedule.day_kelvin, 6500);
+        assert_eq!(live_cfg.schedule.manual_sunset, "18:00");
+
+        // Exit restores the pre-preview target.
+        let st: DaemonStatus = serde_json::from_value(
+            call_rpc(&rpc_tx, LumosCommand::ClearSchedulePreview)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!st.schedule_preview_active);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let restored = backend.last_command(&mon.id).expect("restored color");
+        assert!((restored.rgb_multiplier[0] - pre.rgb_multiplier[0]).abs() < 1e-6);
+        assert!((restored.software_brightness - pre.software_brightness).abs() < 1e-6);
+        let _ = pre_kelvin_ramp;
+
+        // A later mutating RPC (ReturnToAuto) also exits preview mode.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at: night_at }),
+        )
+        .await
+        .unwrap();
+        let st: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(st.schedule_preview_active);
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        let st: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(!st.schedule_preview_active);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_schedule_preview_preserves_saved_rgb_gain_without_neutralizing_write() {
+        let mut cfg = identity_test_config();
+        cfg.schedule.schedule_hardware_brightness = true;
+        cfg.monitors.insert(
+            "TEST_MON_1".to_string(),
+            lumos_core::config::MonitorConfig {
+                friendly_name: "Test Display".to_string(),
+                sync_with_master: true,
+                hardware_rgb_gain: RgbGainPercent::new([80, 90, 100]),
+                ..lumos_core::config::MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        // Startup enforcement applies the saved non-neutral gain.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline
+            && backend.rgb_gain(&mon.id) != Some(RgbGainPercent::new([80, 90, 100]))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            backend.rgb_gain(&mon.id),
+            Some(RgbGainPercent::new([80, 90, 100]))
+        );
+        let gain_calls = backend.set_rgb_gain_call_count();
+        let hw_calls = backend.set_hardware_call_count();
+
+        let night_at = chrono::Utc
+            .with_ymd_and_hms(2026, 6, 15, 21, 30, 0)
+            .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at: night_at }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // The trap: a preview target with neutral gain would fire a real
+        // gain-to-neutral write here. Preview must preserve the saved gain.
+        assert_eq!(
+            backend.rgb_gain(&mon.id),
+            Some(RgbGainPercent::new([80, 90, 100])),
+            "preview must not neutralize panel RGB gain"
+        );
+        assert_eq!(backend.set_rgb_gain_call_count(), gain_calls);
+        assert_eq!(backend.set_hardware_call_count(), hw_calls);
+        let cmd = backend.last_command(&mon.id).expect("preview color");
+        assert!((cmd.software_brightness - 0.35).abs() < 1e-3);
+
+        call_rpc(&rpc_tx, LumosCommand::ClearSchedulePreview)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.set_rgb_gain_call_count(), gain_calls);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_schedule_preview_keeps_mhc2_profile_installed() {
+        let mut cfg = identity_test_config();
+        let mut hdr_mon = test_mon(true, false);
+        hdr_mon.id = MonitorId("HDR_PREVIEW".to_string());
+        cfg.monitors.insert(
+            "HDR_PREVIEW".to_string(),
+            lumos_core::config::MonitorConfig {
+                friendly_name: "HDR Preview".to_string(),
+                ..lumos_core::config::MonitorConfig::default()
+            },
+        );
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![hdr_mon.clone()]));
+        backend.set_hdr_profiles_installed(true);
+        backend.set_initial_wcs_default(&hdr_mon.id, Some("Orig_HDR.icm".to_string()));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(270)).await;
+        let installed = backend
+            .active_wcs_profile(&hdr_mon.id)
+            .expect("MHC2 profile installed at startup");
+        let mhc2_0 = backend.apply_mhc2_call_count();
+        let restore_0 = backend.restore_mhc2_call_count();
+
+        let night_at = chrono::Utc
+            .with_ymd_and_hms(2026, 6, 15, 21, 30, 0)
+            .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at: night_at }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // No profile switch and no restore: the live profile stays put.
+        assert_eq!(backend.apply_mhc2_call_count(), mhc2_0);
+        assert_eq!(backend.restore_mhc2_call_count(), restore_0);
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some(installed.as_str())
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::ClearSchedulePreview)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some(installed.as_str())
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        assert_eq!(
+            backend.active_wcs_profile(&hdr_mon.id).as_deref(),
+            Some("Orig_HDR.icm")
+        );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

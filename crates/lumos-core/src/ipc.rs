@@ -154,6 +154,14 @@ pub struct ApplyProfileParams {
     pub name: String,
 }
 
+/// Dashboard time-of-day preview (#59): the daemon evaluates the schedule at
+/// this synthetic UTC instant and applies gamma/software brightness only.
+/// Never persisted; cleared with [`LumosCommand::ClearSchedulePreview`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSchedulePreviewParams {
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateConfigParams {
     pub patch: serde_json::Value,
@@ -174,6 +182,10 @@ pub enum LumosCommand {
     UpdateConfig(UpdateConfigParams),
     SubscribeEvents,
     Shutdown,
+    /// Temporary synthetic-time schedule preview (#59, gamma/software only).
+    SetSchedulePreview(SetSchedulePreviewParams),
+    /// Exits the synthetic-time preview, restoring the live target (#59).
+    ClearSchedulePreview,
     /// Read-only diagnostics probe report (zero hardware writes).
     GetDiagnostics,
     /// Re-run the existing topology refresh, then return a fresh diagnostics report.
@@ -193,6 +205,8 @@ impl LumosCommand {
             Self::UpdateConfig(p) => ("update_config", serde_json::to_value(p)?),
             Self::SubscribeEvents => ("subscribe_events", serde_json::json!({})),
             Self::Shutdown => ("shutdown", serde_json::json!({})),
+            Self::SetSchedulePreview(p) => ("set_schedule_preview", serde_json::to_value(p)?),
+            Self::ClearSchedulePreview => ("clear_schedule_preview", serde_json::json!({})),
             Self::GetDiagnostics => ("get_diagnostics", serde_json::json!({})),
             Self::Rescan => ("rescan", serde_json::json!({})),
         };
@@ -240,6 +254,10 @@ impl LumosCommand {
                 .map_err(|e| invalid_params(e.to_string())),
             "subscribe_events" => Ok(Self::SubscribeEvents),
             "shutdown" => Ok(Self::Shutdown),
+            "set_schedule_preview" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetSchedulePreview)
+                .map_err(|e| invalid_params(e.to_string())),
+            "clear_schedule_preview" => Ok(Self::ClearSchedulePreview),
             "get_diagnostics" => Ok(Self::GetDiagnostics),
             "rescan" => Ok(Self::Rescan),
             other => Err(RpcError {
@@ -422,6 +440,10 @@ pub struct DaemonStatus {
     /// resolved source. Gates the Flyout reset-offset chip.
     #[serde(default)]
     pub has_manual_offset: bool,
+    /// `true` while a transient synthetic-time schedule preview is applied
+    /// (#59); the UI badges its curve header from this flag.
+    #[serde(default)]
+    pub schedule_preview_active: bool,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -541,6 +563,27 @@ mod tests {
         let reset_json = serde_json::to_string(&reset_req).unwrap();
         let decoded_reset: JsonRpcRequest = serde_json::from_str(&reset_json).unwrap();
         assert_eq!(LumosCommand::from_request(&decoded_reset).unwrap(), reset);
+    }
+
+    #[test]
+    fn schedule_preview_commands_round_trip_over_json_rpc() {
+        use chrono::TimeZone;
+        let at = chrono::Utc
+            .with_ymd_and_hms(2026, 6, 15, 21, 30, 0)
+            .unwrap();
+        let cmd = LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at });
+        let req = cmd.clone().into_request(Some(RpcId::Number(9))).unwrap();
+        let decoded: JsonRpcRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(decoded.method, "set_schedule_preview");
+        assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+
+        let clear = LumosCommand::ClearSchedulePreview;
+        let req = clear.clone().into_request(Some(RpcId::Number(10))).unwrap();
+        let decoded: JsonRpcRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(decoded.method, "clear_schedule_preview");
+        assert_eq!(LumosCommand::from_request(&decoded).unwrap(), clear);
     }
 
     #[test]

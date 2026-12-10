@@ -41,18 +41,20 @@ use crate::logic::{
     StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, dashboard_tab_crossfade_duration,
     dashboard_window_fade_in_duration, format_solar_countdown_at, format_solar_phase_label,
-    format_status_pill, is_status_paused, normalize_hhmm, parse_coordinates,
+    format_solar_time_at, format_status_pill, is_status_paused, normalize_hhmm, parse_coordinates,
     should_show_hdr_setup_banner,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
-    CurveDragTarget, CurveEditLayer, CurveHitQuery, DayNightLevels, ScheduleCurve24h,
-    ScheduleCurveDragTracker, build_day_night_levels_patch,
-    build_schedule_hardware_brightness_patch, build_transition_minutes_patch,
+    CurveDragTarget, CurveEditLayer, CurveHitQuery, DayNightLevels, PLAYBACK_STEP_INTERVAL,
+    ScheduleCurve24h, ScheduleCurveDragTracker, SchedulePreviewTracker,
+    build_day_night_levels_patch, build_schedule_hardware_brightness_patch,
+    build_transition_minutes_patch, is_curve_click, minute_of_day_from_x_frac,
     parse_day_night_levels, parse_transition_minutes, resolve_curve_drag_target,
-    sample_schedule_curve_24h,
+    sample_schedule_curve_24h, synthetic_time_from_minute,
 };
 use crate::{icon_surface_variant, pill_button_variant, theme};
+use lumos_core::ipc::SetSchedulePreviewParams;
 
 /// Dashboard logical default dimensions (`880x580`).
 pub const DASHBOARD_LOGICAL_WIDTH: f32 = 880.0;
@@ -114,6 +116,16 @@ pub(crate) struct LumosDashboardView {
     active_tab: DashboardTab,
     curve_edit_layer: CurveEditLayer,
     curve_drag: ScheduleCurveDragTracker,
+    /// Transient time-of-day preview / compressed playback state (#59).
+    /// Pure UI state: the daemon holds the synthetic-time application.
+    curve_preview: SchedulePreviewTracker,
+    /// Curve pointer-down position, for click-vs-drive classification on
+    /// pointer-up (#59): a near-stationary release is a click (preview
+    /// toggle), real travel commits the drag edit on release as before.
+    curve_pointer_down: Option<(f32, f32)>,
+    /// Bumped on every preview/playback start and exit so stale playback
+    /// timer firings from a superseded run never apply (#59).
+    playback_generation: u64,
     pub(crate) displays: DisplaysTabState,
     hotkeys_tab: HotkeysTabState,
     local_feedback: Option<(String, bool)>,
@@ -251,7 +263,14 @@ impl LumosDashboardView {
         }));
 
         let shared_close = shared.clone();
+        let view_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
+            // Closing the Dashboard exits any preview/playback first (#59)
+            // so the daemon restores the live target instead of stranding
+            // a synthetic-time display state.
+            let _ = view_close.update(cx, |view, cx| {
+                view.exit_curve_preview(cx);
+            });
             shared_close.update(cx, |state, cx| {
                 state.on_dashboard_closed(cx);
             });
@@ -290,6 +309,9 @@ impl LumosDashboardView {
             active_tab: initial_tab,
             curve_edit_layer: CurveEditLayer::Temperature,
             curve_drag: ScheduleCurveDragTracker::new(),
+            curve_preview: SchedulePreviewTracker::new(),
+            curve_pointer_down: None,
+            playback_generation: 0,
             displays: DisplaysTabState::new(),
             hotkeys_tab: HotkeysTabState::new(),
             local_feedback: None,
@@ -443,6 +465,10 @@ impl LumosDashboardView {
     }
 
     fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
+        // Tab switch exits any curve preview/playback, restoring first (#59).
+        if tab != DashboardTab::Schedule {
+            self.exit_curve_preview(cx);
+        }
         if tab != DashboardTab::HotkeysAndSystem {
             self.hotkeys_tab.cancel_capture();
             self.hotkeys_tab.disarm_reset_all();
@@ -459,6 +485,10 @@ impl LumosDashboardView {
     }
 
     pub(crate) fn send_config_patch(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
+        // Any config edit exits a transient preview first (#59, spec:
+        // "exits on ... edit"): clear lands ahead of the patch in the FIFO
+        // IPC bridge, and the daemon also clears on UpdateConfig itself.
+        self.exit_curve_preview(cx);
         self.local_feedback = None;
         self.shared.update(cx, |s, _| {
             s.settings_feedback = None;
@@ -647,6 +677,117 @@ impl LumosDashboardView {
         self.send_config_patch(build_schedule_hardware_brightness_patch(checked), cx);
     }
 
+    /// Sends the tracker decision to the daemon: apply the synthetic-time
+    /// preview at `at`, or restore by clearing it (#59).
+    fn apply_curve_preview_at(&mut self, at: chrono::DateTime<Utc>, cx: &mut Context<Self>) {
+        self.shared
+            .read(cx)
+            .send_ipc(UiCommand::SetSchedulePreview(SetSchedulePreviewParams {
+                at,
+            }));
+    }
+
+    fn clear_curve_preview_at_daemon(&mut self, cx: &mut Context<Self>) {
+        self.shared
+            .read(cx)
+            .send_ipc(UiCommand::ClearSchedulePreview);
+    }
+
+    /// Exits the curve preview/playback (if any): bumps the playback
+    /// generation so pending timer steps die, then tells the daemon to
+    /// restore the pre-preview target. Safe to call when idle — the daemon
+    /// clear is idempotent, but we still send it when transitioning out.
+    fn exit_curve_preview(&mut self, cx: &mut Context<Self>) {
+        if self.curve_preview.exit_preview() {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+            self.clear_curve_preview_at_daemon(cx);
+        }
+    }
+
+    /// Toggles the clicked-minute preview (#59). A click while playing
+    /// interrupts playback and restores (tracker semantics); the applied
+    /// synthetic time anchors at the sampled local midnight.
+    fn toggle_curve_preview(&mut self, minute: f32, cx: &mut Context<Self>) {
+        let base_schedule = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.schedule.clone())
+            .unwrap_or_default();
+        let utc_offset = lumos_win32::local_utc_offset_seconds();
+        let curve = sample_schedule_curve_24h(&base_schedule, Utc::now(), utc_offset, 60);
+        let at = synthetic_time_from_minute(curve.local_midnight_utc, minute);
+        if self.curve_preview.toggle_preview(at, minute) {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+            self.apply_curve_preview_at(at, cx);
+        } else {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+            self.clear_curve_preview_at_daemon(cx);
+        }
+        cx.notify();
+    }
+
+    /// Starts compressed 24-hour playback (#59) or stops it when already
+    /// playing. Each `cx.spawn` timer firing re-validates the generation so
+    /// an interrupted run's in-flight steps never apply.
+    fn toggle_curve_playback(&mut self, cx: &mut Context<Self>) {
+        if self.curve_preview.is_playing() {
+            self.exit_curve_preview(cx);
+            cx.notify();
+            return;
+        }
+        let base_schedule = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.schedule.clone())
+            .unwrap_or_default();
+        let utc_offset = lumos_win32::local_utc_offset_seconds();
+        let curve = sample_schedule_curve_24h(&base_schedule, Utc::now(), utc_offset, 60);
+        let first = self.curve_preview.start_playback(curve.local_midnight_utc);
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        let generation = self.playback_generation;
+        self.apply_curve_preview_at(first, cx);
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PLAYBACK_STEP_INTERVAL).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.playback_generation != generation
+                            || !this.curve_preview.is_playing()
+                        {
+                            return false;
+                        }
+                        match this.curve_preview.advance_playback() {
+                            Some(at) => {
+                                this.apply_curve_preview_at(at, cx);
+                                cx.notify();
+                                true
+                            }
+                            None => {
+                                // Final step reached: playback finished, the
+                                // daemon preview is already on the last step;
+                                // restore the live target now.
+                                this.playback_generation = this.playback_generation.wrapping_add(1);
+                                this.clear_curve_preview_at_daemon(cx);
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn begin_curve_drag(&mut self, target: CurveDragTarget, y_frac: f32, cx: &mut Context<Self>) {
         let base_schedule = self
             .shared
@@ -746,6 +887,9 @@ impl LumosDashboardView {
             },
             |s| format_solar_countdown_at(s.next_event.as_ref(), mode, Utc::now()),
         );
+        // Mean solar time from longitude (#59): shown only when known.
+        let solar_time =
+            config.and_then(|c| format_solar_time_at(Utc::now(), c.schedule.longitude));
 
         let (retry_style, retry_border) = icon_surface_variant(false, cx);
         let (pause_style, pause_border) = icon_surface_variant(paused, cx);
@@ -843,7 +987,15 @@ impl LumosDashboardView {
                                             .text_color(theme::text_muted())
                                             .truncate()
                                             .child(format!("• {countdown}")),
-                                    ),
+                                    )
+                                    .when_some(solar_time.as_ref(), |this, solar| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(format!("• Solar {solar}")),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -1107,6 +1259,14 @@ impl LumosDashboardView {
         let (apply_trans_style, apply_trans_border) = icon_surface_variant(false, cx);
         let (apply_levels_style, apply_levels_border) = icon_surface_variant(false, cx);
 
+        let (play_style, play_border) = pill_button_variant(
+            self.curve_preview.is_playing(),
+            Some(theme::accent_cool()),
+            cx,
+        );
+        let preview_badge = self.curve_preview.badge_label();
+        let playback_playing = self.curve_preview.is_playing();
+
         let active_drag = self.curve_drag.active_preview();
         let drag_caption = match active_drag {
             Some((target, val)) => {
@@ -1118,7 +1278,7 @@ impl LumosDashboardView {
                     unit
                 )
             }
-            None => "Drag Day or Night handles vertically to adjust Color Temperature & Brightness (commits on release)".to_owned(),
+            None => "Drag Day or Night handles vertically to adjust Color Temperature & Brightness (commits on release) · Click the curve to preview that time of day".to_owned(),
         };
 
         let solar_summary = match preview_schedule.mode {
@@ -1231,6 +1391,39 @@ impl LumosDashboardView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .when_some(preview_badge.as_ref(), |this, badge| {
+                                        this.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::accent_warm())
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::accent_warm())
+                                                .child(SharedString::from(badge.clone())),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("curve-playback")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(play_style)
+                                            .border_1()
+                                            .border_color(play_border)
+                                            .icon(if playback_playing {
+                                                IconName::Pause
+                                            } else {
+                                                IconName::Play
+                                            })
+                                            .label(if playback_playing { "Stop" } else { "Play" })
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.toggle_curve_playback(cx);
+                                            })),
+                                    )
                                     .child(
                                         Button::new("curve-layer-temp")
                                             .compact()
@@ -2085,9 +2278,16 @@ impl Render for LumosDashboardView {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if ev.keystroke.key == "escape" && this.curve_drag.is_active() {
-                    this.curve_drag.cancel();
-                    cx.notify();
+                if ev.keystroke.key == "escape" {
+                    if this.curve_drag.is_active() {
+                        this.curve_drag.cancel();
+                        this.curve_pointer_down = None;
+                        cx.notify();
+                    } else if this.curve_preview.on_escape() {
+                        this.playback_generation = this.playback_generation.wrapping_add(1);
+                        this.clear_curve_preview_at_daemon(cx);
+                        cx.notify();
+                    }
                 }
             }))
             .size_full()
@@ -2458,6 +2658,7 @@ fn render_schedule_curve_canvas(
                     ) {
                         cx.stop_propagation();
                         let _ = view_down.update(cx, |view, cx| {
+                            view.curve_pointer_down = Some((rel_x, rel_y));
                             view.begin_curve_drag(target, y_frac, cx);
                         });
                     }
@@ -2482,8 +2683,28 @@ fn render_schedule_curve_canvas(
                     if ev.dragging() {
                         view.update_curve_drag_y(y_frac, cx);
                     } else {
+                        // Released-move: commit only a real drag (#59). A
+                        // click-sized release is left for the MouseUp
+                        // handler below, which toggles the time-of-day
+                        // preview instead of committing an edit — committing
+                        // here first would cancel the drag and lose the click.
+                        let rel_x = (ev.position.x - plot_bounds.left()).max(px(0.0));
+                        let is_click = view.curve_pointer_down.is_some_and(|(dx, dy)| {
+                            is_curve_click(
+                                dx,
+                                dy,
+                                f32::from(rel_x),
+                                f32::from(ev.position.y - plot_bounds.top()).clamp(0.0, plot_h_f),
+                            )
+                        });
                         view.update_curve_drag_y(y_frac, cx);
+                        if is_click {
+                            // Leave the drag active for MouseUp to resolve
+                            // as a preview toggle; still swallow the event.
+                            return;
+                        }
                         view.commit_curve_drag(cx);
+                        view.curve_pointer_down = None;
                     }
                 });
             });
@@ -2499,12 +2720,26 @@ fn render_schedule_curve_canvas(
                 if !is_dragging_view {
                     return;
                 }
+                let rel_x = (f32::from(ev.position.x - plot_bounds.left())).clamp(0.0, plot_w_f);
                 let rel_y = (f32::from(ev.position.y - plot_bounds.top())).clamp(0.0, plot_h_f);
                 let y_frac = (rel_y / plot_h_f).clamp(0.0, 1.0);
                 cx.stop_propagation();
                 let _ = view_up.update(cx, |view, cx| {
                     view.update_curve_drag_y(y_frac, cx);
-                    view.commit_curve_drag(cx);
+                    let is_click = view
+                        .curve_pointer_down
+                        .is_some_and(|(dx, dy)| is_curve_click(dx, dy, rel_x, rel_y));
+                    view.curve_pointer_down = None;
+                    if is_click {
+                        // Near-stationary release: a click, not a drag edit.
+                        // Cancel the drag (no config patch) and toggle the
+                        // time-of-day preview at the clicked minute (#59).
+                        view.curve_drag.cancel();
+                        let minute = minute_of_day_from_x_frac(rel_x / plot_w_f.max(f32::EPSILON));
+                        view.toggle_curve_preview(minute, cx);
+                    } else {
+                        view.commit_curve_drag(cx);
+                    }
                 });
             });
         },

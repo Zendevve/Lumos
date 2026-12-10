@@ -14,7 +14,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
     ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, IPC_PIPE_NAME, LumosCommand,
-    MonitorStatus, SetOverrideParams, SetPauseParams, UpdateConfigParams,
+    MonitorStatus, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -43,6 +43,10 @@ pub enum UiCommand {
     ReturnToAuto,
     ResetOffset,
     UpdateConfig(UpdateConfigParams),
+    /// Transient synthetic-time schedule preview (#59): gamma/software only.
+    SetSchedulePreview(SetSchedulePreviewParams),
+    /// Exit the synthetic-time preview, restoring the live target (#59).
+    ClearSchedulePreview,
     Shutdown,
     /// Request the daemon's read-only diagnostics probe report (#48).
     GetDiagnostics,
@@ -433,6 +437,17 @@ async fn dispatch_command(
                 }
             }
         }
+        UiCommand::SetSchedulePreview(params) => {
+            call_status_rpc(
+                rpc_client,
+                LumosCommand::SetSchedulePreview(params),
+                event_tx,
+            )
+            .await
+        }
+        UiCommand::ClearSchedulePreview => {
+            call_status_rpc(rpc_client, LumosCommand::ClearSchedulePreview, event_tx).await
+        }
         UiCommand::Shutdown => Ok(()),
         UiCommand::GetDiagnostics => {
             call_diagnostics_rpc(rpc_client, LumosCommand::GetDiagnostics, event_tx).await
@@ -619,6 +634,7 @@ mod tests {
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
+                                schedule_preview_active: false,
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
                                     friendly_name: "Test Display".to_owned(),
@@ -773,6 +789,7 @@ mod tests {
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
+                                schedule_preview_active: false,
                                 monitors: vec![],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -797,6 +814,7 @@ mod tests {
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
+                                schedule_preview_active: false,
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),
                                     friendly_name: "Disp".to_owned(),

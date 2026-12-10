@@ -2475,6 +2475,7 @@ mod tests {
             hdr_profiles_installed: true,
             hotkey_errors: Default::default(),
             has_manual_offset: false,
+            schedule_preview_active: false,
             monitors: Vec::new(),
         }
     }
