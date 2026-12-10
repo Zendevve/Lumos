@@ -857,6 +857,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
         hdr_profiles_installed: false,
         hotkey_errors: hk_errors,
         has_manual_offset: false,
+        schedule_preview_active: false,
         monitors: vec![],
     };
     let mock_cfg = LumosConfig::default();
@@ -996,6 +997,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         hdr_profiles_installed: true,
         hotkey_errors: BTreeMap::new(),
         has_manual_offset: false,
+        schedule_preview_active: false,
         monitors: vec![sample_mon.clone()],
     };
 

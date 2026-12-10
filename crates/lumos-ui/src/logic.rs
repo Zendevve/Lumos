@@ -817,6 +817,20 @@ pub fn format_solar_countdown_at(
     format!("{name} in {eta} -> {}K", event.target_kelvin)
 }
 
+/// Mean solar time readout for the Dashboard header (#59): `UTC + longitude * 240s`
+/// (4 minutes per degree of longitude), formatted `HH:MM`. Returns `None` when
+/// longitude is unknown or non-finite so the header omits the readout entirely.
+#[must_use]
+pub fn format_solar_time_at(now: DateTime<Utc>, longitude: Option<f64>) -> Option<String> {
+    let lon = longitude?;
+    if !lon.is_finite() {
+        return None;
+    }
+    let offset_seconds = (lon * 240.0).round() as i64;
+    let solar = now + chrono::Duration::seconds(offset_seconds);
+    Some(solar.format("%H:%M").to_string())
+}
+
 /// Formats seconds compactly (`1h 24m`, `15m`, `<1m`).
 #[must_use]
 pub fn format_short_duration(secs: u64) -> String {
@@ -1342,6 +1356,7 @@ mod tests {
             hdr_profiles_installed: false,
             hotkey_errors: Default::default(),
             has_manual_offset: false,
+            schedule_preview_active: false,
             monitors,
         }
     }
@@ -1617,6 +1632,31 @@ mod tests {
             ("Manual • Darkroom".to_owned(), StatusTone::Override)
         );
         assert_eq!(active_preset_key(&status), Some("darkroom"));
+    }
+
+    #[test]
+    fn solar_time_readout_shifts_utc_by_longitude_and_hides_without_longitude() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        // Mean solar time = UTC + longitude * 240 s (4 min per degree).
+        assert_eq!(
+            format_solar_time_at(now, Some(0.0)),
+            Some("12:00".to_owned())
+        );
+        assert_eq!(
+            format_solar_time_at(now, Some(15.0)),
+            Some("13:00".to_owned())
+        );
+        assert_eq!(
+            format_solar_time_at(now, Some(-74.006)),
+            Some("07:03".to_owned())
+        );
+        assert_eq!(
+            format_solar_time_at(now, Some(180.0)),
+            Some("00:00".to_owned())
+        );
+        assert_eq!(format_solar_time_at(now, None), None);
+        assert_eq!(format_solar_time_at(now, Some(f64::NAN)), None);
     }
 
     #[test]

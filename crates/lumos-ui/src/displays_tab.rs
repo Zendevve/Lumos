@@ -2701,6 +2701,7 @@ mod tests {
             hdr_profiles_installed: hdr_installed,
             hotkey_errors: BTreeMap::new(),
             has_manual_offset: false,
+            schedule_preview_active: false,
             monitors,
         }
     }

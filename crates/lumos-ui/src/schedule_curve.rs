@@ -12,6 +12,16 @@ use crate::logic::{MAX_KELVIN, MIN_KELVIN};
 pub const MINUTES_PER_DAY: f32 = 1440.0;
 pub const MAX_TRANSITION_MINUTES: u32 = lumos_core::config_intent::MAX_TRANSITION_MINUTES;
 
+/// Compressed 24-hour playback (#59): 5-minute schedule steps across a full
+/// local day, sent at [`PLAYBACK_STEP_INTERVAL`] cadence by the Dashboard.
+pub const PLAYBACK_STEP_MINUTES: i64 = 5;
+pub const PLAYBACK_TOTAL_MINUTES: i64 = 1440;
+pub const PLAYBACK_TOTAL_STEPS: u32 = (PLAYBACK_TOTAL_MINUTES / PLAYBACK_STEP_MINUTES) as u32;
+pub const PLAYBACK_STEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(208);
+/// Pointer travel (px, per axis) beyond which a curve pointer-down/up pair is
+/// a drag rather than the click that toggles a time-of-day preview (#59).
+pub const CURVE_CLICK_MOVE_THRESHOLD_PX: f32 = 6.0;
+
 /// Which metric clicks outside a handle's radius default to when dragging vertically on a plateau.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CurveEditLayer {
@@ -88,6 +98,9 @@ pub struct CurveHandlePosition {
 /// Complete 24h schedule plot snapshot ready for canvas painting and pointer hit-testing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleCurve24h {
+    /// Local midnight (start of the sampled local day) as a UTC instant;
+    /// click-to-minute synthetic times anchor here (#59).
+    pub local_midnight_utc: DateTime<Utc>,
     pub samples: Vec<CurveSamplePoint>,
     pub phase_bands: Vec<CurvePhaseBand>,
     pub now_minute: f32,
@@ -253,6 +266,7 @@ pub fn sample_schedule_curve_24h(
     let handles = compute_curve_handles(config, &phase_bands);
 
     ScheduleCurve24h {
+        local_midnight_utc,
         samples,
         phase_bands,
         now_minute,
@@ -528,6 +542,218 @@ impl ScheduleCurveDragTracker {
 
     pub fn cancel(&mut self) {
         self.active = None;
+    }
+}
+
+/// Maps a normalized plot X fraction to a local minute-of-day (`0..=1440`).
+#[must_use]
+pub fn minute_of_day_from_x_frac(x_frac: f32) -> f32 {
+    (x_frac.clamp(0.0, 1.0)) * MINUTES_PER_DAY
+}
+
+/// Synthetic UTC instant for a local minute-of-day on the sampled local day.
+#[must_use]
+pub fn synthetic_time_from_minute(local_midnight_utc: DateTime<Utc>, minute: f32) -> DateTime<Utc> {
+    let clamped = minute.clamp(0.0, MINUTES_PER_DAY);
+    local_midnight_utc + Duration::minutes(clamped.round() as i64)
+}
+
+/// Formats a local minute-of-day as `HH:MM` (1440 wraps to `00:00`).
+#[must_use]
+pub fn format_minute_of_day(minute: f32) -> String {
+    let total = minute.round().clamp(0.0, MINUTES_PER_DAY) as u32 % 1440;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+/// `true` when pointer-down/up displacement is within the click threshold
+/// (either axis moves at most [`CURVE_CLICK_MOVE_THRESHOLD_PX`]).
+#[must_use]
+pub fn is_curve_click(down_x: f32, down_y: f32, up_x: f32, up_y: f32) -> bool {
+    (up_x - down_x).abs() <= CURVE_CLICK_MOVE_THRESHOLD_PX
+        && (up_y - down_y).abs() <= CURVE_CLICK_MOVE_THRESHOLD_PX
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PreviewMode {
+    Previewing {
+        at: DateTime<Utc>,
+        minute: f32,
+    },
+    Playing {
+        local_midnight_utc: DateTime<Utc>,
+        step: u32,
+    },
+}
+
+/// Pure preview/playback state machine for the Dashboard curve (#59).
+///
+/// Clicking the curve toggles a temporary time-of-day preview; playback steps
+/// a compressed 24h cycle in 5-minute increments. Esc, edits, and tab
+/// switches all exit through [`Self::exit_preview`]-style transitions so the
+/// caller restores the pre-preview target exactly once. No config is ever
+/// mutated here — the tracker only decides *whether* the daemon preview is on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchedulePreviewTracker {
+    mode: Option<PreviewMode>,
+}
+
+impl Default for SchedulePreviewTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SchedulePreviewTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { mode: None }
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.mode.is_some()
+    }
+
+    #[must_use]
+    pub fn is_previewing(&self) -> bool {
+        matches!(self.mode, Some(PreviewMode::Previewing { .. }))
+    }
+
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        matches!(self.mode, Some(PreviewMode::Playing { .. }))
+    }
+
+    /// Current synthetic UTC instant being previewed/played, if any.
+    #[must_use]
+    pub fn preview_at(&self) -> Option<DateTime<Utc>> {
+        match self.mode {
+            Some(PreviewMode::Previewing { at, .. }) => Some(at),
+            Some(PreviewMode::Playing {
+                local_midnight_utc,
+                step,
+            }) => Some(Self::playback_at(local_midnight_utc, step)),
+            None => None,
+        }
+    }
+
+    /// Local minute-of-day currently previewed/played (`0..1440`).
+    #[must_use]
+    pub fn minute_of_day(&self) -> Option<f32> {
+        match self.mode {
+            Some(PreviewMode::Previewing { minute, .. }) => Some(minute),
+            Some(PreviewMode::Playing { step, .. }) => {
+                Some(step as f32 * PLAYBACK_STEP_MINUTES as f32)
+            }
+            None => None,
+        }
+    }
+
+    /// `(step, total_steps)` while playing, for the progress readout.
+    #[must_use]
+    pub fn playback_progress(&self) -> Option<(u32, u32)> {
+        match self.mode {
+            Some(PreviewMode::Playing { step, .. }) => Some((step, PLAYBACK_TOTAL_STEPS)),
+            _ => None,
+        }
+    }
+
+    /// Header/curve badge: `Previewing HH:MM` or `Playing HH:MM · N%`.
+    #[must_use]
+    pub fn badge_label(&self) -> Option<String> {
+        match self.mode {
+            Some(PreviewMode::Previewing { minute, .. }) => {
+                Some(format!("Previewing {}", format_minute_of_day(minute)))
+            }
+            Some(PreviewMode::Playing { step, .. }) => {
+                let minute = step as f32 * PLAYBACK_STEP_MINUTES as f32;
+                let pct = (u64::from(step) * 100 / u64::from(PLAYBACK_TOTAL_STEPS)) as u32;
+                Some(format!("Playing {} · {pct}%", format_minute_of_day(minute)))
+            }
+            None => None,
+        }
+    }
+
+    /// Enters (or replaces) the clicked-minute preview. Returns `true` when
+    /// the daemon preview should be (re)applied at `at`.
+    pub fn enter_preview(&mut self, at: DateTime<Utc>, minute: f32) -> bool {
+        self.mode = Some(PreviewMode::Previewing {
+            at,
+            minute: minute.clamp(0.0, MINUTES_PER_DAY),
+        });
+        true
+    }
+
+    /// Second-click toggle: exits an existing preview/playback (returns
+    /// `false`, caller restores), otherwise enters a preview at the click.
+    pub fn toggle_preview(&mut self, at: DateTime<Utc>, minute: f32) -> bool {
+        if self.mode.is_some() {
+            self.mode = None;
+            false
+        } else {
+            self.enter_preview(at, minute)
+        }
+    }
+
+    /// Starts compressed playback at step 0 and returns the synthetic instant
+    /// for that step (local midnight of the sampled day).
+    pub fn start_playback(&mut self, local_midnight_utc: DateTime<Utc>) -> DateTime<Utc> {
+        self.mode = Some(PreviewMode::Playing {
+            local_midnight_utc,
+            step: 0,
+        });
+        local_midnight_utc
+    }
+
+    /// Advances playback one 5-minute step. Returns the synthetic instant for
+    /// the new step, or `None` when playback finished (state cleared).
+    /// Calling while idle is a no-op returning `None`.
+    pub fn advance_playback(&mut self) -> Option<DateTime<Utc>> {
+        let (midnight, step) = match self.mode {
+            Some(PreviewMode::Playing {
+                local_midnight_utc,
+                step,
+            }) => (local_midnight_utc, step),
+            _ => return None,
+        };
+        let next = step.saturating_add(1);
+        if next >= PLAYBACK_TOTAL_STEPS {
+            self.mode = None;
+            None
+        } else {
+            self.mode = Some(PreviewMode::Playing {
+                local_midnight_utc: midnight,
+                step: next,
+            });
+            Some(Self::playback_at(midnight, next))
+        }
+    }
+
+    /// Exits preview/playback (Esc). Returns `true` when something was active
+    /// and the caller must restore the pre-preview target.
+    pub fn on_escape(&mut self) -> bool {
+        self.exit_preview()
+    }
+
+    /// Exits because the user edited schedule settings while previewing.
+    /// Returns `true` when something was active (caller restores first).
+    pub fn on_edit(&mut self) -> bool {
+        self.exit_preview()
+    }
+
+    /// Exits because the Dashboard tab switched away from Schedule.
+    /// Returns `true` when something was active (caller restores first).
+    pub fn on_tab_switch(&mut self) -> bool {
+        self.exit_preview()
+    }
+
+    /// Clears any active preview/playback; `true` when state changed.
+    pub fn exit_preview(&mut self) -> bool {
+        self.mode.take().is_some()
+    }
+
+    fn playback_at(local_midnight_utc: DateTime<Utc>, step: u32) -> DateTime<Utc> {
+        local_midnight_utc + Duration::minutes(i64::from(step) * PLAYBACK_STEP_MINUTES)
     }
 }
 
@@ -880,6 +1106,128 @@ mod tests {
             ),
             Some(CurveDragTarget::DayBrightness)
         );
+    }
+
+    #[test]
+    fn curve_exposes_local_midnight_for_synthetic_preview_times() {
+        let cfg = sample_manual_schedule();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+        let curve = sample_schedule_curve_24h(&cfg, now, 0, 15);
+        assert_eq!(
+            curve.local_midnight_utc,
+            Utc.with_ymd_and_hms(2026, 6, 15, 0, 0, 0).unwrap()
+        );
+        // UTC-4: 16:00Z is local noon, so local midnight is 04:00Z the same day.
+        let now_edt = Utc.with_ymd_and_hms(2026, 6, 15, 16, 0, 0).unwrap();
+        let curve_edt = sample_schedule_curve_24h(&cfg, now_edt, -4 * 3600, 15);
+        assert_eq!(
+            curve_edt.local_midnight_utc,
+            Utc.with_ymd_and_hms(2026, 6, 15, 4, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn preview_tracker_enter_exit_escape_edit_and_tab_switch_semantics() {
+        let midnight = Utc.with_ymd_and_hms(2026, 6, 15, 0, 0, 0).unwrap();
+        let evening = midnight + Duration::minutes(1290);
+        let mut tracker = SchedulePreviewTracker::new();
+        assert!(!tracker.is_active());
+        assert!(!tracker.exit_preview());
+        assert!(!tracker.on_escape());
+        assert!(!tracker.on_edit());
+        assert!(!tracker.on_tab_switch());
+
+        tracker.enter_preview(evening, 1290.0);
+        assert!(tracker.is_previewing());
+        assert!(!tracker.is_playing());
+        assert_eq!(tracker.preview_at(), Some(evening));
+        assert_eq!(tracker.minute_of_day(), Some(1290.0));
+        assert_eq!(tracker.badge_label().as_deref(), Some("Previewing 21:30"));
+
+        // Second click toggles off.
+        assert!(!tracker.toggle_preview(evening, 1290.0));
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.badge_label(), None);
+
+        tracker.enter_preview(evening, 1290.0);
+        assert!(tracker.on_escape());
+        assert!(!tracker.is_active());
+
+        tracker.enter_preview(evening, 1290.0);
+        assert!(tracker.on_edit());
+        assert!(!tracker.is_active());
+
+        tracker.enter_preview(evening, 1290.0);
+        assert!(tracker.on_tab_switch());
+        assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn playback_tracker_steps_five_minutes_to_completion_and_interrupts() {
+        let midnight = Utc.with_ymd_and_hms(2026, 6, 15, 0, 0, 0).unwrap();
+        let mut tracker = SchedulePreviewTracker::new();
+
+        let first = tracker.start_playback(midnight);
+        assert_eq!(first, midnight);
+        assert!(tracker.is_playing());
+        assert_eq!(tracker.playback_progress(), Some((0, PLAYBACK_TOTAL_STEPS)));
+        assert_eq!(tracker.badge_label().as_deref(), Some("Playing 00:00 · 0%"));
+
+        assert_eq!(
+            tracker.advance_playback(),
+            Some(midnight + Duration::minutes(5))
+        );
+        assert_eq!(tracker.playback_progress(), Some((1, PLAYBACK_TOTAL_STEPS)));
+        assert_eq!(tracker.minute_of_day(), Some(5.0));
+
+        // Advance through the remaining steps: steps 2..=287 are Some, the
+        // 288th advance finishes playback and returns to idle.
+        let mut last = None;
+        for _ in 2..PLAYBACK_TOTAL_STEPS {
+            last = tracker.advance_playback();
+            assert!(last.is_some());
+        }
+        assert_eq!(last, Some(midnight + Duration::minutes(1435)));
+        assert_eq!(tracker.advance_playback(), None);
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.playback_progress(), None);
+
+        // A curve click while playing interrupts playback (restore), it does
+        // not enter a fresh preview at the clicked minute.
+        let _ = tracker.start_playback(midnight);
+        assert!(tracker.is_playing());
+        let clicked = midnight + Duration::minutes(600);
+        assert!(!tracker.toggle_preview(clicked, 600.0));
+        assert!(!tracker.is_active());
+
+        // Esc interrupts playback too.
+        let _ = tracker.start_playback(midnight);
+        assert!(tracker.on_escape());
+        assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn curve_click_classification_and_minute_mapping_are_bounded() {
+        assert!(is_curve_click(100.0, 100.0, 103.0, 102.0));
+        assert!(is_curve_click(100.0, 100.0, 106.0, 100.0));
+        assert!(!is_curve_click(100.0, 100.0, 120.0, 100.0));
+        assert!(!is_curve_click(100.0, 100.0, 100.0, 90.0));
+
+        assert_eq!(minute_of_day_from_x_frac(0.0), 0.0);
+        assert!((minute_of_day_from_x_frac(0.5) - 720.0).abs() < 1e-4);
+        assert_eq!(minute_of_day_from_x_frac(1.5), MINUTES_PER_DAY);
+        assert_eq!(minute_of_day_from_x_frac(-1.0), 0.0);
+
+        let midnight = Utc.with_ymd_and_hms(2026, 6, 15, 4, 0, 0).unwrap();
+        assert_eq!(
+            synthetic_time_from_minute(midnight, 1290.0),
+            Utc.with_ymd_and_hms(2026, 6, 16, 1, 30, 0).unwrap()
+        );
+        assert_eq!(
+            synthetic_time_from_minute(midnight, 2000.0),
+            midnight + Duration::minutes(1440)
+        );
+        assert_eq!(synthetic_time_from_minute(midnight, -30.0), midnight);
     }
 
     #[test]
