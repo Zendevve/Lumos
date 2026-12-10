@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use lumos_core::color_backend::RgbGainPercent;
 use lumos_core::config::DdcciConfig;
-use lumos_core::state::{EepromGuardState, RgbGainGuardState};
+use lumos_core::state::{DisplayPowerGuardState, EepromGuardState, RgbGainGuardState};
 use tracing::warn;
 
 use crate::{DisplayError, MonitorId};
@@ -209,6 +209,64 @@ impl HardwareRgbGainGuard {
     }
 }
 
+/// Manages per-monitor [`DisplayPowerGuardState`] and retry budgets around
+/// DDC/CI power-off writes (#69), mirroring [`HardwareRgbGainGuard`] with its
+/// own clock so a power signal never consumes the brightness/gain windows.
+#[derive(Debug, Clone)]
+pub struct HardwarePowerGuard {
+    config: DdcciConfig,
+    per_monitor: BTreeMap<MonitorId, DisplayPowerGuardState>,
+}
+
+impl Default for HardwarePowerGuard {
+    fn default() -> Self {
+        Self::new(DdcciConfig::default())
+    }
+}
+
+impl HardwarePowerGuard {
+    pub fn new(config: DdcciConfig) -> Self {
+        Self {
+            config,
+            per_monitor: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &DdcciConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: DdcciConfig) {
+        self.config = config;
+    }
+
+    /// Executes `write_fn` only if [`DisplayPowerGuardState::should_write`]
+    /// permits, retrying transient failures and recording only on success.
+    pub fn write_guarded_with_config<F>(
+        &mut self,
+        monitor_id: &MonitorId,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+        write_fn: F,
+    ) -> Result<HardwareWriteStatus, DisplayError>
+    where
+        F: FnMut() -> Result<(), DisplayError>,
+    {
+        let cfg = config_override.unwrap_or(&self.config);
+        let guard = self.per_monitor.entry(monitor_id.clone()).or_default();
+
+        if !guard.should_write(now, is_interactive_commit, cfg) {
+            return Ok(HardwareWriteStatus::SkippedByGuard);
+        }
+
+        let attempts =
+            execute_guarded_write(cfg, "Display power off", monitor_id, "0xE1", write_fn)?;
+        guard.record_write(now);
+        Ok(HardwareWriteStatus::Written { attempts })
+    }
+}
+
 /// Converts raw DDC/CI `(min, current, max)` values into a `0..=100` percentage.
 pub fn raw_brightness_to_percent(min: u32, current: u32, max: u32) -> Result<u8, DisplayError> {
     if max <= min {
@@ -357,6 +415,101 @@ mod tests {
         assert_eq!(snap_wmi_level(17, &levels), 10);
         assert_eq!(snap_wmi_level(150, &levels), 100);
         assert_eq!(snap_wmi_level(42, &[]), 42);
+    }
+
+    #[test]
+    fn power_guard_enforces_floors_and_retries_without_recording_failures() {
+        let cfg = DdcciConfig {
+            enabled: true,
+            eeprom_min_delta_percent: 2,
+            eeprom_min_interval_secs: 60,
+            slider_debounce_ms: 250,
+            max_retries: 2,
+        };
+        let mut guard = HardwarePowerGuard::new(cfg.clone());
+        let mon = MonitorId("MON_PWR".to_string());
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+
+        let mut writes = 0u32;
+        let res = guard
+            .write_guarded_with_config(&mon, t0, true, None, || {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::Written { attempts: 1 });
+
+        // Interactive repeat inside debounce floor suppressed; at floor allowed.
+        let res_skip = guard
+            .write_guarded_with_config(&mon, t0 + Duration::milliseconds(100), true, None, || {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res_skip, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(writes, 1);
+
+        // Scheduled class respects the 60s cooldown floor.
+        let res_sched = guard
+            .write_guarded_with_config(&mon, t0 + Duration::seconds(30), false, None, || {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res_sched, HardwareWriteStatus::SkippedByGuard);
+
+        // Transient failures retry and success records at the new timestamp.
+        let mut calls = 0u32;
+        let t1 = t0 + Duration::seconds(61);
+        let res_retry = guard
+            .write_guarded_with_config(&mon, t1, false, None, || {
+                calls += 1;
+                if calls < 3 {
+                    Err(DisplayError::BackendFailure("i2c timeout".into()))
+                } else {
+                    writes += 1;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(res_retry, HardwareWriteStatus::Written { attempts: 3 });
+
+        // Exhausted retries do not record: an immediate interactive retry still fires.
+        let t2 = t1 + Duration::seconds(61);
+        let mut fail_calls = 0u32;
+        let err = guard
+            .write_guarded_with_config(&mon, t2, true, None, || {
+                fail_calls += 1;
+                Err(DisplayError::BackendFailure("bus error".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, DisplayError::BackendFailure(_)));
+        assert_eq!(fail_calls, 3);
+        let res_recover = guard
+            .write_guarded_with_config(&mon, t2 + Duration::seconds(1), true, None, || {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res_recover, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(writes, 3);
+
+        // Disabled config blocks via override without mutating stored config.
+        let disabled = DdcciConfig {
+            enabled: false,
+            ..cfg
+        };
+        let res_disabled = guard
+            .write_guarded_with_config(
+                &mon,
+                t2 + Duration::seconds(120),
+                true,
+                Some(&disabled),
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(res_disabled, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(guard.config(), &cfg);
     }
 
     #[test]

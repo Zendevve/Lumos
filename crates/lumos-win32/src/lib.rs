@@ -52,6 +52,20 @@ pub fn local_utc_offset_seconds() -> i32 {
     }
 }
 
+/// Broadcasts the software monitor-power-off signal (`WM_SYSCOMMAND` /
+/// `SC_MONITORPOWER` with `LPARAM` 2 = off) to all top-level windows (#69).
+/// Any user input wakes the panels again per standard monitor behaviour.
+/// Fire-and-forget via `PostMessageW`: never blocks the caller on a hung
+/// window the way a broadcast `SendMessage` could. Non-Windows: no-op.
+pub fn send_monitor_power_off_broadcast() {
+    #[cfg(windows)]
+    {
+        win::send_monitor_power_off_broadcast()
+    }
+    #[cfg(not(windows))]
+    {}
+}
+
 /// Enables Per-Monitor v2 DPI awareness so Win32 window bounds, monitor rects, and
 /// tray cursor coordinates use consistent physical screen pixels across DPI scaling.
 pub fn enable_per_monitor_dpi_awareness() {
@@ -187,6 +201,9 @@ mod win {
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, PostMessageW, SC_MONITORPOWER, WM_SYSCOMMAND,
+    };
     use windows::core::{BOOL, PCWSTR};
 
     use crate::{ConsoleCtrlEvent, Win32Error};
@@ -268,6 +285,21 @@ mod win {
         };
         let total_bias_mins = tzi.Bias.saturating_add(extra_bias);
         total_bias_mins.saturating_neg().saturating_mul(60)
+    }
+
+    pub fn send_monitor_power_off_broadcast() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        // SAFETY: `HWND_BROADCAST` posts to every top-level window; the
+        // message/parameter values are the documented monitor-power-off
+        // combination and carry no pointers.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND_BROADCAST),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MONITORPOWER as usize),
+                LPARAM(2),
+            )
+        };
     }
 
     pub fn enable_per_monitor_dpi_awareness() {

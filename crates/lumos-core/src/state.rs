@@ -1126,6 +1126,53 @@ impl RgbGainGuardState {
     }
 }
 
+/// Per-monitor DDC/CI power-off (`0xE1`) protection state (#69), with its own
+/// clock like [`RgbGainGuardState`] (ADR-0007). Power-off is a discrete,
+/// momentary signal rather than a percent target, so the delta floor does
+/// not apply; the Rule 4 time floors do: interactive repeats respect the
+/// slider-debounce floor (double-fire protection) and scheduled-class
+/// writes respect the cooldown floor, both at their effective
+/// `max(configured, floor)` values so no config source can weaken them.
+#[derive(Debug, Clone, Default)]
+pub struct DisplayPowerGuardState {
+    last_power_off_at: Option<DateTime<Utc>>,
+}
+
+impl DisplayPowerGuardState {
+    pub fn should_write(
+        &self,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        cfg: &DdcciConfig,
+    ) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        let Some(prev_at) = self.last_power_off_at else {
+            return true;
+        };
+        let elapsed = if now >= prev_at {
+            now - prev_at
+        } else {
+            prev_at - now
+        };
+        if is_interactive_commit {
+            let debounce_ms = cfg.slider_debounce_ms.max(EEPROM_SLIDER_DEBOUNCE_MS_FLOOR);
+            return elapsed.num_milliseconds() >= i64::try_from(debounce_ms).unwrap_or(0);
+        }
+        let (_, min_interval) = effective_eeprom_floors(cfg);
+        u64::try_from(elapsed.num_seconds()).unwrap_or(0) >= min_interval
+    }
+
+    pub fn record_write(&mut self, now: DateTime<Utc>) {
+        self.last_power_off_at = Some(now);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_power_off_at = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -1604,6 +1651,44 @@ mod tests {
         assert!(!guard.should_write(78, t0 + Duration::seconds(59), false, &weak_cfg));
         // Both floors satisfied -> allowed.
         assert!(guard.should_write(78, t0 + Duration::seconds(60), false, &weak_cfg));
+    }
+
+    #[test]
+    fn display_power_guard_enforces_debounce_and_scheduled_cooldown_floors() {
+        let cfg = DdcciConfig::default();
+        let mut guard = DisplayPowerGuardState::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+
+        // First power-off allowed in either class.
+        assert!(guard.should_write(t0, true, &cfg));
+        guard.record_write(t0);
+
+        // Interactive repeat inside the 250 ms debounce floor is suppressed
+        // (double-fire protection), allowed once the floor elapses.
+        assert!(!guard.should_write(t0 + Duration::milliseconds(100), true, &cfg));
+        assert!(guard.should_write(t0 + Duration::milliseconds(250), true, &cfg));
+
+        // Scheduled-class power-off respects the 60 s cooldown floor.
+        assert!(!guard.should_write(t0 + Duration::seconds(30), false, &cfg));
+        assert!(guard.should_write(t0 + Duration::seconds(60), false, &cfg));
+
+        // Weakened config cannot drop below the Rule 4 floors.
+        let weak_cfg = DdcciConfig {
+            eeprom_min_interval_secs: 5,
+            slider_debounce_ms: 0,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(t0 + Duration::milliseconds(100), true, &weak_cfg));
+        assert!(!guard.should_write(t0 + Duration::seconds(30), false, &weak_cfg));
+
+        // Disabled DDC/CI blocks every class; invalidate re-arms.
+        let disabled = DdcciConfig {
+            enabled: false,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(t0 + Duration::seconds(120), true, &disabled));
+        guard.invalidate();
+        assert!(guard.should_write(t0 + Duration::milliseconds(1), true, &cfg));
     }
 
     #[test]
