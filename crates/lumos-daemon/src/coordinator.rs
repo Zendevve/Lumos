@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, kelvin_to_rgb};
 use lumos_core::color_backend::{
-    ColorBackendFacts, RgbGainCapabilities, RgbGainPercent, select_color_backend,
+    ColorBackendFacts, DdcCapabilities, RgbGainCapabilities, RgbGainPercent, select_color_backend,
     skipped_color_backend,
 };
 use lumos_core::config::{BackendOverride, LumosConfig, MonitorConfig, ProfileConfig};
@@ -112,6 +112,7 @@ fn assemble_diagnostics_report(
                 ),
                 connection_type: backend.connection_type(info),
                 capabilities_string: backend.capabilities_string(info),
+                ddc_capabilities: info.ddc_capabilities.clone(),
                 active_backend: *active_backend,
             })
             .collect(),
@@ -197,6 +198,7 @@ struct MonitorRuntime {
     mhc2_active: bool,
     active_backend: ColorBackendKind,
     rgb_gain_capabilities: Option<RgbGainCapabilities>,
+    ddc_capabilities: Option<DdcCapabilities>,
     rgb_gain_caps_in_flight: bool,
     last_applied_rgb_gain: Option<RgbGainPercent>,
     pending_rgb_gain: Option<PendingRgbGain>,
@@ -221,6 +223,7 @@ impl MonitorRuntime {
             mhc2_active: false,
             active_backend: ColorBackendKind::None,
             rgb_gain_capabilities: None,
+            ddc_capabilities: None,
             rgb_gain_caps_in_flight: false,
             last_applied_rgb_gain: None,
             pending_rgb_gain: None,
@@ -1225,6 +1228,7 @@ impl Coordinator {
                 // Panel identity may have changed under the same Monitor ID:
                 // force a capability re-query and gain re-enforcement.
                 existing.rgb_gain_capabilities = None;
+                existing.ddc_capabilities = None;
                 existing.rgb_gain_caps_in_flight = false;
                 existing.last_applied_rgb_gain = None;
                 existing.pending_rgb_gain = None;
@@ -1317,11 +1321,14 @@ impl Coordinator {
             RgbGainWorkerOutcome::Capabilities {
                 monitor_id,
                 capabilities,
+                ddc_capabilities,
             } => {
                 let Some(idx) = self.monitors.iter().position(|m| m.info.id == monitor_id) else {
                     return;
                 };
                 self.monitors[idx].rgb_gain_capabilities = Some(capabilities);
+                self.monitors[idx].ddc_capabilities = Some(ddc_capabilities.clone());
+                self.monitors[idx].info.ddc_capabilities = Some(ddc_capabilities);
                 self.monitors[idx].rgb_gain_caps_in_flight = false;
                 // Enforcement must not wait for the next 10s reconcile tick
                 // once capabilities land: queue any already-resolved gain now.
@@ -2219,6 +2226,7 @@ impl Coordinator {
                     hardware_brightness: m.last_hw_brightness.or(m.resolved.target.hw_brightness),
                     override_source: m.resolved.source.clone(),
                     rgb_gain_capabilities: m.rgb_gain_capabilities,
+                    ddc_capabilities: m.ddc_capabilities.clone(),
                     active_backend: m.active_backend,
                     hidden: mon_cfg.is_some_and(|c| c.hidden),
                     connection_type: self
@@ -2552,6 +2560,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            ddc_capabilities: None,
         }
     }
 
@@ -5084,6 +5093,7 @@ mod tests {
                 .unwrap();
         // Blocked DDC/CI is never probed for gain capabilities by the coordinator.
         assert!(status.monitors[0].rgb_gain_capabilities.is_none());
+        assert!(status.monitors[0].ddc_capabilities.is_none());
 
         // Profile hw 65% / sw 90% folds onto the software path: 0.90 * 0.65 = 0.585.
         call_rpc(

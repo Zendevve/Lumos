@@ -118,6 +118,7 @@ fn sample_monitors() -> Vec<MonitorInfo> {
                 right: 2560,
                 bottom: 1440,
             },
+            ddc_capabilities: None,
         },
         MonitorInfo {
             id: MonitorId("MOCK_HDR_2".to_string()),
@@ -136,6 +137,7 @@ fn sample_monitors() -> Vec<MonitorInfo> {
                 right: 6400,
                 bottom: 2160,
             },
+            ddc_capabilities: None,
         },
     ]
 }
@@ -984,6 +986,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         hardware_brightness: Some(70),
         override_source: OverrideSource::Scheduled,
         rgb_gain_capabilities: None,
+        ddc_capabilities: None,
         active_backend: ColorBackendKind::Mhc2,
         hidden: false,
         connection_type: String::new(),

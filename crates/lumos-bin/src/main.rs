@@ -803,6 +803,7 @@ mod tests {
                 hardware_brightness: Some(80),
                 override_source: OverrideSource::Scheduled,
                 rgb_gain_capabilities: None,
+                ddc_capabilities: None,
                 active_backend: ColorBackendKind::Gdi,
                 hidden: false,
                 connection_type: String::new(),

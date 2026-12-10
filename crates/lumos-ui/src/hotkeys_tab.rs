@@ -2035,6 +2035,7 @@ mod tests {
                 friendly_name: "Dell U2723QE".to_owned(),
                 connection_type: Some("HDMI".to_owned()),
                 capabilities_string: Some("vcp(10 16(0 255))".to_owned()),
+                ddc_capabilities: None,
                 active_backend: ColorBackendKind::Gdi,
             }],
             operation_log: vec![
