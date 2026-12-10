@@ -197,6 +197,138 @@ impl DdcCapabilities {
     }
 }
 
+/// Luminance VCP code: the default brightness code (#67 remap replaces it
+/// per monitor when an override is configured).
+pub const VCP_CODE_LUMINANCE: u8 = 0x10;
+
+/// VCP codes that have their own dedicated Lumos surface and are therefore
+/// excluded from the generic VCP system (#67): luminance (`0x10`), contrast
+/// (`0x12`), colour preset (`0x14`), RGB gain (`0x16`/`0x18`/`0x1A`), input
+/// source (`0x60`), and power (`0xE1`).
+pub const GENERIC_VCP_DENYLIST: [u8; 8] = [0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x60, 0xE1];
+
+/// Whether `code` has a dedicated Lumos surface (see [`GENERIC_VCP_DENYLIST`]).
+#[must_use]
+pub fn is_generic_vcp_denied(code: u8) -> bool {
+    GENERIC_VCP_DENYLIST.contains(&code)
+}
+
+/// Eligibility classification for one generic VCP write/read (#67).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenericVcpEligibility {
+    /// Panel reports the code, it is not denylisted, and `range` is the
+    /// percent-normalization range (caps range, or the `0..=100` convention
+    /// when the panel reports no range for the code).
+    Eligible { range: VcpRange },
+    /// Code has a dedicated surface; never writable via the generic system.
+    DeniedDedicated,
+    /// Panel capabilities do not report the code.
+    NotReported,
+}
+
+/// Classifies a generic VCP `code` against parsed panel capabilities:
+/// denylisted codes are rejected first (even when reported), then only
+/// capability-reported codes are eligible. The range comes from
+/// `caps.vcp_ranges`; a reported code with no range entry degrades to the
+/// `0..=100` convention (the same default the caps parser applies to bare
+/// codes).
+#[must_use]
+pub fn generic_vcp_eligibility(code: u8, caps: &DdcCapabilities) -> GenericVcpEligibility {
+    if is_generic_vcp_denied(code) {
+        return GenericVcpEligibility::DeniedDedicated;
+    }
+    if !caps.reports_code(code) {
+        return GenericVcpEligibility::NotReported;
+    }
+    GenericVcpEligibility::Eligible {
+        range: caps
+            .range_for(code)
+            .unwrap_or_else(|| VcpRange::new(0, 100)),
+    }
+}
+
+/// Effective brightness VCP code for a monitor (#67 remap): the configured
+/// override when it is a valid VCP code (`0x01..=0xFF`), else luminance
+/// `0x10` exactly as before the remap existed.
+#[must_use]
+pub fn effective_brightness_vcp(override_code: Option<u16>) -> u8 {
+    match override_code {
+        Some(raw) if (1..=0xFF).contains(&raw) => raw as u8,
+        _ => VCP_CODE_LUMINANCE,
+    }
+}
+
+/// Normalization range for one brightness code (#67 remap): the caps range
+/// for `code` when the panel reports one, else the `0..=100` convention.
+#[must_use]
+pub fn brightness_vcp_range(code: u8, caps: &DdcCapabilities) -> VcpRange {
+    caps.range_for(code)
+        .unwrap_or_else(|| VcpRange::new(0, 100))
+}
+
+/// Converts a `0..=100` percent to a raw value within `range`, clamping
+/// out-of-range input (mirrors the brightness percent conversion).
+#[must_use]
+pub fn generic_percent_to_raw(percent: u8, range: VcpRange) -> u16 {
+    if range.max <= range.min {
+        return range.min;
+    }
+    let pct = f64::from(percent.min(100)) / 100.0;
+    let raw = f64::from(range.min) + pct * f64::from(range.max - range.min);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let raw = raw
+        .round()
+        .clamp(f64::from(range.min), f64::from(range.max)) as u16;
+    raw
+}
+
+/// Converts a raw VCP value within `range` back to a `0..=100` percent.
+#[must_use]
+pub fn generic_raw_to_percent(raw: u16, range: VcpRange) -> u8 {
+    if range.max <= range.min {
+        return 0;
+    }
+    let clamped = raw.clamp(range.min, range.max);
+    let ratio = f64::from(clamped - range.min) / f64::from(range.max - range.min);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        (ratio * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+}
+
+/// Parses a VCP code from a hex string (`"62"`, `"0x62"`, `" 0X1A "`),
+/// returning `None` for empty, non-hex, zero, or above-`0xFF` input.
+#[must_use]
+pub fn parse_vcp_code_hex(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || digits.len() > 4 {
+        return None;
+    }
+    let value = u16::from_str_radix(digits, 16).ok()?;
+    (1..=0xFF).contains(&value).then_some(value)
+}
+
+/// Parses a brightness-VCP override from a user hex string: empty input
+/// clears the override (`Some(None)`), a valid code from
+/// [`parse_vcp_code_hex`] sets it, anything else is `None`.
+#[must_use]
+pub fn parse_brightness_vcp_hex(raw: &str) -> Option<Option<u16>> {
+    if raw.trim().is_empty() {
+        return Some(None);
+    }
+    parse_vcp_code_hex(raw).map(Some)
+}
+
+/// Formats a VCP code as `0xXX` (uppercase, two digits minimum).
+#[must_use]
+pub fn format_vcp_code(code: u8) -> String {
+    format!("0x{code:02X}")
+}
+
 /// Plain facts needed to select a Color Backend for one Monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorBackendFacts {
@@ -426,6 +558,111 @@ mod tests {
         assert_eq!(caps.range_for(0x60), None);
         // Reversed ranges normalize so max >= min.
         assert_eq!(VcpRange::new(80, 10), VcpRange { min: 80, max: 80 });
+    }
+
+    #[test]
+    fn generic_vcp_eligibility_rejects_denylist_and_unreported_codes() {
+        let caps = DdcCapabilities {
+            vcp_codes: vec![0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x60, 0xE1, 0x62, 0x20],
+            vcp_ranges: vec![
+                ReportedVcpRange {
+                    code: 0x62,
+                    min: 0,
+                    max: 255,
+                },
+                ReportedVcpRange {
+                    code: 0x10,
+                    min: 0,
+                    max: 100,
+                },
+            ],
+            ..DdcCapabilities::default()
+        };
+        for denied in GENERIC_VCP_DENYLIST {
+            assert_eq!(
+                generic_vcp_eligibility(denied, &caps),
+                GenericVcpEligibility::DeniedDedicated,
+                "{denied:#04X} must be denied even when reported"
+            );
+            assert!(is_generic_vcp_denied(denied));
+        }
+        assert_eq!(
+            generic_vcp_eligibility(0x99, &caps),
+            GenericVcpEligibility::NotReported
+        );
+        assert_eq!(
+            generic_vcp_eligibility(0x62, &caps),
+            GenericVcpEligibility::Eligible {
+                range: VcpRange::new(0, 255)
+            }
+        );
+        // Reported bare code with no range entry uses the 0..=100 convention.
+        assert_eq!(
+            generic_vcp_eligibility(0x20, &caps),
+            GenericVcpEligibility::Eligible {
+                range: VcpRange::new(0, 100)
+            }
+        );
+        assert_eq!(
+            generic_vcp_eligibility(0x62, &DdcCapabilities::default()),
+            GenericVcpEligibility::NotReported
+        );
+    }
+
+    #[test]
+    fn generic_percent_raw_conversion_uses_caps_range_and_clamps() {
+        let range = VcpRange::new(10, 210);
+        assert_eq!(generic_percent_to_raw(0, range), 10);
+        assert_eq!(generic_percent_to_raw(100, range), 210);
+        assert_eq!(generic_percent_to_raw(50, range), 110);
+        assert_eq!(generic_percent_to_raw(150, range), 210);
+        assert_eq!(generic_raw_to_percent(10, range), 0);
+        assert_eq!(generic_raw_to_percent(210, range), 100);
+        assert_eq!(generic_raw_to_percent(110, range), 50);
+        assert_eq!(generic_raw_to_percent(999, range), 100);
+        let flat = VcpRange::new(80, 80);
+        assert_eq!(generic_percent_to_raw(50, flat), 80);
+        assert_eq!(generic_raw_to_percent(80, flat), 0);
+    }
+
+    #[test]
+    fn brightness_vcp_remap_defaults_to_luminance_and_uses_override_code() {
+        assert_eq!(effective_brightness_vcp(None), 0x10);
+        assert_eq!(effective_brightness_vcp(Some(0)), 0x10);
+        assert_eq!(effective_brightness_vcp(Some(0x100)), 0x10);
+        assert_eq!(effective_brightness_vcp(Some(0x12)), 0x12);
+        assert_eq!(effective_brightness_vcp(Some(0xFF)), 0xFF);
+
+        let caps = DdcCapabilities {
+            vcp_ranges: vec![ReportedVcpRange {
+                code: 0x12,
+                min: 5,
+                max: 95,
+            }],
+            ..DdcCapabilities::default()
+        };
+        assert_eq!(brightness_vcp_range(0x12, &caps), VcpRange::new(5, 95));
+        assert_eq!(brightness_vcp_range(0x10, &caps), VcpRange::new(0, 100));
+    }
+
+    #[test]
+    fn vcp_code_hex_parsing_accepts_prefixed_codes_and_rejects_invalid() {
+        assert_eq!(parse_vcp_code_hex("62"), Some(0x62));
+        assert_eq!(parse_vcp_code_hex("0x62"), Some(0x62));
+        assert_eq!(parse_vcp_code_hex(" 0X1a "), Some(0x1A));
+        assert_eq!(parse_vcp_code_hex("FF"), Some(0xFF));
+        assert_eq!(parse_vcp_code_hex(""), None);
+        assert_eq!(parse_vcp_code_hex("0x"), None);
+        assert_eq!(parse_vcp_code_hex("0"), None);
+        assert_eq!(parse_vcp_code_hex("100"), None);
+        assert_eq!(parse_vcp_code_hex("GG"), None);
+        assert_eq!(parse_vcp_code_hex("12345"), None);
+        assert_eq!(parse_brightness_vcp_hex(""), Some(None));
+        assert_eq!(parse_brightness_vcp_hex("  "), Some(None));
+        assert_eq!(parse_brightness_vcp_hex("0x12"), Some(Some(0x12)));
+        assert_eq!(parse_brightness_vcp_hex("nope"), None);
+        assert_eq!(format_vcp_code(0x62), "0x62");
+        assert_eq!(format_vcp_code(0x0A), "0x0A");
     }
 
     #[test]

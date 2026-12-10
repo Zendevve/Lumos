@@ -15,9 +15,9 @@ use lumos_core::config::{
 };
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
-    LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
-    RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
-    SetTimedProfileParams, UpdateConfigParams,
+    GetGenericVcpParams, LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode,
+    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetGenericVcpParams, SetOverrideParams,
+    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
@@ -41,7 +41,8 @@ use tracing::{debug, info, warn};
 
 use crate::DaemonOptions;
 use crate::hardware::{
-    HardwareRunner, HwWriteOutcome, PowerOffOutcome, RgbGainWorkerOutcome, WatchdogFinding,
+    GenericVcpOutcome, HardwareRunner, HwWriteOutcome, PowerOffOutcome, RgbGainWorkerOutcome,
+    WatchdogFinding,
 };
 use crate::patch::apply_config_patch;
 
@@ -143,6 +144,8 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::Shutdown => "shutdown",
         LumosCommand::GetDiagnostics => "get_diagnostics",
         LumosCommand::Rescan => "rescan",
+        LumosCommand::GetGenericVcp(_) => "get_generic_vcp",
+        LumosCommand::SetGenericVcp(_) => "set_generic_vcp",
     }
 }
 
@@ -172,6 +175,15 @@ struct PendingRgbGain {
     is_interactive: bool,
     /// Interactive writes debounce; scheduled writes have no deadline and
     /// retry on the next reconcile tick when the guard defers them.
+    deadline: Option<Instant>,
+}
+
+/// Pending generic VCP write (#67), debounced like RGB gain: interactive
+/// commits wait for the Rule 4 slider-debounce deadline before queueing.
+#[derive(Debug, Clone)]
+struct PendingGenericVcp {
+    percent: u8,
+    is_interactive: bool,
     deadline: Option<Instant>,
 }
 
@@ -209,6 +221,9 @@ struct MonitorRuntime {
     pending_rgb_gain: Option<PendingRgbGain>,
     in_flight_rgb_gain: Option<(u64, RgbGainPercent)>,
     in_flight_power_off: Option<u64>,
+    pending_generic_vcp: BTreeMap<u8, PendingGenericVcp>,
+    in_flight_generic_vcp: BTreeMap<u8, (u64, u8)>,
+    last_applied_generic_vcp: BTreeMap<u8, u8>,
 }
 
 impl MonitorRuntime {
@@ -235,6 +250,9 @@ impl MonitorRuntime {
             pending_rgb_gain: None,
             in_flight_rgb_gain: None,
             in_flight_power_off: None,
+            pending_generic_vcp: BTreeMap::new(),
+            in_flight_generic_vcp: BTreeMap::new(),
+            last_applied_generic_vcp: BTreeMap::new(),
         }
     }
 }
@@ -249,6 +267,7 @@ pub(crate) struct Coordinator {
     hw_outcome_rx: mpsc::UnboundedReceiver<HwWriteOutcome>,
     rgb_gain_outcome_rx: mpsc::UnboundedReceiver<RgbGainWorkerOutcome>,
     power_off_outcome_rx: mpsc::UnboundedReceiver<PowerOffOutcome>,
+    generic_vcp_outcome_rx: mpsc::UnboundedReceiver<GenericVcpOutcome>,
     monitor_power_off_signal: Arc<dyn Fn() + Send + Sync>,
     next_hw_seq: u64,
     win32_host: Option<Win32HostHandle>,
@@ -288,12 +307,17 @@ impl Coordinator {
         let (hw_outcome_tx, hw_outcome_rx) = mpsc::unbounded_channel();
         let (rgb_gain_outcome_tx, rgb_gain_outcome_rx) = mpsc::unbounded_channel();
         let (power_off_outcome_tx, power_off_outcome_rx) = mpsc::unbounded_channel();
+        let (generic_vcp_outcome_tx, generic_vcp_outcome_rx) = mpsc::unbounded_channel();
         let hw_runner = HardwareRunner::spawn(
             backend,
             hw_outcome_tx,
             rgb_gain_outcome_tx,
             power_off_outcome_tx,
+            generic_vcp_outcome_tx,
         );
+        // Brightness VCP remap (#67): push overrides before the initial
+        // enumeration so first brightness reads already use the remap.
+        Self::push_brightness_vcp_overrides(hw_runner.backend(), &config);
         let monitor_power_off_signal = options
             .monitor_power_off_signal
             .clone()
@@ -329,6 +353,7 @@ impl Coordinator {
             hw_outcome_rx,
             rgb_gain_outcome_rx,
             power_off_outcome_rx,
+            generic_vcp_outcome_rx,
             monitor_power_off_signal,
             next_hw_seq: 1,
             win32_host,
@@ -400,6 +425,9 @@ impl Coordinator {
                 Some(outcome) = self.power_off_outcome_rx.recv() => {
                     self.handle_power_off_outcome(outcome);
                 }
+                Some(outcome) = self.generic_vcp_outcome_rx.recv() => {
+                    self.handle_generic_vcp_outcome(outcome);
+                }
                 Some(ev) = self.win32_rx.recv() => {
                     self.handle_win32_event(ev).await;
                 }
@@ -445,6 +473,7 @@ impl Coordinator {
             mon.pending_hw_commit = None;
             mon.pending_mhc2 = None;
             mon.pending_rgb_gain = None;
+            mon.pending_generic_vcp.clear();
         }
     }
 
@@ -499,7 +528,13 @@ impl Coordinator {
             .iter()
             .filter_map(|m| m.pending_rgb_gain.as_ref().and_then(|p| p.deadline))
             .min();
-        hw.into_iter().chain(gain).min()
+        let generic = self
+            .monitors
+            .iter()
+            .flat_map(|m| m.pending_generic_vcp.values())
+            .filter_map(|p| p.deadline)
+            .min();
+        hw.into_iter().chain(gain).chain(generic).min()
     }
 
     fn next_mhc2_deadline(&self) -> Option<Instant> {
@@ -646,6 +681,98 @@ impl Coordinator {
             }
         }
         self.flush_mature_rgb_gains();
+        self.flush_mature_generics();
+    }
+
+    /// Pushes sanitized per-monitor brightness VCP overrides (#67) into the
+    /// backend. Cheap map update only (no hardware access).
+    fn push_brightness_vcp_overrides(backend: &Arc<dyn DisplayBackend>, config: &LumosConfig) {
+        let overrides: BTreeMap<MonitorId, Option<u8>> = config
+            .monitors
+            .iter()
+            .map(|(id, mon)| {
+                (
+                    MonitorId(id.clone()),
+                    lumos_core::config_intent::sanitize_brightness_vcp(mon.brightness_vcp)
+                        .map(|code| code as u8),
+                )
+            })
+            .collect();
+        backend.set_brightness_vcp_overrides(&overrides);
+    }
+
+    fn flush_mature_generics(&mut self) {
+        let mut matured: Vec<(usize, u8)> = Vec::new();
+        for (idx, mon) in self.monitors.iter().enumerate() {
+            for (code, pending) in &mon.pending_generic_vcp {
+                if pending.deadline.is_some_and(|d| Instant::now() >= d) {
+                    matured.push((idx, *code));
+                }
+            }
+        }
+        for (idx, code) in matured {
+            self.try_queue_pending_generic(idx, code);
+        }
+    }
+
+    /// Queues a matured pending generic VCP write (#67) after re-checking
+    /// support, block-DDC, and capability eligibility at queue time.
+    fn try_queue_pending_generic(&mut self, idx: usize, code: u8) {
+        let Some(pending) = self.monitors[idx].pending_generic_vcp.remove(&code) else {
+            return;
+        };
+        if pending.deadline.is_some_and(|d| Instant::now() < d) {
+            self.monitors[idx].pending_generic_vcp.insert(code, pending);
+            return;
+        }
+        if self.monitors[idx].in_flight_generic_vcp.contains_key(&code) {
+            self.monitors[idx].pending_generic_vcp.insert(code, pending);
+            return;
+        }
+        if !self.monitors[idx].info.supports_ddcci {
+            return;
+        }
+        // Block-DDC (#49/#67): a generic queued before the block drops silently.
+        if self
+            .config
+            .monitor_block_ddcci(&self.monitors[idx].info.id.0)
+        {
+            return;
+        }
+        let eligible = self.monitors[idx]
+            .ddc_capabilities
+            .as_ref()
+            .is_some_and(|caps| {
+                matches!(
+                    lumos_core::color_backend::generic_vcp_eligibility(code, caps),
+                    lumos_core::color_backend::GenericVcpEligibility::Eligible { .. }
+                )
+            });
+        if !eligible {
+            // Caps not probed yet (or since invalidated): re-probe, keep pending.
+            if self.monitors[idx].ddc_capabilities.is_none()
+                && !self.monitors[idx].rgb_gain_caps_in_flight
+            {
+                self.monitors[idx].rgb_gain_caps_in_flight = true;
+                self.hw_runner
+                    .queue_rgb_gain_capabilities_query(self.monitors[idx].info.clone());
+            }
+            self.monitors[idx].pending_generic_vcp.insert(code, pending);
+            return;
+        }
+        let seq = self.alloc_hw_seq();
+        let mon = &mut self.monitors[idx];
+        mon.in_flight_generic_vcp
+            .insert(code, (seq, pending.percent));
+        self.hw_runner.queue_generic_vcp(
+            seq,
+            mon.info.clone(),
+            code,
+            pending.percent,
+            utc_now(),
+            pending.is_interactive,
+            self.config.ddcci.clone(),
+        );
     }
 
     fn flush_mature_rgb_gains(&mut self) {
@@ -1262,6 +1389,9 @@ impl Coordinator {
                 existing.last_applied_rgb_gain = None;
                 existing.pending_rgb_gain = None;
                 existing.in_flight_rgb_gain = None;
+                existing.pending_generic_vcp.clear();
+                existing.in_flight_generic_vcp.clear();
+                existing.last_applied_generic_vcp.clear();
                 existing.info = info;
                 updated.push(existing);
             } else {
@@ -1382,6 +1512,15 @@ impl Coordinator {
                         self.try_queue_pending_rgb_gain(idx);
                     }
                 }
+                // Generic pendings waiting on this probe (#67) queue now.
+                let generic_codes: Vec<u8> = self.monitors[idx]
+                    .pending_generic_vcp
+                    .keys()
+                    .copied()
+                    .collect();
+                for code in generic_codes {
+                    self.try_queue_pending_generic(idx, code);
+                }
             }
             RgbGainWorkerOutcome::Write {
                 seq,
@@ -1448,6 +1587,82 @@ impl Coordinator {
                             self.monitors[idx].pending_rgb_gain = None;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    fn handle_generic_vcp_outcome(&mut self, outcome: GenericVcpOutcome) {
+        let Some(idx) = self
+            .monitors
+            .iter()
+            .position(|m| m.info.id == outcome.monitor_id)
+        else {
+            return;
+        };
+        if self.monitors[idx]
+            .in_flight_generic_vcp
+            .get(&outcome.code)
+            .is_some_and(|(s, _)| *s == outcome.seq)
+        {
+            self.monitors[idx]
+                .in_flight_generic_vcp
+                .remove(&outcome.code);
+        }
+        match outcome.result {
+            Ok(HardwareWriteStatus::Written { attempts }) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    code = format!("0x{:02X}", outcome.code),
+                    percent = outcome.requested_percent,
+                    attempts,
+                    "Committed generic VCP write"
+                );
+                self.monitors[idx]
+                    .last_applied_generic_vcp
+                    .insert(outcome.code, outcome.requested_percent);
+                if self.monitors[idx]
+                    .pending_generic_vcp
+                    .get(&outcome.code)
+                    .is_some_and(|p| p.percent == outcome.requested_percent)
+                {
+                    self.monitors[idx].pending_generic_vcp.remove(&outcome.code);
+                }
+                self.sync_tray_and_events();
+            }
+            Ok(HardwareWriteStatus::SkippedByGuard) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    code = format!("0x{:02X}", outcome.code),
+                    percent = outcome.requested_percent,
+                    "Generic VCP write deferred by EEPROM guard"
+                );
+                let interactive = self.monitors[idx]
+                    .pending_generic_vcp
+                    .get(&outcome.code)
+                    .is_some_and(|p| p.is_interactive);
+                if interactive {
+                    // Interactive skips are same-value only: panel already there.
+                    self.monitors[idx]
+                        .last_applied_generic_vcp
+                        .insert(outcome.code, outcome.requested_percent);
+                    self.monitors[idx].pending_generic_vcp.remove(&outcome.code);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    monitor_id = %outcome.monitor_id.0,
+                    code = format!("0x{:02X}", outcome.code),
+                    percent = outcome.requested_percent,
+                    error = %err,
+                    "Generic VCP write failed"
+                );
+                if self.monitors[idx]
+                    .pending_generic_vcp
+                    .get(&outcome.code)
+                    .is_some_and(|p| p.percent == outcome.requested_percent)
+                {
+                    self.monitors[idx].pending_generic_vcp.remove(&outcome.code);
                 }
             }
         }
@@ -1967,6 +2182,8 @@ impl Coordinator {
             LumosCommand::ClearSchedulePreview => self.rpc_clear_schedule_preview(),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
             LumosCommand::GetDiagnostics => self.rpc_get_diagnostics().await,
+            LumosCommand::GetGenericVcp(params) => self.rpc_get_generic_vcp(params).await,
+            LumosCommand::SetGenericVcp(params) => self.rpc_set_generic_vcp(params).await,
             LumosCommand::Rescan => {
                 // Existing topology refresh path only (#48): no new probe path.
                 self.refresh_topology().await;
@@ -2013,6 +2230,160 @@ impl Coordinator {
             data: None,
         })?;
         serde_json::to_value(&report).map_err(internal_err)
+    }
+
+    /// Probes capabilities for monitor `idx` off-loop and caches them on
+    /// the runtime (#67 explicit get/set actions; cheap when cached).
+    async fn probe_and_cache_ddc_capabilities(&mut self, idx: usize) -> DdcCapabilities {
+        let info = self.monitors[idx].info.clone();
+        let caps = self.hw_runner.probe_ddc_capabilities(info).await;
+        self.monitors[idx].ddc_capabilities = Some(caps.clone());
+        self.monitors[idx].info.ddc_capabilities = Some(caps.clone());
+        caps
+    }
+
+    fn generic_eligibility_error(
+        code: u8,
+        caps: &DdcCapabilities,
+        monitor_id: &str,
+    ) -> Option<RpcError> {
+        match lumos_core::color_backend::generic_vcp_eligibility(code, caps) {
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { .. } => None,
+            lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated => {
+                Some(invalid_params(format!(
+                    "VCP 0x{code:02X} has a dedicated surface on monitor '{monitor_id}' and is excluded from generic VCP"
+                )))
+            }
+            lumos_core::color_backend::GenericVcpEligibility::NotReported => Some(invalid_params(
+                format!("monitor '{monitor_id}' does not report VCP 0x{code:02X}"),
+            )),
+        }
+    }
+
+    /// Live generic VCP read (#67): block-DDC and eligibility gated,
+    /// read-only (zero hardware writes).
+    async fn rpc_get_generic_vcp(
+        &mut self,
+        params: GetGenericVcpParams,
+    ) -> Result<Value, RpcError> {
+        let Some(idx) = self
+            .monitors
+            .iter()
+            .position(|m| m.info.id.0 == params.monitor_id)
+        else {
+            return Err(invalid_params(format!(
+                "unknown monitor_id '{}'",
+                params.monitor_id
+            )));
+        };
+        if self.config.monitor_block_ddcci(&params.monitor_id) {
+            return Err(invalid_params(format!(
+                "DDC/CI is blocked for monitor '{}'",
+                params.monitor_id
+            )));
+        }
+        if !self.monitors[idx].info.supports_ddcci {
+            return Err(invalid_params(format!(
+                "monitor '{}' does not support DDC/CI",
+                params.monitor_id
+            )));
+        }
+        let caps = self.probe_and_cache_ddc_capabilities(idx).await;
+        if let Some(err) = Self::generic_eligibility_error(params.code, &caps, &params.monitor_id) {
+            return Err(err);
+        }
+        let info = self.monitors[idx].info.clone();
+        let read = self
+            .hw_runner
+            .read_generic_vcp_value(info, params.code)
+            .await
+            .map_err(|err| RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: format!(
+                    "generic VCP 0x{:02X} read failed on '{}': {err}",
+                    params.code, params.monitor_id
+                ),
+                data: None,
+            })?;
+        Ok(serde_json::json!({
+            "monitor_id": params.monitor_id,
+            "code": params.code,
+            "code_hex": lumos_core::color_backend::format_vcp_code(params.code),
+            "raw": read.raw,
+            "percent": read.percent,
+            "min": read.range.min,
+            "max": read.range.max,
+        }))
+    }
+
+    /// Guarded generic VCP write (#67): block-DDC and eligibility gated,
+    /// debounced at the Rule 4 floor for interactive commits, then queued
+    /// on the hardware worker. Ineligible/blocked monitors write nothing.
+    async fn rpc_set_generic_vcp(
+        &mut self,
+        params: SetGenericVcpParams,
+    ) -> Result<Value, RpcError> {
+        if params.percent > 100 {
+            return Err(invalid_params(format!(
+                "percent ({}) must be <= 100",
+                params.percent
+            )));
+        }
+        let Some(idx) = self
+            .monitors
+            .iter()
+            .position(|m| m.info.id.0 == params.monitor_id)
+        else {
+            return Err(invalid_params(format!(
+                "unknown monitor_id '{}'",
+                params.monitor_id
+            )));
+        };
+        if self.config.monitor_block_ddcci(&params.monitor_id) {
+            return Err(invalid_params(format!(
+                "DDC/CI is blocked for monitor '{}'",
+                params.monitor_id
+            )));
+        }
+        if !self.monitors[idx].info.supports_ddcci {
+            return Err(invalid_params(format!(
+                "monitor '{}' does not support DDC/CI",
+                params.monitor_id
+            )));
+        }
+        let caps = self.probe_and_cache_ddc_capabilities(idx).await;
+        if let Some(err) = Self::generic_eligibility_error(params.code, &caps, &params.monitor_id) {
+            return Err(err);
+        }
+
+        let debounce_ms = self
+            .config
+            .ddcci
+            .slider_debounce_ms
+            .max(EEPROM_SLIDER_DEBOUNCE_MS_FLOOR);
+        let deadline = params
+            .interactive
+            .then(|| Instant::now() + Duration::from_millis(debounce_ms));
+        self.monitors[idx].pending_generic_vcp.insert(
+            params.code,
+            PendingGenericVcp {
+                percent: params.percent,
+                is_interactive: params.interactive,
+                deadline,
+            },
+        );
+        if deadline.is_none() {
+            self.try_queue_pending_generic(idx, params.code);
+        }
+        Ok(serde_json::json!({
+            "monitor_id": params.monitor_id,
+            "code": params.code,
+            "code_hex": lumos_core::color_backend::format_vcp_code(params.code),
+            "percent": params.percent,
+            "interactive": params.interactive,
+            "queued": true,
+            "debounced": deadline.is_some(),
+        }))
     }
 
     /// Applies (or advances) the transient synthetic-time preview (#59).
@@ -2283,6 +2654,9 @@ impl Coordinator {
         }
 
         self.config = new_cfg;
+        // Brightness VCP remap (#67): re-push overrides so edited monitors
+        // route brightness reads/writes through the new code immediately.
+        Self::push_brightness_vcp_overrides(self.hw_runner.backend(), &self.config);
         self.reconcile_monitors_inner(true, true, InteractiveHwMode::None, gain_interactive);
         self.sync_tray_and_events();
 
@@ -2359,6 +2733,18 @@ impl Coordinator {
                         right: m.info.bounds.right,
                         bottom: m.info.bounds.bottom,
                     },
+                    generic_vcp_features: mon_cfg
+                        .map(|c| c.generic_vcp_features.clone())
+                        .unwrap_or_default(),
+                    generic_vcp_values: m
+                        .last_applied_generic_vcp
+                        .iter()
+                        .map(|(code, percent)| lumos_core::ipc::GenericVcpStatusValue {
+                            code: *code,
+                            percent: *percent,
+                        })
+                        .collect(),
+                    brightness_vcp: mon_cfg.and_then(|c| c.brightness_vcp),
                 }
             })
             .collect()
@@ -6022,6 +6408,164 @@ mod tests {
         assert_eq!(backend.set_power_off_call_count_for(&blocked.id), 0);
         assert_eq!(backend.set_power_off_call_count_for(&incapable.id), 0);
         assert_eq!(backend.set_power_off_call_count(), 1);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generic_vcp_rpc_writes_only_eligible_unblocked_and_reads_live() {
+        use lumos_core::color_backend::{DdcCapabilities, ReportedVcpRange};
+        use lumos_core::config::GenericVcpFeatureConfig;
+
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "GEN_FREE".to_owned(),
+            MonitorConfig {
+                generic_vcp_features: vec![GenericVcpFeatureConfig {
+                    code: 0x62,
+                    label: "Volume".to_owned(),
+                }],
+                brightness_vcp: Some(0x12),
+                ..MonitorConfig::default()
+            },
+        );
+        cfg.monitors.insert(
+            "GEN_BLOCKED".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let free = turn_off_test_mon("GEN_FREE", true);
+        let blocked = turn_off_test_mon("GEN_BLOCKED", false);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            free.clone(),
+            blocked.clone(),
+        ]));
+        let caps = || DdcCapabilities {
+            vcp_codes: vec![0x10, 0x12, 0x62],
+            vcp_ranges: vec![
+                ReportedVcpRange {
+                    code: 0x62,
+                    min: 0,
+                    max: 255,
+                },
+                ReportedVcpRange {
+                    code: 0x12,
+                    min: 0,
+                    max: 255,
+                },
+            ],
+            ..DdcCapabilities::default()
+        };
+        backend.set_ddc_capabilities(&free.id, caps());
+        backend.set_ddc_capabilities(&blocked.id, caps());
+        backend.set_generic_vcp_value(&free.id, 0x62, 128);
+
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator_with_power_signal(cfg.clone(), backend.clone(), Arc::new(|| {}))
+                .await;
+
+        // Brightness remap pushed at startup (#67).
+        assert_eq!(backend.brightness_vcp_code(&free), 0x12);
+
+        // Eligible set: debounced interactive commit reaches the worker.
+        let queued = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetGenericVcp(SetGenericVcpParams {
+                monitor_id: "GEN_FREE".to_owned(),
+                code: 0x62,
+                percent: 25,
+                interactive: true,
+            }),
+        )
+        .await
+        .expect("eligible set queues");
+        assert_eq!(queued["percent"], 25);
+        wait_until(|| backend.set_generic_call_count() == 1).await;
+        assert_eq!(backend.generic_vcp_raw(&free.id, 0x62), Some(64));
+
+        // Live get reflects the written percent of the caps range.
+        let got = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetGenericVcp(GetGenericVcpParams {
+                monitor_id: "GEN_FREE".to_owned(),
+                code: 0x62,
+            }),
+        )
+        .await
+        .expect("eligible get reads");
+        assert_eq!(got["raw"], 64);
+        assert_eq!(got["percent"], 25);
+        assert_eq!(got["max"], 255);
+
+        // Denylisted, unreported, and block-DDC sets error with zero writes.
+        for params in [
+            SetGenericVcpParams {
+                monitor_id: "GEN_FREE".to_owned(),
+                code: 0x10,
+                percent: 25,
+                interactive: true,
+            },
+            SetGenericVcpParams {
+                monitor_id: "GEN_FREE".to_owned(),
+                code: 0x99,
+                percent: 25,
+                interactive: true,
+            },
+            SetGenericVcpParams {
+                monitor_id: "GEN_BLOCKED".to_owned(),
+                code: 0x62,
+                percent: 25,
+                interactive: true,
+            },
+        ] {
+            let err = call_rpc(&rpc_tx, LumosCommand::SetGenericVcp(params))
+                .await
+                .expect_err("ineligible/blocked set must error");
+            assert!(!err.message.is_empty());
+        }
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetGenericVcp(GetGenericVcpParams {
+                monitor_id: "GEN_BLOCKED".to_owned(),
+                code: 0x62,
+            }),
+        )
+        .await
+        .expect_err("blocked get must error");
+        assert!(!err.message.is_empty());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.set_generic_call_count(), 1);
+
+        // Status mirrors config features + last applied generic percent.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let mon_status = status["monitors"]
+            .as_array()
+            .expect("monitors array")
+            .iter()
+            .find(|m| m["id"] == "GEN_FREE")
+            .expect("free monitor status")
+            .clone();
+        assert_eq!(mon_status["brightness_vcp"], 0x12);
+        assert_eq!(mon_status["generic_vcp_features"][0]["code"], 0x62);
+        assert_eq!(mon_status["generic_vcp_features"][0]["label"], "Volume");
+        assert_eq!(mon_status["generic_vcp_values"][0]["percent"], 25);
+
+        // Clearing the remap via config patch restores luminance.
+        let patch = lumos_core::config_intent::build_monitor_brightness_vcp_patch(
+            &cfg, "GEN_FREE", "", None,
+        );
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams { patch }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(backend.brightness_vcp_code(&free), 0x10);
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

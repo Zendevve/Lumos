@@ -1425,6 +1425,9 @@ mod tests {
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),
+            generic_vcp_features: Vec::new(),
+            generic_vcp_values: Vec::new(),
+            brightness_vcp: None,
         }
     }
 

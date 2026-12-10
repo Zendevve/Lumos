@@ -538,7 +538,28 @@ pub struct MonitorConfig {
     /// Block DDC/CI for this Monitor: no hardware brightness or RGB gain
     /// writes; brightness falls back to the software path.
     pub block_ddcci: bool,
+    /// User-added generic VCP features (#67): capability-reported,
+    /// non-denylisted codes shown as labelled sliders in Displays.
+    #[serde(default)]
+    pub generic_vcp_features: Vec<GenericVcpFeatureConfig>,
+    /// Per-monitor brightness VCP override (#67): replaces luminance
+    /// `0x10` for this Monitor's brightness reads/writes (including caps
+    /// normalization). `None` = `0x10` exactly as before.
+    #[serde(default)]
+    pub brightness_vcp: Option<u16>,
 }
+
+/// One user-added generic VCP feature (#67): a VCP `code` plus an optional
+/// user label (`""` shows the hex code in the UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct GenericVcpFeatureConfig {
+    pub code: u8,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Maximum length (in characters) of a generic VCP feature label (#67).
+pub const MAX_GENERIC_VCP_LABEL_CHARS: usize = 64;
 
 /// Maximum length (in characters) of a per-monitor user display-name override.
 pub const MAX_MONITOR_DISPLAY_NAME_CHARS: usize = 128;
@@ -578,6 +599,8 @@ impl Default for MonitorConfig {
             hidden: false,
             skip_auto_apply: false,
             block_ddcci: false,
+            generic_vcp_features: Vec::new(),
+            brightness_vcp: None,
         }
     }
 }
@@ -1073,6 +1096,14 @@ impl LumosConfig {
                     "monitors.{id}.display_name must be at most {MAX_MONITOR_DISPLAY_NAME_CHARS} characters with no control characters"
                 )));
             }
+            validate_generic_vcp_features(id, &mon.generic_vcp_features)?;
+            if let Some(code) = mon.brightness_vcp
+                && !(1..=0xFF).contains(&code)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.brightness_vcp (0x{code:X}) must be a valid VCP code in 0x01..=0xFF"
+                )));
+            }
         }
 
         for (name, profile) in &self.profiles {
@@ -1105,6 +1136,37 @@ impl LumosConfig {
 
         Ok(())
     }
+}
+
+fn validate_generic_vcp_features(
+    monitor_id: &str,
+    features: &[GenericVcpFeatureConfig],
+) -> Result<(), ConfigError> {
+    let mut seen: Vec<u8> = Vec::with_capacity(features.len());
+    for feature in features {
+        if crate::color_backend::is_generic_vcp_denied(feature.code) {
+            return Err(ConfigError::Validation(format!(
+                "monitors.{monitor_id}.generic_vcp_features code 0x{:02X} has a dedicated surface and cannot be a generic feature",
+                feature.code
+            )));
+        }
+        if seen.contains(&feature.code) {
+            return Err(ConfigError::Validation(format!(
+                "monitors.{monitor_id}.generic_vcp_features contains duplicate code 0x{:02X}",
+                feature.code
+            )));
+        }
+        seen.push(feature.code);
+        if feature.label.chars().count() > MAX_GENERIC_VCP_LABEL_CHARS
+            || feature.label.chars().any(|c| c.is_control())
+        {
+            return Err(ConfigError::Validation(format!(
+                "monitors.{monitor_id}.generic_vcp_features label for 0x{:02X} must be at most {MAX_GENERIC_VCP_LABEL_CHARS} characters with no control characters",
+                feature.code
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_kelvin(field: &str, kelvin: u32) -> Result<(), ConfigError> {
@@ -1475,6 +1537,84 @@ friendly_name = "Desk"
             .expect("inserted")
             .display_name = "bad\nname".to_owned();
         assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn generic_vcp_and_brightness_vcp_config_fields_are_additive_and_validated() {
+        // Legacy TOML without the #67 fields parses with safe defaults.
+        let legacy = r#"
+schema_version = 1
+[monitors."MON_1"]
+friendly_name = "Desk"
+"#;
+        let cfg = LumosConfig::from_toml_str(legacy).expect("legacy TOML must parse");
+        let mon = &cfg.monitors["MON_1"];
+        assert!(mon.generic_vcp_features.is_empty());
+        assert_eq!(mon.brightness_vcp, None);
+        assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+
+        let feature = |code: u8, label: &str| GenericVcpFeatureConfig {
+            code,
+            label: label.to_owned(),
+        };
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                generic_vcp_features: vec![feature(0x62, "Volume")],
+                brightness_vcp: Some(0x12),
+                ..MonitorConfig::default()
+            },
+        );
+        cfg.validate().expect("valid generic + remap fields");
+
+        // Denylisted (dedicated-surface) codes are rejected.
+        for denied in crate::color_backend::GENERIC_VCP_DENYLIST {
+            cfg.monitors
+                .get_mut("MON_1")
+                .expect("inserted")
+                .generic_vcp_features = vec![feature(denied, "")];
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "denylisted {denied:#04X} must fail validation"
+            );
+        }
+        // Duplicates rejected.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features = vec![feature(0x62, "a"), feature(0x62, "b")];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        // Overlong / control-char labels rejected.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features =
+            vec![feature(0x62, &"x".repeat(MAX_GENERIC_VCP_LABEL_CHARS + 1))];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features = vec![feature(0x62, "bad\tlabel")];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        // Brightness override must be a valid VCP code.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features
+            .clear();
+        for invalid in [0u16, 0x100, 0xFFFF] {
+            cfg.monitors
+                .get_mut("MON_1")
+                .expect("inserted")
+                .brightness_vcp = Some(invalid);
+            assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        }
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .brightness_vcp = Some(0xFF);
+        cfg.validate().expect("0xFF override is valid");
     }
 
     #[test]

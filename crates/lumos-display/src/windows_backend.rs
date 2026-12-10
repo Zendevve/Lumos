@@ -19,7 +19,8 @@ use crate::ddcci::{
 };
 use crate::gdi_gamma::GdiGammaWorker;
 use crate::guard::{
-    HardwareBrightnessGuard, HardwarePowerGuard, HardwareRgbGainGuard, HardwareWriteStatus, utc_now,
+    HardwareBrightnessGuard, HardwareGenericVcpGuard, HardwarePowerGuard, HardwareRgbGainGuard,
+    HardwareWriteStatus, utc_now,
 };
 use crate::registry::is_extended_gamma_unlocked;
 use crate::topology::enumerate_display_topology;
@@ -57,6 +58,8 @@ pub struct WindowsDisplayBackend {
     guard: Mutex<HardwareBrightnessGuard>,
     rgb_gain_guard: Mutex<HardwareRgbGainGuard>,
     power_guard: Mutex<HardwarePowerGuard>,
+    generic_guard: Mutex<HardwareGenericVcpGuard>,
+    brightness_overrides: Mutex<BTreeMap<MonitorId, u8>>,
     rgb_gain_caps: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
     ddc_caps: Mutex<BTreeMap<MonitorId, DdcCapabilities>>,
     raw_capabilities: Mutex<BTreeMap<MonitorId, String>>,
@@ -84,7 +87,9 @@ impl WindowsDisplayBackend {
             wmi_worker,
             guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config.clone())),
             rgb_gain_guard: Mutex::new(HardwareRgbGainGuard::new(ddcci_config.clone())),
-            power_guard: Mutex::new(HardwarePowerGuard::new(ddcci_config)),
+            power_guard: Mutex::new(HardwarePowerGuard::new(ddcci_config.clone())),
+            generic_guard: Mutex::new(HardwareGenericVcpGuard::new(ddcci_config)),
+            brightness_overrides: Mutex::new(BTreeMap::new()),
             rgb_gain_caps: Mutex::new(BTreeMap::new()),
             ddc_caps: Mutex::new(BTreeMap::new()),
             raw_capabilities: Mutex::new(BTreeMap::new()),
@@ -108,7 +113,134 @@ impl WindowsDisplayBackend {
         rgb_guard.set_config(config.clone());
         drop(rgb_guard);
         let mut power_guard = self.power_guard.lock().unwrap_or_else(|p| p.into_inner());
-        power_guard.set_config(config);
+        power_guard.set_config(config.clone());
+        drop(power_guard);
+        let mut generic_guard = self.generic_guard.lock().unwrap_or_else(|p| p.into_inner());
+        generic_guard.set_config(config);
+    }
+
+    /// Effective brightness VCP code for `monitor` (#67 remap): the pushed
+    /// override when present, else luminance `0x10`.
+    pub fn brightness_vcp_code(&self, monitor: &MonitorInfo) -> u8 {
+        self.brightness_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or(lumos_core::color_backend::VCP_CODE_LUMINANCE)
+    }
+
+    /// Pushes per-monitor brightness VCP overrides (#67). Map update only:
+    /// no hardware access, safe from the coordinator loop.
+    pub fn set_brightness_vcp_overrides(&self, overrides: &BTreeMap<MonitorId, Option<u8>>) {
+        let mut map = self
+            .brightness_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.clear();
+        for (id, code) in overrides {
+            if let Some(code) = code {
+                map.insert(id.clone(), *code);
+            }
+        }
+    }
+
+    /// Caps `(min, max)` hint for a remapped brightness `code` (#67), from
+    /// the cached/probed capabilities; `None` for luminance (legacy path
+    /// needs no hint) or when the panel reports no range for the code.
+    fn brightness_range_hint(&self, monitor: &MonitorInfo, code: u8) -> Option<(u16, u16)> {
+        if code == lumos_core::color_backend::VCP_CODE_LUMINANCE {
+            return None;
+        }
+        let caps = self.ddc_capabilities(monitor);
+        caps.range_for(code).map(|range| (range.min, range.max))
+    }
+
+    /// Writes generic VCP `code` percent (#67) through the per-monitor
+    /// generic guard after capability/denylist eligibility. Must only be
+    /// called from hardware worker tasks.
+    pub fn set_generic_vcp_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        code: u8,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let meta = self.resolve_meta(monitor)?;
+        if !meta.info.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let caps = self.ddc_capabilities(&meta.info);
+        let range = match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { range } => range,
+            lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated => {
+                warn!(
+                    monitor_id = %monitor.id.0,
+                    code = format!("0x{code:02X}"),
+                    "Generic VCP code has a dedicated surface; refusing generic write"
+                );
+                return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+            }
+            lumos_core::color_backend::GenericVcpEligibility::NotReported => {
+                warn!(
+                    monitor_id = %monitor.id.0,
+                    code = format!("0x{code:02X}"),
+                    "Generic VCP code not reported by panel; refusing generic write"
+                );
+                return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+            }
+        };
+
+        let mut guard = self.generic_guard.lock().unwrap_or_else(|p| p.into_inner());
+        guard.write_guarded_with_config(
+            &monitor.id,
+            code,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+            |_code, pct| {
+                let raw = lumos_core::color_backend::generic_percent_to_raw(pct, range);
+                self.ddc_worker.set_generic_vcp(
+                    &meta.info.device_name,
+                    meta.target_index_on_gdi,
+                    code,
+                    u32::from(raw),
+                )
+            },
+        )
+    }
+
+    /// Reads raw generic VCP `code` (#67) after eligibility. Must only be
+    /// called from hardware worker tasks (read-only, no writes).
+    pub fn read_generic_vcp(&self, monitor: &MonitorInfo, code: u8) -> Result<u16, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let meta = self.resolve_meta(monitor)?;
+        if !meta.info.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let caps = self.ddc_capabilities(&meta.info);
+        match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { .. } => {}
+            lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
+            | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
+                warn!(
+                    monitor_id = %monitor.id.0,
+                    code = format!("0x{code:02X}"),
+                    "Generic VCP code ineligible; refusing generic read"
+                );
+                return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+            }
+        }
+        self.ddc_worker
+            .read_generic_vcp(&meta.info.device_name, meta.target_index_on_gdi, code)
     }
 
     /// Returns `true` when the cached MCCS capabilities string for `monitor`
@@ -469,6 +601,16 @@ impl WindowsDisplayBackend {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
 
+        // Brightness VCP remap (#67): resolved before the guard lock so a
+        // caps probe never runs inside the guarded retry closure. Unset
+        // resolves to luminance with no hint — the legacy path untouched.
+        let brightness_code = self.brightness_vcp_code(&meta.info);
+        let range_hint = if meta.info.supports_ddcci {
+            self.brightness_range_hint(&meta.info, brightness_code)
+        } else {
+            None
+        };
+
         let mut guard = self.guard.lock().expect("hardware guard mutex poisoned");
         guard.write_guarded_with_config(
             &monitor.id,
@@ -496,10 +638,12 @@ impl WindowsDisplayBackend {
                     }
                 }
                 if meta.info.supports_ddcci {
-                    return self.ddc_worker.set_brightness(
+                    return self.ddc_worker.set_brightness_with_code(
                         &meta.info.device_name,
                         meta.target_index_on_gdi,
                         pct,
+                        brightness_code,
+                        range_hint,
                     );
                 }
                 Err(DisplayError::Unsupported(monitor.id.0.clone()))
@@ -543,6 +687,10 @@ impl WindowsDisplayBackend {
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
         self.raw_capabilities
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        self.ddc_caps
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
@@ -789,9 +937,14 @@ impl DisplayBackend for WindowsDisplayBackend {
             }
         }
         if meta.info.supports_ddcci {
-            return self
-                .ddc_worker
-                .read_brightness(&meta.info.device_name, meta.target_index_on_gdi);
+            let code = self.brightness_vcp_code(&meta.info);
+            let hint = self.brightness_range_hint(&meta.info, code);
+            return self.ddc_worker.read_brightness_with_code(
+                &meta.info.device_name,
+                meta.target_index_on_gdi,
+                code,
+                hint,
+            );
         }
 
         Err(DisplayError::Unsupported(monitor.id.0.clone()))
@@ -942,6 +1095,38 @@ impl DisplayBackend for WindowsDisplayBackend {
             is_interactive_commit,
             config_override,
         )
+    }
+
+    fn read_generic_vcp(&self, monitor: &MonitorInfo, code: u8) -> Result<u16, DisplayError> {
+        WindowsDisplayBackend::read_generic_vcp(self, monitor, code)
+    }
+
+    fn set_generic_vcp_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        code: u8,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        WindowsDisplayBackend::set_generic_vcp_with_policy(
+            self,
+            monitor,
+            code,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+        )
+    }
+
+    fn set_brightness_vcp_overrides(&self, overrides: &BTreeMap<MonitorId, Option<u8>>) {
+        WindowsDisplayBackend::set_brightness_vcp_overrides(self, overrides);
+    }
+
+    fn brightness_vcp_code(&self, monitor: &MonitorInfo) -> u8 {
+        WindowsDisplayBackend::brightness_vcp_code(self, monitor)
     }
 
     fn update_ddcci_config(&self, config: DdcciConfig) {

@@ -17,9 +17,10 @@ use lumos_core::config::{
     normalize_executable_name,
 };
 use lumos_core::ipc::{
-    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, IPC_PIPE_NAME, LumosCommand,
-    MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode, RPC_INVALID_PARAMS, RpcError,
-    SetOverrideParams, SetPauseParams, SetTimedProfileParams, UpdateConfigParams,
+    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, GetGenericVcpParams,
+    IPC_PIPE_NAME, LumosCommand, MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode,
+    RPC_INVALID_PARAMS, RpcError, SetGenericVcpParams, SetOverrideParams, SetPauseParams,
+    SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -123,6 +124,18 @@ pub(crate) enum CliAction {
     },
     /// Gracefully shut down the running Lumos daemon.
     Shutdown {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read (`vcp <monitor> <code>`) or write (`vcp <monitor> <code> <percent>`) one generic VCP code on a monitor (#67).
+    Vcp {
+        /// Monitor ID (see `lumos cli monitors`).
+        monitor: String,
+        /// VCP code in hex (e.g. `0x62`).
+        code: String,
+        /// Percent `0..=100` of the panel-reported range; omit to read.
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        value: Option<u8>,
         #[arg(long)]
         json: bool,
     },
@@ -376,6 +389,71 @@ pub(crate) fn resolve_ipc_pipe_name_from(env_val: Option<&OsStr>) -> String {
 
 /// Maps `profile <name> [--minutes <n>]` to its IPC command (#58): timed
 /// activation when minutes are given, plain apply otherwise.
+/// Maps `vcp <monitor> <code> [percent]` to its IPC command (#67):
+/// a value-less invocation reads live, a value writes guarded-interactive.
+fn vcp_command(monitor: &str, code: u8, value: Option<u8>) -> LumosCommand {
+    match value {
+        Some(percent) => LumosCommand::SetGenericVcp(SetGenericVcpParams {
+            monitor_id: monitor.to_owned(),
+            code,
+            percent,
+            interactive: true,
+        }),
+        None => LumosCommand::GetGenericVcp(GetGenericVcpParams {
+            monitor_id: monitor.to_owned(),
+            code,
+        }),
+    }
+}
+
+fn handle_cli_vcp(monitor: String, code_raw: String, value: Option<u8>, json: bool) -> ExitCode {
+    let Some(code) = lumos_core::color_backend::parse_vcp_code_hex(&code_raw) else {
+        return fail_cli_error(
+            format!("invalid VCP code '{code_raw}' (expected hex in 0x01..=0xFF, e.g. 0x62)"),
+            json,
+            ExitCode::from(2),
+        );
+    };
+    let code = code as u8;
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(session) => session,
+        Err(code) => return code,
+    };
+    let is_get = value.is_none();
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        vcp_command(&monitor, code, value),
+        json,
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    if is_get {
+        println!(
+            "{} VCP {}: raw {} ({}%, range {}..={})",
+            result["monitor_id"].as_str().unwrap_or(&monitor),
+            result["code_hex"].as_str().unwrap_or("0x??"),
+            result["raw"],
+            result["percent"],
+            result["min"],
+            result["max"],
+        );
+    } else {
+        println!(
+            "Queued VCP {} = {}% on {}",
+            result["code_hex"].as_str().unwrap_or("0x??"),
+            result["percent"],
+            result["monitor_id"].as_str().unwrap_or(&monitor),
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn profile_command(name: &str, minutes: Option<u32>) -> LumosCommand {
     match minutes {
         Some(m) => LumosCommand::SetTimedProfile(SetTimedProfileParams {
@@ -449,6 +527,12 @@ pub(crate) fn handle_cli(action: CliAction) -> ExitCode {
             json,
         } => run_status_cmd(profile_command(&name, minutes), json, false),
         CliAction::Shutdown { json } => run_status_cmd(LumosCommand::Shutdown, json, true),
+        CliAction::Vcp {
+            monitor,
+            code,
+            value,
+            json,
+        } => handle_cli_vcp(monitor, code, value, json),
     }
 }
 
@@ -1484,6 +1568,13 @@ fn backend_direct_merged_view(
             right: info.bounds.right,
             bottom: info.bounds.bottom,
         },
+        generic_vcp_features: cfg
+            .monitors
+            .get(&info.id.0)
+            .map(|c| c.generic_vcp_features.clone())
+            .unwrap_or_default(),
+        generic_vcp_values: Vec::new(),
+        brightness_vcp: cfg.monitors.get(&info.id.0).and_then(|c| c.brightness_vcp),
     };
     build_merged_monitor_view(&synthetic, cfg)
 }
@@ -2428,6 +2519,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vcp_command_maps_value_to_guarded_set_and_none_to_get() {
+        assert_eq!(
+            vcp_command("MON_1", 0x62, Some(40)),
+            LumosCommand::SetGenericVcp(SetGenericVcpParams {
+                monitor_id: "MON_1".to_string(),
+                code: 0x62,
+                percent: 40,
+                interactive: true,
+            })
+        );
+        assert_eq!(
+            vcp_command("MON_1", 0x62, None),
+            LumosCommand::GetGenericVcp(GetGenericVcpParams {
+                monitor_id: "MON_1".to_string(),
+                code: 0x62,
+            })
+        );
+    }
+
+    #[test]
     fn profile_command_maps_minutes_to_timed_and_none_to_apply() {
         assert_eq!(
             profile_command("movie", Some(150)),
@@ -2463,6 +2574,9 @@ mod tests {
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),
+            generic_vcp_features: Vec::new(),
+            generic_vcp_values: Vec::new(),
+            brightness_vcp: None,
         }
     }
 

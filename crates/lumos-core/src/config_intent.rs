@@ -9,9 +9,9 @@
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, HotkeysConfig, LumosConfig,
-    MonitorConfig, ProfileConfig, ScheduleConfig, ScheduleMode, canonical_builtin_profile_name,
-    clamp_brightness_offset, clamp_kelvin_offset,
+    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, GenericVcpFeatureConfig,
+    HotkeysConfig, LumosConfig, MonitorConfig, ProfileConfig, ScheduleConfig, ScheduleMode,
+    canonical_builtin_profile_name, clamp_brightness_offset, clamp_kelvin_offset,
 };
 use crate::state::{EEPROM_MIN_DELTA_PERCENT_FLOOR, EEPROM_MIN_INTERVAL_SECS_FLOOR};
 
@@ -706,6 +706,75 @@ pub fn build_monitor_block_ddcci_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Sanitizes a generic VCP feature list (#67) for intent patches: drops
+/// denylisted (dedicated-surface) codes and duplicates (first wins), trims
+/// labels, caps them at [`MAX_GENERIC_VCP_LABEL_CHARS`], and strips control
+/// characters so the result always passes config validation.
+#[must_use]
+pub fn sanitize_generic_vcp_features(
+    features: &[GenericVcpFeatureConfig],
+) -> Vec<GenericVcpFeatureConfig> {
+    let mut out: Vec<GenericVcpFeatureConfig> = Vec::with_capacity(features.len());
+    for feature in features {
+        if crate::color_backend::is_generic_vcp_denied(feature.code) {
+            continue;
+        }
+        if out.iter().any(|existing| existing.code == feature.code) {
+            continue;
+        }
+        let label: String = feature
+            .label
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(crate::config::MAX_GENERIC_VCP_LABEL_CHARS)
+            .collect();
+        out.push(GenericVcpFeatureConfig {
+            code: feature.code,
+            label,
+        });
+    }
+    out
+}
+
+/// Sanitizes a brightness VCP override (#67): only valid VCP codes
+/// (`0x01..=0xFF`) survive; anything else clears to `None` (luminance).
+#[must_use]
+pub fn sanitize_brightness_vcp(override_code: Option<u16>) -> Option<u16> {
+    match override_code {
+        Some(raw) if (1..=0xFF).contains(&raw) => Some(raw),
+        _ => None,
+    }
+}
+
+/// Builds a patch setting a Monitor's user-added generic VCP feature list,
+/// sanitized (see [`sanitize_generic_vcp_features`]).
+#[must_use]
+pub fn build_monitor_generic_vcp_features_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    features: &[GenericVcpFeatureConfig],
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.generic_vcp_features = sanitize_generic_vcp_features(features);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting (or clearing, with `None`) a Monitor's
+/// brightness VCP override, sanitized (see [`sanitize_brightness_vcp`]).
+#[must_use]
+pub fn build_monitor_brightness_vcp_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    brightness_vcp: Option<u16>,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.brightness_vcp = sanitize_brightness_vcp(brightness_vcp);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 // ---------------------------------------------------------------------------
 // Preset Profile intents
 // ---------------------------------------------------------------------------
@@ -1034,6 +1103,55 @@ mod tests {
 
         let block = build_monitor_block_ddcci_patch(&cfg, "M1", "Primary", true);
         assert_eq!(block["monitors"]["M1"]["block_ddcci"], true);
+    }
+
+    #[test]
+    fn generic_vcp_and_brightness_vcp_intents_sanitize_and_preserve_entry() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+
+        let features = vec![
+            GenericVcpFeatureConfig {
+                code: 0x62,
+                label: "  Volume\t".to_owned(),
+            },
+            GenericVcpFeatureConfig {
+                code: 0x10,
+                label: "denylisted".to_owned(),
+            },
+            GenericVcpFeatureConfig {
+                code: 0x62,
+                label: "duplicate".to_owned(),
+            },
+            GenericVcpFeatureConfig {
+                code: 0x20,
+                label: "x".repeat(80),
+            },
+        ];
+        let patch = build_monitor_generic_vcp_features_patch(&cfg, "M1", "Primary", &features);
+        let saved: Vec<GenericVcpFeatureConfig> =
+            serde_json::from_value(patch["monitors"]["M1"]["generic_vcp_features"].clone())
+                .expect("patch features deserialize");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].code, 0x62);
+        assert_eq!(saved[0].label, "Volume");
+        assert_eq!(saved[1].code, 0x20);
+        assert_eq!(saved[1].label.chars().count(), 64);
+        assert_eq!(patch["monitors"]["M1"]["sync_with_master"], false);
+
+        let remap = build_monitor_brightness_vcp_patch(&cfg, "M1", "Primary", Some(0x12));
+        assert_eq!(remap["monitors"]["M1"]["brightness_vcp"], 0x12);
+        let cleared = build_monitor_brightness_vcp_patch(&cfg, "M1", "Primary", Some(0x100));
+        assert_eq!(cleared["monitors"]["M1"]["brightness_vcp"], Value::Null);
+        assert_eq!(sanitize_brightness_vcp(Some(0)), None);
+        assert_eq!(sanitize_brightness_vcp(Some(0xFF)), Some(0xFF));
     }
 
     #[test]

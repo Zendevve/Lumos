@@ -305,12 +305,31 @@ enum DdcWorkerMsg {
     ReadBrightness {
         device_name: String,
         target_index: usize,
+        /// Brightness VCP code (#67 remap; `0x10` = legacy path).
+        code: u8,
+        /// Caps-reported `(min, max)` hint for `code` when known (#67).
+        range: Option<(u16, u16)>,
         reply: SyncSender<Result<u8, DisplayError>>,
     },
     SetBrightness {
         device_name: String,
         target_index: usize,
         percent: u8,
+        code: u8,
+        range: Option<(u16, u16)>,
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
+    ReadGenericVcp {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        reply: SyncSender<Result<u16, DisplayError>>,
+    },
+    SetGenericVcp {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        raw: u32,
         reply: SyncSender<Result<(), DisplayError>>,
     },
     ReadCapabilities {
@@ -385,9 +404,57 @@ impl DdcCiWorker {
         device_name: &str,
         target_index: usize,
     ) -> Result<u8, DisplayError> {
+        self.read_brightness_with_code(device_name, target_index, VCP_CODE_LUMINANCE, None)
+    }
+
+    /// Reads brightness percent from VCP `code` (#67 remap): `0x10` keeps
+    /// the legacy high-level-first path byte-identical; any other code
+    /// reads raw VCP normalized against `range` (or the reply maximum).
+    pub fn read_brightness_with_code(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+        range: Option<(u16, u16)>,
+    ) -> Result<u8, DisplayError> {
         self.call_worker(|reply| DdcWorkerMsg::ReadBrightness {
             device_name: device_name.to_string(),
             target_index,
+            code,
+            range,
+            reply,
+        })?
+    }
+
+    /// Reads the raw current value of generic VCP `code` (#67).
+    pub fn read_generic_vcp(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+    ) -> Result<u16, DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::ReadGenericVcp {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            reply,
+        })?
+    }
+
+    /// Writes raw `raw` to generic VCP `code` (#67). Callers must
+    /// capability/denylist-gate and guard before queueing.
+    pub fn set_generic_vcp(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+        raw: u32,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetGenericVcp {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            raw,
             reply,
         })?
     }
@@ -438,10 +505,26 @@ impl DdcCiWorker {
         target_index: usize,
         percent: u8,
     ) -> Result<(), DisplayError> {
+        self.set_brightness_with_code(device_name, target_index, percent, VCP_CODE_LUMINANCE, None)
+    }
+
+    /// Writes brightness percent to VCP `code` (#67 remap): `0x10` keeps
+    /// the legacy path byte-identical; other codes write raw VCP
+    /// normalized against `range` (or a live-read maximum).
+    pub fn set_brightness_with_code(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        percent: u8,
+        code: u8,
+        range: Option<(u16, u16)>,
+    ) -> Result<(), DisplayError> {
         self.call_worker(|reply| DdcWorkerMsg::SetBrightness {
             device_name: device_name.to_string(),
             target_index,
             percent: percent.min(100),
+            code,
+            range,
             reply,
         })?
     }
@@ -483,17 +566,54 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
             DdcWorkerMsg::ReadBrightness {
                 device_name,
                 target_index,
+                code,
+                range,
                 reply,
             } => {
-                let _ = reply.send(read_brightness_blocking(&device_name, target_index));
+                let _ = reply.send(read_brightness_blocking_with(
+                    &device_name,
+                    target_index,
+                    code,
+                    range,
+                ));
             }
             DdcWorkerMsg::SetBrightness {
                 device_name,
                 target_index,
                 percent,
+                code,
+                range,
                 reply,
             } => {
-                let _ = reply.send(set_brightness_blocking(&device_name, target_index, percent));
+                let _ = reply.send(set_brightness_blocking_with(
+                    &device_name,
+                    target_index,
+                    percent,
+                    code,
+                    range,
+                ));
+            }
+            DdcWorkerMsg::ReadGenericVcp {
+                device_name,
+                target_index,
+                code,
+                reply,
+            } => {
+                let _ = reply.send(read_generic_vcp_blocking(&device_name, target_index, code));
+            }
+            DdcWorkerMsg::SetGenericVcp {
+                device_name,
+                target_index,
+                code,
+                raw,
+                reply,
+            } => {
+                let _ = reply.send(set_generic_vcp_blocking(
+                    &device_name,
+                    target_index,
+                    code,
+                    raw,
+                ));
             }
             DdcWorkerMsg::ReadCapabilities {
                 device_name,
@@ -613,6 +733,143 @@ fn set_brightness_blocking(
 
     Err(DisplayError::BackendFailure(format!(
         "SetMonitorBrightness and SetVCPFeature(0x10) both failed for '{device_name}'"
+    )))
+}
+
+/// Raw `(min, current, max)` for remapped brightness code `code` (#67):
+/// raw VCP read only (the high-level brightness API always targets
+/// luminance), normalized against the caps `range` hint when present,
+/// else against the reply maximum with a zero minimum — the same shape
+/// the legacy `0x10` fallback uses.
+fn read_raw_for_code(
+    handle: HANDLE,
+    code: u8,
+    range: Option<(u16, u16)>,
+    device_name: &str,
+) -> Result<(u32, u32, u32), DisplayError> {
+    let mut vcp_cur = 0u32;
+    let mut vcp_max = 0u32;
+    // SAFETY: `handle` is valid and out pointers point to local `u32`s.
+    let vcp_ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut vcp_cur, Some(&mut vcp_max))
+    };
+    if vcp_ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x{code:02X}) failed for '{device_name}'"
+        )));
+    }
+    let (min, max) = match range {
+        Some((lo, hi)) => (u32::from(lo), u32::from(hi)),
+        None => (0, vcp_max),
+    };
+    if max <= min {
+        return Err(DisplayError::Unsupported(format!(
+            "monitor did not report a valid range for VCP 0x{code:02X} on '{device_name}'"
+        )));
+    }
+    Ok((min, vcp_cur, max))
+}
+
+fn read_brightness_blocking_with(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+    range: Option<(u16, u16)>,
+) -> Result<u8, DisplayError> {
+    if code == VCP_CODE_LUMINANCE {
+        return read_brightness_blocking(device_name, target_index);
+    }
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let (min, cur, max) = read_raw_for_code(handle, code, range, device_name)?;
+    raw_brightness_to_percent(min, cur, max)
+}
+
+fn set_brightness_blocking_with(
+    device_name: &str,
+    target_index: usize,
+    percent: u8,
+    code: u8,
+    range: Option<(u16, u16)>,
+) -> Result<(), DisplayError> {
+    if code == VCP_CODE_LUMINANCE {
+        return set_brightness_blocking(device_name, target_index, percent);
+    }
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let (min, _, max) = read_raw_for_code(handle, code, range, device_name)?;
+    let target_raw = percent_to_raw_brightness(percent, min, max)?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let vcp_ok = unsafe { SetVCPFeature(handle, code, target_raw) };
+    if vcp_ok != 0 {
+        return Ok(());
+    }
+    Err(DisplayError::BackendFailure(format!(
+        "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
+    )))
+}
+
+fn read_generic_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+) -> Result<u16, DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let mut vcp_cur = 0u32;
+    let mut vcp_max = 0u32;
+    // SAFETY: `handle` is valid and out pointers point to local `u32`s.
+    let vcp_ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut vcp_cur, Some(&mut vcp_max))
+    };
+    if vcp_ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x{code:02X}) failed for '{device_name}'"
+        )));
+    }
+    Ok(u16::try_from(vcp_cur).unwrap_or(u16::MAX))
+}
+
+fn set_generic_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+    raw: u32,
+) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let vcp_ok = unsafe { SetVCPFeature(handle, code, raw) };
+    if vcp_ok != 0 {
+        return Ok(());
+    }
+    Err(DisplayError::BackendFailure(format!(
+        "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
     )))
 }
 

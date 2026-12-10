@@ -170,6 +170,37 @@ pub struct SetTimedProfileParams {
     pub minutes: u32,
 }
 
+/// Read one generic VCP code on one monitor (#67): live panel read,
+/// capability/denylist-gated daemon-side; zero hardware writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetGenericVcpParams {
+    pub monitor_id: String,
+    pub code: u8,
+}
+
+/// Write one generic VCP code on one monitor (#67) as a `0..=100` percent of
+/// the panel-reported range, through the per-monitor generic guard clock.
+/// `interactive: true` marks an explicit user commit (slider release / CLI
+/// set) that bypasses the scheduled delta/cooldown floors; the slider
+/// debounce floor is enforced by the coordinator pending deadline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetGenericVcpParams {
+    pub monitor_id: String,
+    pub code: u8,
+    pub percent: u8,
+    #[serde(default)]
+    pub interactive: bool,
+}
+
+/// Last-applied generic VCP percent for one code on one monitor (#67),
+/// mirrored into [`MonitorStatus`] so Displays sliders seed from daemon
+/// state instead of a live read on every status poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericVcpStatusValue {
+    pub code: u8,
+    pub percent: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateConfigParams {
     pub patch: serde_json::Value,
@@ -199,6 +230,10 @@ pub enum LumosCommand {
     GetDiagnostics,
     /// Re-run the existing topology refresh, then return a fresh diagnostics report.
     Rescan,
+    /// Live read of one generic VCP code (#67; zero hardware writes).
+    GetGenericVcp(GetGenericVcpParams),
+    /// Guarded write of one generic VCP code (#67).
+    SetGenericVcp(SetGenericVcpParams),
 }
 
 impl LumosCommand {
@@ -219,6 +254,8 @@ impl LumosCommand {
             Self::ClearSchedulePreview => ("clear_schedule_preview", serde_json::json!({})),
             Self::GetDiagnostics => ("get_diagnostics", serde_json::json!({})),
             Self::Rescan => ("rescan", serde_json::json!({})),
+            Self::GetGenericVcp(p) => ("get_generic_vcp", serde_json::to_value(p)?),
+            Self::SetGenericVcp(p) => ("set_generic_vcp", serde_json::to_value(p)?),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -273,6 +310,12 @@ impl LumosCommand {
             "clear_schedule_preview" => Ok(Self::ClearSchedulePreview),
             "get_diagnostics" => Ok(Self::GetDiagnostics),
             "rescan" => Ok(Self::Rescan),
+            "get_generic_vcp" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetGenericVcp)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_generic_vcp" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetGenericVcp)
+                .map_err(|e| invalid_params(e.to_string())),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -432,6 +475,18 @@ pub struct MonitorStatus {
     /// topology did not report a position (discovery-order fallback).
     #[serde(default)]
     pub bounds: MonitorBounds,
+    /// User-added generic VCP features from this Monitor's config (#67);
+    /// Displays renders one labelled slider per entry, capability-gated.
+    #[serde(default)]
+    pub generic_vcp_features: Vec<crate::config::GenericVcpFeatureConfig>,
+    /// Last-applied generic VCP percents (#67), sorted by code; seeds the
+    /// Displays generic sliders.
+    #[serde(default)]
+    pub generic_vcp_values: Vec<GenericVcpStatusValue>,
+    /// Brightness VCP override from this Monitor's config (#67); `None`
+    /// means luminance `0x10` drives brightness as before.
+    #[serde(default)]
+    pub brightness_vcp: Option<u16>,
 }
 
 impl MonitorStatus {
@@ -644,6 +699,34 @@ mod tests {
         let decoded: JsonRpcRequest =
             serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+    }
+
+    #[test]
+    fn generic_vcp_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (
+                LumosCommand::GetGenericVcp(GetGenericVcpParams {
+                    monitor_id: "MON_1".to_string(),
+                    code: 0x62,
+                }),
+                "get_generic_vcp",
+            ),
+            (
+                LumosCommand::SetGenericVcp(SetGenericVcpParams {
+                    monitor_id: "MON_1".to_string(),
+                    code: 0x62,
+                    percent: 40,
+                    interactive: true,
+                }),
+                "set_generic_vcp",
+            ),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(3))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
     }
 
     #[test]

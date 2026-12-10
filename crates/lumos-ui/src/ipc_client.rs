@@ -14,8 +14,8 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
     ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, IPC_PIPE_NAME, LumosCommand,
-    MonitorStatus, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
-    SetTimedProfileParams, UpdateConfigParams,
+    MonitorStatus, SetGenericVcpParams, SetOverrideParams, SetPauseParams,
+    SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -54,6 +54,8 @@ pub enum UiCommand {
     GetDiagnostics,
     /// Ask the daemon to re-run its topology refresh and return a fresh report.
     Rescan,
+    /// Guarded generic VCP write (#67), sent on slider release.
+    SetGenericVcp(SetGenericVcpParams),
 }
 
 /// Events pushed from the background Named Pipe worker into GPUI's async task loop.
@@ -458,6 +460,19 @@ async fn dispatch_command(
             call_diagnostics_rpc(rpc_client, LumosCommand::GetDiagnostics, event_tx).await
         }
         UiCommand::Rescan => call_diagnostics_rpc(rpc_client, LumosCommand::Rescan, event_tx).await,
+        UiCommand::SetGenericVcp(params) => {
+            match call_rpc(rpc_client, LumosCommand::SetGenericVcp(params)).await {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    if err.starts_with("RPC error:") {
+                        let _ = event_tx.unbounded_send(UiBridgeEvent::RpcError(err));
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -660,6 +675,9 @@ mod tests {
                                     hidden: false,
                                     connection_type: String::new(),
                                     bounds: lumos_core::ipc::MonitorBounds::default(),
+                                    generic_vcp_features: Vec::new(),
+                                    generic_vcp_values: Vec::new(),
+                                    brightness_vcp: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -845,6 +863,9 @@ mod tests {
                                     hidden: false,
                                     connection_type: String::new(),
                                     bounds: lumos_core::ipc::MonitorBounds::default(),
+                                    generic_vcp_features: Vec::new(),
+                                    generic_vcp_values: Vec::new(),
+                                    brightness_vcp: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
