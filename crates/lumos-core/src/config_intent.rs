@@ -210,36 +210,64 @@ pub fn build_day_night_levels_patch(
 /// [`ScheduleConfig`] fields applied in one click, not a Preset Profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
-    /// Solar schedule at the default levels: day 6500K / night 3400K with
-    /// the standard (default) 45-minute transition. Applying Classic after
-    /// Working-late restores the default schedule levels.
+    /// Solar mode at day 6500K / night 3400K — and nothing else:
+    /// brightness, transition, and any `transition_seconds` override are
+    /// left untouched.
     Classic,
     /// Static mode holding the 6500K / 80 day levels continuously (no solar
     /// timing while active); night levels and transition are left untouched.
     WorkingLate,
 }
 
+/// The single field bundle behind every [`SchedulePreset`]: `apply_to`
+/// and [`build_schedule_preset_patch`] both consume it, so the optimistic
+/// UI mutation and the merge patch can never drift apart. `None` fields
+/// are untouched by the preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SchedulePresetBundle {
+    mode: ScheduleMode,
+    day_kelvin: Option<u32>,
+    night_kelvin: Option<u32>,
+    day_brightness: Option<u8>,
+    night_brightness: Option<u8>,
+}
+
 impl SchedulePreset {
+    fn bundle(self) -> SchedulePresetBundle {
+        match self {
+            Self::Classic => SchedulePresetBundle {
+                mode: ScheduleMode::Solar,
+                day_kelvin: Some(6500),
+                night_kelvin: Some(3400),
+                day_brightness: None,
+                night_brightness: None,
+            },
+            Self::WorkingLate => SchedulePresetBundle {
+                mode: ScheduleMode::Static,
+                day_kelvin: Some(6500),
+                night_kelvin: None,
+                day_brightness: Some(80),
+                night_brightness: None,
+            },
+        }
+    }
+
     /// Applies this preset's bundle to `schedule` in place (the optimistic
     /// UI mutation paired with [`build_schedule_preset_patch`]).
     pub fn apply_to(self, schedule: &mut ScheduleConfig) {
-        match self {
-            Self::Classic => {
-                schedule.mode = ScheduleMode::Solar;
-                schedule.transition_minutes = 45;
-                // Clear any transition_seconds override (#56) so the
-                // 45-minute value is the resolved duration again.
-                schedule.transition_seconds = None;
-                schedule.day_kelvin = 6500;
-                schedule.night_kelvin = 3400;
-                schedule.day_brightness = 80;
-                schedule.night_brightness = 35;
-            }
-            Self::WorkingLate => {
-                schedule.mode = ScheduleMode::Static;
-                schedule.day_kelvin = 6500;
-                schedule.day_brightness = 80;
-            }
+        let bundle = self.bundle();
+        schedule.mode = bundle.mode;
+        if let Some(day_kelvin) = bundle.day_kelvin {
+            schedule.day_kelvin = day_kelvin;
+        }
+        if let Some(night_kelvin) = bundle.night_kelvin {
+            schedule.night_kelvin = night_kelvin;
+        }
+        if let Some(day_brightness) = bundle.day_brightness {
+            schedule.day_brightness = day_brightness;
+        }
+        if let Some(night_brightness) = bundle.night_brightness {
+            schedule.night_brightness = night_brightness;
         }
     }
 }
@@ -247,26 +275,22 @@ impl SchedulePreset {
 /// Builds one JSON Merge Patch applying a [`SchedulePreset`] bundle.
 #[must_use]
 pub fn build_schedule_preset_patch(preset: SchedulePreset) -> Value {
-    match preset {
-        SchedulePreset::Classic => json!({
-            "schedule": {
-                "mode": ScheduleMode::Solar,
-                "transition_minutes": 45,
-                "transition_seconds": Value::Null,
-                "day_kelvin": 6500,
-                "night_kelvin": 3400,
-                "day_brightness": 80,
-                "night_brightness": 35,
-            }
-        }),
-        SchedulePreset::WorkingLate => json!({
-            "schedule": {
-                "mode": ScheduleMode::Static,
-                "day_kelvin": 6500,
-                "day_brightness": 80,
-            }
-        }),
+    let bundle = preset.bundle();
+    let mut schedule = serde_json::Map::new();
+    schedule.insert("mode".to_owned(), json!(bundle.mode));
+    if let Some(day_kelvin) = bundle.day_kelvin {
+        schedule.insert("day_kelvin".to_owned(), json!(day_kelvin));
     }
+    if let Some(night_kelvin) = bundle.night_kelvin {
+        schedule.insert("night_kelvin".to_owned(), json!(night_kelvin));
+    }
+    if let Some(day_brightness) = bundle.day_brightness {
+        schedule.insert("day_brightness".to_owned(), json!(day_brightness));
+    }
+    if let Some(night_brightness) = bundle.night_brightness {
+        schedule.insert("night_brightness".to_owned(), json!(night_brightness));
+    }
+    json!({ "schedule": schedule })
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,21 +1157,16 @@ mod tests {
     fn schedule_preset_patches_and_bundles_match_spec() {
         use crate::config::{ScheduleConfig, ScheduleMode};
 
-        // Classic (#57): day 6500K / night 3400K with the standard
-        // (default) 45-minute transition, at the default day/night levels.
+        // Classic (#57): exactly mode Solar + day 6500K / night 3400K —
+        // no brightness, transition, or seconds changes.
         let classic = build_schedule_preset_patch(SchedulePreset::Classic);
         assert_eq!(classic["schedule"]["mode"], "solar");
         assert_eq!(classic["schedule"]["day_kelvin"], 6500);
         assert_eq!(classic["schedule"]["night_kelvin"], 3400);
-        assert_eq!(classic["schedule"]["day_brightness"], 80);
-        assert_eq!(classic["schedule"]["night_brightness"], 35);
-        assert_eq!(classic["schedule"]["transition_minutes"], 45);
-        // Merge adaptation (#56+#57): Classic clears any transition_seconds
-        // override so the 45-minute value resolves again.
-        assert_eq!(
-            classic["schedule"].get("transition_seconds"),
-            Some(&Value::Null)
-        );
+        assert!(classic["schedule"].get("day_brightness").is_none());
+        assert!(classic["schedule"].get("night_brightness").is_none());
+        assert!(classic["schedule"].get("transition_minutes").is_none());
+        assert!(classic["schedule"].get("transition_seconds").is_none());
 
         // Working-late (#57): Static mode holding the 6500K / 80 day levels;
         // night levels and transition are untouched (no solar timing).
@@ -1177,17 +1196,18 @@ mod tests {
         assert_eq!(schedule.night_brightness, 20);
         assert_eq!(schedule.transition_minutes, 90);
 
-        // ...and Classic reverses Working-late back to the default levels.
+        // ...and Classic flips back to Solar at 6500/3400 while leaving
+        // brightness, transition minutes, and any transition_seconds
+        // override exactly as Working-late left them.
         SchedulePreset::Classic.apply_to(&mut schedule);
-        let defaults = ScheduleConfig::default();
-        assert_eq!(schedule.mode, defaults.mode);
-        assert_eq!(schedule.day_kelvin, defaults.day_kelvin);
-        assert_eq!(schedule.night_kelvin, defaults.night_kelvin);
-        assert_eq!(schedule.day_brightness, defaults.day_brightness);
-        assert_eq!(schedule.night_brightness, defaults.night_brightness);
-        assert_eq!(schedule.transition_minutes, defaults.transition_minutes);
-        assert_eq!(schedule.transition_seconds, None);
-        assert_eq!(schedule.resolved_transition_seconds(), 45 * 60);
+        assert_eq!(schedule.mode, ScheduleMode::Solar);
+        assert_eq!(schedule.day_kelvin, 6500);
+        assert_eq!(schedule.night_kelvin, 3400);
+        assert_eq!(schedule.day_brightness, 80);
+        assert_eq!(schedule.night_brightness, 20);
+        assert_eq!(schedule.transition_minutes, 90);
+        assert_eq!(schedule.transition_seconds, Some(20));
+        assert_eq!(schedule.resolved_transition_seconds(), 20);
     }
 
     #[test]

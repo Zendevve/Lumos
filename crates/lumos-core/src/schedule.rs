@@ -60,16 +60,32 @@ struct SolarEventPoint {
     kind: SolarEventKind,
 }
 
+/// In-flight DST blend created when the UTC offset changes: subsequent
+/// evaluations keep blending from `from_night_factor` (the pre-change
+/// anchor) at the cosine-max-slope rate for `duration_seconds`, measured
+/// from `started_at`, until that duration has elapsed — they do not step
+/// to the raw target on the next stable-offset tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DstBlend {
+    pub from_night_factor: f64,
+    pub started_at: DateTime<Utc>,
+    pub duration_seconds: u32,
+}
+
 /// Previous-evaluation context for DST smoothing in
 /// [`evaluate_schedule_with_context`]. Carries the previous injected UTC
 /// offset, evaluation timestamp, and resulting night factor; a bare
 /// previous offset is not enough to rate-limit because the allowed change
-/// needs the elapsed time since the previous evaluation.
+/// needs the elapsed time since the previous evaluation. After an offset
+/// change it also retains the [`DstBlend`] anchor (see
+/// [`Self::successor`]) so later stable-offset ticks keep blending until
+/// the blend duration elapses.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScheduleEvalContext {
     pub utc_offset_seconds: i32,
     pub at: DateTime<Utc>,
     pub night_factor: f64,
+    pub blend: Option<DstBlend>,
 }
 
 impl ScheduleEvalContext {
@@ -83,8 +99,57 @@ impl ScheduleEvalContext {
             utc_offset_seconds: utc_offset_seconds.clamp(-86_400, 86_400),
             at,
             night_factor: evaluation.night_factor.clamp(0.0, 1.0),
+            blend: None,
         }
     }
+
+    /// Builds the context for the *next* evaluation, retaining the DST
+    /// blend across ticks: an offset change against `previous` anchors a
+    /// new blend at the previous factor/time with the config's resolved
+    /// duration; the same offset carries an in-flight blend until its
+    /// duration has elapsed (then it clears). A zero resolved duration,
+    /// a non-monotonic timestamp, or a window already fully elapsed
+    /// produces no blend — stable-offset/no-change behaviour is raw.
+    #[must_use]
+    pub fn successor(
+        previous: Option<&Self>,
+        at: DateTime<Utc>,
+        utc_offset_seconds: i32,
+        config: &ScheduleConfig,
+        evaluation: &ScheduleEvaluation,
+    ) -> Self {
+        let clamped_offset = utc_offset_seconds.clamp(-86_400, 86_400);
+        let duration_seconds = config.resolved_transition_seconds();
+        let blend = if duration_seconds == 0 {
+            None
+        } else {
+            match previous {
+                Some(prev) if prev.utc_offset_seconds != clamped_offset => {
+                    let candidate = DstBlend {
+                        from_night_factor: prev.night_factor.clamp(0.0, 1.0),
+                        started_at: prev.at,
+                        duration_seconds,
+                    };
+                    blend_active(candidate, at).then_some(candidate)
+                }
+                Some(prev) => prev.blend.filter(|candidate| blend_active(*candidate, at)),
+                None => None,
+            }
+        };
+        Self {
+            utc_offset_seconds: clamped_offset,
+            at,
+            night_factor: evaluation.night_factor.clamp(0.0, 1.0),
+            blend,
+        }
+    }
+}
+
+/// True while `at` is within `[started_at, started_at + duration)`.
+fn blend_active(blend: DstBlend, at: DateTime<Utc>) -> bool {
+    blend.duration_seconds > 0
+        && at >= blend.started_at
+        && at - blend.started_at < Duration::seconds(i64::from(blend.duration_seconds))
 }
 
 /// Evaluates `config` deterministically at `now` using timezone offset `utc_offset_seconds`.
@@ -101,10 +166,15 @@ pub fn evaluate_schedule(
 /// change), the night-factor change (and therefore kelvin/brightness) is
 /// rate-limited to the transition-smoothed rate
 /// `pi/2 * elapsed / resolved_duration` — the maximum slope of the cosine
-/// easing — instead of stepping. A stable offset, no context, a zero
-/// resolved duration, or a non-monotonic timestamp returns the raw
-/// evaluation unchanged. Phase and next-event fields always describe the
-/// raw (current-offset) schedule.
+/// easing — instead of stepping. The blend persists across subsequent
+/// stable-offset ticks via [`ScheduleEvalContext::blend`] (anchored at
+/// the pre-change factor/time/duration): evaluations keep blending from
+/// that anchor until the anchored duration has elapsed, at which point
+/// the raw evaluation returns (and [`ScheduleEvalContext::successor`]
+/// clears the blend). A stable offset with no blend in flight, no
+/// context, a zero resolved duration, or a non-monotonic timestamp
+/// returns the raw evaluation unchanged. Phase and next-event fields
+/// always describe the raw (current-offset) schedule.
 pub fn evaluate_schedule_with_context(
     config: &ScheduleConfig,
     now: DateTime<Utc>,
@@ -116,21 +186,50 @@ pub fn evaluate_schedule_with_context(
         return evaluation;
     };
     let clamped_offset = utc_offset_seconds.clamp(-86_400, 86_400);
-    if previous.utc_offset_seconds.clamp(-86_400, 86_400) == clamped_offset {
-        return evaluation;
-    }
     let duration_seconds = config.resolved_transition_seconds();
     if duration_seconds == 0 {
         return evaluation;
     }
-    let elapsed_ns = (now - previous.at).num_nanoseconds().unwrap_or(i64::MIN);
+    // Anchor selection: an in-flight blend on a stable offset keeps its
+    // original anchor; a fresh offset change (including one landing
+    // mid-blend) re-anchors at the last evaluated factor/time.
+    let (anchor_night_factor, anchor_at, anchor_duration_seconds) = match previous.blend {
+        Some(blend)
+            if blend.duration_seconds > 0
+                && previous.utc_offset_seconds.clamp(-86_400, 86_400) == clamped_offset =>
+        {
+            (
+                blend.from_night_factor,
+                blend.started_at,
+                blend.duration_seconds,
+            )
+        }
+        _ if previous.utc_offset_seconds.clamp(-86_400, 86_400) != clamped_offset => {
+            (previous.night_factor, previous.at, duration_seconds)
+        }
+        _ => return evaluation,
+    };
+    if !blend_active(
+        DstBlend {
+            from_night_factor: anchor_night_factor,
+            started_at: anchor_at,
+            duration_seconds: anchor_duration_seconds,
+        },
+        now,
+    ) {
+        // Window already elapsed (>= duration) or non-monotonic: raw.
+        // (Elapsed == 0 is inside the window and handled below with
+        // allowed == 0.)
+        return evaluation;
+    }
+    let elapsed_ns = (now - anchor_at).num_nanoseconds().unwrap_or(i64::MIN);
     if elapsed_ns < 0 {
         return evaluation;
     }
     let allowed = ((std::f64::consts::PI / 2.0) * (elapsed_ns as f64 / 1_000_000_000.0)
-        / f64::from(duration_seconds))
+        / f64::from(anchor_duration_seconds))
     .min(1.0);
-    let prev_night_factor = previous.night_factor.clamp(0.0, 1.0);
+    let prev_night_factor = anchor_night_factor.clamp(0.0, 1.0);
     let smoothed = evaluation
         .night_factor
         .clamp(prev_night_factor - allowed, prev_night_factor + allowed);
@@ -228,7 +327,7 @@ fn evaluate_schedule_inner(
                 .unwrap_or_else(|_| NaiveTime::from_hms_opt(18, 0, 0).expect("valid time"));
 
             if sr_time == ss_time {
-                return ScheduleEvaluation {
+                let mut evaluation = ScheduleEvaluation {
                     phase: SolarPhase::Static,
                     kelvin: day_kelvin,
                     brightness: day_brightness,
@@ -237,6 +336,8 @@ fn evaluate_schedule_inner(
                     next_sunrise: None,
                     used_manual_fallback,
                 };
+                apply_bedtime(config, now, utc_offset_seconds, local_date, &mut evaluation);
+                return evaluation;
             }
 
             for d in days {
@@ -279,7 +380,7 @@ fn evaluate_schedule_inner(
             SolarDayKind::PolarNight => (SolarPhase::PolarNight, 1.0),
             SolarDayKind::PolarDay | SolarDayKind::Normal => (SolarPhase::PolarDay, 0.0),
         };
-        return ScheduleEvaluation {
+        let mut evaluation = ScheduleEvaluation {
             phase,
             kelvin: lerp(day_kelvin, night_kelvin, night_factor),
             brightness: lerp(day_brightness, night_brightness, night_factor),
@@ -288,6 +389,11 @@ fn evaluate_schedule_inner(
             next_sunrise: None,
             used_manual_fallback,
         };
+        // Polar plateaus have no solar events, but the sleep window is
+        // still computable from wake/sleep_hours vs now: Bedtime covers
+        // polar day and polar night too (only Static bypasses it).
+        apply_bedtime(config, now, utc_offset_seconds, local_date, &mut evaluation);
+        return evaluation;
     }
 
     let duration_ns = i64::from(config.resolved_transition_seconds()) * 1_000_000_000;
@@ -346,9 +452,10 @@ fn evaluate_schedule_inner(
 /// Brightness and `next_event`/`next_sunrise` are untouched (bedtime
 /// boundaries are not schedule events). `night_factor` is re-derived as
 /// the day-night equivalent of the blended kelvin, clamped to `0..=1`.
-/// Unset (or unparseable) `wake_time` leaves the evaluation untouched;
-/// Static mode, the `sunrise == sunset` static return, and the polar
-/// (no-events) plateau return earlier and are likewise unaffected.
+/// Unset (or unparseable) `wake_time` leaves the evaluation untouched.
+/// This runs on every non-Static path — manual/solar events, the polar
+/// (no-events) plateaus, and the degenerate `sunrise == sunset` return —
+/// so only Static mode bypasses Bedtime.
 fn apply_bedtime(
     config: &ScheduleConfig,
     now: DateTime<Utc>,
@@ -356,6 +463,9 @@ fn apply_bedtime(
     local_date: NaiveDate,
     evaluation: &mut ScheduleEvaluation,
 ) {
+    if config.mode == ScheduleMode::Static {
+        return;
+    }
     let Some(target_kelvin) = bedtime_target_kelvin(
         config,
         now,
@@ -904,6 +1014,57 @@ mod tests {
         assert_eq!(evaluate_schedule_with_context(&cfg, now, 3600, None), raw);
     }
 
+    #[test]
+    fn dst_blend_persists_across_ticks_until_duration_elapses_then_clears() {
+        let cfg = manual_config();
+        let prev_now = Utc.with_ymd_and_hms(2026, 6, 15, 5, 50, 0).unwrap();
+        let prev_eval = evaluate_schedule(&cfg, prev_now, 0);
+        assert!((prev_eval.night_factor - 1.0).abs() < 1e-6);
+        let mut ctx = ScheduleEvalContext::new(prev_now, 0, &prev_eval);
+        assert!(ctx.blend.is_none());
+
+        // Change tick (+1h, 10 min later): rate-limited from the anchor.
+        let change_at = prev_now + Duration::minutes(10);
+        let change_eval = evaluate_schedule_with_context(&cfg, change_at, 3600, Some(&ctx));
+        let allowed_10m = (std::f64::consts::PI / 2.0) * (600.0 / 3600.0);
+        assert!((change_eval.night_factor - (1.0 - allowed_10m)).abs() < 1e-6);
+        ctx = ScheduleEvalContext::successor(Some(&ctx), change_at, 3600, &cfg, &change_eval);
+        // Blend retained: anchored at the pre-change factor/time/duration.
+        let blend = ctx.blend.expect("blend retained after offset change");
+        assert!((blend.from_night_factor - 1.0).abs() < 1e-9);
+        assert_eq!(blend.started_at, prev_now);
+        assert_eq!(blend.duration_seconds, 3600);
+
+        // Mid tick (stable new offset, 30 min after the anchor): the raw
+        // target is day (0.0), but the blend still holds it back —
+        // allowed grows from the anchor, not from the last tick.
+        let mid_at = prev_now + Duration::minutes(30);
+        let mid_raw = evaluate_schedule(&cfg, mid_at, 3600);
+        assert!((mid_raw.night_factor - 0.0).abs() < 1e-3);
+        let mid_eval = evaluate_schedule_with_context(&cfg, mid_at, 3600, Some(&ctx));
+        let allowed_30m = (std::f64::consts::PI / 2.0) * (1800.0 / 3600.0);
+        assert!((mid_eval.night_factor - (1.0 - allowed_30m)).abs() < 1e-6);
+        assert_ne!(mid_eval, mid_raw);
+        ctx = ScheduleEvalContext::successor(Some(&ctx), mid_at, 3600, &cfg, &mid_eval);
+        assert!(ctx.blend.is_some(), "blend retained mid-window");
+
+        // Completion tick (elapsed == duration): raw evaluation, and the
+        // successor context clears the blend.
+        let done_at = prev_now + Duration::minutes(60);
+        let done_raw = evaluate_schedule(&cfg, done_at, 3600);
+        let done_eval = evaluate_schedule_with_context(&cfg, done_at, 3600, Some(&ctx));
+        assert_eq!(done_eval, done_raw);
+        ctx = ScheduleEvalContext::successor(Some(&ctx), done_at, 3600, &cfg, &done_eval);
+        assert!(ctx.blend.is_none(), "blend cleared once duration elapsed");
+
+        // Stable offset with no blend: raw behaviour unchanged.
+        let after_at = prev_now + Duration::minutes(70);
+        assert_eq!(
+            evaluate_schedule_with_context(&cfg, after_at, 3600, Some(&ctx)),
+            evaluate_schedule(&cfg, after_at, 3600)
+        );
+    }
+
     fn bedtime_config() -> ScheduleConfig {
         let mut cfg = manual_config();
         cfg.wake_time = Some("07:00".to_string());
@@ -1020,6 +1181,75 @@ mod tests {
             evaluate_schedule(&instant, at_wake, 0).phase,
             SolarPhase::Day
         );
+    }
+
+    #[test]
+    fn bedtime_covers_polar_day_and_polar_night_plateaus() {
+        // Polar Solar configs produce no sunrise/sunset events, but the
+        // sleep window is still computable from wake/sleep_hours vs now,
+        // so Bedtime applies on the polar plateaus too (only Static
+        // bypasses). Wake 07:00 - 8h sleep = 23:00 sleep start; 60m
+        // transition ramps in [22:00, 23:00) and out [07:00, 08:00).
+        let cfg = ScheduleConfig {
+            mode: ScheduleMode::Solar,
+            latitude: Some(71.0),
+            longitude: Some(25.0),
+            wake_time: Some("07:00".to_string()),
+            sleep_hours: 8.0,
+            bedtime_kelvin: Some(2400),
+            transition_minutes: 60,
+            day_kelvin: 6500,
+            night_kelvin: 3200,
+            ..ScheduleConfig::default()
+        };
+
+        // Polar day (UTC+2): local = UTC + 2h.
+        let polar_day_cases = [
+            (21, 10, 0, SolarPhase::PolarDay, 6500.0), // 12:00 local, parity
+            (21, 20, 30, SolarPhase::Bedtime, 4450.0), // 22:30 local, ramp-in mid
+            (21, 21, 0, SolarPhase::Bedtime, 2400.0),  // 23:00 local, hold start
+            (22, 2, 0, SolarPhase::Bedtime, 2400.0),   // 04:00 local, hold
+            (22, 5, 0, SolarPhase::Bedtime, 2400.0),   // 07:00 local, wake
+            (22, 5, 30, SolarPhase::Bedtime, 4450.0),  // 07:30 local, ramp-out mid
+            (22, 6, 0, SolarPhase::PolarDay, 6500.0),  // 08:00 local, parity
+        ];
+        for (day, h, m, phase, kelvin) in polar_day_cases {
+            let now = Utc.with_ymd_and_hms(2026, 6, day, h, m, 0).unwrap();
+            let eval = evaluate_schedule(&cfg, now, 2 * 3600);
+            assert_eq!(
+                eval.phase, phase,
+                "polar-day bedtime phase at {day} {h}:{m:02}"
+            );
+            assert!(
+                (eval.kelvin - kelvin).abs() < 1e-3,
+                "polar-day bedtime kelvin at {day} {h}:{m:02}: {} != {kelvin}",
+                eval.kelvin
+            );
+        }
+
+        // Polar night (UTC+1): local = UTC + 1h.
+        let polar_night_cases = [
+            (21, 11, 0, SolarPhase::PolarNight, 3200.0), // 12:00 local, parity
+            (21, 21, 30, SolarPhase::Bedtime, 2800.0),   // 22:30 local, ramp-in mid
+            (21, 22, 0, SolarPhase::Bedtime, 2400.0),    // 23:00 local, hold start
+            (22, 1, 0, SolarPhase::Bedtime, 2400.0),     // 02:00 local, hold
+            (22, 6, 0, SolarPhase::Bedtime, 2400.0),     // 07:00 local, wake
+            (22, 6, 30, SolarPhase::Bedtime, 2800.0),    // 07:30 local, ramp-out mid
+            (22, 7, 0, SolarPhase::PolarNight, 3200.0),  // 08:00 local, parity
+        ];
+        for (day, h, m, phase, kelvin) in polar_night_cases {
+            let now = Utc.with_ymd_and_hms(2026, 12, day, h, m, 0).unwrap();
+            let eval = evaluate_schedule(&cfg, now, 3600);
+            assert_eq!(
+                eval.phase, phase,
+                "polar-night bedtime phase at {day} {h}:{m:02}"
+            );
+            assert!(
+                (eval.kelvin - kelvin).abs() < 1e-3,
+                "polar-night bedtime kelvin at {day} {h}:{m:02}: {} != {kelvin}",
+                eval.kelvin
+            );
+        }
     }
 
     #[test]

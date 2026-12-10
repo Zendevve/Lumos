@@ -76,7 +76,7 @@ pub(crate) enum CliAction {
         #[arg(long)]
         json: bool,
     },
-    /// Apply a configured or built-in preset profile (e.g. reading, darkroom, movie, neutral).
+    /// Apply a configured or built-in preset profile (e.g. reading, darkroom, movie, neutral; lighting presets include ember, candle, and sunlight).
     /// With `--minutes`, the profile expires back to the scheduled curve after that many minutes.
     Profile {
         name: String,

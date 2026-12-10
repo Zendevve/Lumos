@@ -394,6 +394,22 @@ impl Coordinator {
         self.teardown().await;
     }
 
+    /// Central preview exit (#59): clears the synthetic-time preview and
+    /// immediately reconciles so the live target is restored in the same
+    /// handling — a cleared preview never strands its preview colour
+    /// while the flag already reads inactive. Every mutating
+    /// RPC/tray/hotkey/foreground path goes through here (followed by its
+    /// own mutation reconcile where applicable); non-mutating paths
+    /// (OpenUi/OpenDashboard/ToggleWindow, reads, topology refreshes)
+    /// leave the preview untouched. No-op when no preview is active.
+    /// Shutdown is exempt: `begin_shutdown` clears directly because
+    /// teardown supersedes any restore reconcile.
+    fn clear_schedule_preview(&mut self) {
+        if self.schedule_preview_at.take().is_some() {
+            self.reconcile_monitors(false, false);
+        }
+    }
+
     fn begin_shutdown(&mut self) {
         self.schedule_preview_at = None;
         self.exiting = true;
@@ -1432,7 +1448,7 @@ impl Coordinator {
                     debug!(?ctx, "Foreground window changed");
                     // App-rule/fullscreen reactions exit any transient
                     // preview (#59): the live tier decides the display.
-                    self.schedule_preview_at = None;
+                    self.clear_schedule_preview();
                     self.state_machine.foreground = ctx;
                     self.reconcile_monitors(false, false);
                     self.sync_tray_and_events();
@@ -1464,9 +1480,9 @@ impl Coordinator {
     }
 
     fn handle_tray_action(&mut self, action: TrayAction) {
-        // Tray actions that mutate display state exit any preview (#59);
-        // OpenUi/OpenDashboard return before reconciling and keep it.
-        self.schedule_preview_at = None;
+        // Mutating tray arms exit any preview via `clear_schedule_preview`
+        // (which reconciles the restore immediately); OpenUi/OpenDashboard
+        // are non-mutating, return early, and keep the preview.
         let mut gain_interactive = false;
         let mut interactive: InteractiveHwMode<'static> = InteractiveHwMode::None;
         let now = utc_now();
@@ -1487,22 +1503,31 @@ impl Coordinator {
                 return;
             }
             TrayAction::PauseForMinutes(minutes) => {
+                self.clear_schedule_preview();
                 self.state_machine.set_pause(
                     PauseMode::Minutes(minutes),
                     now,
                     &self.last_schedule_eval,
                 );
             }
-            TrayAction::ActivateProfile(name) => match self.activate_manual_profile(&name) {
-                Ok((mode, gain)) => {
-                    interactive = mode;
-                    gain_interactive = gain;
+            TrayAction::ActivateProfile(name) => {
+                self.clear_schedule_preview();
+                match self.activate_manual_profile(&name) {
+                    Ok((mode, gain)) => {
+                        interactive = mode;
+                        gain_interactive = gain;
+                    }
+                    Err(err) => {
+                        warn!(
+                            profile = %name,
+                            error = %err.message,
+                            "Tray profile activation ignored"
+                        );
+                    }
                 }
-                Err(err) => {
-                    warn!(profile = %name, error = %err.message, "Tray profile activation ignored");
-                }
-            },
+            }
             TrayAction::PauseUntilSunrise => {
+                self.clear_schedule_preview();
                 self.state_machine.set_pause(
                     PauseMode::UntilSunrise,
                     now,
@@ -1510,6 +1535,7 @@ impl Coordinator {
                 );
             }
             TrayAction::TogglePause => {
+                self.clear_schedule_preview();
                 let next_mode = if self.state_machine.pause.is_some() {
                     PauseMode::None
                 } else {
@@ -1519,6 +1545,7 @@ impl Coordinator {
                     .set_pause(next_mode, now, &self.last_schedule_eval);
             }
             TrayAction::ReturnToAuto => {
+                self.clear_schedule_preview();
                 gain_interactive = self
                     .state_machine
                     .active_profile
@@ -1567,9 +1594,10 @@ impl Coordinator {
     }
 
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
-        // Hotkey actions exit any transient preview (#59; ToggleWindow
-        // returns early below and keeps it).
-        self.schedule_preview_at = None;
+        // Mutating hotkey arms exit any transient preview via
+        // `clear_schedule_preview` (which reconciles the restore
+        // immediately); ToggleWindow is non-mutating, returns early
+        // below, and keeps the preview.
         let osd_before = self.hotkey_osd_snapshot();
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
@@ -1587,6 +1615,7 @@ impl Coordinator {
                 return;
             }
             HotkeyAction::ResetOffset => {
+                self.clear_schedule_preview();
                 self.state_machine.reset_offset();
                 for mon in &mut self.monitors {
                     mon.pending_hw_commit = None;
@@ -1594,6 +1623,7 @@ impl Coordinator {
                 allow_scheduled_hw = true;
             }
             HotkeyAction::QuickProfileCycle => {
+                self.clear_schedule_preview();
                 let Some(name) = self
                     .config
                     .next_profile_in_cycle(self.state_machine.active_profile.as_deref())
@@ -1610,6 +1640,7 @@ impl Coordinator {
                 }
             }
             HotkeyAction::ActivateProfile => {
+                self.clear_schedule_preview();
                 // Parameter resolved from live config at dispatch time (see
                 // `HotkeyAction::ActivateProfile` in lumos-win32).
                 let name = self.config.hotkeys.activate_profile_name.trim().to_owned();
@@ -1624,6 +1655,7 @@ impl Coordinator {
                 }
             }
             HotkeyAction::TogglePause => {
+                self.clear_schedule_preview();
                 let next_mode = if self.state_machine.pause.is_some() {
                     PauseMode::None
                 } else {
@@ -1633,6 +1665,7 @@ impl Coordinator {
                     .set_pause(next_mode, now, &self.last_schedule_eval);
             }
             HotkeyAction::TempWarmer | HotkeyAction::TempCooler => {
+                self.clear_schedule_preview();
                 let delta = if action == HotkeyAction::TempWarmer {
                     -HOTKEY_KELVIN_STEP
                 } else {
@@ -1658,6 +1691,7 @@ impl Coordinator {
                     .set_override(None, Some(new_k), None, None, next_transition);
             }
             HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
+                self.clear_schedule_preview();
                 let delta = if action == HotkeyAction::BrightnessUp {
                     HOTKEY_BRIGHTNESS_STEP
                 } else {
@@ -1873,7 +1907,7 @@ impl Coordinator {
     /// Exits the preview and restores the pre-preview (live) target by
     /// re-resolving through the normal reconcile path (#59).
     fn rpc_clear_schedule_preview(&mut self) -> Result<Value, RpcError> {
-        self.schedule_preview_at = None;
+        self.clear_schedule_preview();
         self.reconcile_monitors(false, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
@@ -1881,8 +1915,10 @@ impl Coordinator {
 
     fn rpc_set_override(&mut self, params: SetOverrideParams) -> Result<Value, RpcError> {
         // Any explicit manual set exits a transient preview first (#59):
-        // the manual tier then owns the display, nothing to restore.
-        self.schedule_preview_at = None;
+        // the manual tier then owns the display, nothing to restore. The
+        // helper reconciles the restore now, so validation failures
+        // below still leave the live target applied.
+        self.clear_schedule_preview();
         if let Some(ref target_id) = params.monitor_id
             && !self.monitors.iter().any(|m| &m.info.id.0 == target_id)
         {
@@ -1934,7 +1970,7 @@ impl Coordinator {
     }
 
     fn rpc_set_pause(&mut self, params: SetPauseParams) -> Result<Value, RpcError> {
-        self.schedule_preview_at = None;
+        self.clear_schedule_preview();
         let now = utc_now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
@@ -1968,7 +2004,7 @@ impl Coordinator {
     }
 
     fn rpc_apply_profile(&mut self, params: ApplyProfileParams) -> Result<Value, RpcError> {
-        self.schedule_preview_at = None;
+        self.clear_schedule_preview();
         let (interactive, gain_interactive) = self.activate_manual_profile(&params.name)?;
 
         self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
@@ -1980,6 +2016,9 @@ impl Coordinator {
     /// to the core setter (absolute floor), then reconciles like a manual
     /// profile activation. Runtime-only — never persisted to config.
     fn rpc_set_timed_profile(&mut self, params: SetTimedProfileParams) -> Result<Value, RpcError> {
+        // Timed activation is mutating: exit any transient preview first
+        // (helper reconciles the restore; the timed reconcile follows).
+        self.clear_schedule_preview();
         if !(TIMED_PROFILE_MIN_MINUTES..=TIMED_PROFILE_MAX_MINUTES).contains(&params.minutes) {
             return Err(invalid_params(format!(
                 "minutes ({}) must be within {TIMED_PROFILE_MIN_MINUTES}..={TIMED_PROFILE_MAX_MINUTES}",
@@ -2019,7 +2058,7 @@ impl Coordinator {
     }
 
     fn rpc_return_to_auto(&mut self) -> Result<Value, RpcError> {
-        self.schedule_preview_at = None;
+        self.clear_schedule_preview();
         let gain_interactive = self
             .state_machine
             .active_profile
@@ -2036,7 +2075,7 @@ impl Coordinator {
     }
 
     fn rpc_reset_offset(&mut self) -> Result<Value, RpcError> {
-        self.schedule_preview_at = None;
+        self.clear_schedule_preview();
         self.state_machine.reset_offset();
         for mon in &mut self.monitors {
             mon.pending_hw_commit = None;
@@ -2049,8 +2088,9 @@ impl Coordinator {
     fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
         // Editing settings exits any transient preview first (#59): the
         // edit then applies to the live target, never the synthetic one.
-        // (Validation failures below still restore via the reconcile.)
-        self.schedule_preview_at = None;
+        // The helper's reconcile guarantees validation/save failures
+        // below still restore the live target in the same handling.
+        self.clear_schedule_preview();
         let gain_interactive = patch_touches_rgb_gain(&params.patch);
         let new_cfg = apply_config_patch(&self.config, &params.patch)?;
         if let Err(err) = new_cfg.save_atomic(&self.options.config_path) {
@@ -5196,6 +5236,149 @@ mod tests {
             serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
                 .unwrap();
         assert!(!st.schedule_preview_active);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_preview_exits_via_timed_profile_failed_rpc_and_tray_mutation() {
+        let mut cfg = identity_test_config();
+        cfg.schedule.schedule_hardware_brightness = true;
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let night_at = chrono::Utc
+            .with_ymd_and_hms(2026, 6, 15, 21, 30, 0)
+            .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at: night_at }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let previewed = backend.last_command(&mon.id).expect("preview color");
+        assert!((previewed.software_brightness - 0.35).abs() < 1e-3);
+
+        // A timed-profile activation is mutating: it exits the preview.
+        let st: DaemonStatus = serde_json::from_value(
+            call_rpc(
+                &rpc_tx,
+                LumosCommand::SetTimedProfile(SetTimedProfileParams {
+                    name: "movie".to_string(),
+                    minutes: 30,
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!st.schedule_preview_active);
+        assert_eq!(st.timed_profile_name.as_deref(), Some("movie"));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let timed = backend.last_command(&mon.id).expect("timed color");
+        assert!(
+            (timed.software_brightness - 1.0).abs() < 1e-3,
+            "timed target applied, not the preview target: {}",
+            timed.software_brightness
+        );
+
+        // Establish a deterministic live target (neutral profile), then
+        // preview again and fire a *failing* mutating RPC: the preview
+        // exit must still reconcile back to the live target in the same
+        // handling, not strand the preview colour with the flag cleared.
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "neutral".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Poll until the live profile animation converges on 6500K/sw 1.0
+        // so the captured "live" command is the settled target.
+        let neutral_rgb = kelvin_to_rgb(6500.0);
+        let live_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut live = backend.last_command(&mon.id).expect("live color");
+        while tokio::time::Instant::now() < live_deadline
+            && ((live.software_brightness - 1.0).abs() >= 1e-3
+                || (live.rgb_multiplier[2] - neutral_rgb[2]).abs() >= 1e-3)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            live = backend.last_command(&mon.id).expect("live color");
+        }
+        assert!((live.software_brightness - 1.0).abs() < 1e-3);
+        assert!((live.rgb_multiplier[2] - neutral_rgb[2]).abs() < 1e-3);
+
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at: night_at }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: None,
+                kelvin: Some(500),
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+        let st: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(!st.schedule_preview_active);
+        // The live (profile-tier) target animates back over ~400ms;
+        // poll until the transition converges on it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut restored = backend.last_command(&mon.id).expect("restored color");
+        while tokio::time::Instant::now() < deadline
+            && ((restored.software_brightness - live.software_brightness).abs() >= 1e-6
+                || (restored.rgb_multiplier[2] - live.rgb_multiplier[2]).abs() >= 1e-3)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            restored = backend.last_command(&mon.id).expect("restored color");
+        }
+        assert!(
+            (restored.software_brightness - live.software_brightness).abs() < 1e-6,
+            "failed mutation must restore live target, got sw {}",
+            restored.software_brightness
+        );
+        assert!((restored.rgb_multiplier[0] - live.rgb_multiplier[0]).abs() < 1e-6);
+        assert!((restored.rgb_multiplier[2] - live.rgb_multiplier[2]).abs() < 1e-3);
+
+        // A mutating tray action also exits the preview and reconciles.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetSchedulePreview(SetSchedulePreviewParams { at: night_at }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::TogglePause))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let st: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(!st.schedule_preview_active);
+        assert!(
+            st.pause_remaining_secs.is_some() || st.active_source == OverrideSource::ManualPause
+        );
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
