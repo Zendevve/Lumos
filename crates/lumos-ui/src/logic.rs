@@ -21,9 +21,53 @@ pub use lumos_core::config_intent::{
     build_manual_times_patch, build_monitor_sync_patch, build_pause_on_fullscreen_patch,
     build_schedule_mode_patch, remove_app_rule, upsert_app_rule,
 };
+pub use lumos_core::coordinates::{
+    CoordinateKind, CoordinateParseError, build_map_search_url,
+    parse_latitude as parse_latitude_field, parse_longitude as parse_longitude_field,
+};
 pub const MIN_KELVIN: u16 = 1000;
 pub const MAX_KELVIN: u16 = 10000;
 pub const HARDWARE_DEBOUNCE_MS: u64 = lumos_core::state::EEPROM_SLIDER_DEBOUNCE_MS_FLOOR;
+
+/// Quick-chip durations (minutes) for Dashboard timed profile activation (#58).
+pub const TIMED_PROFILE_QUICK_MINUTES: [u32; 3] = [30, 60, 150];
+
+/// Parses/validates a custom timed-profile duration in minutes (#58), using
+/// the core bounds so UI, CLI, and IPC agree.
+pub fn parse_timed_minutes(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let minutes: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("Enter whole minutes (digits only): '{trimmed}'"))?;
+    if !(lumos_core::state::TIMED_PROFILE_MIN_MINUTES
+        ..=lumos_core::state::TIMED_PROFILE_MAX_MINUTES)
+        .contains(&minutes)
+    {
+        return Err(format!(
+            "Minutes must be within {}..={}",
+            lumos_core::state::TIMED_PROFILE_MIN_MINUTES,
+            lumos_core::state::TIMED_PROFILE_MAX_MINUTES
+        ));
+    }
+    Ok(minutes)
+}
+
+/// Flyout/Dashboard countdown label while a timed profile is active (#58):
+/// `"<Name> timed • 1h 30m left"`. Keyed on the status fields (not the
+/// resolved source) so the countdown survives Pause/App-Rule masking.
+#[must_use]
+pub fn timed_profile_label(status: &DaemonStatus) -> Option<String> {
+    let secs = status.timed_profile_remaining_secs?;
+    let who = status
+        .timed_profile_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .map_or_else(
+            || "Timed profile".to_owned(),
+            |n| format!("{} timed", format_profile_display_name(n)),
+        );
+    Some(format!("{who} • {} left", format_short_duration(secs)))
+}
 pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
 pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
 
@@ -680,6 +724,13 @@ pub fn format_profile_display_name(name: &str) -> String {
         Some("darkroom") => "Darkroom".to_owned(),
         Some("movie") => "Movie".to_owned(),
         Some("neutral") => "Neutral".to_owned(),
+        Some("ember") => "Ember".to_owned(),
+        Some("candle") => "Candle".to_owned(),
+        Some("warm_incandescent") => "Warm Incandescent".to_owned(),
+        Some("incandescent") => "Incandescent".to_owned(),
+        Some("halogen") => "Halogen".to_owned(),
+        Some("fluorescent") => "Fluorescent".to_owned(),
+        Some("sunlight") => "Sunlight".to_owned(),
         _ => trimmed.to_owned(),
     }
 }
@@ -696,6 +747,15 @@ pub fn active_profile_name(status: &DaemonStatus) -> Option<String> {
 fn extract_profile_name(active_source: &OverrideSource) -> Option<String> {
     match active_source {
         OverrideSource::ManualProfile { name } if !name.is_empty() => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// Timed-profile name from the resolved source (pill display only; the
+/// countdown label keys on status fields instead — see [`timed_profile_label`]).
+fn extract_timed_profile_name(active_source: &OverrideSource) -> Option<String> {
+    match active_source {
+        OverrideSource::TimedProfile { name } if !name.is_empty() => Some(name.clone()),
         _ => None,
     }
 }
@@ -750,6 +810,17 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
         return (format!("App • {app_rule}"), StatusTone::Override);
     }
 
+    if let Some(profile) = extract_timed_profile_name(&status.active_source) {
+        let title = format_profile_display_name(&profile);
+        return match status.timed_profile_remaining_secs {
+            Some(secs) => (
+                format!("Timed • {title} • {} left", format_short_duration(secs)),
+                StatusTone::Override,
+            ),
+            None => (format!("Timed • {title}"), StatusTone::Override),
+        };
+    }
+
     if let Some(profile) = extract_profile_name(&status.active_source) {
         let title = format_profile_display_name(&profile);
         return (format!("Manual • {title}"), StatusTone::Override);
@@ -774,6 +845,7 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
             ("Active • Sunrise Ramp".to_owned(), StatusTone::ActiveCool)
         }
         SolarPhase::Static => ("Active • Static".to_owned(), StatusTone::ActiveCool),
+        SolarPhase::Bedtime => ("Active • Bedtime".to_owned(), StatusTone::ActiveWarm),
     }
 }
 
@@ -788,6 +860,7 @@ pub fn format_solar_phase_label(phase: SolarPhase) -> &'static str {
         SolarPhase::PolarDay => "Polar Day",
         SolarPhase::PolarNight => "Polar Night",
         SolarPhase::Static => "Static",
+        SolarPhase::Bedtime => "Bedtime",
     }
 }
 
@@ -811,6 +884,20 @@ pub fn format_solar_countdown_at(
     let secs = (event.at - now).num_seconds().max(0) as u64;
     let eta = format_short_duration(secs);
     format!("{name} in {eta} -> {}K", event.target_kelvin)
+}
+
+/// Mean solar time readout for the Dashboard header (#59): `UTC + longitude * 240s`
+/// (4 minutes per degree of longitude), formatted `HH:MM`. Returns `None` when
+/// longitude is unknown or non-finite so the header omits the readout entirely.
+#[must_use]
+pub fn format_solar_time_at(now: DateTime<Utc>, longitude: Option<f64>) -> Option<String> {
+    let lon = longitude?;
+    if !lon.is_finite() {
+        return None;
+    }
+    let offset_seconds = (lon * 240.0).round() as i64;
+    let solar = now + chrono::Duration::seconds(offset_seconds);
+    Some(solar.format("%H:%M").to_string())
 }
 
 /// Formats seconds compactly (`1h 24m`, `15m`, `<1m`).
@@ -1142,23 +1229,19 @@ pub fn build_brightness_override(
 }
 
 /// Validates and parses latitude and longitude strings.
+///
+/// Delegates to the pure core parser (#55): signed decimal and suffixed
+/// (`41.25°N`, `120.9762°W`) forms, degree symbol tolerated.
 pub fn parse_coordinates(lat_str: &str, lon_str: &str) -> Result<(f64, f64), String> {
-    let lat: f64 = lat_str
-        .trim()
-        .parse()
-        .map_err(|_| "Latitude must be a number (-90 to 90)".to_owned())?;
-    let lon: f64 = lon_str
-        .trim()
-        .parse()
-        .map_err(|_| "Longitude must be a number (-180 to 180)".to_owned())?;
+    lumos_core::coordinates::parse_coordinates(lat_str, lon_str).map_err(|err| err.to_string())
+}
 
-    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
-        return Err("Latitude must be between -90 and 90".to_owned());
-    }
-    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
-        return Err("Longitude must be between -180 and 180".to_owned());
-    }
-    Ok((lat, lon))
+/// Builds the browser map-search URL for a typed place query (#55).
+/// The URL is handed to the OS browser via `cx.open_url`; Lumos itself
+/// makes no network call for this.
+#[must_use]
+pub fn build_place_search_url(query: &str) -> Option<String> {
+    lumos_core::coordinates::build_map_search_url(query)
 }
 
 /// Validates `HH:MM` 24-hour clock strings.
@@ -1306,6 +1389,23 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    #[test]
+    fn lighting_type_builtin_display_names() {
+        // Lighting-type built-ins (#57) display by their lighting names,
+        // not their snake_case canonical keys.
+        assert_eq!(format_profile_display_name("ember"), "Ember");
+        assert_eq!(format_profile_display_name("candle"), "Candle");
+        assert_eq!(
+            format_profile_display_name("warm_incandescent"),
+            "Warm Incandescent"
+        );
+        assert_eq!(format_profile_display_name("Incandescent"), "Incandescent");
+        assert_eq!(format_profile_display_name("halogen"), "Halogen");
+        assert_eq!(format_profile_display_name("fluorescent"), "Fluorescent");
+        assert_eq!(format_profile_display_name("sunlight"), "Sunlight");
+        assert_eq!(format_profile_display_name("warm"), "Warm");
+    }
+
     fn sample_monitor(id: &str, primary: bool, ddc: bool, wmi: bool, hdr: bool) -> MonitorStatus {
         MonitorStatus {
             id: id.to_owned(),
@@ -1338,10 +1438,13 @@ mod tests {
                 target_kelvin: 3200,
             }),
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: false,
             hotkey_errors: Default::default(),
             has_manual_offset: false,
+            schedule_preview_active: false,
             monitors,
         }
     }
@@ -1620,6 +1723,84 @@ mod tests {
     }
 
     #[test]
+    fn solar_time_readout_shifts_utc_by_longitude_and_hides_without_longitude() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        // Mean solar time = UTC + longitude * 240 s (4 min per degree).
+        assert_eq!(
+            format_solar_time_at(now, Some(0.0)),
+            Some("12:00".to_owned())
+        );
+        assert_eq!(
+            format_solar_time_at(now, Some(15.0)),
+            Some("13:00".to_owned())
+        );
+        assert_eq!(
+            format_solar_time_at(now, Some(-74.006)),
+            Some("07:03".to_owned())
+        );
+        assert_eq!(
+            format_solar_time_at(now, Some(180.0)),
+            Some("00:00".to_owned())
+        );
+        assert_eq!(format_solar_time_at(now, None), None);
+        assert_eq!(format_solar_time_at(now, Some(f64::NAN)), None);
+    }
+
+    #[test]
+    fn timed_profile_status_and_parser_behave() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut status = sample_status(vec![], now);
+
+        // Quick chips + custom input share one parser with the core bounds.
+        assert_eq!(parse_timed_minutes("30"), Ok(30));
+        assert_eq!(parse_timed_minutes(" 150 "), Ok(150));
+        assert!(parse_timed_minutes("0").is_err());
+        assert!(parse_timed_minutes("1441").is_err());
+        assert!(parse_timed_minutes("abc").is_err());
+        assert!(parse_timed_minutes("").is_err());
+        assert_eq!(TIMED_PROFILE_QUICK_MINUTES, [30, 60, 150]);
+
+        // Unsuffixed timed source: pill shows remaining, chip label too.
+        status.active_source = OverrideSource::TimedProfile {
+            name: "movie".to_string(),
+        };
+        status.timed_profile_name = Some("movie".to_string());
+        status.timed_profile_remaining_secs = Some(5400);
+        assert_eq!(
+            format_status_pill(&status),
+            (
+                "Timed • Movie • 1h 30m left".to_owned(),
+                StatusTone::Override
+            )
+        );
+        assert_eq!(
+            timed_profile_label(&status),
+            Some("Movie timed • 1h 30m left".to_owned())
+        );
+        assert_eq!(active_profile_name(&status), None);
+
+        // Masked by Pause: pill stays Paused, but the countdown survives.
+        status.active_source = OverrideSource::ManualPause;
+        status.pause_remaining_secs = Some(300);
+        assert_eq!(format_status_pill(&status).1, StatusTone::Paused);
+        assert_eq!(
+            timed_profile_label(&status),
+            Some("Movie timed • 1h 30m left".to_owned())
+        );
+        status.pause_remaining_secs = None;
+
+        // Remaining without a name (older daemon) still reads generically.
+        status.timed_profile_name = None;
+        assert_eq!(
+            timed_profile_label(&status),
+            Some("Timed profile • 1h 30m left".to_owned())
+        );
+        status.timed_profile_remaining_secs = None;
+        assert_eq!(timed_profile_label(&status), None);
+    }
+
+    #[test]
     fn settings_validation_and_app_rules_normalize_cleanly() {
         assert_eq!(
             parse_coordinates("14.5995", "120.9842"),
@@ -1644,6 +1825,24 @@ mod tests {
         assert_eq!(rules[0].action, AppRuleAction::Profile);
         assert_eq!(rules[0].profile_name.as_deref(), Some("neutral"));
         assert!(remove_app_rule(&rules, "photoshop.exe").is_empty());
+    }
+
+    #[test]
+    fn friendly_coordinate_entry_delegates_to_core_parser() {
+        // Suffixed/degree forms accepted through the UI seam (#55).
+        assert_eq!(
+            parse_coordinates("41.25°N", "120.9762°W"),
+            Ok((41.25, -120.9762))
+        );
+        assert_eq!(parse_latitude_field(" 33.86°S "), Ok(-33.86));
+        assert_eq!(parse_longitude_field("151.21°E"), Ok(151.21));
+        assert!(parse_latitude_field("95").is_err());
+        assert!(parse_longitude_field("-180.5").is_err());
+        assert_eq!(
+            build_place_search_url("Paris"),
+            Some("https://www.openstreetmap.org/search?query=Paris".to_owned())
+        );
+        assert_eq!(build_place_search_url("  "), None);
     }
 
     #[test]

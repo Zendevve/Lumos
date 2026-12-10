@@ -19,7 +19,7 @@ use lumos_core::config::{
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, IPC_PIPE_NAME, LumosCommand,
     MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode, RPC_INVALID_PARAMS, RpcError,
-    SetOverrideParams, SetPauseParams, UpdateConfigParams,
+    SetOverrideParams, SetPauseParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -76,9 +76,18 @@ pub(crate) enum CliAction {
         #[arg(long)]
         json: bool,
     },
-    /// Apply a configured or built-in preset profile (e.g. reading, darkroom, movie, neutral).
+    /// Apply a configured or built-in preset profile (e.g. reading, darkroom, movie, neutral; lighting presets include ember, candle, and sunlight).
+    /// With `--minutes`, the profile expires back to the scheduled curve after that many minutes.
     Profile {
         name: String,
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u32).range(
+                i64::from(lumos_core::state::TIMED_PROFILE_MIN_MINUTES)
+                    ..=i64::from(lumos_core::state::TIMED_PROFILE_MAX_MINUTES)
+            )
+        )]
+        minutes: Option<u32>,
         #[arg(long)]
         json: bool,
     },
@@ -362,6 +371,20 @@ pub(crate) fn resolve_ipc_pipe_name_from(env_val: Option<&OsStr>) -> String {
         .map_or_else(|| IPC_PIPE_NAME.to_string(), ToOwned::to_owned)
 }
 
+/// Maps `profile <name> [--minutes <n>]` to its IPC command (#58): timed
+/// activation when minutes are given, plain apply otherwise.
+fn profile_command(name: &str, minutes: Option<u32>) -> LumosCommand {
+    match minutes {
+        Some(m) => LumosCommand::SetTimedProfile(SetTimedProfileParams {
+            name: name.to_owned(),
+            minutes: m,
+        }),
+        None => LumosCommand::ApplyProfile(ApplyProfileParams {
+            name: name.to_owned(),
+        }),
+    }
+}
+
 pub(crate) fn resolve_ipc_pipe_name() -> String {
     resolve_ipc_pipe_name_from(std::env::var_os(IPC_PIPE_ENV_VAR).as_deref())
 }
@@ -417,11 +440,11 @@ pub(crate) fn handle_cli(action: CliAction) -> ExitCode {
                 false,
             )
         }
-        CliAction::Profile { name, json } => run_status_cmd(
-            LumosCommand::ApplyProfile(ApplyProfileParams { name }),
+        CliAction::Profile {
+            name,
+            minutes,
             json,
-            false,
-        ),
+        } => run_status_cmd(profile_command(&name, minutes), json, false),
         CliAction::Shutdown { json } => run_status_cmd(LumosCommand::Shutdown, json, true),
     }
 }
@@ -578,7 +601,11 @@ struct ProfileCatalogEntry {
 
 fn extract_active_manual_profile(status: Option<&DaemonStatus>) -> Option<String> {
     match &status?.active_source {
-        OverrideSource::ManualProfile { name } if !name.is_empty() => Some(name.clone()),
+        OverrideSource::ManualProfile { name } | OverrideSource::TimedProfile { name }
+            if !name.is_empty() =>
+        {
+            Some(name.clone())
+        }
         _ => None,
     }
 }
@@ -2393,6 +2420,23 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn profile_command_maps_minutes_to_timed_and_none_to_apply() {
+        assert_eq!(
+            profile_command("movie", Some(150)),
+            LumosCommand::SetTimedProfile(SetTimedProfileParams {
+                name: "movie".to_string(),
+                minutes: 150,
+            })
+        );
+        assert_eq!(
+            profile_command("warm", None),
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "warm".to_string(),
+            })
+        );
+    }
+
     fn plan_test_monitor(hdr_active: bool) -> MonitorStatus {
         MonitorStatus {
             id: "HDR_1".to_string(),
@@ -2498,10 +2542,13 @@ mod tests {
             solar_phase: lumos_core::schedule::SolarPhase::Day,
             next_event: None,
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: true,
             hotkey_errors: Default::default(),
             has_manual_offset: false,
+            schedule_preview_active: false,
             monitors: vec![mon],
         };
         let mut cfg = plan_test_config(CustomTintConfig {

@@ -7,6 +7,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _, TitleBar,
@@ -21,6 +22,8 @@ use gpui_kit::gpui::{
     size,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
+use lumos_core::config_intent::{SchedulePreset, build_schedule_preset_patch};
+use lumos_core::coordinates::build_map_search_url;
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
 use lumos_core::state::OverrideSource;
@@ -41,18 +44,22 @@ use crate::logic::{
     StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, dashboard_tab_crossfade_duration,
     dashboard_window_fade_in_duration, format_solar_countdown_at, format_solar_phase_label,
-    format_status_pill, is_status_paused, normalize_hhmm, parse_coordinates,
-    should_show_hdr_setup_banner,
+    format_solar_time_at, format_status_pill, is_status_paused, normalize_hhmm,
+    parse_latitude_field, parse_longitude_field, should_show_hdr_setup_banner,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
-    CurveDragTarget, CurveEditLayer, CurveHitQuery, DayNightLevels, ScheduleCurve24h,
-    ScheduleCurveDragTracker, build_day_night_levels_patch,
+    CurveDragTarget, CurveEditLayer, CurveHitQuery, DayNightLevels, PLAYBACK_STEP_INTERVAL,
+    ScheduleCurve24h, ScheduleCurveDragTracker, SchedulePreviewTracker, build_bedtime_patch,
+    build_day_night_levels_patch, build_minute_offset_patch,
     build_schedule_hardware_brightness_patch, build_transition_minutes_patch,
-    parse_day_night_levels, parse_transition_minutes, resolve_curve_drag_target,
-    sample_schedule_curve_24h,
+    build_transition_offset_patch, build_transition_seconds_patch, is_curve_click,
+    minute_of_day_from_x_frac, parse_bedtime_fields, parse_day_night_levels, parse_minute_offset,
+    parse_transition_minutes, resolve_curve_drag_target, sample_schedule_curve_24h,
+    synthetic_time_from_minute,
 };
 use crate::{icon_surface_variant, pill_button_variant, theme};
+use lumos_core::ipc::SetSchedulePreviewParams;
 
 /// Dashboard logical default dimensions (`880x580`).
 pub const DASHBOARD_LOGICAL_WIDTH: f32 = 880.0;
@@ -114,16 +121,44 @@ pub(crate) struct LumosDashboardView {
     active_tab: DashboardTab,
     curve_edit_layer: CurveEditLayer,
     curve_drag: ScheduleCurveDragTracker,
+    /// Transient time-of-day preview / compressed playback state (#59).
+    /// Pure UI state: the daemon holds the synthetic-time application.
+    curve_preview: SchedulePreviewTracker,
+    /// Curve pointer-down position, for click-vs-drive classification on
+    /// pointer-up (#59): a near-stationary release is a click (preview
+    /// toggle), real travel commits the drag edit on release as before.
+    curve_pointer_down: Option<(f32, f32)>,
+    /// Bumped on every preview/playback start and exit so stale playback
+    /// timer firings from a superseded run never apply (#59).
+    playback_generation: u64,
     pub(crate) displays: DisplaysTabState,
     hotkeys_tab: HotkeysTabState,
     local_feedback: Option<(String, bool)>,
+    /// Per-field coordinate parse errors (#55), shown inline under the
+    /// lat/lon fields and cleared on the next successful apply.
+    lat_error: Option<String>,
+    lon_error: Option<String>,
     seen_saved_revision: u64,
 
     lat_input: Entity<InputState>,
     lon_input: Entity<InputState>,
+    place_input: Entity<InputState>,
     sunrise_input: Entity<InputState>,
     sunset_input: Entity<InputState>,
     transition_input: Entity<InputState>,
+    transition_offset_slider: Entity<SliderState>,
+    /// True between a slider `Change` and its `Release`; defers external
+    /// hydration sync so a saved-config broadcast cannot snap the thumb
+    /// mid-drag (same guard pattern as the Flyout sliders).
+    transition_offset_dragging: bool,
+    /// Instant until which external hydration of the offset slider is
+    /// suppressed after a release, covering the daemon round-trip window
+    /// where the pre-change config could otherwise snap the thumb back.
+    transition_offset_sync_suppressed_until: Option<Instant>,
+    minute_offset_input: Entity<InputState>,
+    wake_time_input: Entity<InputState>,
+    sleep_hours_input: Entity<InputState>,
+    bedtime_kelvin_input: Entity<InputState>,
     day_kelvin_input: Entity<InputState>,
     night_kelvin_input: Entity<InputState>,
     day_brightness_input: Entity<InputState>,
@@ -174,11 +209,27 @@ impl LumosDashboardView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let lat_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 14.5995"));
-        let lon_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 120.9842"));
+        let lat_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 14.5995 or 14.5995°N"));
+        let lon_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 120.9842 or 120.9842°E"));
+        let place_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Paris"));
         let sunrise_input = cx.new(|cx| InputState::new(window, cx).placeholder("06:30"));
         let sunset_input = cx.new(|cx| InputState::new(window, cx).placeholder("18:00"));
         let transition_input = cx.new(|cx| InputState::new(window, cx).placeholder("45"));
+        let transition_offset_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.05)
+                .default_value(0.5)
+        });
+        let minute_offset_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let wake_time_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("07:00 (blank = off)"));
+        let sleep_hours_input = cx.new(|cx| InputState::new(window, cx).placeholder("8"));
+        let bedtime_kelvin_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("blank = night - 400K"));
         let day_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("6500"));
         let night_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("3400"));
         let day_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("80"));
@@ -199,6 +250,16 @@ impl LumosDashboardView {
                 },
             ));
         }
+
+        subscriptions.push(cx.subscribe_in(
+            &place_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.on_place_search(cx);
+                }
+            },
+        ));
 
         for manual_input in [&sunrise_input, &sunset_input] {
             subscriptions.push(cx.subscribe_in(
@@ -221,6 +282,45 @@ impl LumosDashboardView {
                 }
             },
         ));
+
+        subscriptions.push(cx.subscribe_in(
+            &transition_offset_slider,
+            window,
+            |this, _, event: &SliderEvent, _window, cx| match event {
+                SliderEvent::Change(_) => {
+                    this.transition_offset_dragging = true;
+                }
+                SliderEvent::Release(val) => {
+                    let offset = val.start();
+                    this.transition_offset_dragging = false;
+                    this.transition_offset_sync_suppressed_until =
+                        Some(Instant::now() + Duration::from_secs(2));
+                    this.apply_transition_offset_value(offset, cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &minute_offset_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.on_apply_minute_offset(window, cx);
+                }
+            },
+        ));
+
+        for bedtime_input in [&wake_time_input, &sleep_hours_input, &bedtime_kelvin_input] {
+            subscriptions.push(cx.subscribe_in(
+                bedtime_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.on_apply_bedtime(window, cx);
+                    }
+                },
+            ));
+        }
 
         for levels_input in [
             &day_kelvin_input,
@@ -251,7 +351,14 @@ impl LumosDashboardView {
         }));
 
         let shared_close = shared.clone();
+        let view_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
+            // Closing the Dashboard exits any preview/playback first (#59)
+            // so the daemon restores the live target instead of stranding
+            // a synthetic-time display state.
+            let _ = view_close.update(cx, |view, cx| {
+                view.exit_curve_preview(cx);
+            });
             shared_close.update(cx, |state, cx| {
                 state.on_dashboard_closed(cx);
             });
@@ -290,15 +397,28 @@ impl LumosDashboardView {
             active_tab: initial_tab,
             curve_edit_layer: CurveEditLayer::Temperature,
             curve_drag: ScheduleCurveDragTracker::new(),
+            curve_preview: SchedulePreviewTracker::new(),
+            curve_pointer_down: None,
+            playback_generation: 0,
             displays: DisplaysTabState::new(),
             hotkeys_tab: HotkeysTabState::new(),
             local_feedback: None,
+            lat_error: None,
+            lon_error: None,
             seen_saved_revision: initial_saved_rev,
             lat_input,
             lon_input,
+            place_input,
             sunrise_input,
             sunset_input,
             transition_input,
+            transition_offset_slider,
+            transition_offset_dragging: false,
+            transition_offset_sync_suppressed_until: None,
+            minute_offset_input,
+            wake_time_input,
+            sleep_hours_input,
+            bedtime_kelvin_input,
             day_kelvin_input,
             night_kelvin_input,
             day_brightness_input,
@@ -373,6 +493,12 @@ impl LumosDashboardView {
             }
         }
 
+        // Daemon preview authority: an inactive report force-exits a
+        // locally-active tracker/playback (externally cleared preview).
+        if let Some(st) = &st {
+            self.sync_curve_preview_with_daemon(st.schedule_preview_active);
+        }
+
         if let Some(cfg) = &cfg {
             self.profiles.reconcile_with_config(cfg);
             let any_focused = self.any_schedule_input_focused(window, cx)
@@ -391,9 +517,14 @@ impl LumosDashboardView {
         [
             &self.lat_input,
             &self.lon_input,
+            &self.place_input,
             &self.sunrise_input,
             &self.sunset_input,
             &self.transition_input,
+            &self.minute_offset_input,
+            &self.wake_time_input,
+            &self.sleep_hours_input,
+            &self.bedtime_kelvin_input,
             &self.day_kelvin_input,
             &self.night_kelvin_input,
             &self.day_brightness_input,
@@ -416,7 +547,19 @@ impl LumosDashboardView {
             .unwrap_or_default();
         let sunrise_text = config.schedule.manual_sunrise.clone();
         let sunset_text = config.schedule.manual_sunset.clone();
-        let transition_text = config.schedule.transition_minutes.to_string();
+        // Hydrate the legacy minutes field from the resolved duration:
+        // when `transition_seconds` is present it wins, so show its
+        // rounded minute equivalent instead of the stale minutes value
+        // (applying minutes still clears the seconds override).
+        let transition_text = config.schedule.resolved_transition_minutes().to_string();
+        let minute_offset_text = config.schedule.minute_offset.to_string();
+        let wake_time_text = config.schedule.wake_time.clone().unwrap_or_default();
+        let sleep_hours_text = format!("{}", config.schedule.sleep_hours);
+        let bedtime_kelvin_text = config
+            .schedule
+            .bedtime_kelvin
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         let day_kelvin_text = config.schedule.day_kelvin.to_string();
         let night_kelvin_text = config.schedule.night_kelvin.to_string();
         let day_brightness_text = config.schedule.day_brightness.to_string();
@@ -432,6 +575,22 @@ impl LumosDashboardView {
             .update(cx, |s, cx| s.set_value(sunset_text, window, cx));
         self.transition_input
             .update(cx, |s, cx| s.set_value(transition_text, window, cx));
+        self.minute_offset_input
+            .update(cx, |s, cx| s.set_value(minute_offset_text, window, cx));
+        self.wake_time_input
+            .update(cx, |s, cx| s.set_value(wake_time_text, window, cx));
+        self.sleep_hours_input
+            .update(cx, |s, cx| s.set_value(sleep_hours_text, window, cx));
+        self.bedtime_kelvin_input
+            .update(cx, |s, cx| s.set_value(bedtime_kelvin_text, window, cx));
+        let sync_suppressed = self
+            .transition_offset_sync_suppressed_until
+            .is_some_and(|until| Instant::now() < until);
+        if !self.transition_offset_dragging && !sync_suppressed {
+            let offset = config.schedule.resolved_transition_offset() as f32;
+            self.transition_offset_slider
+                .update(cx, |s, cx| s.set_value(offset, window, cx));
+        }
         self.day_kelvin_input
             .update(cx, |s, cx| s.set_value(day_kelvin_text, window, cx));
         self.night_kelvin_input
@@ -443,6 +602,10 @@ impl LumosDashboardView {
     }
 
     fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
+        // Tab switch exits any curve preview/playback, restoring first (#59).
+        if tab != DashboardTab::Schedule {
+            self.exit_curve_preview(cx);
+        }
         if tab != DashboardTab::HotkeysAndSystem {
             self.hotkeys_tab.cancel_capture();
             self.hotkeys_tab.disarm_reset_all();
@@ -459,6 +622,10 @@ impl LumosDashboardView {
     }
 
     pub(crate) fn send_config_patch(&mut self, patch: serde_json::Value, cx: &mut Context<Self>) {
+        // Any config edit exits a transient preview first (#59, spec:
+        // "exits on ... edit"): clear lands ahead of the patch in the FIFO
+        // IPC bridge, and the daemon also clears on UpdateConfig itself.
+        self.exit_curve_preview(cx);
         self.local_feedback = None;
         self.shared.update(cx, |s, _| {
             s.settings_feedback = None;
@@ -540,22 +707,65 @@ impl LumosDashboardView {
         self.send_config_patch(build_schedule_mode_patch(mode), cx);
     }
 
+    /// Applies a named schedule preset bundle (#57) through the existing
+    /// schedule patch path. Classic returns to Solar at 6500/3400K, so
+    /// Working-late is visibly reversible from this tab.
+    fn on_schedule_preset(&mut self, preset: SchedulePreset, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                preset.apply_to(&mut cfg.schedule);
+            }
+        });
+        self.send_config_patch(build_schedule_preset_patch(preset), cx);
+    }
+
     fn on_apply_solar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let lat = self.lat_input.read(cx).value();
         let lon = self.lon_input.read(cx).value();
-        match parse_coordinates(&lat, &lon) {
-            Ok((lat_val, lon_val)) => {
-                self.shared.update(cx, |s, _| {
-                    if let Some(cfg) = s.config.as_mut() {
-                        cfg.schedule.mode = ScheduleMode::Solar;
-                        cfg.schedule.latitude = Some(lat_val);
-                        cfg.schedule.longitude = Some(lon_val);
-                    }
-                });
-                self.send_config_patch(build_coordinates_patch(lat_val, lon_val), cx);
+        // Parse each field independently so errors attach to the offending
+        // field (#55 inline errors). Any failure aborts before the config
+        // patch is sent — no config write on invalid input.
+        let lat_val = match parse_latitude_field(&lat) {
+            Ok(v) => {
+                self.lat_error = None;
+                v
             }
             Err(err) => {
-                self.local_feedback = Some((err, true));
+                self.lat_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let lon_val = match parse_longitude_field(&lon) {
+            Ok(v) => {
+                self.lon_error = None;
+                v
+            }
+            Err(err) => {
+                self.lon_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.mode = ScheduleMode::Solar;
+                cfg.schedule.latitude = Some(lat_val);
+                cfg.schedule.longitude = Some(lon_val);
+            }
+        });
+        self.send_config_patch(build_coordinates_patch(lat_val, lon_val), cx);
+    }
+
+    /// Opens the OS browser on a map search for the typed place query (#55).
+    /// `cx.open_url` spawns the platform handler (ShellExecute) on a
+    /// background executor; Lumos itself makes no network call.
+    fn on_place_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.place_input.read(cx).value();
+        match build_map_search_url(&query) {
+            Some(url) => cx.open_url(&url),
+            None => {
+                self.local_feedback = Some(("Type a place to search, e.g. Paris".to_owned(), true));
                 cx.notify();
             }
         }
@@ -605,9 +815,80 @@ impl LumosDashboardView {
         self.shared.update(cx, |s, _| {
             if let Some(cfg) = s.config.as_mut() {
                 cfg.schedule.transition_minutes = minutes;
+                // Mirrors the patch: legacy minutes win again.
+                cfg.schedule.transition_seconds = None;
             }
         });
         self.send_config_patch(build_transition_minutes_patch(minutes), cx);
+    }
+
+    fn apply_transition_seconds_value(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.transition_seconds = Some(seconds);
+            }
+        });
+        self.send_config_patch(build_transition_seconds_patch(seconds), cx);
+    }
+
+    fn apply_transition_offset_value(&mut self, offset: f32, cx: &mut Context<Self>) {
+        let offset = f64::from(offset.clamp(0.0, 1.0));
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.transition_offset = offset;
+            }
+        });
+        self.send_config_patch(build_transition_offset_patch(offset), cx);
+    }
+
+    fn on_apply_minute_offset(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.minute_offset_input.read(cx).value();
+        match parse_minute_offset(&raw) {
+            Ok(minutes) => self.apply_minute_offset_value(minutes, cx),
+            Err(err) => {
+                self.local_feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_minute_offset_value(&mut self, minutes: i32, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.minute_offset = minutes;
+            }
+        });
+        self.send_config_patch(build_minute_offset_patch(minutes), cx);
+    }
+
+    fn on_apply_bedtime(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let fields = parse_bedtime_fields(
+            &self.wake_time_input.read(cx).value(),
+            &self.sleep_hours_input.read(cx).value(),
+            &self.bedtime_kelvin_input.read(cx).value(),
+        );
+        match fields {
+            Ok(fields) => self.apply_bedtime_fields(fields, cx),
+            Err(err) => {
+                self.local_feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_bedtime_fields(
+        &mut self,
+        fields: crate::schedule_curve::BedtimeFields,
+        cx: &mut Context<Self>,
+    ) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.wake_time = fields.wake_time.clone();
+                cfg.schedule.sleep_hours = fields.sleep_hours;
+                cfg.schedule.bedtime_kelvin = fields.bedtime_kelvin;
+            }
+        });
+        self.send_config_patch(build_bedtime_patch(&fields), cx);
     }
 
     fn on_apply_day_night_levels(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -645,6 +926,132 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_schedule_hardware_brightness_patch(checked), cx);
+    }
+
+    /// Sends the tracker decision to the daemon: apply the synthetic-time
+    /// preview at `at`, or restore by clearing it (#59).
+    fn apply_curve_preview_at(&mut self, at: chrono::DateTime<Utc>, cx: &mut Context<Self>) {
+        self.shared
+            .read(cx)
+            .send_ipc(UiCommand::SetSchedulePreview(SetSchedulePreviewParams {
+                at,
+            }));
+    }
+
+    fn clear_curve_preview_at_daemon(&mut self, cx: &mut Context<Self>) {
+        self.shared
+            .read(cx)
+            .send_ipc(UiCommand::ClearSchedulePreview);
+    }
+
+    /// Exits the curve preview/playback (if any): bumps the playback
+    /// generation so pending timer steps die, then tells the daemon to
+    /// restore the pre-preview target. Safe to call when idle — the daemon
+    /// clear is idempotent, but we still send it when transitioning out.
+    fn exit_curve_preview(&mut self, cx: &mut Context<Self>) {
+        if self.curve_preview.exit_preview() {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+            self.clear_curve_preview_at_daemon(cx);
+        }
+    }
+
+    /// Force-exits the local tracker when the daemon reports its preview
+    /// inactive (cleared externally): badge off and the playback
+    /// generation bumped so pending timer steps die — but no clear is
+    /// re-sent, the daemon is already inactive.
+    fn sync_curve_preview_with_daemon(&mut self, daemon_active: bool) {
+        if self.curve_preview.sync_daemon_preview(daemon_active) {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+        }
+    }
+
+    /// Toggles the clicked-minute preview (#59). A click while playing
+    /// interrupts playback and restores (tracker semantics); the applied
+    /// synthetic time anchors at the sampled local midnight.
+    fn toggle_curve_preview(&mut self, minute: f32, cx: &mut Context<Self>) {
+        let base_schedule = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.schedule.clone())
+            .unwrap_or_default();
+        let utc_offset = lumos_win32::local_utc_offset_seconds();
+        let curve = sample_schedule_curve_24h(&base_schedule, Utc::now(), utc_offset, 60);
+        let at = synthetic_time_from_minute(curve.local_midnight_utc, minute);
+        if self.curve_preview.toggle_preview(at, minute) {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+            self.apply_curve_preview_at(at, cx);
+        } else {
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+            self.clear_curve_preview_at_daemon(cx);
+        }
+        cx.notify();
+    }
+
+    /// Starts compressed 24-hour playback (#59) or stops it when already
+    /// playing. Each `cx.spawn` timer firing re-validates the generation so
+    /// an interrupted run's in-flight steps never apply.
+    fn toggle_curve_playback(&mut self, cx: &mut Context<Self>) {
+        if self.curve_preview.is_playing() {
+            self.exit_curve_preview(cx);
+            cx.notify();
+            return;
+        }
+        let base_schedule = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.schedule.clone())
+            .unwrap_or_default();
+        let utc_offset = lumos_win32::local_utc_offset_seconds();
+        let curve = sample_schedule_curve_24h(&base_schedule, Utc::now(), utc_offset, 60);
+        let first = self.curve_preview.start_playback(curve.local_midnight_utc);
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        let generation = self.playback_generation;
+        self.apply_curve_preview_at(first, cx);
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PLAYBACK_STEP_INTERVAL).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        // Tracker-active check before every step send: a
+                        // daemon-side clear syncs into the tracker (see
+                        // `sync_curve_preview_with_daemon`), and a dead
+                        // tracker must never resurrect the preview.
+                        if this.playback_generation != generation
+                            || !this.curve_preview.is_active()
+                            || !this.curve_preview.is_playing()
+                        {
+                            return false;
+                        }
+                        match this.curve_preview.advance_playback() {
+                            Some(at) => {
+                                this.apply_curve_preview_at(at, cx);
+                                cx.notify();
+                                true
+                            }
+                            None => {
+                                // Final step reached: playback finished, the
+                                // daemon preview is already on the last step;
+                                // restore the live target now.
+                                this.playback_generation = this.playback_generation.wrapping_add(1);
+                                this.clear_curve_preview_at_daemon(cx);
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn begin_curve_drag(&mut self, target: CurveDragTarget, y_frac: f32, cx: &mut Context<Self>) {
@@ -746,6 +1153,9 @@ impl LumosDashboardView {
             },
             |s| format_solar_countdown_at(s.next_event.as_ref(), mode, Utc::now()),
         );
+        // Mean solar time from longitude (#59): shown only when known.
+        let solar_time =
+            config.and_then(|c| format_solar_time_at(Utc::now(), c.schedule.longitude));
 
         let (retry_style, retry_border) = icon_surface_variant(false, cx);
         let (pause_style, pause_border) = icon_surface_variant(paused, cx);
@@ -843,7 +1253,15 @@ impl LumosDashboardView {
                                             .text_color(theme::text_muted())
                                             .truncate()
                                             .child(format!("• {countdown}")),
-                                    ),
+                                    )
+                                    .when_some(solar_time.as_ref(), |this, solar| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(format!("• Solar {solar}")),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -1103,9 +1521,18 @@ impl LumosDashboardView {
         let (static_style, static_border) =
             pill_button_variant(schedule_mode == ScheduleMode::Static, None, cx);
         let (apply_style, apply_border) = icon_surface_variant(false, cx);
+        let (search_style, search_border) = icon_surface_variant(false, cx);
         let (apply_manual_style, apply_manual_border) = icon_surface_variant(false, cx);
         let (apply_trans_style, apply_trans_border) = icon_surface_variant(false, cx);
         let (apply_levels_style, apply_levels_border) = icon_surface_variant(false, cx);
+
+        let (play_style, play_border) = pill_button_variant(
+            self.curve_preview.is_playing(),
+            Some(theme::accent_cool()),
+            cx,
+        );
+        let preview_badge = self.curve_preview.badge_label();
+        let playback_playing = self.curve_preview.is_playing();
 
         let active_drag = self.curve_drag.active_preview();
         let drag_caption = match active_drag {
@@ -1118,9 +1545,15 @@ impl LumosDashboardView {
                     unit
                 )
             }
-            None => "Drag Day or Night handles vertically to adjust Color Temperature & Brightness (commits on release)".to_owned(),
+            None => "Drag Day or Night handles vertically to adjust Color Temperature & Brightness (commits on release) · Click the curve to preview that time of day".to_owned(),
         };
 
+        let resolved_seconds = preview_schedule.resolved_transition_seconds();
+        let ramp_label = if resolved_seconds >= 60 {
+            format!("{}m ramp", resolved_seconds / 60)
+        } else {
+            format!("{resolved_seconds}s ramp")
+        };
         let solar_summary = match preview_schedule.mode {
             ScheduleMode::Static => "Static 24/7 Target".to_owned(),
             _ => match (&curve.sunrise_label, &curve.sunset_label) {
@@ -1130,15 +1563,11 @@ impl LumosDashboardView {
                     } else {
                         ""
                     };
-                    format!(
-                        "Sunrise {sr} • Sunset {ss}{fb} • {}m ramp",
-                        preview_schedule.transition_minutes
-                    )
+                    format!("Sunrise {sr} • Sunset {ss}{fb} • {ramp_label}")
                 }
                 _ => format!(
-                    "{} • {}m ramp",
-                    format_solar_phase_label(curve.now_phase),
-                    preview_schedule.transition_minutes
+                    "{} • {ramp_label}",
+                    format_solar_phase_label(curve.now_phase)
                 ),
             },
         };
@@ -1166,6 +1595,29 @@ impl LumosDashboardView {
                     }))
             })
             .collect();
+
+        let fast_transition_chips: Vec<_> = [(20u32, "Fast 20s"), (5, "Very fast 5s")]
+            .into_iter()
+            .map(|(secs, label)| {
+                let selected = base_schedule.resolved_transition_seconds() == secs;
+                let (st, bd) = pill_button_variant(selected, None, cx);
+                Button::new(("trans-fast-preset", secs as usize))
+                    .compact()
+                    .xsmall()
+                    .custom(st)
+                    .border_1()
+                    .border_color(bd)
+                    .label(label)
+                    .disabled(config.is_none())
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.apply_transition_seconds_value(secs, cx);
+                    }))
+            })
+            .collect();
+
+        let (apply_minute_offset_style, apply_minute_offset_border) =
+            icon_surface_variant(false, cx);
+        let (apply_bedtime_style, apply_bedtime_border) = icon_surface_variant(false, cx);
 
         div()
             .flex()
@@ -1231,6 +1683,39 @@ impl LumosDashboardView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .when_some(preview_badge.as_ref(), |this, badge| {
+                                        this.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::accent_warm())
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::accent_warm())
+                                                .child(SharedString::from(badge.clone())),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("curve-playback")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(play_style)
+                                            .border_1()
+                                            .border_color(play_border)
+                                            .icon(if playback_playing {
+                                                IconName::Pause
+                                            } else {
+                                                IconName::Play
+                                            })
+                                            .label(if playback_playing { "Stop" } else { "Play" })
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.toggle_curve_playback(cx);
+                                            })),
+                                    )
                                     .child(
                                         Button::new("curve-layer-temp")
                                             .compact()
@@ -1431,19 +1916,23 @@ impl LumosDashboardView {
                             .child(labeled_input_field(
                                 "Day Kelvin (1000–10000)",
                                 &self.day_kelvin_input,
+                                None,
                             ))
                             .child(labeled_input_field(
                                 "Day Brightness (10–100)",
                                 &self.day_brightness_input,
+                                None,
                             ))
                             .when(preview_schedule.mode != ScheduleMode::Static, |this| {
                                 this.child(labeled_input_field(
                                     "Night Kelvin (1000–10000)",
                                     &self.night_kelvin_input,
+                                    None,
                                 ))
                                 .child(labeled_input_field(
                                     "Night Brightness (10–100)",
                                     &self.night_brightness_input,
+                                    None,
                                 ))
                             })
                             .child(
@@ -1534,22 +2023,63 @@ impl LumosDashboardView {
                         this.child(
                             div()
                                 .flex()
-                                .items_end()
-                                .gap(px(8.0))
-                                .child(labeled_input_field("Latitude (-90..90)", &self.lat_input))
-                                .child(labeled_input_field("Longitude (-180..180)", &self.lon_input))
+                                .flex_col()
+                                .gap(px(6.0))
                                 .child(
-                                    Button::new("dash-apply-solar")
-                                        .compact()
-                                        .small()
-                                        .custom(apply_style)
-                                        .border_1()
-                                        .border_color(apply_border)
-                                        .label("Apply Coordinates")
-                                        .disabled(config.is_none())
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.on_apply_solar(window, cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(8.0))
+                                        .child(labeled_input_field(
+                                            "Latitude (-90..90)",
+                                            &self.lat_input,
+                                            self.lat_error.as_deref(),
+                                        ))
+                                        .child(labeled_input_field(
+                                            "Longitude (-180..180)",
+                                            &self.lon_input,
+                                            self.lon_error.as_deref(),
+                                        ))
+                                        .child(
+                                            Button::new("dash-apply-solar")
+                                                .compact()
+                                                .small()
+                                                .custom(apply_style)
+                                                .border_1()
+                                                .border_color(apply_border)
+                                                .label("Apply Coordinates")
+                                                .disabled(config.is_none())
+                                                .on_click(cx.listener(
+                                                    |this, _ev, window, cx| {
+                                                        this.on_apply_solar(window, cx);
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(8.0))
+                                        .child(labeled_input_field(
+                                            "Find your place (opens browser)",
+                                            &self.place_input,
+                                            None,
+                                        ))
+                                        .child(
+                                            Button::new("dash-place-search")
+                                                .compact()
+                                                .small()
+                                                .custom(search_style)
+                                                .border_1()
+                                                .border_color(search_border)
+                                                .label("Search Maps")
+                                                .on_click(cx.listener(
+                                                    |this, _ev, _window, cx| {
+                                                        this.on_place_search(cx);
+                                                    },
+                                                )),
+                                        ),
                                 ),
                         )
                         .when(
@@ -1570,8 +2100,8 @@ impl LumosDashboardView {
                                 .flex()
                                 .items_end()
                                 .gap(px(8.0))
-                                .child(labeled_input_field("Manual Sunrise (HH:MM)", &self.sunrise_input))
-                                .child(labeled_input_field("Manual Sunset (HH:MM)", &self.sunset_input))
+                                .child(labeled_input_field("Manual Sunrise (HH:MM)", &self.sunrise_input, None))
+                                .child(labeled_input_field("Manual Sunset (HH:MM)", &self.sunset_input, None))
                                 .child(
                                     Button::new("dash-apply-manual")
                                         .compact()
@@ -1594,7 +2124,72 @@ impl LumosDashboardView {
                                 .text_color(theme::text_secondary())
                                 .child("Static mode holds your Day Color Temperature and Brightness continuously without sunrise/sunset transitions."),
                         )
-                    }),
+                    })
+                    .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Schedule Presets"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Classic restores the default Solar schedule (6500K day / 3400K night); Working-late holds Static 6500K / 80."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("dash-sched-preset-classic")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(apply_style)
+                                            .border_1()
+                                            .border_color(apply_border)
+                                            .label("Classic")
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.on_schedule_preset(
+                                                    SchedulePreset::Classic,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dash-sched-preset-working-late")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(apply_manual_style)
+                                            .border_1()
+                                            .border_color(apply_manual_border)
+                                            .label("Working-late")
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.on_schedule_preset(
+                                                    SchedulePreset::WorkingLate,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    ),
             )
             // 3. Transitions & Hardware Brightness Card
             .child(
@@ -1624,6 +2219,7 @@ impl LumosDashboardView {
                                             .child(labeled_input_field(
                                                 "Transition Minutes (0–180)",
                                                 &self.transition_input,
+                                                None,
                                             )),
                                     )
                                     .child(
@@ -1645,7 +2241,82 @@ impl LumosDashboardView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .children(quick_transition_chips),
+                                    .children(quick_transition_chips)
+                                    .children(fast_transition_chips),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child(format!(
+                                                "Transition Offset ({:.2})",
+                                                preview_schedule.resolved_transition_offset()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("0 = ends at the event, 0.5 = centred, 1 = starts at it (sunset mirrored)."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(220.0))
+                                    .child(
+                                        Slider::new(&self.transition_offset_slider)
+                                            .horizontal()
+                                            .disabled(config.is_none())
+                                            .bg(theme::accent_cool())
+                                            .text_color(theme::text_primary()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(160.0))
+                                    .child(labeled_input_field(
+                                        "Minute Offset (-180–180)",
+                                        &self.minute_offset_input,
+                                        None,
+                                    )),
+                            )
+                            .child(
+                                Button::new("dash-apply-minute-offset")
+                                    .compact()
+                                    .small()
+                                    .custom(apply_minute_offset_style)
+                                    .border_1()
+                                    .border_color(apply_minute_offset_border)
+                                    .label("Apply")
+                                    .disabled(config.is_none())
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.on_apply_minute_offset(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Shifts every schedule event by this many minutes."),
                             ),
                     )
                     .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
@@ -1686,6 +2357,74 @@ impl LumosDashboardView {
                             ),
                     ),
             )
+            // 4. Bedtime (wake-anchored) Card (#54; Solar/Manual only,
+            // hidden in Static where the evaluator ignores it by design)
+            .when(schedule_mode != ScheduleMode::Static, |this| {
+                this.child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Bedtime (wake-anchored)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Optional extra-warm segment: ramps to Bedtime Kelvin over the transition duration ending at sleep start (wake − sleep hours), holds through wake, then ramps back. Leave Wake Time blank to disable."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(8.0))
+                                .child(labeled_input_field(
+                                    "Wake Time (HH:MM)",
+                                    &self.wake_time_input,
+                                    None,
+                                ))
+                                .child(labeled_input_field(
+                                    "Sleep Hours (1–16)",
+                                    &self.sleep_hours_input,
+                                    None,
+                                ))
+                                .child(labeled_input_field(
+                                    "Bedtime Kelvin (1000–10000)",
+                                    &self.bedtime_kelvin_input,
+                                    None,
+                                ))
+                                .child(
+                                    Button::new("dash-apply-bedtime")
+                                        .compact()
+                                        .small()
+                                        .custom(apply_bedtime_style)
+                                        .border_1()
+                                        .border_color(apply_bedtime_border)
+                                        .label("Apply Bedtime")
+                                        .disabled(config.is_none())
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.on_apply_bedtime(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn apply_hotkey_binding_patch(
@@ -2085,9 +2824,16 @@ impl Render for LumosDashboardView {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if ev.keystroke.key == "escape" && this.curve_drag.is_active() {
-                    this.curve_drag.cancel();
-                    cx.notify();
+                if ev.keystroke.key == "escape" {
+                    if this.curve_drag.is_active() {
+                        this.curve_drag.cancel();
+                        this.curve_pointer_down = None;
+                        cx.notify();
+                    } else if this.curve_preview.on_escape() {
+                        this.playback_generation = this.playback_generation.wrapping_add(1);
+                        this.clear_curve_preview_at_daemon(cx);
+                        cx.notify();
+                    }
                 }
             }))
             .size_full()
@@ -2211,15 +2957,28 @@ impl Render for LumosDashboardView {
     }
 }
 
-fn labeled_input_field(label: &'static str, state: &Entity<InputState>) -> impl IntoElement {
-    div()
+fn labeled_input_field(
+    label: &'static str,
+    state: &Entity<InputState>,
+    error: Option<&str>,
+) -> impl IntoElement {
+    let mut field = div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(4.0))
         .child(div().text_xs().text_color(theme::text_muted()).child(label))
-        .child(Input::new(state).xsmall())
+        .child(Input::new(state).xsmall());
+    if let Some(error) = error {
+        field = field.child(
+            div()
+                .text_xs()
+                .text_color(theme::status_alert())
+                .child(SharedString::from(error.to_owned())),
+        );
+    }
+    field
 }
 
 fn level_readout_chip(
@@ -2270,6 +3029,7 @@ fn phase_band_fill(phase: SolarPhase) -> Hsla {
             a: 0.16,
         },
         SolarPhase::Static => theme::bg_elevated().opacity(0.45),
+        SolarPhase::Bedtime => theme::accent_warm().opacity(0.22),
     }
 }
 
@@ -2458,6 +3218,7 @@ fn render_schedule_curve_canvas(
                     ) {
                         cx.stop_propagation();
                         let _ = view_down.update(cx, |view, cx| {
+                            view.curve_pointer_down = Some((rel_x, rel_y));
                             view.begin_curve_drag(target, y_frac, cx);
                         });
                     }
@@ -2482,8 +3243,28 @@ fn render_schedule_curve_canvas(
                     if ev.dragging() {
                         view.update_curve_drag_y(y_frac, cx);
                     } else {
+                        // Released-move: commit only a real drag (#59). A
+                        // click-sized release is left for the MouseUp
+                        // handler below, which toggles the time-of-day
+                        // preview instead of committing an edit — committing
+                        // here first would cancel the drag and lose the click.
+                        let rel_x = (ev.position.x - plot_bounds.left()).max(px(0.0));
+                        let is_click = view.curve_pointer_down.is_some_and(|(dx, dy)| {
+                            is_curve_click(
+                                dx,
+                                dy,
+                                f32::from(rel_x),
+                                f32::from(ev.position.y - plot_bounds.top()).clamp(0.0, plot_h_f),
+                            )
+                        });
                         view.update_curve_drag_y(y_frac, cx);
+                        if is_click {
+                            // Leave the drag active for MouseUp to resolve
+                            // as a preview toggle; still swallow the event.
+                            return;
+                        }
                         view.commit_curve_drag(cx);
+                        view.curve_pointer_down = None;
                     }
                 });
             });
@@ -2499,12 +3280,26 @@ fn render_schedule_curve_canvas(
                 if !is_dragging_view {
                     return;
                 }
+                let rel_x = (f32::from(ev.position.x - plot_bounds.left())).clamp(0.0, plot_w_f);
                 let rel_y = (f32::from(ev.position.y - plot_bounds.top())).clamp(0.0, plot_h_f);
                 let y_frac = (rel_y / plot_h_f).clamp(0.0, 1.0);
                 cx.stop_propagation();
                 let _ = view_up.update(cx, |view, cx| {
                     view.update_curve_drag_y(y_frac, cx);
-                    view.commit_curve_drag(cx);
+                    let is_click = view
+                        .curve_pointer_down
+                        .is_some_and(|(dx, dy)| is_curve_click(dx, dy, rel_x, rel_y));
+                    view.curve_pointer_down = None;
+                    if is_click {
+                        // Near-stationary release: a click, not a drag edit.
+                        // Cancel the drag (no config patch) and toggle the
+                        // time-of-day preview at the clicked minute (#59).
+                        view.curve_drag.cancel();
+                        let minute = minute_of_day_from_x_frac(rel_x / plot_w_f.max(f32::EPSILON));
+                        view.toggle_curve_preview(minute, cx);
+                    } else {
+                        view.commit_curve_drag(cx);
+                    }
                 });
             });
         },

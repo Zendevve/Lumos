@@ -783,10 +783,13 @@ mod tests {
             solar_phase: SolarPhase::SunsetTransition,
             next_event: None,
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: true,
             hotkey_errors: hk_errors,
             has_manual_offset: false,
+            schedule_preview_active: false,
             monitors: vec![MonitorStatus {
                 id: "MON_A".to_string(),
                 friendly_name: "Monitor A".to_string(),

@@ -14,7 +14,8 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
     ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, IPC_PIPE_NAME, LumosCommand,
-    MonitorStatus, SetOverrideParams, SetPauseParams, UpdateConfigParams,
+    MonitorStatus, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
+    SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -40,9 +41,14 @@ pub enum UiCommand {
     SetOverride(SetOverrideParams),
     SetPause(SetPauseParams),
     ApplyProfile(ApplyProfileParams),
+    SetTimedProfile(SetTimedProfileParams),
     ReturnToAuto,
     ResetOffset,
     UpdateConfig(UpdateConfigParams),
+    /// Transient synthetic-time schedule preview (#59): gamma/software only.
+    SetSchedulePreview(SetSchedulePreviewParams),
+    /// Exit the synthetic-time preview, restoring the live target (#59).
+    ClearSchedulePreview,
     Shutdown,
     /// Request the daemon's read-only diagnostics probe report (#48).
     GetDiagnostics,
@@ -54,11 +60,11 @@ pub enum UiCommand {
 #[derive(Debug, Clone)]
 pub enum UiBridgeEvent {
     ConnectionChanged(ConnectionState),
-    Status(DaemonStatus),
-    Config(LumosConfig),
+    Status(Box<DaemonStatus>),
+    Config(Box<LumosConfig>),
     ConfigAndStatus {
-        config: LumosConfig,
-        status: DaemonStatus,
+        config: Box<LumosConfig>,
+        status: Box<DaemonStatus>,
     },
     TopologyChanged {
         monitors: Vec<MonitorStatus>,
@@ -374,12 +380,12 @@ async fn refresh_snapshot(
     let status_val = call_rpc(rpc_client, LumosCommand::GetStatus).await?;
     let status: DaemonStatus =
         serde_json::from_value(status_val).map_err(|e| format!("Invalid status payload: {e}"))?;
-    let _ = event_tx.unbounded_send(UiBridgeEvent::Status(status));
+    let _ = event_tx.unbounded_send(UiBridgeEvent::Status(Box::new(status)));
 
     let cfg_val = call_rpc(rpc_client, LumosCommand::GetConfig).await?;
     let cfg: LumosConfig =
         serde_json::from_value(cfg_val).map_err(|e| format!("Invalid config payload: {e}"))?;
-    let _ = event_tx.unbounded_send(UiBridgeEvent::Config(cfg));
+    let _ = event_tx.unbounded_send(UiBridgeEvent::Config(Box::new(cfg)));
     Ok(())
 }
 
@@ -399,6 +405,9 @@ async fn dispatch_command(
         UiCommand::ApplyProfile(params) => {
             call_status_rpc(rpc_client, LumosCommand::ApplyProfile(params), event_tx).await
         }
+        UiCommand::SetTimedProfile(params) => {
+            call_status_rpc(rpc_client, LumosCommand::SetTimedProfile(params), event_tx).await
+        }
         UiCommand::ReturnToAuto => {
             call_status_rpc(rpc_client, LumosCommand::ReturnToAuto, event_tx).await
         }
@@ -411,8 +420,8 @@ async fn dispatch_command(
                     match serde_json::from_value::<UpdateConfigOutcome>(val) {
                         Ok(outcome) => {
                             let _ = event_tx.unbounded_send(UiBridgeEvent::ConfigAndStatus {
-                                config: outcome.config,
-                                status: outcome.status,
+                                config: Box::new(outcome.config),
+                                status: Box::new(outcome.status),
                             });
                         }
                         Err(err) => {
@@ -432,6 +441,17 @@ async fn dispatch_command(
                     }
                 }
             }
+        }
+        UiCommand::SetSchedulePreview(params) => {
+            call_status_rpc(
+                rpc_client,
+                LumosCommand::SetSchedulePreview(params),
+                event_tx,
+            )
+            .await
+        }
+        UiCommand::ClearSchedulePreview => {
+            call_status_rpc(rpc_client, LumosCommand::ClearSchedulePreview, event_tx).await
         }
         UiCommand::Shutdown => Ok(()),
         UiCommand::GetDiagnostics => {
@@ -480,7 +500,7 @@ async fn call_status_rpc(
         Ok(val) => {
             let status: DaemonStatus =
                 serde_json::from_value(val).map_err(|e| format!("Invalid status payload: {e}"))?;
-            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(status));
+            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(Box::new(status)));
             Ok(())
         }
         Err(err) => {
@@ -509,7 +529,7 @@ async fn call_rpc(rpc_client: &mut PipeClient, cmd: LumosCommand) -> Result<Valu
 fn forward_daemon_event(event: DaemonEvent, event_tx: &UnboundedSender<UiBridgeEvent>) {
     match event {
         DaemonEvent::StateChanged(status) => {
-            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(status));
+            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(Box::new(status)));
         }
         DaemonEvent::TopologyChanged { monitors } => {
             let _ = event_tx.unbounded_send(UiBridgeEvent::TopologyChanged { monitors });
@@ -615,10 +635,13 @@ mod tests {
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
+                                timed_profile_name: None,
+                                timed_profile_remaining_secs: None,
                                 extended_gamma_unlocked: true,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
+                                schedule_preview_active: false,
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
                                     friendly_name: "Test Display".to_owned(),
@@ -769,10 +792,13 @@ mod tests {
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
+                                timed_profile_name: None,
+                                timed_profile_remaining_secs: None,
                                 extended_gamma_unlocked: false,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
+                                schedule_preview_active: false,
                                 monitors: vec![],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -793,10 +819,13 @@ mod tests {
                                 solar_phase: SolarPhase::Day,
                                 next_event: None,
                                 pause_remaining_secs: None,
+                                timed_profile_name: None,
+                                timed_profile_remaining_secs: None,
                                 extended_gamma_unlocked: false,
                                 hdr_profiles_installed: false,
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
+                                schedule_preview_active: false,
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),
                                     friendly_name: "Disp".to_owned(),

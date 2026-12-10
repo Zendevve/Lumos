@@ -10,13 +10,15 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{
     AppRule, AppRuleAction, BackendOverride, CustomTintConfig, HotkeysConfig, LumosConfig,
-    MonitorConfig, ProfileConfig, ScheduleMode, canonical_builtin_profile_name,
+    MonitorConfig, ProfileConfig, ScheduleConfig, ScheduleMode, canonical_builtin_profile_name,
     clamp_brightness_offset, clamp_kelvin_offset,
 };
 use crate::state::{EEPROM_MIN_DELTA_PERCENT_FLOOR, EEPROM_MIN_INTERVAL_SECS_FLOOR};
 
 /// Upper bound for `schedule.transition_minutes`.
 pub const MAX_TRANSITION_MINUTES: u32 = 180;
+/// Inclusive bound for `schedule.minute_offset`.
+pub const MAX_MINUTE_OFFSET: i32 = crate::config::MAX_MINUTE_OFFSET;
 
 fn clamp_tint_channel(val: f32) -> f32 {
     if val.is_finite() {
@@ -96,11 +98,81 @@ pub fn build_schedule_level_patch(field: ScheduleLevelField, value: u32) -> Valu
 }
 
 /// Builds a JSON Merge Patch updating `schedule.transition_minutes`.
+/// Clears any `schedule.transition_seconds` override (JSON Merge Patch
+/// `null` removes the key) so the minutes value is the resolved duration
+/// again — the legacy slider must reflect what the evaluator runs.
 #[must_use]
 pub fn build_transition_minutes_patch(minutes: u32) -> Value {
     json!({
         "schedule": {
-            "transition_minutes": minutes.min(MAX_TRANSITION_MINUTES)
+            "transition_minutes": minutes.min(MAX_TRANSITION_MINUTES),
+            "transition_seconds": Value::Null
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_seconds`
+/// (fast-transition presets; takes precedence over `transition_minutes`).
+#[must_use]
+pub fn build_transition_seconds_patch(seconds: u32) -> Value {
+    json!({
+        "schedule": {
+            "transition_seconds": seconds
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.transition_offset`,
+/// clamped to `0.0..=1.0` (non-finite values settle on the centred `0.5`).
+#[must_use]
+pub fn build_transition_offset_patch(offset: f64) -> Value {
+    let clamped = if offset.is_finite() {
+        offset.clamp(0.0, 1.0)
+    } else {
+        crate::config::DEFAULT_TRANSITION_OFFSET
+    };
+    json!({
+        "schedule": {
+            "transition_offset": clamped
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `schedule.minute_offset`, clamped
+/// to `-MAX_MINUTE_OFFSET..=MAX_MINUTE_OFFSET`.
+#[must_use]
+pub fn build_minute_offset_patch(minute_offset: i32) -> Value {
+    json!({
+        "schedule": {
+            "minute_offset": minute_offset.clamp(-MAX_MINUTE_OFFSET, MAX_MINUTE_OFFSET)
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating the Bedtime fields (#54):
+/// `wake_time` (local `HH:MM`; `None` clears it via merge-patch null, so
+/// bedtime is off and evaluation returns to parity), `sleep_hours`
+/// (clamped to `MIN_SLEEP_HOURS..=MAX_SLEEP_HOURS`, non-finite settles on
+/// the default), and `bedtime_kelvin` (`None` clears it, restoring the
+/// evaluation-time `night_kelvin - 400` resolution; `Some` clamps to
+/// `1000..=10000`).
+#[must_use]
+pub fn build_bedtime_patch(
+    wake_time: Option<&str>,
+    sleep_hours: f64,
+    bedtime_kelvin: Option<u32>,
+) -> Value {
+    use crate::config::{DEFAULT_SLEEP_HOURS, MAX_SLEEP_HOURS, MIN_SLEEP_HOURS};
+    let sleep = if sleep_hours.is_finite() {
+        sleep_hours.clamp(MIN_SLEEP_HOURS, MAX_SLEEP_HOURS)
+    } else {
+        DEFAULT_SLEEP_HOURS
+    };
+    json!({
+        "schedule": {
+            "wake_time": wake_time,
+            "sleep_hours": sleep,
+            "bedtime_kelvin": bedtime_kelvin.map(|k| k.clamp(1000, 10_000)),
         }
     })
 }
@@ -132,6 +204,93 @@ pub fn build_day_night_levels_patch(
             "night_brightness": night_brightness.clamp(10, 100),
         }
     })
+}
+
+/// Named Dashboard Schedule-tab schedule preset (#57): a bundle of
+/// [`ScheduleConfig`] fields applied in one click, not a Preset Profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulePreset {
+    /// Solar mode at day 6500K / night 3400K — and nothing else:
+    /// brightness, transition, and any `transition_seconds` override are
+    /// left untouched.
+    Classic,
+    /// Static mode holding the 6500K / 80 day levels continuously (no solar
+    /// timing while active); night levels and transition are left untouched.
+    WorkingLate,
+}
+
+/// The single field bundle behind every [`SchedulePreset`]: `apply_to`
+/// and [`build_schedule_preset_patch`] both consume it, so the optimistic
+/// UI mutation and the merge patch can never drift apart. `None` fields
+/// are untouched by the preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SchedulePresetBundle {
+    mode: ScheduleMode,
+    day_kelvin: Option<u32>,
+    night_kelvin: Option<u32>,
+    day_brightness: Option<u8>,
+    night_brightness: Option<u8>,
+}
+
+impl SchedulePreset {
+    fn bundle(self) -> SchedulePresetBundle {
+        match self {
+            Self::Classic => SchedulePresetBundle {
+                mode: ScheduleMode::Solar,
+                day_kelvin: Some(6500),
+                night_kelvin: Some(3400),
+                day_brightness: None,
+                night_brightness: None,
+            },
+            Self::WorkingLate => SchedulePresetBundle {
+                mode: ScheduleMode::Static,
+                day_kelvin: Some(6500),
+                night_kelvin: None,
+                day_brightness: Some(80),
+                night_brightness: None,
+            },
+        }
+    }
+
+    /// Applies this preset's bundle to `schedule` in place (the optimistic
+    /// UI mutation paired with [`build_schedule_preset_patch`]).
+    pub fn apply_to(self, schedule: &mut ScheduleConfig) {
+        let bundle = self.bundle();
+        schedule.mode = bundle.mode;
+        if let Some(day_kelvin) = bundle.day_kelvin {
+            schedule.day_kelvin = day_kelvin;
+        }
+        if let Some(night_kelvin) = bundle.night_kelvin {
+            schedule.night_kelvin = night_kelvin;
+        }
+        if let Some(day_brightness) = bundle.day_brightness {
+            schedule.day_brightness = day_brightness;
+        }
+        if let Some(night_brightness) = bundle.night_brightness {
+            schedule.night_brightness = night_brightness;
+        }
+    }
+}
+
+/// Builds one JSON Merge Patch applying a [`SchedulePreset`] bundle.
+#[must_use]
+pub fn build_schedule_preset_patch(preset: SchedulePreset) -> Value {
+    let bundle = preset.bundle();
+    let mut schedule = serde_json::Map::new();
+    schedule.insert("mode".to_owned(), json!(bundle.mode));
+    if let Some(day_kelvin) = bundle.day_kelvin {
+        schedule.insert("day_kelvin".to_owned(), json!(day_kelvin));
+    }
+    if let Some(night_kelvin) = bundle.night_kelvin {
+        schedule.insert("night_kelvin".to_owned(), json!(night_kelvin));
+    }
+    if let Some(day_brightness) = bundle.day_brightness {
+        schedule.insert("day_brightness".to_owned(), json!(day_brightness));
+    }
+    if let Some(night_brightness) = bundle.night_brightness {
+        schedule.insert("night_brightness".to_owned(), json!(night_brightness));
+    }
+    json!({ "schedule": schedule })
 }
 
 // ---------------------------------------------------------------------------
@@ -979,6 +1138,79 @@ mod tests {
     }
 
     #[test]
+    fn bedtime_patch_sets_and_clears_fields() {
+        let patch = build_bedtime_patch(Some("07:00"), 7.5, Some(2400));
+        assert_eq!(patch["schedule"]["wake_time"], "07:00");
+        assert_eq!(patch["schedule"]["sleep_hours"], 7.5);
+        assert_eq!(patch["schedule"]["bedtime_kelvin"], 2400);
+
+        // Clearing: null wake removes the key under JSON Merge Patch
+        // (bedtime off, evaluation back to parity); null bedtime kelvin
+        // restores the night-400 resolution; sleep hours clamp to range.
+        let cleared = build_bedtime_patch(None, 99.0, None);
+        assert_eq!(cleared["schedule"]["wake_time"], Value::Null);
+        assert_eq!(cleared["schedule"]["sleep_hours"], 16.0);
+        assert_eq!(cleared["schedule"]["bedtime_kelvin"], Value::Null);
+    }
+
+    #[test]
+    fn schedule_preset_patches_and_bundles_match_spec() {
+        use crate::config::{ScheduleConfig, ScheduleMode};
+
+        // Classic (#57): exactly mode Solar + day 6500K / night 3400K —
+        // no brightness, transition, or seconds changes.
+        let classic = build_schedule_preset_patch(SchedulePreset::Classic);
+        assert_eq!(classic["schedule"]["mode"], "solar");
+        assert_eq!(classic["schedule"]["day_kelvin"], 6500);
+        assert_eq!(classic["schedule"]["night_kelvin"], 3400);
+        assert!(classic["schedule"].get("day_brightness").is_none());
+        assert!(classic["schedule"].get("night_brightness").is_none());
+        assert!(classic["schedule"].get("transition_minutes").is_none());
+        assert!(classic["schedule"].get("transition_seconds").is_none());
+
+        // Working-late (#57): Static mode holding the 6500K / 80 day levels;
+        // night levels and transition are untouched (no solar timing).
+        let working_late = build_schedule_preset_patch(SchedulePreset::WorkingLate);
+        assert_eq!(working_late["schedule"]["mode"], "static");
+        assert_eq!(working_late["schedule"]["day_kelvin"], 6500);
+        assert_eq!(working_late["schedule"]["day_brightness"], 80);
+        assert!(working_late["schedule"].get("night_kelvin").is_none());
+        assert!(working_late["schedule"].get("transition_minutes").is_none());
+
+        // Applying a bundle mutates only its named fields...
+        let mut schedule = ScheduleConfig {
+            mode: ScheduleMode::Manual,
+            transition_minutes: 90,
+            transition_seconds: Some(20),
+            day_kelvin: 5000,
+            night_kelvin: 2500,
+            day_brightness: 70,
+            night_brightness: 20,
+            ..ScheduleConfig::default()
+        };
+        SchedulePreset::WorkingLate.apply_to(&mut schedule);
+        assert_eq!(schedule.mode, ScheduleMode::Static);
+        assert_eq!(schedule.day_kelvin, 6500);
+        assert_eq!(schedule.day_brightness, 80);
+        assert_eq!(schedule.night_kelvin, 2500);
+        assert_eq!(schedule.night_brightness, 20);
+        assert_eq!(schedule.transition_minutes, 90);
+
+        // ...and Classic flips back to Solar at 6500/3400 while leaving
+        // brightness, transition minutes, and any transition_seconds
+        // override exactly as Working-late left them.
+        SchedulePreset::Classic.apply_to(&mut schedule);
+        assert_eq!(schedule.mode, ScheduleMode::Solar);
+        assert_eq!(schedule.day_kelvin, 6500);
+        assert_eq!(schedule.night_kelvin, 3400);
+        assert_eq!(schedule.day_brightness, 80);
+        assert_eq!(schedule.night_brightness, 20);
+        assert_eq!(schedule.transition_minutes, 90);
+        assert_eq!(schedule.transition_seconds, Some(20));
+        assert_eq!(schedule.resolved_transition_seconds(), 20);
+    }
+
+    #[test]
     fn schedule_and_hotkey_patches_have_expected_shape() {
         assert_eq!(
             build_schedule_level_patch(ScheduleLevelField::NightKelvin, 3200)["schedule"]["night_kelvin"],
@@ -987,6 +1219,26 @@ mod tests {
         assert_eq!(
             build_transition_minutes_patch(999)["schedule"]["transition_minutes"],
             MAX_TRANSITION_MINUTES
+        );
+        assert_eq!(
+            build_transition_minutes_patch(45)["schedule"]["transition_seconds"],
+            Value::Null
+        );
+        assert_eq!(
+            build_transition_seconds_patch(20)["schedule"]["transition_seconds"],
+            20
+        );
+        assert_eq!(
+            build_transition_offset_patch(2.0)["schedule"]["transition_offset"],
+            1.0
+        );
+        assert_eq!(
+            build_transition_offset_patch(f64::NAN)["schedule"]["transition_offset"],
+            0.5
+        );
+        assert_eq!(
+            build_minute_offset_patch(-999)["schedule"]["minute_offset"],
+            -MAX_MINUTE_OFFSET
         );
         assert_eq!(
             build_hotkey_patch("toggle_pause", "Ctrl+Alt+P")["hotkeys"]["toggle_pause"],

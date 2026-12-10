@@ -15,8 +15,23 @@ use thiserror::Error;
 /// Current configuration schema version supported by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-/// Canonical built-in Preset Profile names supported by Lumos.
-pub const BUILTIN_PROFILE_NAMES: [&str; 5] = ["warm", "reading", "darkroom", "movie", "neutral"];
+/// Canonical built-in Preset Profile names supported by Lumos, in canonical
+/// (cycling/catalog) order: the original five first, then the lighting-type
+/// built-ins (`ember` through `sunlight`) in ascending Kelvin order.
+pub const BUILTIN_PROFILE_NAMES: [&str; 12] = [
+    "warm",
+    "reading",
+    "darkroom",
+    "movie",
+    "neutral",
+    "ember",
+    "candle",
+    "warm_incandescent",
+    "incandescent",
+    "halogen",
+    "fluorescent",
+    "sunlight",
+];
 
 /// Minimum allowed per-monitor color temperature calibration offset in Kelvin.
 pub const MIN_KELVIN_OFFSET: i32 = -2000;
@@ -154,6 +169,31 @@ pub struct ScheduleConfig {
     pub manual_sunrise: String,
     pub manual_sunset: String,
     pub transition_minutes: u32,
+    /// Optional transition duration in seconds; when set it wins over
+    /// `transition_minutes * 60` (legacy fallback). `None` = use minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_seconds: Option<u32>,
+    /// Fraction of the transition window on the day side of the event
+    /// (`0.0..=1.0`, default `0.5` centred). For sunrise `0` ends the
+    /// transition at the event and `1` starts it there; sunset is mirrored
+    /// (its day side is before the event), so `0.5` reproduces the legacy
+    /// centred windows exactly.
+    pub transition_offset: f64,
+    /// Shifts every schedule event by this many minutes (`-180..=180`).
+    pub minute_offset: i32,
+    /// Optional local wake time (`HH:MM`) anchoring the Bedtime segment
+    /// (#54). `None` disables bedtime and reproduces the pre-bedtime
+    /// evaluation exactly; `sleep_hours`/`bedtime_kelvin` are inert then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_time: Option<String>,
+    /// Hours slept before `wake_time`; sleep start is `wake - sleep_hours`.
+    /// Fractional hours are allowed. Default `8.0`.
+    pub sleep_hours: f64,
+    /// Optional Bedtime hold temperature. `None` resolves at evaluation
+    /// time to `night_kelvin - 400` clamped to `>= 1000`, so night-kelvin
+    /// edits flow through without rewriting this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedtime_kelvin: Option<u32>,
     pub day_kelvin: u32,
     pub night_kelvin: u32,
     pub day_brightness: u8,
@@ -170,6 +210,12 @@ impl Default for ScheduleConfig {
             manual_sunrise: "06:30".to_string(),
             manual_sunset: "18:00".to_string(),
             transition_minutes: 45,
+            transition_seconds: None,
+            transition_offset: 0.5,
+            minute_offset: 0,
+            wake_time: None,
+            sleep_hours: DEFAULT_SLEEP_HOURS,
+            bedtime_kelvin: None,
             day_kelvin: 6500,
             night_kelvin: 3400,
             day_brightness: 80,
@@ -179,7 +225,59 @@ impl Default for ScheduleConfig {
     }
 }
 
+/// Legacy evaluator cap: transition windows never exceed 24h (the
+/// pre-seconds cap of 1440 minutes).
+pub const MAX_RESOLVED_TRANSITION_SECONDS: u32 = 86_400;
+/// Default `transition_offset`: centred on the event (legacy behaviour).
+pub const DEFAULT_TRANSITION_OFFSET: f64 = 0.5;
+/// Inclusive bound for `minute_offset`.
+pub const MAX_MINUTE_OFFSET: i32 = 180;
+/// Default `sleep_hours` when a config carries no wake/bedtime fields.
+pub const DEFAULT_SLEEP_HOURS: f64 = 8.0;
+/// Inclusive `sleep_hours` validation/sanitization bounds (#54).
+pub const MIN_SLEEP_HOURS: f64 = 1.0;
+pub const MAX_SLEEP_HOURS: f64 = 16.0;
+/// Default Bedtime offset below `night_kelvin` when `bedtime_kelvin` is unset.
+pub const BEDTIME_KELVIN_DROP: u32 = 400;
+
 impl ScheduleConfig {
+    /// Resolved transition duration in seconds: explicit
+    /// `transition_seconds` wins, otherwise `transition_minutes * 60`.
+    /// Capped at 24h, matching the legacy evaluator cap.
+    #[must_use]
+    pub fn resolved_transition_seconds(&self) -> u32 {
+        self.transition_seconds
+            .unwrap_or_else(|| self.transition_minutes.saturating_mul(60))
+            .min(MAX_RESOLVED_TRANSITION_SECONDS)
+    }
+
+    /// Resolved transition duration expressed in whole minutes, rounded
+    /// from [`Self::resolved_transition_seconds`]. Used to hydrate the
+    /// legacy minutes field when an explicit `transition_seconds` wins,
+    /// so the Dashboard never shows a stale minutes value (applying
+    /// minutes still clears the seconds override, as before).
+    #[must_use]
+    pub fn resolved_transition_minutes(&self) -> u32 {
+        ((f64::from(self.resolved_transition_seconds()) / 60.0).round()) as u32
+    }
+
+    /// Sanitized transition offset in `0.0..=1.0` (non-finite → centred).
+    #[must_use]
+    pub fn resolved_transition_offset(&self) -> f64 {
+        if self.transition_offset.is_finite() {
+            self.transition_offset.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_TRANSITION_OFFSET
+        }
+    }
+
+    /// Sanitized minute offset in `-180..=180`.
+    #[must_use]
+    pub fn resolved_minute_offset(&self) -> i32 {
+        self.minute_offset
+            .clamp(-MAX_MINUTE_OFFSET, MAX_MINUTE_OFFSET)
+    }
+
     pub fn parsed_manual_sunrise(&self) -> Result<NaiveTime, ConfigError> {
         NaiveTime::parse_from_str(self.manual_sunrise.trim(), "%H:%M").map_err(|e| {
             ConfigError::Validation(format!(
@@ -187,6 +285,45 @@ impl ScheduleConfig {
                 self.manual_sunrise
             ))
         })
+    }
+
+    /// Sanitized sleep duration: non-finite → default, otherwise clamped
+    /// to `MIN_SLEEP_HOURS..=MAX_SLEEP_HOURS`, so unvalidated configs
+    /// (e.g. in-memory test fixtures) cannot produce degenerate windows.
+    #[must_use]
+    pub fn resolved_sleep_hours(&self) -> f64 {
+        if self.sleep_hours.is_finite() {
+            self.sleep_hours.clamp(MIN_SLEEP_HOURS, MAX_SLEEP_HOURS)
+        } else {
+            DEFAULT_SLEEP_HOURS
+        }
+    }
+
+    /// Resolved Bedtime hold temperature, computed at evaluation time:
+    /// explicit `bedtime_kelvin` wins, otherwise `night_kelvin - 400`
+    /// clamped to `>= 1000` (and the whole result to `1000..=10000`).
+    #[must_use]
+    pub fn resolved_bedtime_kelvin(&self) -> u32 {
+        self.bedtime_kelvin
+            .unwrap_or_else(|| {
+                self.night_kelvin
+                    .saturating_sub(BEDTIME_KELVIN_DROP)
+                    .max(1000)
+            })
+            .clamp(1000, 10_000)
+    }
+
+    /// Parsed optional wake time: `Ok(None)` when unset, `Ok(Some(t))`
+    /// for a well-formed `HH:MM`, error otherwise.
+    pub fn parsed_wake_time(&self) -> Result<Option<NaiveTime>, ConfigError> {
+        match &self.wake_time {
+            None => Ok(None),
+            Some(raw) => NaiveTime::parse_from_str(raw.trim(), "%H:%M")
+                .map(Some)
+                .map_err(|e| {
+                    ConfigError::Validation(format!("invalid schedule.wake_time '{raw}': {e}"))
+                }),
+        }
     }
 
     pub fn parsed_manual_sunset(&self) -> Result<NaiveTime, ConfigError> {
@@ -375,7 +512,7 @@ fn default_software_brightness() -> u8 {
     100
 }
 
-/// Returns the canonical built-in preset name (`warm`, `reading`, `darkroom`, `movie`, `neutral`)
+/// Returns the canonical built-in preset name (see [`BUILTIN_PROFILE_NAMES`])
 /// if `name` matches a built-in Preset Profile or its legacy alias (`color_accurate_neutral`).
 #[must_use]
 pub fn canonical_builtin_profile_name(name: &str) -> Option<&'static str> {
@@ -386,6 +523,13 @@ pub fn canonical_builtin_profile_name(name: &str) -> Option<&'static str> {
         "darkroom" => Some("darkroom"),
         "movie" => Some("movie"),
         "neutral" | "color_accurate_neutral" => Some("neutral"),
+        "ember" => Some("ember"),
+        "candle" => Some("candle"),
+        "warm_incandescent" => Some("warm_incandescent"),
+        "incandescent" => Some("incandescent"),
+        "halogen" => Some("halogen"),
+        "fluorescent" => Some("fluorescent"),
+        "sunlight" => Some("sunlight"),
         _ => None,
     }
 }
@@ -434,7 +578,29 @@ pub fn default_builtin_profile(name: &str) -> Option<ProfileConfig> {
             hardware_rgb_gain: None,
             pinned_to_tray: false,
         }),
+        // Lighting-type built-ins (#57): kelvin-only, software brightness
+        // 100, with no hardware brightness, tint, or gain.
+        "ember" => Some(kelvin_only_profile(1200)),
+        "candle" => Some(kelvin_only_profile(1900)),
+        "warm_incandescent" => Some(kelvin_only_profile(2300)),
+        "incandescent" => Some(kelvin_only_profile(2700)),
+        "halogen" => Some(kelvin_only_profile(3400)),
+        "fluorescent" => Some(kelvin_only_profile(4200)),
+        "sunlight" => Some(kelvin_only_profile(5500)),
         _ => None,
+    }
+}
+
+/// Kelvin-only Preset Profile at full Software Brightness with no Hardware
+/// Brightness, Custom Tint, or Hardware RGB Gain (lighting-type built-ins).
+fn kelvin_only_profile(kelvin: u32) -> ProfileConfig {
+    ProfileConfig {
+        kelvin,
+        software_brightness: 100,
+        hardware_brightness: None,
+        tint_rgb: None,
+        hardware_rgb_gain: None,
+        pinned_to_tray: false,
     }
 }
 
@@ -548,7 +714,7 @@ impl LumosConfig {
     }
 
     /// Resolves a profile by name from user-defined `[profiles]` first,
-    /// falling back to built-in presets (`warm`, `reading`, `darkroom`, `movie`, `neutral`).
+    /// falling back to built-in presets (see [`BUILTIN_PROFILE_NAMES`]).
     pub fn resolve_profile(&self, name: &str) -> Option<ProfileConfig> {
         if let Some(found) = self.profiles.get(name) {
             return Some(found.clone());
@@ -690,6 +856,24 @@ impl LumosConfig {
             )));
         }
 
+        // transition_seconds is a u32, so >= 0 by construction; the
+        // evaluator caps the effective duration at 24h.
+        if !self.schedule.transition_offset.is_finite()
+            || !(0.0..=1.0).contains(&self.schedule.transition_offset)
+        {
+            return Err(ConfigError::Validation(format!(
+                "schedule.transition_offset ({}) must be finite and within 0.0..=1.0",
+                self.schedule.transition_offset
+            )));
+        }
+
+        if !(-MAX_MINUTE_OFFSET..=MAX_MINUTE_OFFSET).contains(&self.schedule.minute_offset) {
+            return Err(ConfigError::Validation(format!(
+                "schedule.minute_offset ({}) must be within -{MAX_MINUTE_OFFSET}..={MAX_MINUTE_OFFSET}",
+                self.schedule.minute_offset
+            )));
+        }
+
         if let Some(lat) = self.schedule.latitude
             && (!lat.is_finite() || !(-90.0..=90.0).contains(&lat))
         {
@@ -717,6 +901,20 @@ impl LumosConfig {
 
         self.schedule.parsed_manual_sunrise()?;
         self.schedule.parsed_manual_sunset()?;
+        self.schedule.parsed_wake_time()?;
+
+        if !self.schedule.sleep_hours.is_finite()
+            || !(MIN_SLEEP_HOURS..=MAX_SLEEP_HOURS).contains(&self.schedule.sleep_hours)
+        {
+            return Err(ConfigError::Validation(format!(
+                "schedule.sleep_hours ({}) must be finite and within {MIN_SLEEP_HOURS}..={MAX_SLEEP_HOURS}",
+                self.schedule.sleep_hours
+            )));
+        }
+
+        if let Some(bedtime_kelvin) = self.schedule.bedtime_kelvin {
+            validate_kelvin("schedule.bedtime_kelvin", bedtime_kelvin)?;
+        }
 
         if self.ddcci.eeprom_min_delta_percent > 100 {
             return Err(ConfigError::Validation(
@@ -982,6 +1180,69 @@ latitude = 95.0
     }
 
     #[test]
+    fn transition_shaping_defaults_resolution_and_validation() {
+        // Legacy TOML (no new keys) loads with defaults that reproduce
+        // pre-change evaluation: minutes fallback, centred, no shift.
+        let legacy =
+            LumosConfig::from_toml_str("schema_version = 1\n[schedule]\ntransition_minutes = 45\n")
+                .expect("legacy toml");
+        assert_eq!(legacy.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(legacy.schedule.transition_seconds, None);
+        assert_eq!(legacy.schedule.transition_offset, 0.5);
+        assert_eq!(legacy.schedule.minute_offset, 0);
+        assert_eq!(legacy.schedule.resolved_transition_seconds(), 45 * 60);
+        assert!(legacy.validate().is_ok());
+
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.transition_seconds = Some(20);
+        assert_eq!(cfg.schedule.resolved_transition_seconds(), 20);
+        cfg.schedule.transition_seconds = Some(0);
+        assert_eq!(cfg.schedule.resolved_transition_seconds(), 0);
+        cfg.schedule.transition_seconds = None;
+        // Dashboard minutes display: the resolved duration rounded to
+        // whole minutes (seconds win when present; harmless otherwise).
+        cfg.schedule.transition_minutes = 45;
+        assert_eq!(cfg.schedule.resolved_transition_minutes(), 45);
+        for (seconds, minutes) in [(0, 0), (20, 0), (89, 1), (90, 2), (120, 2), (2700, 45)] {
+            cfg.schedule.transition_seconds = Some(seconds);
+            assert_eq!(
+                cfg.schedule.resolved_transition_minutes(),
+                minutes,
+                "seconds {seconds}"
+            );
+        }
+        cfg.schedule.transition_seconds = None;
+
+        for bad_offset in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            cfg.schedule.transition_offset = bad_offset;
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "offset {bad_offset} must reject"
+            );
+        }
+        for ok_offset in [0.0, 0.5, 1.0] {
+            cfg.schedule.transition_offset = ok_offset;
+            assert!(cfg.validate().is_ok(), "offset {ok_offset} must accept");
+        }
+        assert_eq!(cfg.schedule.resolved_transition_offset(), 1.0);
+        cfg.schedule.transition_offset = f64::NAN;
+        assert_eq!(cfg.schedule.resolved_transition_offset(), 0.5);
+        cfg.schedule.transition_offset = 0.5;
+
+        cfg.schedule.minute_offset = 181;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        cfg.schedule.minute_offset = -181;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        for ok_minutes in [-180, 0, 180] {
+            cfg.schedule.minute_offset = ok_minutes;
+            assert!(
+                cfg.validate().is_ok(),
+                "minute_offset {ok_minutes} must accept"
+            );
+        }
+    }
+
+    #[test]
     fn legacy_monitor_toml_without_identity_fields_loads_with_safe_defaults() {
         let toml = r#"
 schema_version = 1
@@ -1141,6 +1402,51 @@ latitude = 14.2783
     }
 
     #[test]
+    fn bedtime_fields_validate_and_default_additively() {
+        // Old configs without bedtime fields load with defaults (schema 1).
+        let legacy = r#"
+schema_version = 1
+[schedule]
+mode = "manual"
+"#;
+        let parsed = LumosConfig::from_toml_str(legacy).expect("legacy config");
+        assert_eq!(parsed.schedule.wake_time, None);
+        assert_eq!(parsed.schedule.sleep_hours, DEFAULT_SLEEP_HOURS);
+        assert_eq!(parsed.schedule.bedtime_kelvin, None);
+        assert_eq!(parsed.schedule.resolved_bedtime_kelvin(), 3000);
+
+        for bad in [
+            "wake_time = \"25:00\"",
+            "wake_time = \"7am\"",
+            "sleep_hours = 0.5",
+            "sleep_hours = 17.0",
+            "sleep_hours = nan",
+            "bedtime_kelvin = 999",
+            "bedtime_kelvin = 10001",
+        ] {
+            let toml = format!("schema_version = 1\n[schedule]\nmode = \"manual\"\n{bad}\n");
+            let res = LumosConfig::from_toml_str(&toml);
+            assert!(
+                matches!(res, Err(ConfigError::Validation(_))),
+                "expected validation error for {bad:?}, got {res:?}"
+            );
+        }
+
+        let good = r#"
+schema_version = 1
+[schedule]
+mode = "manual"
+wake_time = "06:45"
+sleep_hours = 7.5
+bedtime_kelvin = 2200
+"#;
+        let parsed = LumosConfig::from_toml_str(good).expect("bedtime config");
+        assert_eq!(parsed.schedule.wake_time.as_deref(), Some("06:45"));
+        assert_eq!(parsed.schedule.resolved_sleep_hours(), 7.5);
+        assert_eq!(parsed.schedule.resolved_bedtime_kelvin(), 2200);
+    }
+
+    #[test]
     fn resolves_builtin_warm_and_preset_profiles() {
         let mut cfg = LumosConfig::default();
         let warm = cfg.resolve_profile("warm").expect("warm preset");
@@ -1196,13 +1502,28 @@ backend_override = "overlay"
 
     #[test]
     fn canonical_builtin_defaults_and_override_precedence() {
+        // Canonical order (#57): the original five first (preserving existing
+        // cycling), then the seven lighting-type built-ins in kelvin order.
         assert_eq!(
             BUILTIN_PROFILE_NAMES,
-            ["warm", "reading", "darkroom", "movie", "neutral"]
+            [
+                "warm",
+                "reading",
+                "darkroom",
+                "movie",
+                "neutral",
+                "ember",
+                "candle",
+                "warm_incandescent",
+                "incandescent",
+                "halogen",
+                "fluorescent",
+                "sunlight"
+            ]
         );
 
         let defaults = default_builtin_profiles();
-        assert_eq!(defaults.len(), 5);
+        assert_eq!(defaults.len(), 12);
         assert_eq!(
             default_builtin_profile("warm"),
             Some(ProfileConfig {
@@ -1251,6 +1572,40 @@ backend_override = "overlay"
             default_builtin_profile(" color_accurate_neutral "),
             default_builtin_profile("neutral")
         );
+
+        // Lighting-type built-ins (#57): kelvin-only at software brightness
+        // 100, with no hardware brightness, tint, or gain.
+        for (name, kelvin) in [
+            ("ember", 1200),
+            ("candle", 1900),
+            ("warm_incandescent", 2300),
+            ("incandescent", 2700),
+            ("halogen", 3400),
+            ("fluorescent", 4200),
+            ("sunlight", 5500),
+        ] {
+            assert_eq!(
+                default_builtin_profile(name),
+                Some(ProfileConfig {
+                    kelvin,
+                    software_brightness: 100,
+                    hardware_brightness: None,
+                    tint_rgb: None,
+                    hardware_rgb_gain: None,
+                    pinned_to_tray: false,
+                }),
+                "lighting-type built-in {name}"
+            );
+            assert_eq!(
+                canonical_builtin_profile_name(&format!(" {name} ")),
+                Some(name),
+                "canonical lighting-type built-in {name}"
+            );
+        }
+        assert_eq!(
+            default_builtin_profile("SUNLIGHT"),
+            default_builtin_profile("sunlight")
+        );
         assert_eq!(default_builtin_profile("unknown_custom"), None);
         assert_eq!(
             canonical_builtin_profile_name("color_accurate_neutral"),
@@ -1275,6 +1630,22 @@ backend_override = "overlay"
             cfg.resolve_profile("color_accurate_neutral"),
             Some(custom_neutral)
         );
+
+        // Lighting-type built-ins (#57) follow the same override semantics:
+        // a stored `[profiles]` entry wins over the canonical default.
+        let custom_ember = ProfileConfig {
+            kelvin: 1300,
+            software_brightness: 90,
+            hardware_brightness: Some(40),
+            tint_rgb: None,
+            hardware_rgb_gain: None,
+            pinned_to_tray: false,
+        };
+        cfg.profiles
+            .insert("ember".to_string(), custom_ember.clone());
+        assert_eq!(cfg.resolve_profile("EMBER"), Some(custom_ember));
+        assert!(cfg.is_builtin_profile_overridden("ember"));
+        assert!(!cfg.is_builtin_profile_overridden("candle"));
     }
 
     #[test]
@@ -1503,10 +1874,25 @@ brightness_down = "Ctrl+Alt+Left"
         cfg.profiles.insert("zeta".to_string(), prof(3000));
         cfg.profiles.insert("alpha".to_string(), prof(3100));
         cfg.profiles.insert("Warm".to_string(), prof(3200));
+        // Canonical order (#57): all twelve built-ins in
+        // `BUILTIN_PROFILE_NAMES` order, then customs alphabetically.
         assert_eq!(
             cfg.profile_cycle_order(),
             vec![
-                "warm", "reading", "darkroom", "movie", "neutral", "alpha", "zeta"
+                "warm",
+                "reading",
+                "darkroom",
+                "movie",
+                "neutral",
+                "ember",
+                "candle",
+                "warm_incandescent",
+                "incandescent",
+                "halogen",
+                "fluorescent",
+                "sunlight",
+                "alpha",
+                "zeta"
             ]
         );
     }
@@ -1528,8 +1914,14 @@ brightness_down = "Ctrl+Alt+Left"
             cfg.next_profile_in_cycle(Some("Warm")).as_deref(),
             Some("reading")
         );
+        // `#57` extension: cycling continues past `neutral` into the
+        // lighting-type built-ins; the last built-in wraps to customs.
         assert_eq!(
             cfg.next_profile_in_cycle(Some("neutral")).as_deref(),
+            Some("ember")
+        );
+        assert_eq!(
+            cfg.next_profile_in_cycle(Some("Sunlight")).as_deref(),
             Some("alpha")
         );
         assert_eq!(

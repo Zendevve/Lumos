@@ -153,11 +153,11 @@ impl UiSharedState {
                 if status.hdr_profiles_installed && !self.uac_in_progress {
                     self.hdr_setup_notice = None;
                 }
-                self.status = Some(status);
+                self.status = Some(*status);
                 cx.notify();
             }
             UiBridgeEvent::Config(config) => {
-                self.config = Some(config);
+                self.config = Some(*config);
                 self.last_config_revision = self.last_config_revision.wrapping_add(1);
                 cx.notify();
             }
@@ -165,8 +165,8 @@ impl UiSharedState {
                 if status.hdr_profiles_installed && !self.uac_in_progress {
                     self.hdr_setup_notice = None;
                 }
-                self.config = Some(config);
-                self.status = Some(status);
+                self.config = Some(*config);
+                self.status = Some(*status);
                 self.last_config_revision = self.last_config_revision.wrapping_add(1);
                 self.last_saved_revision = self.last_saved_revision.wrapping_add(1);
                 self.settings_feedback = Some(("Saved settings".to_owned(), false));
