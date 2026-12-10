@@ -199,6 +199,9 @@ impl SchedulePreset {
             Self::Classic => {
                 schedule.mode = ScheduleMode::Solar;
                 schedule.transition_minutes = 45;
+                // Clear any transition_seconds override (#56) so the
+                // 45-minute value is the resolved duration again.
+                schedule.transition_seconds = None;
                 schedule.day_kelvin = 6500;
                 schedule.night_kelvin = 3400;
                 schedule.day_brightness = 80;
@@ -221,6 +224,7 @@ pub fn build_schedule_preset_patch(preset: SchedulePreset) -> Value {
             "schedule": {
                 "mode": ScheduleMode::Solar,
                 "transition_minutes": 45,
+                "transition_seconds": Value::Null,
                 "day_kelvin": 6500,
                 "night_kelvin": 3400,
                 "day_brightness": 80,
@@ -1094,6 +1098,12 @@ mod tests {
         assert_eq!(classic["schedule"]["day_brightness"], 80);
         assert_eq!(classic["schedule"]["night_brightness"], 35);
         assert_eq!(classic["schedule"]["transition_minutes"], 45);
+        // Merge adaptation (#56+#57): Classic clears any transition_seconds
+        // override so the 45-minute value resolves again.
+        assert_eq!(
+            classic["schedule"].get("transition_seconds"),
+            Some(&Value::Null)
+        );
 
         // Working-late (#57): Static mode holding the 6500K / 80 day levels;
         // night levels and transition are untouched (no solar timing).
@@ -1108,6 +1118,7 @@ mod tests {
         let mut schedule = ScheduleConfig {
             mode: ScheduleMode::Manual,
             transition_minutes: 90,
+            transition_seconds: Some(20),
             day_kelvin: 5000,
             night_kelvin: 2500,
             day_brightness: 70,
@@ -1131,6 +1142,8 @@ mod tests {
         assert_eq!(schedule.day_brightness, defaults.day_brightness);
         assert_eq!(schedule.night_brightness, defaults.night_brightness);
         assert_eq!(schedule.transition_minutes, defaults.transition_minutes);
+        assert_eq!(schedule.transition_seconds, None);
+        assert_eq!(schedule.resolved_transition_seconds(), 45 * 60);
     }
 
     #[test]
