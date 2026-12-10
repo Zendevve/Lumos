@@ -145,6 +145,53 @@ pub fn skipped_color_backend(hdr_active: bool, acm_active: bool) -> ColorBackend
     }
 }
 
+/// Lowest SDR white level (nits) the HDR SDR-white route maps to (0%).
+pub const SDR_WHITE_MIN_NITS: u32 = 80;
+
+/// Highest SDR white level (nits) the HDR SDR-white route maps to (100%).
+pub const SDR_WHITE_MAX_NITS: u32 = 480;
+
+/// First Windows 11 build whose DisplayConfig SDR-white-level path is supported.
+pub const SDR_WHITE_MIN_OS_BUILD: u32 = 22621;
+
+/// Maps a hardware-brightness percent linearly onto SDR white level nits:
+/// 0% → 80 nits, 100% → 480 nits. Percents above 100 clamp to 100.
+#[must_use]
+pub fn sdr_white_nits_for_percent(percent: u8) -> u32 {
+    let pct = if percent > 100 { 100 } else { percent };
+    SDR_WHITE_MIN_NITS + (SDR_WHITE_MAX_NITS - SDR_WHITE_MIN_NITS) * u32::from(pct) / 100
+}
+
+/// Maps a hardware-brightness percent to the raw `SDRWhiteLevel` value
+/// (`nits × 10000`, per Microsoft's DisplayConfig SDR-white documentation).
+#[must_use]
+pub fn sdr_white_raw_for_percent(percent: u8) -> u32 {
+    sdr_white_nits_for_percent(percent) * 10_000
+}
+
+/// True when the OS build supports the DisplayConfig SDR-white-level path:
+/// Windows 10-or-newer reporting build [`SDR_WHITE_MIN_OS_BUILD`] or higher.
+/// Callers must inject a shim-bypassing build reading (e.g. `RtlGetVersion`);
+/// `GetVersionExW` lies (6.2.9200) for binaries without a max-version manifest.
+#[must_use]
+pub const fn sdr_white_os_supported(major_version: u32, build_number: u32) -> bool {
+    major_version >= 10 && build_number >= SDR_WHITE_MIN_OS_BUILD
+}
+
+/// SDR-white route eligibility for one monitor: HDR must be active, the panel
+/// must not be a WMI-backlight panel (those keep their existing route), the OS
+/// path must be supported, and the OS path must be available for the monitor
+/// (DisplayConfig IDs present and no prior path failure recorded).
+#[must_use]
+pub const fn sdr_white_route_eligible(
+    hdr_active: bool,
+    is_wmi_brightness_panel: bool,
+    os_supported: bool,
+    path_available: bool,
+) -> bool {
+    hdr_active && !is_wmi_brightness_panel && os_supported && path_available
+}
+
 /// Selects the Color Backend Kind for the given facts.
 ///
 /// Probe pattern: pass `mhc2_available = true` to ask "would this Monitor
@@ -256,6 +303,37 @@ mod tests {
         );
         assert!(caps.any());
         assert!(!RgbGainCapabilities::default().any());
+    }
+
+    #[test]
+    fn sdr_white_percent_maps_linearly_to_nits_endpoints_and_midpoint() {
+        assert_eq!(sdr_white_nits_for_percent(0), 80);
+        assert_eq!(sdr_white_nits_for_percent(50), 280);
+        assert_eq!(sdr_white_nits_for_percent(100), 480);
+        assert_eq!(sdr_white_nits_for_percent(25), 180);
+        assert_eq!(sdr_white_nits_for_percent(255), 480);
+
+        assert_eq!(sdr_white_raw_for_percent(0), 800_000);
+        assert_eq!(sdr_white_raw_for_percent(50), 2_800_000);
+        assert_eq!(sdr_white_raw_for_percent(100), 4_800_000);
+    }
+
+    #[test]
+    fn sdr_white_os_gate_requires_build_22621_or_newer() {
+        assert!(sdr_white_os_supported(10, 22621));
+        assert!(sdr_white_os_supported(10, 26100));
+        assert!(!sdr_white_os_supported(10, 22000));
+        assert!(!sdr_white_os_supported(6, 9200));
+        assert!(!sdr_white_os_supported(10, 19045));
+    }
+
+    #[test]
+    fn sdr_white_route_eligible_requires_hdr_os_and_available_path_without_wmi() {
+        assert!(sdr_white_route_eligible(true, false, true, true));
+        assert!(!sdr_white_route_eligible(false, false, true, true));
+        assert!(!sdr_white_route_eligible(true, true, true, true));
+        assert!(!sdr_white_route_eligible(true, false, false, true));
+        assert!(!sdr_white_route_eligible(true, false, true, false));
     }
 
     #[test]
