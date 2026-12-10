@@ -60,11 +60,11 @@ pub enum UiCommand {
 #[derive(Debug, Clone)]
 pub enum UiBridgeEvent {
     ConnectionChanged(ConnectionState),
-    Status(DaemonStatus),
-    Config(LumosConfig),
+    Status(Box<DaemonStatus>),
+    Config(Box<LumosConfig>),
     ConfigAndStatus {
-        config: LumosConfig,
-        status: DaemonStatus,
+        config: Box<LumosConfig>,
+        status: Box<DaemonStatus>,
     },
     TopologyChanged {
         monitors: Vec<MonitorStatus>,
@@ -380,12 +380,12 @@ async fn refresh_snapshot(
     let status_val = call_rpc(rpc_client, LumosCommand::GetStatus).await?;
     let status: DaemonStatus =
         serde_json::from_value(status_val).map_err(|e| format!("Invalid status payload: {e}"))?;
-    let _ = event_tx.unbounded_send(UiBridgeEvent::Status(status));
+    let _ = event_tx.unbounded_send(UiBridgeEvent::Status(Box::new(status)));
 
     let cfg_val = call_rpc(rpc_client, LumosCommand::GetConfig).await?;
     let cfg: LumosConfig =
         serde_json::from_value(cfg_val).map_err(|e| format!("Invalid config payload: {e}"))?;
-    let _ = event_tx.unbounded_send(UiBridgeEvent::Config(cfg));
+    let _ = event_tx.unbounded_send(UiBridgeEvent::Config(Box::new(cfg)));
     Ok(())
 }
 
@@ -420,8 +420,8 @@ async fn dispatch_command(
                     match serde_json::from_value::<UpdateConfigOutcome>(val) {
                         Ok(outcome) => {
                             let _ = event_tx.unbounded_send(UiBridgeEvent::ConfigAndStatus {
-                                config: outcome.config,
-                                status: outcome.status,
+                                config: Box::new(outcome.config),
+                                status: Box::new(outcome.status),
                             });
                         }
                         Err(err) => {
@@ -500,7 +500,7 @@ async fn call_status_rpc(
         Ok(val) => {
             let status: DaemonStatus =
                 serde_json::from_value(val).map_err(|e| format!("Invalid status payload: {e}"))?;
-            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(status));
+            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(Box::new(status)));
             Ok(())
         }
         Err(err) => {
@@ -529,7 +529,7 @@ async fn call_rpc(rpc_client: &mut PipeClient, cmd: LumosCommand) -> Result<Valu
 fn forward_daemon_event(event: DaemonEvent, event_tx: &UnboundedSender<UiBridgeEvent>) {
     match event {
         DaemonEvent::StateChanged(status) => {
-            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(status));
+            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(Box::new(status)));
         }
         DaemonEvent::TopologyChanged { monitors } => {
             let _ = event_tx.unbounded_send(UiBridgeEvent::TopologyChanged { monitors });
