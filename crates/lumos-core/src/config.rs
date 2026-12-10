@@ -136,6 +136,97 @@ pub struct GeneralConfig {
     pub extended_gamma_acknowledged: bool,
     /// Show the transient OSD Toast after hotkey-driven state changes.
     pub show_hotkey_osd: bool,
+    /// Power signal used by Turn Off Displays (tray item / hotkey): the
+    /// software monitor-power broadcast, DDC/CI power (`0xE1`), or both.
+    /// Default software-only; the DDC path is capability-gated per monitor.
+    pub turn_off_displays_signal: TurnOffDisplaysSignal,
+}
+
+/// Which power signal(s) Turn Off Displays sends (#69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOffDisplaysSignal {
+    /// `SC_MONITORPOWER` broadcast only (the OS standby signal every panel obeys).
+    #[default]
+    Software,
+    /// DDC/CI VCP `0xE1` standby/off only, where the panel reports it.
+    Ddc,
+    /// Software broadcast plus DDC/CI power where capable.
+    Both,
+}
+
+impl TurnOffDisplaysSignal {
+    #[must_use]
+    pub const fn uses_software(self) -> bool {
+        matches!(self, Self::Software | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn uses_ddc(self) -> bool {
+        matches!(self, Self::Ddc | Self::Both)
+    }
+}
+
+/// Per-monitor facts the Turn Off Displays intent builder routes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOffMonitorFacts {
+    pub monitor_id: String,
+    /// Per-monitor `block_ddcci` config: DDC writes are suppressed for it.
+    pub block_ddcci: bool,
+    pub supports_ddcci: bool,
+    /// The panel's capabilities report DDC power (`0xE1`) support.
+    pub ddc_power_capable: bool,
+}
+
+/// Routing decision for one monitor under Turn Off Displays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOffMonitorIntent {
+    pub monitor_id: String,
+    /// Covered by the software monitor-power broadcast (requested by the
+    /// setting, or as the only available path for this monitor).
+    pub send_software_signal: bool,
+    pub send_ddc_power_off: bool,
+}
+
+/// Routing decision for a whole Turn Off Displays invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOffDisplaysIntent {
+    /// Fire the single global software broadcast once.
+    pub send_software_signal: bool,
+    pub monitors: Vec<TurnOffMonitorIntent>,
+}
+
+/// Builds the Turn Off Displays routing intent for `signal` over `facts`.
+///
+/// The software broadcast is global, so it fires once when the setting
+/// requests it or when any monitor can only be reached that way (block-DDC,
+/// no DDC/CI, or no reported `0xE1` while the setting asks for DDC): such
+/// monitors get the software signal only and never a DDC power write. The
+/// DDC path fires only per setting + capability.
+#[must_use]
+pub fn build_turn_off_intent(
+    signal: TurnOffDisplaysSignal,
+    facts: &[TurnOffMonitorFacts],
+) -> TurnOffDisplaysIntent {
+    let monitors: Vec<TurnOffMonitorIntent> = facts
+        .iter()
+        .map(|fact| {
+            let ddc_eligible = !fact.block_ddcci && fact.supports_ddcci && fact.ddc_power_capable;
+            let send_ddc_power_off = signal.uses_ddc() && ddc_eligible;
+            let send_software_signal =
+                signal.uses_software() || (signal.uses_ddc() && !ddc_eligible);
+            TurnOffMonitorIntent {
+                monitor_id: fact.monitor_id.clone(),
+                send_software_signal,
+                send_ddc_power_off,
+            }
+        })
+        .collect();
+    let send_software_signal = monitors.iter().any(|m| m.send_software_signal);
+    TurnOffDisplaysIntent {
+        send_software_signal,
+        monitors,
+    }
 }
 
 impl Default for GeneralConfig {
@@ -147,6 +238,7 @@ impl Default for GeneralConfig {
             gamma_watchdog_interval_secs: 5,
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
+            turn_off_displays_signal: TurnOffDisplaysSignal::default(),
         }
     }
 }
@@ -657,6 +749,8 @@ pub struct HotkeysConfig {
     /// Preset Profile activated by `activate_profile` (`""` = none; unknown
     /// names are a warned no-op at runtime, never a validation failure).
     pub activate_profile_name: String,
+    /// Momentary all-displays power-off binding (`""` = unbound, #69).
+    pub turn_off_displays: String,
 }
 
 impl Default for HotkeysConfig {
@@ -672,6 +766,7 @@ impl Default for HotkeysConfig {
             quick_profile_cycle: String::new(),
             activate_profile: String::new(),
             activate_profile_name: String::new(),
+            turn_off_displays: String::new(),
         }
     }
 }
@@ -1184,6 +1279,112 @@ brightness_down = "Ctrl+Alt+Left"
         assert_eq!(cfg.app_rules.len(), 2);
         assert_eq!(cfg.monitors["DEL_41A2_SN12345"].kelvin_offset, 200);
         assert_eq!(cfg.profiles["darkroom"].kelvin, 1900);
+    }
+
+    #[test]
+    fn turn_off_signal_defaults_to_software_only_for_default_and_legacy_toml() {
+        assert_eq!(
+            LumosConfig::default().general.turn_off_displays_signal,
+            TurnOffDisplaysSignal::Software
+        );
+        let legacy =
+            LumosConfig::from_toml_str("schema_version = 1\n[general]\nautostart = true\n")
+                .expect("legacy toml parses");
+        assert_eq!(
+            legacy.general.turn_off_displays_signal,
+            TurnOffDisplaysSignal::Software
+        );
+    }
+
+    #[test]
+    fn turn_off_signal_parses_each_variant_and_rejects_unknown_values() {
+        for (raw, expected) in [
+            ("software", TurnOffDisplaysSignal::Software),
+            ("ddc", TurnOffDisplaysSignal::Ddc),
+            ("both", TurnOffDisplaysSignal::Both),
+        ] {
+            let toml =
+                format!("schema_version = 1\n[general]\nturn_off_displays_signal = \"{raw}\"\n");
+            let cfg = LumosConfig::from_toml_str(&toml).expect("variant toml parses");
+            assert_eq!(cfg.general.turn_off_displays_signal, expected);
+        }
+        let bad = "schema_version = 1\n[general]\nturn_off_displays_signal = \"bogus\"\n";
+        assert!(LumosConfig::from_toml_str(bad).is_err());
+    }
+
+    fn turn_off_fact(
+        id: &str,
+        block: bool,
+        ddcci: bool,
+        power_capable: bool,
+    ) -> TurnOffMonitorFacts {
+        TurnOffMonitorFacts {
+            monitor_id: id.to_owned(),
+            block_ddcci: block,
+            supports_ddcci: ddcci,
+            ddc_power_capable: power_capable,
+        }
+    }
+
+    #[test]
+    fn turn_off_intent_software_only_never_sends_ddc() {
+        let intent = build_turn_off_intent(
+            TurnOffDisplaysSignal::Software,
+            &[turn_off_fact("M1", false, true, true)],
+        );
+        assert!(intent.send_software_signal);
+        assert_eq!(intent.monitors.len(), 1);
+        assert!(intent.monitors[0].send_software_signal);
+        assert!(!intent.monitors[0].send_ddc_power_off);
+    }
+
+    #[test]
+    fn turn_off_intent_ddc_only_gates_on_capability_and_falls_back_to_software() {
+        let intent = build_turn_off_intent(
+            TurnOffDisplaysSignal::Ddc,
+            &[
+                turn_off_fact("CAPABLE", false, true, true),
+                turn_off_fact("INCAPABLE", false, true, false),
+                turn_off_fact("WMI_ONLY", false, false, true),
+            ],
+        );
+        // The capable monitor alone would take the pure DDC path.
+        let capable_only = build_turn_off_intent(
+            TurnOffDisplaysSignal::Ddc,
+            &[turn_off_fact("C", false, true, true)],
+        );
+        assert!(!capable_only.send_software_signal);
+        assert!(capable_only.monitors[0].send_ddc_power_off);
+        // With incapable monitors present their software fallback makes the
+        // single global software broadcast fire for the whole set.
+        assert!(intent.send_software_signal);
+        assert!(intent.monitors[0].send_ddc_power_off);
+        assert!(!intent.monitors[0].send_software_signal);
+        assert!(!intent.monitors[1].send_ddc_power_off);
+        assert!(intent.monitors[1].send_software_signal);
+        assert!(!intent.monitors[2].send_ddc_power_off);
+        assert!(intent.monitors[2].send_software_signal);
+    }
+
+    #[test]
+    fn turn_off_intent_block_ddc_monitors_get_software_signal_only() {
+        for signal in [TurnOffDisplaysSignal::Ddc, TurnOffDisplaysSignal::Both] {
+            let intent =
+                build_turn_off_intent(signal, &[turn_off_fact("BLOCKED", true, true, true)]);
+            assert!(intent.send_software_signal, "{signal:?} blocked falls back");
+            assert!(!intent.monitors[0].send_ddc_power_off);
+            assert!(intent.monitors[0].send_software_signal);
+        }
+        let both = build_turn_off_intent(
+            TurnOffDisplaysSignal::Both,
+            &[turn_off_fact("FREE", false, true, true)],
+        );
+        assert!(both.send_software_signal);
+        assert!(both.monitors[0].send_software_signal);
+        assert!(both.monitors[0].send_ddc_power_off);
+        let empty = build_turn_off_intent(TurnOffDisplaysSignal::Both, &[]);
+        assert!(!empty.send_software_signal);
+        assert!(empty.monitors.is_empty());
     }
 
     #[test]

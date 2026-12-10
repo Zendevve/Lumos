@@ -64,11 +64,21 @@ struct PendingRgbGainWrite {
     ddcci_config: DdcciConfig,
 }
 
+#[derive(Debug, Clone)]
+struct PendingPowerWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+}
+
 #[derive(Debug, Default)]
 struct PendingHwState {
     hw_writes: BTreeMap<MonitorId, PendingHwWrite>,
     rgb_gain_writes: BTreeMap<MonitorId, PendingRgbGainWrite>,
     rgb_gain_capability_queries: BTreeMap<MonitorId, MonitorInfo>,
+    power_writes: BTreeMap<MonitorId, PendingPowerWrite>,
     shutdown: bool,
 }
 
@@ -94,6 +104,15 @@ pub enum RgbGainWorkerOutcome {
         requested: RgbGainPercent,
         result: Result<HardwareWriteStatus, DisplayError>,
     },
+}
+
+/// Outcome of a DDC/CI power-off (`0xE1`) worker write reported back to the
+/// coordinator (#69).
+#[derive(Debug)]
+pub struct PowerOffOutcome {
+    pub seq: u64,
+    pub monitor_id: MonitorId,
+    pub result: Result<HardwareWriteStatus, DisplayError>,
 }
 
 /// Outcome of reading back a monitor's GDI gamma LUT during the watchdog pass.
@@ -123,6 +142,7 @@ impl HardwareRunner {
         backend: Arc<dyn DisplayBackend>,
         outcome_tx: mpsc::UnboundedSender<HwWriteOutcome>,
         rgb_gain_outcome_tx: mpsc::UnboundedSender<RgbGainWorkerOutcome>,
+        power_off_outcome_tx: mpsc::UnboundedSender<PowerOffOutcome>,
     ) -> Self {
         let pending_color = Arc::new(Mutex::new(PendingColorState::default()));
         let color_notify = Arc::new(Notify::new());
@@ -243,19 +263,24 @@ impl HardwareRunner {
         let hw_wake = Arc::clone(&hw_notify);
         let hw_handle = tokio::spawn(async move {
             loop {
-                let (hw_writes, rgb_gain_writes, caps_queries, should_stop) = {
+                let (hw_writes, rgb_gain_writes, caps_queries, power_writes, should_stop) = {
                     let mut st = hw_state.lock().unwrap_or_else(|p| p.into_inner());
                     let writes = std::mem::take(&mut st.hw_writes);
                     let gains = std::mem::take(&mut st.rgb_gain_writes);
                     let caps = std::mem::take(&mut st.rgb_gain_capability_queries);
-                    (writes, gains, caps, st.shutdown)
+                    let powers = std::mem::take(&mut st.power_writes);
+                    (writes, gains, caps, powers, st.shutdown)
                 };
 
                 if should_stop {
                     break;
                 }
 
-                if hw_writes.is_empty() && rgb_gain_writes.is_empty() && caps_queries.is_empty() {
+                if hw_writes.is_empty()
+                    && rgb_gain_writes.is_empty()
+                    && caps_queries.is_empty()
+                    && power_writes.is_empty()
+                {
                     hw_wake.notified().await;
                     continue;
                 }
@@ -263,6 +288,7 @@ impl HardwareRunner {
                 let b = Arc::clone(&hw_backend);
                 let tx = outcome_tx.clone();
                 let gain_tx = rgb_gain_outcome_tx.clone();
+                let power_tx = power_off_outcome_tx.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     for (id, mon) in caps_queries {
                         let capabilities = b.rgb_gain_capabilities(&mon);
@@ -298,6 +324,19 @@ impl HardwareRunner {
                             seq: req.seq,
                             monitor_id: id,
                             requested: req.percent,
+                            result: res,
+                        });
+                    }
+                    for (id, req) in power_writes {
+                        let res = b.set_display_power_off_with_policy(
+                            &req.monitor,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = power_tx.send(PowerOffOutcome {
+                            seq: req.seq,
+                            monitor_id: id,
                             result: res,
                         });
                     }
@@ -441,6 +480,38 @@ impl HardwareRunner {
         self.hw_notify.notify_one();
     }
 
+    /// Enqueues a DDC/CI power-off (`0xE1`) write (#69), coalescing pending
+    /// writes for `monitor.id` without downgrading an interactive commit.
+    pub fn queue_display_power_off(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let preserve_interactive = st
+            .power_writes
+            .get(&monitor.id)
+            .is_some_and(|prev| prev.is_interactive_commit);
+
+        st.power_writes.insert(
+            monitor.id.clone(),
+            PendingPowerWrite {
+                seq,
+                monitor,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
     /// Enumerates monitors and probes initial hardware brightness off the Tokio loop.
     pub async fn enumerate_with_initial_brightness(
         &self,
@@ -532,6 +603,7 @@ impl HardwareRunner {
             let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
             st.shutdown = true;
             st.hw_writes.clear();
+            st.power_writes.clear();
         }
         self.hw_notify.notify_one();
 
@@ -575,7 +647,7 @@ fn read_hw_for_list(
 ) -> BTreeMap<MonitorId, u8> {
     let mut hw = BTreeMap::new();
     for mon in monitors {
-        if (mon.supports_ddcci || mon.supports_wmi_brightness)
+        if (mon.supports_ddcci || mon.supports_wmi_brightness || backend.sdr_white_capable(mon))
             && let Ok(pct) = backend.read_hardware_brightness(mon)
         {
             hw.insert(mon.id.clone(), pct.min(100));

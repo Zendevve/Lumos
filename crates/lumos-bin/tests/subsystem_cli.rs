@@ -47,6 +47,7 @@ impl DaemonHarness {
             sync_autostart: false,
             install_panic_hook: false,
             utc_offset_fn: Arc::new(|| 0),
+            monitor_power_off_signal: None,
         };
         let backend = Arc::new(MockDisplayBackend::with_monitors(monitors));
         let join = std::thread::spawn(move || run_daemon_with_backend(opts, backend));
@@ -896,7 +897,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
     assert!(list_json_out.status.success());
     let list_val: serde_json::Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
     let slots = list_val["hotkeys"].as_array().unwrap();
-    assert_eq!(slots.len(), 9);
+    assert_eq!(slots.len(), 10);
     assert_eq!(slots[0]["action"], "toggle_pause");
     assert!(
         slots[0]["error"]

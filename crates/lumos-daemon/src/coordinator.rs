@@ -9,7 +9,10 @@ use lumos_core::color_backend::{
     ColorBackendFacts, RgbGainCapabilities, RgbGainPercent, select_color_backend,
     skipped_color_backend,
 };
-use lumos_core::config::{BackendOverride, LumosConfig, MonitorConfig, ProfileConfig};
+use lumos_core::config::{
+    BackendOverride, LumosConfig, MonitorConfig, ProfileConfig, TurnOffMonitorFacts,
+    build_turn_off_intent,
+};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR,
@@ -38,7 +41,9 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use crate::DaemonOptions;
-use crate::hardware::{HardwareRunner, HwWriteOutcome, RgbGainWorkerOutcome, WatchdogFinding};
+use crate::hardware::{
+    HardwareRunner, HwWriteOutcome, PowerOffOutcome, RgbGainWorkerOutcome, WatchdogFinding,
+};
 use crate::patch::apply_config_patch;
 
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
@@ -202,6 +207,7 @@ struct MonitorRuntime {
     last_applied_rgb_gain: Option<RgbGainPercent>,
     pending_rgb_gain: Option<PendingRgbGain>,
     in_flight_rgb_gain: Option<(u64, RgbGainPercent)>,
+    in_flight_power_off: Option<u64>,
 }
 
 impl MonitorRuntime {
@@ -226,6 +232,7 @@ impl MonitorRuntime {
             last_applied_rgb_gain: None,
             pending_rgb_gain: None,
             in_flight_rgb_gain: None,
+            in_flight_power_off: None,
         }
     }
 }
@@ -239,6 +246,8 @@ pub(crate) struct Coordinator {
     hw_runner: HardwareRunner,
     hw_outcome_rx: mpsc::UnboundedReceiver<HwWriteOutcome>,
     rgb_gain_outcome_rx: mpsc::UnboundedReceiver<RgbGainWorkerOutcome>,
+    power_off_outcome_rx: mpsc::UnboundedReceiver<PowerOffOutcome>,
+    monitor_power_off_signal: Arc<dyn Fn() + Send + Sync>,
     next_hw_seq: u64,
     win32_host: Option<Win32HostHandle>,
     win32_rx: mpsc::UnboundedReceiver<Win32Event>,
@@ -276,7 +285,17 @@ impl Coordinator {
     ) -> Self {
         let (hw_outcome_tx, hw_outcome_rx) = mpsc::unbounded_channel();
         let (rgb_gain_outcome_tx, rgb_gain_outcome_rx) = mpsc::unbounded_channel();
-        let hw_runner = HardwareRunner::spawn(backend, hw_outcome_tx, rgb_gain_outcome_tx);
+        let (power_off_outcome_tx, power_off_outcome_rx) = mpsc::unbounded_channel();
+        let hw_runner = HardwareRunner::spawn(
+            backend,
+            hw_outcome_tx,
+            rgb_gain_outcome_tx,
+            power_off_outcome_tx,
+        );
+        let monitor_power_off_signal = options
+            .monitor_power_off_signal
+            .clone()
+            .unwrap_or_else(|| Arc::new(lumos_win32::send_monitor_power_off_broadcast));
 
         let now = utc_now();
         let utc_offset = (options.utc_offset_fn)();
@@ -307,6 +326,8 @@ impl Coordinator {
             hw_runner,
             hw_outcome_rx,
             rgb_gain_outcome_rx,
+            power_off_outcome_rx,
+            monitor_power_off_signal,
             next_hw_seq: 1,
             win32_host,
             win32_rx,
@@ -373,6 +394,9 @@ impl Coordinator {
                 }
                 Some(outcome) = self.rgb_gain_outcome_rx.recv() => {
                     self.handle_rgb_gain_outcome(outcome);
+                }
+                Some(outcome) = self.power_off_outcome_rx.recv() => {
+                    self.handle_power_off_outcome(outcome);
                 }
                 Some(ev) = self.win32_rx.recv() => {
                     self.handle_win32_event(ev).await;
@@ -562,6 +586,16 @@ impl Coordinator {
         }
     }
 
+    /// True when `info` has any hardware-brightness route: DDC/CI luminance,
+    /// WMI backlight, or the HDR SDR-white route (`DisplayBackend::sdr_white_capable`
+    /// is a cheap cached probe safe for this loop). Block-DDC is applied by
+    /// callers on top of this (#64, #49 semantics).
+    fn hw_route_capable(&self, info: &MonitorInfo) -> bool {
+        info.supports_ddcci
+            || info.supports_wmi_brightness
+            || self.hw_runner.backend().sdr_white_capable(info)
+    }
+
     fn alloc_hw_seq(&mut self) -> u64 {
         let seq = self.next_hw_seq;
         self.next_hw_seq = self.next_hw_seq.saturating_add(1);
@@ -605,11 +639,8 @@ impl Coordinator {
             let block_ddcci = self
                 .config
                 .monitor_block_ddcci(&self.monitors[idx].info.id.0);
-            if interactive_allowed
-                && !block_ddcci
-                && (self.monitors[idx].info.supports_ddcci
-                    || self.monitors[idx].info.supports_wmi_brightness)
-            {
+            let hw_ok = self.hw_route_capable(&self.monitors[idx].info);
+            if interactive_allowed && !block_ddcci && hw_ok {
                 let seq = self.alloc_hw_seq();
                 let mon = &mut self.monitors[idx];
                 mon.in_flight_hw = Some((seq, pct));
@@ -947,9 +978,7 @@ impl Coordinator {
             let block_ddcci = self
                 .config
                 .monitor_block_ddcci(&self.monitors[idx].info.id.0);
-            let hw_capable = !block_ddcci
-                && (self.monitors[idx].info.supports_ddcci
-                    || self.monitors[idx].info.supports_wmi_brightness);
+            let hw_capable = !block_ddcci && self.hw_route_capable(&self.monitors[idx].info);
             if hw_capable {
                 match interactive {
                     InteractiveHwMode::None => {}
@@ -1499,6 +1528,87 @@ impl Coordinator {
         }
     }
 
+    /// Sends the momentary Turn Off Displays power signal (#69) to all
+    /// managed displays per `general.turn_off_displays_signal`: the software
+    /// `SC_MONITORPOWER` broadcast (via the injected win32 signal) and/or
+    /// DDC/CI `0xE1` writes queued on the hardware worker behind the power
+    /// guard, capability-gated per monitor. Block-DDC (and otherwise
+    /// DDC-ineligible) monitors get the software signal only. No off state
+    /// is persisted: any input wakes the panels and the existing
+    /// DisplayChanged/watchdog reconcile re-applies the active target.
+    fn turn_off_displays(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let backend = self.hw_runner.backend();
+        let facts: Vec<TurnOffMonitorFacts> = self
+            .monitors
+            .iter()
+            .map(|m| TurnOffMonitorFacts {
+                monitor_id: m.info.id.0.clone(),
+                block_ddcci: self.config.monitor_block_ddcci(&m.info.id.0),
+                supports_ddcci: m.info.supports_ddcci,
+                ddc_power_capable: backend.supports_ddc_power_off(&m.info),
+            })
+            .collect();
+        let intent = build_turn_off_intent(self.config.general.turn_off_displays_signal, &facts);
+        if intent.send_software_signal {
+            info!("Turn Off Displays: sending software monitor-power signal");
+            (self.monitor_power_off_signal)();
+        }
+        let ddcci_config = self.config.ddcci.clone();
+        for mon_intent in &intent.monitors {
+            if !mon_intent.send_ddc_power_off {
+                continue;
+            }
+            let Some(idx) = self
+                .monitors
+                .iter()
+                .position(|m| m.info.id.0 == mon_intent.monitor_id)
+            else {
+                continue;
+            };
+            if self.monitors[idx].in_flight_power_off.is_some() {
+                continue;
+            }
+            let seq = self.alloc_hw_seq();
+            self.monitors[idx].in_flight_power_off = Some(seq);
+            let info = self.monitors[idx].info.clone();
+            self.hw_runner
+                .queue_display_power_off(seq, info, now, true, ddcci_config.clone());
+        }
+    }
+
+    fn handle_power_off_outcome(&mut self, outcome: PowerOffOutcome) {
+        if let Some(mon) = self
+            .monitors
+            .iter_mut()
+            .find(|m| m.info.id == outcome.monitor_id)
+            && mon.in_flight_power_off == Some(outcome.seq)
+        {
+            mon.in_flight_power_off = None;
+        }
+        match outcome.result {
+            Ok(HardwareWriteStatus::Written { attempts }) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    attempts,
+                    "Committed DDC power off (0xE1)"
+                );
+            }
+            Ok(HardwareWriteStatus::SkippedByGuard) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    "DDC power off skipped by power guard"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    monitor_id = %outcome.monitor_id.0,
+                    error = %err,
+                    "DDC power off write failed"
+                );
+            }
+        }
+    }
+
     fn handle_tray_action(&mut self, action: TrayAction) {
         // Mutating tray arms exit any preview via `clear_schedule_preview`
         // (which reconciles the restore immediately); OpenUi/OpenDashboard
@@ -1577,6 +1687,12 @@ impl Coordinator {
                     mon.pending_hw_commit = None;
                 }
             }
+            TrayAction::TurnOffDisplays => {
+                // Momentary signal, not a state mutation: no preview exit,
+                // no reconcile (wake handled by DisplayChanged reconcile).
+                self.turn_off_displays(now);
+                return;
+            }
             TrayAction::Exit => {
                 info!("Tray Exit activated");
                 self.begin_shutdown();
@@ -1637,6 +1753,12 @@ impl Coordinator {
                 if let Err(err) = toggle_ui_process() {
                     warn!(error = %err, "Failed to toggle Lumos UI process");
                 }
+                return;
+            }
+            HotkeyAction::TurnOffDisplays => {
+                // Momentary signal, not a state mutation: no preview exit,
+                // no reconcile/OSD (wake handled by DisplayChanged reconcile).
+                self.turn_off_displays(now);
                 return;
             }
             HotkeyAction::ResetOffset => {
@@ -1722,10 +1844,7 @@ impl Coordinator {
                 } else {
                     -HOTKEY_BRIGHTNESS_STEP
                 };
-                let any_hw = self
-                    .monitors
-                    .iter()
-                    .any(|m| m.info.supports_ddcci || m.info.supports_wmi_brightness);
+                let any_hw = self.monitors.iter().any(|m| self.hw_route_capable(&m.info));
                 if any_hw {
                     let cur_hw = self
                         .state_machine
@@ -1743,7 +1862,7 @@ impl Coordinator {
                             self.monitors
                                 .iter()
                                 .find(|m| {
-                                    (m.info.supports_ddcci || m.info.supports_wmi_brightness)
+                                    self.hw_route_capable(&m.info)
                                         && self
                                             .config
                                             .monitors
@@ -1751,9 +1870,9 @@ impl Coordinator {
                                             .is_none_or(|c| c.sync_with_master)
                                 })
                                 .or_else(|| {
-                                    self.monitors.iter().find(|m| {
-                                        m.info.supports_ddcci || m.info.supports_wmi_brightness
-                                    })
+                                    self.monitors
+                                        .iter()
+                                        .find(|m| self.hw_route_capable(&m.info))
                                 })
                                 .and_then(|m| {
                                     let offset = self
@@ -2450,6 +2569,7 @@ fn hotkey_osd_outcome(
             }
         }
         HotkeyAction::ToggleWindow => None,
+        HotkeyAction::TurnOffDisplays => None,
     }
 }
 
@@ -4970,6 +5090,32 @@ mod tests {
         tokio::task::JoinHandle<()>,
         std::path::PathBuf,
     ) {
+        spawn_test_coordinator_inner(cfg, backend, None).await
+    }
+
+    async fn spawn_test_coordinator_with_power_signal(
+        cfg: LumosConfig,
+        backend: Arc<MockDisplayBackend>,
+        signal: Arc<dyn Fn() + Send + Sync>,
+    ) -> (
+        mpsc::UnboundedSender<Win32Event>,
+        mpsc::Sender<IncomingRpc>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        spawn_test_coordinator_inner(cfg, backend, Some(signal)).await
+    }
+
+    async fn spawn_test_coordinator_inner(
+        cfg: LumosConfig,
+        backend: Arc<MockDisplayBackend>,
+        power_signal: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> (
+        mpsc::UnboundedSender<Win32Event>,
+        mpsc::Sender<IncomingRpc>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
         let (win32_tx, win32_rx) = mpsc::unbounded_channel();
         let (rpc_tx, rpc_rx) = mpsc::channel(16);
         let (events_tx, _events_rx) = broadcast::channel(32);
@@ -4990,6 +5136,7 @@ mod tests {
             install_panic_hook: false,
             enable_console_ctrl: false,
             utc_offset_fn: Arc::new(|| 0),
+            monitor_power_off_signal: power_signal,
             ..DaemonOptions::default()
         };
         let coord = Coordinator::initialize(
@@ -5246,6 +5393,158 @@ mod tests {
             .last_command(&mon.id)
             .expect("software fallback applied");
         assert!((cmd.software_brightness - 0.30).abs() < 1e-3);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    async fn manual_hw_commit(
+        rpc_tx: &mpsc::Sender<IncomingRpc>,
+        monitor_id: &str,
+        pct: u8,
+    ) -> Result<(), RpcError> {
+        call_rpc(
+            rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(monitor_id.to_string()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: Some(pct),
+                commit_hardware: false,
+            }),
+        )
+        .await?;
+        call_rpc(
+            rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(monitor_id.to_string()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hdr_sdr_capable_monitor_prefers_sdr_white_without_ddc_double_dim() {
+        let cfg = identity_test_config();
+        let mon = test_mon(true, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let sdr0 = backend.sdr_white_write_count();
+        let attempts0 = backend.sdr_white_attempt_count();
+        let hw0 = backend.set_hardware_call_count();
+
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        // MonitorIndependent transition runs 250 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(backend.sdr_white_write_count() - sdr0, 1);
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.set_hardware_call_count() - hw0, 0);
+        assert_eq!(backend.sdr_white_percent(&mon.id), Some(55));
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hdr_sdr_failure_falls_back_to_ddc_and_sticks() {
+        let cfg = identity_test_config();
+        let mon = test_mon(true, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Fail the SDR path only after startup settles, so the capability
+        // loss is observed on the manual commit below.
+        backend.set_sdr_white_fails(&mon.id, true);
+        let attempts0 = backend.sdr_white_attempt_count();
+        let writes0 = backend.sdr_white_write_count();
+        let hw0 = backend.set_hardware_call_count();
+
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        // One SDR attempt, then DDC/CI carries the same target value.
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.sdr_white_write_count() - writes0, 0);
+        assert_eq!(backend.set_hardware_call_count() - hw0, 1);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        // Capability loss sticks: the next commit goes straight to DDC.
+        manual_hw_commit(&rpc_tx, &mon.id.0, 45).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.set_hardware_call_count() - hw0, 2);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_block_ddcci_suppresses_hdr_sdr_white_route() {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        // HDR-only monitor: SDR-white would be its only hardware route.
+        let mon = test_mon(true, false);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(backend.sdr_white_attempt_count(), 0);
+        assert_eq!(backend.sdr_white_write_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hdr_only_sdr_capable_monitor_gets_hardware_writes() {
+        let cfg = identity_test_config();
+        // HDR-only monitor: no DDC/CI, no WMI — SDR-white is the only route.
+        let mon = test_mon(true, false);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let attempts0 = backend.sdr_white_attempt_count();
+        let writes0 = backend.sdr_white_write_count();
+
+        manual_hw_commit(&rpc_tx, &mon.id.0, 55).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(backend.sdr_white_attempt_count() - attempts0, 1);
+        assert_eq!(backend.sdr_white_write_count() - writes0, 1);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.sdr_white_percent(&mon.id), Some(55));
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
@@ -5674,5 +5973,185 @@ mod tests {
             hotkey_osd_outcome(HotkeyAction::ToggleWindow, (6500, 80), (6500, 80), false),
             None
         );
+        assert_eq!(
+            hotkey_osd_outcome(HotkeyAction::TurnOffDisplays, (6500, 80), (6500, 80), false),
+            None
+        );
+    }
+
+    fn turn_off_test_mon(id: &str, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId(id.to_owned()),
+            device_name: format!(r"\\.\{id}"),
+            friendly_name: id.to_owned(),
+            is_primary: primary,
+            is_internal_panel: false,
+            hdr_active: false,
+            acm_active: false,
+            supports_gdi_gamma: true,
+            supports_ddcci: true,
+            supports_wmi_brightness: false,
+            bounds: RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        }
+    }
+
+    fn counting_power_signal() -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&counter);
+        (
+            counter,
+            Arc::new(move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        )
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not met within deadline");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn turn_off_displays_default_software_only_fires_no_ddc_write() {
+        let cfg = identity_test_config();
+        let mon = turn_off_test_mon("TO_MON_1", true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (signals, signal_fn) = counting_power_signal();
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator_with_power_signal(cfg, backend.clone(), signal_fn).await;
+
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::TurnOffDisplays))
+            .unwrap();
+        wait_until(|| signals.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.set_power_off_call_count(), 0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn turn_off_displays_ddc_and_both_paths_fire_per_setting_via_tray_and_hotkey() {
+        use lumos_core::config::TurnOffDisplaysSignal;
+        let mut cfg = identity_test_config();
+        cfg.general.turn_off_displays_signal = TurnOffDisplaysSignal::Ddc;
+        let mon = turn_off_test_mon("TO_MON_2", true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (signals, signal_fn) = counting_power_signal();
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator_with_power_signal(cfg, backend.clone(), signal_fn).await;
+
+        // DDC-only via tray: DDC write fires, software broadcast does not.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::TurnOffDisplays))
+            .unwrap();
+        wait_until(|| backend.set_power_off_call_count() == 1).await;
+        assert_eq!(signals.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Switch the setting to Both, then fire via hotkey after the guard
+        // debounce floor: both paths fire.
+        let patch = lumos_core::config_intent::build_turn_off_displays_signal_patch(
+            TurnOffDisplaysSignal::Both,
+        );
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams { patch }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::TurnOffDisplays))
+            .unwrap();
+        wait_until(|| backend.set_power_off_call_count() == 2).await;
+        wait_until(|| signals.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn turn_off_displays_blocked_and_incapable_monitors_get_no_ddc_write() {
+        use lumos_core::config::TurnOffDisplaysSignal;
+        let mut cfg = identity_test_config();
+        cfg.general.turn_off_displays_signal = TurnOffDisplaysSignal::Both;
+        cfg.monitors.insert(
+            "TO_BLOCKED".to_owned(),
+            MonitorConfig {
+                block_ddcci: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let free = turn_off_test_mon("TO_FREE", true);
+        let blocked = turn_off_test_mon("TO_BLOCKED", false);
+        let incapable = turn_off_test_mon("TO_INCAPABLE", false);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            free.clone(),
+            blocked.clone(),
+            incapable.clone(),
+        ]));
+        backend.set_ddc_power_capable(&incapable.id, false);
+        let (signals, signal_fn) = counting_power_signal();
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator_with_power_signal(cfg, backend.clone(), signal_fn).await;
+
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::TurnOffDisplays))
+            .unwrap();
+        wait_until(|| backend.set_power_off_call_count_for(&free.id) == 1).await;
+        wait_until(|| signals.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.set_power_off_call_count_for(&blocked.id), 0);
+        assert_eq!(backend.set_power_off_call_count_for(&incapable.id), 0);
+        assert_eq!(backend.set_power_off_call_count(), 1);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn turn_off_displays_wake_reapplies_active_target_via_display_changed() {
+        let cfg = identity_test_config();
+        let mon = turn_off_test_mon("TO_WAKE", true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (signals, signal_fn) = counting_power_signal();
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator_with_power_signal(cfg, backend.clone(), signal_fn).await;
+
+        wait_until(|| backend.apply_color_call_count() > 0).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let before_off = backend.apply_color_call_count();
+
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::TurnOffDisplays))
+            .unwrap();
+        wait_until(|| signals.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+
+        // Any input wakes the panels; the existing DisplayChanged reconcile
+        // re-applies the active target (no persisted off state in Lumos).
+        win32_tx.send(Win32Event::DisplayChanged).unwrap();
+        wait_until(|| backend.apply_color_call_count() > before_off).await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

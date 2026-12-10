@@ -347,6 +347,16 @@ pub fn build_gamma_watchdog_interval_patch(interval_secs: u64) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.turn_off_displays_signal`.
+#[must_use]
+pub fn build_turn_off_displays_signal_patch(signal: crate::config::TurnOffDisplaysSignal) -> Value {
+    json!({
+        "general": {
+            "turn_off_displays_signal": signal
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `ddcci.enabled`.
 #[must_use]
 pub fn build_ddcci_enabled_patch(enabled: bool) -> Value {
@@ -937,6 +947,19 @@ mod tests {
             hardware_rgb_gain: None,
             pinned_to_tray: false,
         }
+    }
+
+    #[test]
+    fn turn_off_displays_signal_patch_sets_general_field() {
+        use crate::config::TurnOffDisplaysSignal;
+        assert_eq!(
+            build_turn_off_displays_signal_patch(TurnOffDisplaysSignal::Ddc)["general"]["turn_off_displays_signal"],
+            "ddc"
+        );
+        assert_eq!(
+            build_turn_off_displays_signal_patch(TurnOffDisplaysSignal::Software)["general"]["turn_off_displays_signal"],
+            "software"
+        );
     }
 
     #[test]

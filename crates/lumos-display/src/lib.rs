@@ -22,6 +22,8 @@ pub mod edid;
 pub mod guard;
 pub mod mhc2;
 pub mod registry;
+#[cfg(windows)]
+pub mod sdr_white;
 
 #[cfg(windows)]
 pub mod ddcci;
@@ -155,6 +157,15 @@ pub trait DisplayBackend: Send + Sync {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
 
+    /// Returns `true` when the Hardware Brightness target for `monitor`
+    /// should prefer the HDR SDR-white-level route ([`lumos_core::color_backend::sdr_white_raw_for_percent`]
+    /// encoding) over DDC/CI luminance. Cheap and cached: implementations
+    /// must not enumerate topology or issue DDC/CI reads, because the
+    /// coordinator queries this on its loop. Default: unsupported.
+    fn sdr_white_capable(&self, _monitor: &MonitorInfo) -> bool {
+        false
+    }
+
     /// Returns the Monitor's Hardware RGB Gain capabilities (per-channel
     /// raw maximum when the VCP code exists). Expensive DDC/CI reads must
     /// only be called from hardware worker threads, never the UI thread.
@@ -183,6 +194,22 @@ pub trait DisplayBackend: Send + Sync {
         &self,
         monitor: &MonitorInfo,
         percent: RgbGainPercent,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError>;
+
+    /// Returns `true` when `monitor` reports DDC/CI power (`0xE1`)
+    /// standby/off capability. Cheap/cached: safe to call from the
+    /// coordinator loop; never issues a hardware read or write.
+    fn supports_ddc_power_off(&self, monitor: &MonitorInfo) -> bool;
+
+    /// Writes DDC/CI power standby/off (`0xE1`) enforcing the power guard
+    /// policy and retries (#69). Required: no default bypass. Must only be
+    /// called from hardware worker tasks, never the UI/message-pump thread.
+    fn set_display_power_off_with_policy(
+        &self,
+        monitor: &MonitorInfo,
         now: DateTime<Utc>,
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
@@ -289,6 +316,13 @@ pub struct MockDisplayBackend {
     connection_types: Mutex<BTreeMap<MonitorId, String>>,
     guard: Mutex<HardwareBrightnessGuard>,
     rgb_gain_guard: Mutex<crate::guard::HardwareRgbGainGuard>,
+    power_guard: Mutex<crate::guard::HardwarePowerGuard>,
+    ddc_power_capable: Mutex<BTreeMap<MonitorId, bool>>,
+    power_off_calls: Mutex<BTreeMap<MonitorId, usize>>,
+    sdr_white_path_available: Mutex<BTreeMap<MonitorId, bool>>,
+    sdr_white_failing: Mutex<BTreeSet<MonitorId>>,
+    sdr_white_failed: Mutex<BTreeSet<MonitorId>>,
+    sdr_white_percents: Mutex<BTreeMap<MonitorId, u8>>,
     extended_gamma_unlocked: AtomicBool,
     hdr_profiles_installed: AtomicBool,
     installed_custom_profiles: Mutex<BTreeSet<String>>,
@@ -301,6 +335,9 @@ pub struct MockDisplayBackend {
     restore_mhc2_calls: AtomicUsize,
     set_hardware_calls: AtomicUsize,
     set_rgb_gain_calls: AtomicUsize,
+    set_power_off_calls: AtomicUsize,
+    sdr_white_attempts: AtomicUsize,
+    sdr_white_writes: AtomicUsize,
 }
 
 impl MockDisplayBackend {
@@ -340,6 +377,13 @@ impl MockDisplayBackend {
             connection_types: Mutex::new(BTreeMap::new()),
             guard: Mutex::new(HardwareBrightnessGuard::default()),
             rgb_gain_guard: Mutex::new(crate::guard::HardwareRgbGainGuard::default()),
+            power_guard: Mutex::new(crate::guard::HardwarePowerGuard::default()),
+            ddc_power_capable: Mutex::new(BTreeMap::new()),
+            power_off_calls: Mutex::new(BTreeMap::new()),
+            sdr_white_path_available: Mutex::new(BTreeMap::new()),
+            sdr_white_failing: Mutex::new(BTreeSet::new()),
+            sdr_white_failed: Mutex::new(BTreeSet::new()),
+            sdr_white_percents: Mutex::new(BTreeMap::new()),
             extended_gamma_unlocked: AtomicBool::new(false),
             hdr_profiles_installed: AtomicBool::new(false),
             installed_custom_profiles: Mutex::new(BTreeSet::new()),
@@ -352,6 +396,9 @@ impl MockDisplayBackend {
             restore_mhc2_calls: AtomicUsize::new(0),
             set_hardware_calls: AtomicUsize::new(0),
             set_rgb_gain_calls: AtomicUsize::new(0),
+            set_power_off_calls: AtomicUsize::new(0),
+            sdr_white_attempts: AtomicUsize::new(0),
+            sdr_white_writes: AtomicUsize::new(0),
         }
     }
 
@@ -432,6 +479,50 @@ impl MockDisplayBackend {
         self.set_hardware_calls.load(Ordering::SeqCst)
     }
 
+    /// Marks the SDR-white OS path available (or not) for `id`, simulating
+    /// the backend capability probe. Enabling seeds a default 80% readback
+    /// when the monitor has no hardware-brightness entry yet.
+    pub fn set_sdr_white_path_available(&self, id: &MonitorId, available: bool) {
+        self.sdr_white_path_available
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), available);
+        if available {
+            self.hardware_brightness
+                .lock()
+                .expect("mock lock poisoned")
+                .entry(id.clone())
+                .or_insert(80);
+        }
+    }
+
+    /// Simulates SDR-white path failures for `id`: writes are attempted,
+    /// fail, and the backend falls back within the same guarded call.
+    pub fn set_sdr_white_fails(&self, id: &MonitorId, fails: bool) {
+        let mut failing = self.sdr_white_failing.lock().expect("mock lock poisoned");
+        if fails {
+            failing.insert(id.clone());
+        } else {
+            failing.remove(id);
+        }
+    }
+
+    pub fn sdr_white_attempt_count(&self) -> usize {
+        self.sdr_white_attempts.load(Ordering::SeqCst)
+    }
+
+    pub fn sdr_white_write_count(&self) -> usize {
+        self.sdr_white_writes.load(Ordering::SeqCst)
+    }
+
+    pub fn sdr_white_percent(&self, id: &MonitorId) -> Option<u8> {
+        self.sdr_white_percents
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+    }
+
     pub fn set_capabilities_string(&self, id: &MonitorId, caps: impl Into<String>) {
         self.capabilities_strings
             .lock()
@@ -463,6 +554,26 @@ impl MockDisplayBackend {
 
     pub fn set_rgb_gain_call_count(&self) -> usize {
         self.set_rgb_gain_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_ddc_power_capable(&self, id: &MonitorId, capable: bool) {
+        self.ddc_power_capable
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), capable);
+    }
+
+    pub fn set_power_off_call_count(&self) -> usize {
+        self.set_power_off_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_power_off_call_count_for(&self, id: &MonitorId) -> usize {
+        self.power_off_calls
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn last_command(&self, id: &MonitorId) -> Option<DisplayCommand> {
@@ -511,8 +622,32 @@ impl DisplayBackend for MockDisplayBackend {
         Ok(())
     }
 
+    fn sdr_white_capable(&self, monitor: &MonitorInfo) -> bool {
+        let path_available = self
+            .sdr_white_path_available
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or(false);
+        let already_failed = self
+            .sdr_white_failed
+            .lock()
+            .expect("mock lock poisoned")
+            .contains(&monitor.id);
+        lumos_core::color_backend::sdr_white_route_eligible(
+            monitor.hdr_active,
+            monitor.supports_wmi_brightness,
+            true,
+            path_available && !already_failed,
+        )
+    }
+
     fn read_hardware_brightness(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
-        if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
+        if !monitor.supports_ddcci
+            && !monitor.supports_wmi_brightness
+            && !self.sdr_white_capable(monitor)
+        {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
         self.hardware_brightness
@@ -630,7 +765,10 @@ impl DisplayBackend for MockDisplayBackend {
         }
         drop(monitors);
 
-        if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
+        if !monitor.supports_ddcci
+            && !monitor.supports_wmi_brightness
+            && !self.sdr_white_capable(monitor)
+        {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
 
@@ -642,11 +780,51 @@ impl DisplayBackend for MockDisplayBackend {
             is_interactive_commit,
             config_override,
             |pct| {
+                let pct = pct.min(100);
+                if !monitor.supports_wmi_brightness && self.sdr_white_capable(monitor) {
+                    self.sdr_white_attempts.fetch_add(1, Ordering::SeqCst);
+                    let failing = self
+                        .sdr_white_failing
+                        .lock()
+                        .expect("mock lock poisoned")
+                        .contains(&monitor.id);
+                    if failing {
+                        tracing::warn!(
+                            monitor_id = %monitor.id.0,
+                            percent = pct,
+                            "Mock SDR-white write failed; falling back to DDC/CI luminance"
+                        );
+                        self.sdr_white_failed
+                            .lock()
+                            .expect("mock lock poisoned")
+                            .insert(monitor.id.clone());
+                        if !monitor.supports_ddcci {
+                            return Err(DisplayError::BackendFailure(
+                                "SDR-white path failed and no DDC/CI fallback available"
+                                    .to_string(),
+                            ));
+                        }
+                    } else {
+                        self.sdr_white_writes.fetch_add(1, Ordering::SeqCst);
+                        self.sdr_white_percents
+                            .lock()
+                            .expect("mock lock poisoned")
+                            .insert(monitor.id.clone(), pct);
+                        self.hardware_brightness
+                            .lock()
+                            .expect("mock lock poisoned")
+                            .insert(monitor.id.clone(), pct);
+                        return Ok(());
+                    }
+                }
+                if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
+                    return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+                }
                 self.set_hardware_calls.fetch_add(1, Ordering::SeqCst);
                 self.hardware_brightness
                     .lock()
                     .expect("mock lock poisoned")
-                    .insert(monitor.id.clone(), pct.min(100));
+                    .insert(monitor.id.clone(), pct);
                 Ok(())
             },
         )
@@ -724,12 +902,63 @@ impl DisplayBackend for MockDisplayBackend {
         )
     }
 
+    fn supports_ddc_power_off(&self, monitor: &MonitorInfo) -> bool {
+        if !monitor.supports_ddcci {
+            return false;
+        }
+        self.ddc_power_capable
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or(monitor.supports_ddcci)
+    }
+
+    fn set_display_power_off_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+        if !self.supports_ddc_power_off(monitor) {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self.power_guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            now,
+            is_interactive_commit,
+            config_override,
+            || {
+                self.set_power_off_calls.fetch_add(1, Ordering::SeqCst);
+                *self
+                    .power_off_calls
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .entry(monitor.id.clone())
+                    .or_insert(0) += 1;
+                Ok(())
+            },
+        )
+    }
+
     fn update_ddcci_config(&self, config: DdcciConfig) {
         self.guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config.clone());
         self.rgb_gain_guard
+            .lock()
+            .expect("mock lock poisoned")
+            .set_config(config.clone());
+        self.power_guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config);
@@ -867,6 +1096,180 @@ mod tests {
         }
     }
 
+    fn hdr_sdr_monitor() -> MonitorInfo {
+        let mut mon = sample_monitor();
+        mon.id = MonitorId("HDR_SDR_MON".to_string());
+        mon.hdr_active = true;
+        mon.supports_gdi_gamma = false;
+        mon
+    }
+
+    #[test]
+    fn mock_sdr_white_capability_requires_hdr_available_path_and_non_wmi_panel() {
+        let mut mon = hdr_sdr_monitor();
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        assert!(!backend.sdr_white_capable(&mon));
+
+        backend.set_sdr_white_path_available(&mon.id, true);
+        assert!(backend.sdr_white_capable(&mon));
+
+        mon.hdr_active = false;
+        assert!(!backend.sdr_white_capable(&mon));
+
+        mon.hdr_active = true;
+        mon.supports_wmi_brightness = true;
+        assert!(!backend.sdr_white_capable(&mon));
+    }
+
+    #[test]
+    fn mock_hdr_capable_monitor_writes_hardware_brightness_via_sdr_white_once() {
+        use chrono::TimeZone;
+
+        let mon = hdr_sdr_monitor();
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        let status = backend
+            .set_hardware_brightness_with_policy(&mon, 60, t0, true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.sdr_white_attempt_count(), 1);
+        assert_eq!(backend.sdr_white_write_count(), 1);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.sdr_white_percent(&mon.id), Some(60));
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 60);
+    }
+
+    #[test]
+    fn mock_sdr_white_failure_falls_back_to_ddc_in_same_call_and_drops_capability() {
+        use chrono::TimeZone;
+
+        let mon = hdr_sdr_monitor();
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        backend.set_sdr_white_path_available(&mon.id, true);
+        backend.set_sdr_white_fails(&mon.id, true);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        let status = backend
+            .set_hardware_brightness_with_policy(&mon, 60, t0, true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.sdr_white_attempt_count(), 1);
+        assert_eq!(backend.sdr_white_write_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 1);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 60);
+        assert!(!backend.sdr_white_capable(&mon));
+
+        // Capability loss sticks: the next write goes straight to DDC.
+        backend
+            .set_hardware_brightness_with_policy(
+                &mon,
+                70,
+                t0 + chrono::Duration::seconds(5),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(backend.sdr_white_attempt_count(), 1);
+        assert_eq!(backend.set_hardware_call_count(), 2);
+    }
+
+    #[test]
+    fn mock_sdr_white_writes_obey_scheduled_guard_floors_and_interactive_bypass() {
+        use chrono::TimeZone;
+
+        let mon = hdr_sdr_monitor();
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        let status = backend
+            .set_hardware_brightness_with_policy(&mon, 60, t0, false, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+
+        // 1% delta is floored out for scheduled-class writes.
+        let status = backend
+            .set_hardware_brightness_with_policy(
+                &mon,
+                59,
+                t0 + chrono::Duration::seconds(120),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.sdr_white_write_count(), 1);
+
+        // Large delta inside the 60s cooldown is also floored out.
+        let status = backend
+            .set_hardware_brightness_with_policy(
+                &mon,
+                40,
+                t0 + chrono::Duration::seconds(30),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.sdr_white_write_count(), 1);
+
+        // Interactive commits bypass the scheduled floors.
+        let status = backend
+            .set_hardware_brightness_with_policy(
+                &mon,
+                41,
+                t0 + chrono::Duration::seconds(31),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.sdr_white_write_count(), 2);
+        assert_eq!(backend.sdr_white_attempt_count(), 2);
+    }
+
+    #[test]
+    fn mock_wmi_monitor_never_routes_to_sdr_white() {
+        use chrono::TimeZone;
+
+        let mut mon = hdr_sdr_monitor();
+        mon.supports_ddcci = false;
+        mon.supports_wmi_brightness = true;
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        backend.set_sdr_white_path_available(&mon.id, true);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        backend
+            .set_hardware_brightness_with_policy(&mon, 60, t0, true, None)
+            .unwrap();
+        assert_eq!(backend.sdr_white_attempt_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 1);
+    }
+
+    #[test]
+    fn mock_hdr_only_monitor_without_ddc_or_wmi_writes_via_sdr_white() {
+        use chrono::TimeZone;
+
+        let mut mon = hdr_sdr_monitor();
+        mon.supports_ddcci = false;
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        backend.set_sdr_white_path_available(&mon.id, true);
+        assert!(backend.sdr_white_capable(&mon));
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        assert_eq!(
+            backend
+                .set_hardware_brightness_with_policy(&mon, 45, t0, true, None)
+                .unwrap(),
+            HardwareWriteStatus::Written { attempts: 1 }
+        );
+        assert_eq!(backend.sdr_white_write_count(), 1);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 45);
+    }
+
     #[test]
     fn mock_backend_applies_and_resets_monitors() {
         let mon = sample_monitor();
@@ -921,6 +1324,49 @@ mod tests {
             internal_backend.connection_type(&internal).as_deref(),
             Some("Internal")
         );
+    }
+
+    #[test]
+    fn mock_power_off_is_capability_gated_guarded_and_counted_per_monitor() {
+        use chrono::{Duration, TimeZone as _};
+        let mon = sample_monitor();
+        let mut wmi_only = sample_monitor();
+        wmi_only.id = MonitorId("WMI_ONLY".to_string());
+        wmi_only.supports_ddcci = false;
+        wmi_only.supports_wmi_brightness = true;
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone(), wmi_only.clone()]);
+        let t0 = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 27, 12, 0, 0)
+            .unwrap();
+
+        // DDC/CI monitors default to power-capable; explicit opt-out wins.
+        assert!(backend.supports_ddc_power_off(&mon));
+        assert!(!backend.supports_ddc_power_off(&wmi_only));
+        backend.set_ddc_power_capable(&mon.id, false);
+        assert!(!backend.supports_ddc_power_off(&mon));
+        backend.set_ddc_power_capable(&mon.id, true);
+
+        let status = backend
+            .set_display_power_off_with_policy(&mon, t0, true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.set_power_off_call_count(), 1);
+        assert_eq!(backend.set_power_off_call_count_for(&mon.id), 1);
+        assert_eq!(backend.set_power_off_call_count_for(&wmi_only.id), 0);
+
+        // Guard debounce suppresses an immediate interactive repeat.
+        let status = backend
+            .set_display_power_off_with_policy(&mon, t0 + Duration::milliseconds(50), true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.set_power_off_call_count(), 1);
+
+        // Non-DDC monitor is unsupported and never counted.
+        let err = backend
+            .set_display_power_off_with_policy(&wmi_only, t0, true, None)
+            .unwrap_err();
+        assert!(matches!(err, DisplayError::Unsupported(_)));
+        assert_eq!(backend.set_power_off_call_count_for(&wmi_only.id), 0);
     }
 
     #[test]
