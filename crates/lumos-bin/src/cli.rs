@@ -294,6 +294,8 @@ pub(crate) enum HotkeyActionArg {
     QuickProfileCycle,
     #[value(name = "activate_profile", alias = "activate-profile")]
     ActivateProfile,
+    #[value(name = "turn_off_displays", alias = "turn-off-displays")]
+    TurnOffDisplays,
 }
 
 impl From<HotkeyActionArg> for HotkeyAction {
@@ -308,13 +310,14 @@ impl From<HotkeyActionArg> for HotkeyAction {
             HotkeyActionArg::ResetOffset => Self::ResetOffset,
             HotkeyActionArg::QuickProfileCycle => Self::QuickProfileCycle,
             HotkeyActionArg::ActivateProfile => Self::ActivateProfile,
+            HotkeyActionArg::TurnOffDisplays => Self::TurnOffDisplays,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HotkeyActionSub {
-    /// List all 9 Hotkey Binding slots and any active OS conflict/parse errors.
+    /// List all 10 Hotkey Binding slots and any active OS conflict/parse errors.
     List {
         #[arg(long)]
         json: bool,

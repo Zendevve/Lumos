@@ -24,6 +24,20 @@ use crate::topology::enumerate_hmonitors;
 const VCP_CODE_LUMINANCE: u8 = 0x10;
 /// Hardware RGB Gain VCP codes (MCCS): R / G / B gain.
 const VCP_CODES_RGB_GAIN: [u8; 3] = [0x16, 0x18, 0x1A];
+/// DDC/CI power standby/off VCP code (#69).
+pub const VCP_CODE_POWER_OFF: u8 = 0xE1;
+/// Value written to [`VCP_CODE_POWER_OFF`] for standby/off.
+const VCP_POWER_OFF_VALUE: u32 = 1;
+
+/// Returns `true` when the MCCS capabilities string's `vcp(...)` section
+/// reports `code` (bare or with a following range/value group).
+#[must_use]
+pub fn capabilities_report_vcp_code(caps: &str, code: u8) -> bool {
+    let Some(inner) = extract_vcp_section(caps) else {
+        return false;
+    };
+    parse_vcp_entries(&inner).iter().any(|(c, _)| *c == code)
+}
 
 /// Parses Hardware RGB Gain presence + raw maximum per channel from an
 /// MCCS capabilities string's `vcp(...)` section. Codes without an explicit
@@ -210,6 +224,11 @@ enum DdcWorkerMsg {
         raw_values: [Option<u16>; 3],
         reply: SyncSender<Result<(), DisplayError>>,
     },
+    SetPowerOff {
+        device_name: String,
+        target_index: usize,
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
     Shutdown,
 }
 
@@ -299,6 +318,20 @@ impl DdcCiWorker {
         })?
     }
 
+    /// Writes VCP `0xE1` standby/off on the DDC worker thread (#69). Callers
+    /// must capability-gate (`capabilities_report_vcp_code`) before queueing.
+    pub fn set_power_off(
+        &self,
+        device_name: &str,
+        target_index: usize,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetPowerOff {
+            device_name: device_name.to_string(),
+            target_index,
+            reply,
+        })?
+    }
+
     pub fn set_brightness(
         &self,
         device_name: &str,
@@ -380,6 +413,13 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
                     target_index,
                     raw_values,
                 ));
+            }
+            DdcWorkerMsg::SetPowerOff {
+                device_name,
+                target_index,
+                reply,
+            } => {
+                let _ = reply.send(set_power_off_blocking(&device_name, target_index));
             }
             DdcWorkerMsg::Shutdown => break,
         }
@@ -535,6 +575,25 @@ fn set_rgb_gain_blocking(
     Ok(())
 }
 
+fn set_power_off_blocking(device_name: &str, target_index: usize) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let ok = unsafe { SetVCPFeature(handle, VCP_CODE_POWER_OFF, VCP_POWER_OFF_VALUE) };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "SetVCPFeature(0xE1) failed for '{device_name}'"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +642,27 @@ mod tests {
                 b: Some(100),
             }
         );
+    }
+
+    #[test]
+    fn capabilities_report_vcp_code_detects_power_off_presence() {
+        assert!(capabilities_report_vcp_code(
+            "vcp(10 12 E1(01 02) 20)",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(capabilities_report_vcp_code(
+            "vcp(10 e1)",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(!capabilities_report_vcp_code(
+            "vcp(10 12 20(00 64))",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(!capabilities_report_vcp_code(
+            "(model(NO_VCP_SECTION)cmds(01 02 E1))",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(!capabilities_report_vcp_code("", VCP_CODE_POWER_OFF));
     }
 
     #[test]

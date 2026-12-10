@@ -47,6 +47,7 @@ impl DaemonHarness {
             sync_autostart: false,
             install_panic_hook: false,
             utc_offset_fn: Arc::new(|| 0),
+            monitor_power_off_signal: None,
         };
         let backend = Arc::new(MockDisplayBackend::with_monitors(monitors));
         let join = std::thread::spawn(move || run_daemon_with_backend(opts, backend));

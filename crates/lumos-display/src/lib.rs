@@ -188,6 +188,22 @@ pub trait DisplayBackend: Send + Sync {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
 
+    /// Returns `true` when `monitor` reports DDC/CI power (`0xE1`)
+    /// standby/off capability. Cheap/cached: safe to call from the
+    /// coordinator loop; never issues a hardware read or write.
+    fn supports_ddc_power_off(&self, monitor: &MonitorInfo) -> bool;
+
+    /// Writes DDC/CI power standby/off (`0xE1`) enforcing the power guard
+    /// policy and retries (#69). Required: no default bypass. Must only be
+    /// called from hardware worker tasks, never the UI/message-pump thread.
+    fn set_display_power_off_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError>;
+
     /// Updates the stored DDC/CI EEPROM protection configuration.
     fn update_ddcci_config(&self, _config: DdcciConfig) {}
 
@@ -289,6 +305,9 @@ pub struct MockDisplayBackend {
     connection_types: Mutex<BTreeMap<MonitorId, String>>,
     guard: Mutex<HardwareBrightnessGuard>,
     rgb_gain_guard: Mutex<crate::guard::HardwareRgbGainGuard>,
+    power_guard: Mutex<crate::guard::HardwarePowerGuard>,
+    ddc_power_capable: Mutex<BTreeMap<MonitorId, bool>>,
+    power_off_calls: Mutex<BTreeMap<MonitorId, usize>>,
     extended_gamma_unlocked: AtomicBool,
     hdr_profiles_installed: AtomicBool,
     installed_custom_profiles: Mutex<BTreeSet<String>>,
@@ -301,6 +320,7 @@ pub struct MockDisplayBackend {
     restore_mhc2_calls: AtomicUsize,
     set_hardware_calls: AtomicUsize,
     set_rgb_gain_calls: AtomicUsize,
+    set_power_off_calls: AtomicUsize,
 }
 
 impl MockDisplayBackend {
@@ -340,6 +360,9 @@ impl MockDisplayBackend {
             connection_types: Mutex::new(BTreeMap::new()),
             guard: Mutex::new(HardwareBrightnessGuard::default()),
             rgb_gain_guard: Mutex::new(crate::guard::HardwareRgbGainGuard::default()),
+            power_guard: Mutex::new(crate::guard::HardwarePowerGuard::default()),
+            ddc_power_capable: Mutex::new(BTreeMap::new()),
+            power_off_calls: Mutex::new(BTreeMap::new()),
             extended_gamma_unlocked: AtomicBool::new(false),
             hdr_profiles_installed: AtomicBool::new(false),
             installed_custom_profiles: Mutex::new(BTreeSet::new()),
@@ -352,6 +375,7 @@ impl MockDisplayBackend {
             restore_mhc2_calls: AtomicUsize::new(0),
             set_hardware_calls: AtomicUsize::new(0),
             set_rgb_gain_calls: AtomicUsize::new(0),
+            set_power_off_calls: AtomicUsize::new(0),
         }
     }
 
@@ -463,6 +487,26 @@ impl MockDisplayBackend {
 
     pub fn set_rgb_gain_call_count(&self) -> usize {
         self.set_rgb_gain_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_ddc_power_capable(&self, id: &MonitorId, capable: bool) {
+        self.ddc_power_capable
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), capable);
+    }
+
+    pub fn set_power_off_call_count(&self) -> usize {
+        self.set_power_off_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_power_off_call_count_for(&self, id: &MonitorId) -> usize {
+        self.power_off_calls
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn last_command(&self, id: &MonitorId) -> Option<DisplayCommand> {
@@ -724,12 +768,63 @@ impl DisplayBackend for MockDisplayBackend {
         )
     }
 
+    fn supports_ddc_power_off(&self, monitor: &MonitorInfo) -> bool {
+        if !monitor.supports_ddcci {
+            return false;
+        }
+        self.ddc_power_capable
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or(monitor.supports_ddcci)
+    }
+
+    fn set_display_power_off_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+        if !self.supports_ddc_power_off(monitor) {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self.power_guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            now,
+            is_interactive_commit,
+            config_override,
+            || {
+                self.set_power_off_calls.fetch_add(1, Ordering::SeqCst);
+                *self
+                    .power_off_calls
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .entry(monitor.id.clone())
+                    .or_insert(0) += 1;
+                Ok(())
+            },
+        )
+    }
+
     fn update_ddcci_config(&self, config: DdcciConfig) {
         self.guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config.clone());
         self.rgb_gain_guard
+            .lock()
+            .expect("mock lock poisoned")
+            .set_config(config.clone());
+        self.power_guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config);
@@ -921,6 +1016,49 @@ mod tests {
             internal_backend.connection_type(&internal).as_deref(),
             Some("Internal")
         );
+    }
+
+    #[test]
+    fn mock_power_off_is_capability_gated_guarded_and_counted_per_monitor() {
+        use chrono::{Duration, TimeZone as _};
+        let mon = sample_monitor();
+        let mut wmi_only = sample_monitor();
+        wmi_only.id = MonitorId("WMI_ONLY".to_string());
+        wmi_only.supports_ddcci = false;
+        wmi_only.supports_wmi_brightness = true;
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone(), wmi_only.clone()]);
+        let t0 = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 27, 12, 0, 0)
+            .unwrap();
+
+        // DDC/CI monitors default to power-capable; explicit opt-out wins.
+        assert!(backend.supports_ddc_power_off(&mon));
+        assert!(!backend.supports_ddc_power_off(&wmi_only));
+        backend.set_ddc_power_capable(&mon.id, false);
+        assert!(!backend.supports_ddc_power_off(&mon));
+        backend.set_ddc_power_capable(&mon.id, true);
+
+        let status = backend
+            .set_display_power_off_with_policy(&mon, t0, true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.set_power_off_call_count(), 1);
+        assert_eq!(backend.set_power_off_call_count_for(&mon.id), 1);
+        assert_eq!(backend.set_power_off_call_count_for(&wmi_only.id), 0);
+
+        // Guard debounce suppresses an immediate interactive repeat.
+        let status = backend
+            .set_display_power_off_with_policy(&mon, t0 + Duration::milliseconds(50), true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.set_power_off_call_count(), 1);
+
+        // Non-DDC monitor is unsupported and never counted.
+        let err = backend
+            .set_display_power_off_with_policy(&wmi_only, t0, true, None)
+            .unwrap_err();
+        assert!(matches!(err, DisplayError::Unsupported(_)));
+        assert_eq!(backend.set_power_off_call_count_for(&wmi_only.id), 0);
     }
 
     #[test]
