@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use lumos_core::color_backend::RgbGainPercent;
 use lumos_core::config::DdcciConfig;
-use lumos_core::state::{DisplayPowerGuardState, EepromGuardState, RgbGainGuardState};
+use lumos_core::state::{
+    ContrastGuardState, DisplayPowerGuardState, EepromGuardState, RgbGainGuardState,
+};
 use tracing::warn;
 
 use crate::{DisplayError, MonitorId};
@@ -202,6 +204,69 @@ impl HardwareRgbGainGuard {
         let target_str = format!("{clamped:?}");
         let attempts =
             execute_guarded_write(cfg, "Hardware RGB gain", monitor_id, &target_str, || {
+                write_fn(clamped)
+            })?;
+        guard.record_write(clamped, now);
+        Ok(HardwareWriteStatus::Written { attempts })
+    }
+}
+
+/// Manages per-monitor [`ContrastGuardState`] and retry budgets around
+/// DDC/CI contrast (`0x12`) writes (#65), mirroring
+/// [`HardwareBrightnessGuard`] on its own cooldown clock (ADR-0007).
+#[derive(Debug, Clone)]
+pub struct HardwareContrastGuard {
+    config: DdcciConfig,
+    per_monitor: BTreeMap<MonitorId, ContrastGuardState>,
+}
+
+impl Default for HardwareContrastGuard {
+    fn default() -> Self {
+        Self::new(DdcciConfig::default())
+    }
+}
+
+impl HardwareContrastGuard {
+    pub fn new(config: DdcciConfig) -> Self {
+        Self {
+            config,
+            per_monitor: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &DdcciConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: DdcciConfig) {
+        self.config = config;
+    }
+
+    /// Executes `write_fn` only if [`ContrastGuardState::should_write`]
+    /// permits, retrying transient failures and recording only on success.
+    pub fn write_guarded_with_config<F>(
+        &mut self,
+        monitor_id: &MonitorId,
+        target_percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+        mut write_fn: F,
+    ) -> Result<HardwareWriteStatus, DisplayError>
+    where
+        F: FnMut(u8) -> Result<(), DisplayError>,
+    {
+        let cfg = config_override.unwrap_or(&self.config);
+        let clamped = target_percent.min(100);
+        let guard = self.per_monitor.entry(monitor_id.clone()).or_default();
+
+        if !guard.should_write(clamped, now, is_interactive_commit, cfg) {
+            return Ok(HardwareWriteStatus::SkippedByGuard);
+        }
+
+        let target_str = clamped.to_string();
+        let attempts =
+            execute_guarded_write(cfg, "Hardware contrast", monitor_id, &target_str, || {
                 write_fn(clamped)
             })?;
         guard.record_write(clamped, now);
@@ -510,6 +575,96 @@ mod tests {
             .unwrap();
         assert_eq!(res_disabled, HardwareWriteStatus::SkippedByGuard);
         assert_eq!(guard.config(), &cfg);
+    }
+
+    #[test]
+    fn contrast_guard_enforces_floors_retries_and_preserves_override_config() {
+        let cfg = DdcciConfig {
+            enabled: true,
+            eeprom_min_delta_percent: 2,
+            eeprom_min_interval_secs: 60,
+            slider_debounce_ms: 250,
+            max_retries: 2,
+        };
+        let mut guard = HardwareContrastGuard::new(cfg.clone());
+        let mon = MonitorId("MON_CONTRAST".to_string());
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+
+        let mut writes = Vec::new();
+        let res = guard
+            .write_guarded_with_config(&mon, 80, t0, false, None, |v| {
+                writes.push(v);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(writes, vec![80]);
+
+        // Scheduled floors: 1% delta and 30s cooldown both skip (zero writes).
+        let res_small = guard
+            .write_guarded_with_config(&mon, 79, t0 + Duration::seconds(120), false, None, |v| {
+                writes.push(v);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res_small, HardwareWriteStatus::SkippedByGuard);
+        let res_cool = guard
+            .write_guarded_with_config(&mon, 50, t0 + Duration::seconds(30), false, None, |v| {
+                writes.push(v);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res_cool, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(writes, vec![80]);
+
+        // Interactive class bypasses scheduled floors.
+        let res_int = guard
+            .write_guarded_with_config(&mon, 81, t0 + Duration::seconds(35), true, None, |v| {
+                writes.push(v);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res_int, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(writes, vec![80, 81]);
+
+        // Transient failures retry; exhausted retries do not record.
+        let mut calls = 0u32;
+        let t1 = t0 + Duration::seconds(200);
+        let res_retry = guard
+            .write_guarded_with_config(&mon, 60, t1, false, None, |v| {
+                calls += 1;
+                if calls < 3 {
+                    Err(DisplayError::BackendFailure("i2c timeout".into()))
+                } else {
+                    writes.push(v);
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(res_retry, HardwareWriteStatus::Written { attempts: 3 });
+        assert_eq!(writes, vec![80, 81, 60]);
+
+        // Disabled override blocks without mutating the stored config.
+        let disabled = DdcciConfig {
+            enabled: false,
+            ..cfg
+        };
+        let res_disabled = guard
+            .write_guarded_with_config(
+                &mon,
+                40,
+                t1 + Duration::seconds(120),
+                true,
+                Some(&disabled),
+                |v| {
+                    writes.push(v);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(res_disabled, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(guard.config(), &cfg);
+        assert_eq!(writes, vec![80, 81, 60]);
     }
 
     #[test]

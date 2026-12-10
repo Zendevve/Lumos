@@ -50,10 +50,14 @@ pub struct MonitorCalibrationDraft {
     pub brightness_offset: i32,
     pub custom_tint: CustomTintConfig,
     pub hardware_rgb_gain: RgbGainPercent,
+    /// Saved DDC contrast percent (`None` until first edit; the slider
+    /// seeds from the live read where possible, else 50).
+    pub hardware_contrast_percent: Option<u8>,
     kelvin_guard: SliderSyncGuard,
     brightness_guard: SliderSyncGuard,
     tint_guards: [SliderSyncGuard; 3],
     gain_guards: [SliderSyncGuard; 3],
+    contrast_guard: SliderSyncGuard,
 }
 
 impl Default for MonitorCalibrationDraft {
@@ -63,10 +67,12 @@ impl Default for MonitorCalibrationDraft {
             brightness_offset: 0,
             custom_tint: CustomTintConfig::default(),
             hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+            hardware_contrast_percent: None,
             kelvin_guard: SliderSyncGuard::default(),
             brightness_guard: SliderSyncGuard::default(),
             tint_guards: Default::default(),
             gain_guards: Default::default(),
+            contrast_guard: SliderSyncGuard::default(),
         }
     }
 }
@@ -97,6 +103,23 @@ fn snap_rgb_gain_percent(raw: f32) -> u8 {
     raw.round().clamp(0.0, 100.0) as u8
 }
 
+fn snap_contrast_percent(raw: f32) -> u8 {
+    if !raw.is_finite() {
+        return 50;
+    }
+    raw.round().clamp(0.0, 100.0) as u8
+}
+
+/// Whether `monitor`'s caps report DDC contrast (`0x12`) — the sole gate
+/// for showing the contrast slider (#65).
+#[must_use]
+pub fn monitor_reports_contrast(monitor: &MonitorStatus) -> bool {
+    monitor
+        .ddc_capabilities
+        .as_ref()
+        .is_some_and(|c| c.contrast.is_some())
+}
+
 impl MonitorCalibrationDraft {
     #[must_use]
     pub fn from_config(cfg: Option<&MonitorConfig>) -> Self {
@@ -106,6 +129,8 @@ impl MonitorCalibrationDraft {
             draft.brightness_offset = clamp_brightness_offset(c.brightness_offset);
             draft.custom_tint = sanitize_custom_tint(c.custom_tint.clone());
             draft.hardware_rgb_gain = RgbGainPercent::new(c.hardware_rgb_gain.0);
+            draft.hardware_contrast_percent =
+                lumos_core::config_intent::clamp_contrast_percent(c.hardware_contrast_percent);
         }
         draft
     }
@@ -153,6 +178,15 @@ impl MonitorCalibrationDraft {
             now,
             |a, b| a != b,
         ) {
+            changed = true;
+        }
+        let target_contrast = cfg.and_then(|c| {
+            lumos_core::config_intent::clamp_contrast_percent(c.hardware_contrast_percent)
+        });
+        if !self.contrast_guard.should_suppress_external_sync(now)
+            && self.hardware_contrast_percent != target_contrast
+        {
+            self.hardware_contrast_percent = target_contrast;
             changed = true;
         }
         changed
@@ -261,6 +295,42 @@ impl MonitorCalibrationDraft {
         )
     }
 
+    /// Slider value to display (#65): saved percent, else the live panel
+    /// read, else the 50 fallback (first-edit seeding).
+    #[must_use]
+    pub fn seeded_contrast_value(&self, live_percent: Option<u8>) -> u8 {
+        lumos_core::config_intent::seeded_contrast_percent(
+            self.hardware_contrast_percent,
+            live_percent,
+        )
+    }
+
+    pub fn on_contrast_change(&mut self, raw: f32, now: Instant) -> u8 {
+        let val = snap_contrast_percent(raw);
+        self.hardware_contrast_percent = Some(val);
+        self.contrast_guard.on_change(now);
+        val
+    }
+
+    pub fn on_contrast_release(
+        &mut self,
+        raw: f32,
+        now: Instant,
+        config: &LumosConfig,
+        monitor_id: &str,
+        friendly_name: &str,
+    ) -> Value {
+        let val = snap_contrast_percent(raw);
+        self.hardware_contrast_percent = Some(val);
+        self.contrast_guard.on_release(now);
+        lumos_core::config_intent::build_monitor_contrast_patch(
+            config,
+            monitor_id,
+            friendly_name,
+            self.hardware_contrast_percent,
+        )
+    }
+
     pub fn reset_guards(&mut self) {
         self.kelvin_guard.reset();
         self.brightness_guard.reset();
@@ -270,6 +340,7 @@ impl MonitorCalibrationDraft {
         for g in &mut self.gain_guards {
             g.reset();
         }
+        self.contrast_guard.reset();
     }
 
     fn set_tint_channel(&mut self, channel: usize, val: f32) {
@@ -296,6 +367,11 @@ impl MonitorCalibrationDraft {
         self.tint_guards
             .get(channel)
             .is_some_and(|g| g.should_suppress_external_sync(now))
+    }
+
+    #[must_use]
+    pub fn is_contrast_suppressed(&self, now: Instant) -> bool {
+        self.contrast_guard.should_suppress_external_sync(now)
     }
 
     #[must_use]
@@ -489,6 +565,7 @@ struct MonitorControlEntry {
     brightness_offset_slider: Entity<SliderState>,
     tint_sliders: [Entity<SliderState>; 3],
     rgb_gain_sliders: [Entity<SliderState>; 3],
+    contrast_slider: Entity<SliderState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -540,6 +617,7 @@ impl DisplaysTabState {
                 let prev_b = entry.draft.brightness_offset;
                 let prev_tint = entry.draft.custom_tint.clone();
                 let prev_gain = entry.draft.hardware_rgb_gain;
+                let prev_contrast = entry.draft.hardware_contrast_percent;
                 if entry.draft.sync_from_config(mon_cfg, now) {
                     if entry.draft.kelvin_offset != prev_k {
                         let val = entry.draft.kelvin_offset as f32;
@@ -573,10 +651,29 @@ impl DisplaysTabState {
                                 .update(cx, |s, cx| s.set_value(val, window, cx));
                         }
                     }
+                    if entry.draft.hardware_contrast_percent != prev_contrast
+                        && !entry.draft.is_contrast_suppressed(now)
+                    {
+                        let val = f32::from(
+                            entry
+                                .draft
+                                .seeded_contrast_value(mon.hardware_contrast_percent),
+                        );
+                        entry
+                            .contrast_slider
+                            .update(cx, |s, cx| s.set_value(val, window, cx));
+                    }
                 }
             } else {
                 let initial_name = mon_cfg.map_or("", |c| c.display_name.trim());
-                let entry = Self::create_monitor_entry(&mon.id, mon_cfg, initial_name, window, cx);
+                let entry = Self::create_monitor_entry(
+                    &mon.id,
+                    mon_cfg,
+                    initial_name,
+                    mon.hardware_contrast_percent,
+                    window,
+                    cx,
+                );
                 self.monitors.insert(mon.id.clone(), entry);
             }
         }
@@ -616,6 +713,7 @@ impl DisplaysTabState {
         monitor_id: &str,
         mon_cfg: Option<&MonitorConfig>,
         initial_display_name: &str,
+        live_contrast_percent: Option<u8>,
         window: &mut Window,
         cx: &mut Context<LumosDashboardView>,
     ) -> MonitorControlEntry {
@@ -673,6 +771,14 @@ impl DisplaysTabState {
         }
         let rgb_gain_sliders: [Entity<SliderState>; 3] =
             rgb_gain_sliders.try_into().expect("three gain sliders");
+        let contrast_seed = draft.seeded_contrast_value(live_contrast_percent);
+        let contrast_slider = cx.new(move |_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(f32::from(contrast_seed))
+        });
 
         let mut subscriptions = Vec::new();
 
@@ -716,6 +822,15 @@ impl DisplaysTabState {
             ));
         }
 
+        let id_c = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &contrast_slider,
+            window,
+            move |view, _, event: &SliderEvent, _window, cx| {
+                Self::on_contrast_slider_event(view, &id_c, event, cx);
+            },
+        ));
+
         let tint_sliders = [tint_r, tint_g, tint_b];
         for (channel, slider) in tint_sliders.iter().enumerate() {
             let id_t = monitor_id.to_owned();
@@ -735,6 +850,7 @@ impl DisplaysTabState {
             brightness_offset_slider,
             tint_sliders,
             rgb_gain_sliders,
+            contrast_slider,
             _subscriptions: subscriptions,
         }
     }
@@ -917,6 +1033,43 @@ impl DisplaysTabState {
                 );
                 let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
                 updated.hardware_rgb_gain = entry.draft.hardware_rgb_gain;
+                Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+            }
+        }
+    }
+
+    fn on_contrast_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry.draft.on_contrast_change(val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let Some((cfg, friendly_name)) =
+                    Self::load_monitor_config_and_name(view, monitor_id, cx)
+                else {
+                    return;
+                };
+                let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                    return;
+                };
+                let patch = entry.draft.on_contrast_release(
+                    val.start(),
+                    now,
+                    &cfg,
+                    monitor_id,
+                    &friendly_name,
+                );
+                let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+                updated.hardware_contrast_percent = entry.draft.hardware_contrast_percent;
                 Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
             }
         }
@@ -1658,6 +1811,25 @@ impl DisplaysTabState {
                 || block_ddcci_flag
                 || !rgb_gain_caps.is_some_and(|c| c.max_for(RgbChannel::ALL[ch]).is_some())
         };
+        // Contrast (#65): shown only when caps report `0x12`; the slider
+        // seeds saved > live read > 50 until the first edit saves a value.
+        let contrast_reports = monitor_reports_contrast(mon);
+        let contrast_range = mon.ddc_capabilities.as_ref().and_then(|c| c.contrast);
+        let contrast_value = entry
+            .draft
+            .seeded_contrast_value(mon.hardware_contrast_percent);
+        let contrast_caption = if block_ddcci_flag {
+            "DDC/CI blocked for this monitor: hardware contrast writes are disabled.".to_owned()
+        } else {
+            match contrast_range {
+                Some(range) => format!(
+                    "Panel hardware contrast (VCP 0x12), normalized over {}..{}.",
+                    range.min, range.max
+                ),
+                None => "Probing panel capabilities…".to_owned(),
+            }
+        };
+        let contrast_disabled = !online || block_ddcci_flag;
 
         let mon_id_sync = mon.id.clone();
         let mon_id_reset_k = mon.id.clone();
@@ -2433,6 +2605,40 @@ impl DisplaysTabState {
                         rgb_gain_ch_disabled(2),
                     )),
             )
+            .when(contrast_reports, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Hardware Contrast"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(SharedString::from(contrast_caption.clone())),
+                                ),
+                        )
+                        .child(render_rgb_gain_row(
+                            "C",
+                            contrast_value,
+                            rgb(0x38BDF8).into(),
+                            &entry.contrast_slider,
+                            contrast_disabled,
+                        )),
+                )
+            })
     }
 }
 
@@ -2686,6 +2892,7 @@ mod tests {
             },
             rgb_gain_capabilities: None,
             ddc_capabilities: None,
+            hardware_contrast_percent: None,
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),
@@ -2825,6 +3032,65 @@ mod tests {
                 .abs()
                 < 1e-5
         );
+    }
+
+    #[test]
+    fn contrast_draft_seeds_from_live_then_saved_and_commits_on_release_only() {
+        let cfg = LumosConfig::default();
+        let mut draft = MonitorCalibrationDraft::from_config(None);
+        let t0 = Instant::now();
+
+        // First edit seeding: live read (33) beats the 50 fallback; a saved
+        // value beats the live read.
+        assert_eq!(draft.hardware_contrast_percent, None);
+        assert_eq!(draft.seeded_contrast_value(Some(33)), 33);
+        assert_eq!(draft.seeded_contrast_value(None), 50);
+        draft.hardware_contrast_percent = Some(80);
+        assert_eq!(draft.seeded_contrast_value(Some(33)), 80);
+
+        let mut draft = MonitorCalibrationDraft::from_config(None);
+        // Drag preview updates the draft and suppresses external sync, but
+        // the config patch is only emitted on release (commit-on-release).
+        let preview = draft.on_contrast_change(64.4, t0);
+        assert_eq!(preview, 64);
+        assert_eq!(draft.hardware_contrast_percent, Some(64));
+        assert!(draft.is_contrast_suppressed(t0 + Duration::from_millis(50)));
+        let changed = draft.sync_from_config(None, t0 + Duration::from_millis(100));
+        assert!(!changed);
+        assert_eq!(draft.hardware_contrast_percent, Some(64));
+
+        let patch =
+            draft.on_contrast_release(65.0, t0 + Duration::from_millis(200), &cfg, "M1", "Desk");
+        assert_eq!(patch["monitors"]["M1"]["hardware_contrast_percent"], 65);
+
+        // External config sync clears the saved value when not suppressed.
+        let mut saved_cfg = LumosConfig::default();
+        saved_cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                hardware_contrast_percent: Some(45),
+                ..MonitorConfig::default()
+            },
+        );
+        let later = t0 + Duration::from_secs(10);
+        assert!(draft.sync_from_config(saved_cfg.monitors.get("M1"), later));
+        assert_eq!(draft.hardware_contrast_percent, Some(45));
+    }
+
+    #[test]
+    fn contrast_slider_visible_only_when_caps_report_contrast() {
+        let mut with_contrast = mk_monitor("M1", false, false, true, false);
+        with_contrast.ddc_capabilities = Some(lumos_core::color_backend::DdcCapabilities {
+            contrast: Some(lumos_core::color_backend::VcpRange::new(0, 100)),
+            ..lumos_core::color_backend::DdcCapabilities::default()
+        });
+        assert!(monitor_reports_contrast(&with_contrast));
+        let without = mk_monitor("M2", false, false, true, false);
+        assert!(!monitor_reports_contrast(&without));
+        let mut probed_no_contrast = mk_monitor("M3", false, false, true, false);
+        probed_no_contrast.ddc_capabilities =
+            Some(lumos_core::color_backend::DdcCapabilities::default());
+        assert!(!monitor_reports_contrast(&probed_no_contrast));
     }
 
     #[test]

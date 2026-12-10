@@ -175,6 +175,19 @@ pub struct UpdateConfigParams {
     pub patch: serde_json::Value,
 }
 
+/// Reads one Monitor's live DDC/CI contrast percent (#65).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetContrastParams {
+    pub monitor_id: String,
+}
+
+/// Sets (and saves) one Monitor's DDC/CI contrast percent `0..=100` (#65).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetContrastParams {
+    pub monitor_id: String,
+    pub percent: u8,
+}
+
 /// Strongly typed Lumos IPC commands mapped to JSON-RPC method names.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LumosCommand {
@@ -199,6 +212,10 @@ pub enum LumosCommand {
     GetDiagnostics,
     /// Re-run the existing topology refresh, then return a fresh diagnostics report.
     Rescan,
+    /// Read one Monitor's live DDC/CI contrast percent (#65).
+    GetContrast(GetContrastParams),
+    /// Set (and save) one Monitor's DDC/CI contrast percent (#65).
+    SetContrast(SetContrastParams),
 }
 
 impl LumosCommand {
@@ -219,6 +236,8 @@ impl LumosCommand {
             Self::ClearSchedulePreview => ("clear_schedule_preview", serde_json::json!({})),
             Self::GetDiagnostics => ("get_diagnostics", serde_json::json!({})),
             Self::Rescan => ("rescan", serde_json::json!({})),
+            Self::GetContrast(p) => ("get_contrast", serde_json::to_value(p)?),
+            Self::SetContrast(p) => ("set_contrast", serde_json::to_value(p)?),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -273,6 +292,12 @@ impl LumosCommand {
             "clear_schedule_preview" => Ok(Self::ClearSchedulePreview),
             "get_diagnostics" => Ok(Self::GetDiagnostics),
             "rescan" => Ok(Self::Rescan),
+            "get_contrast" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetContrast)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_contrast" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetContrast)
+                .map_err(|e| invalid_params(e.to_string())),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -418,6 +443,12 @@ pub struct MonitorStatus {
     /// capabilities probe has landed for this Monitor.
     #[serde(default)]
     pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
+    /// Last known DDC/CI contrast (`0x12`) percent for this Monitor (#65):
+    /// the daemon-tracked applied value, else a live read taken at
+    /// enumeration, else `None` until a read/write lands. `None` also
+    /// means unsupported/unprobed — pair with `ddc_capabilities`.
+    #[serde(default)]
+    pub hardware_contrast_percent: Option<u8>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
     /// Hidden from Flyout/Dashboard lists (presentation only; CLI listings
@@ -667,6 +698,31 @@ mod tests {
         for (cmd, method) in [
             (LumosCommand::GetDiagnostics, "get_diagnostics"),
             (LumosCommand::Rescan, "rescan"),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn contrast_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (
+                LumosCommand::GetContrast(GetContrastParams {
+                    monitor_id: "M1".to_owned(),
+                }),
+                "get_contrast",
+            ),
+            (
+                LumosCommand::SetContrast(SetContrastParams {
+                    monitor_id: "M1".to_owned(),
+                    percent: 65,
+                }),
+                "set_contrast",
+            ),
         ] {
             let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
             assert_eq!(req.method, method);

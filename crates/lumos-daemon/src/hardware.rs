@@ -65,6 +65,16 @@ struct PendingRgbGainWrite {
 }
 
 #[derive(Debug, Clone)]
+struct PendingContrastWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    percent: u8,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+}
+
+#[derive(Debug, Clone)]
 struct PendingPowerWrite {
     seq: u64,
     monitor: MonitorInfo,
@@ -77,6 +87,7 @@ struct PendingPowerWrite {
 struct PendingHwState {
     hw_writes: BTreeMap<MonitorId, PendingHwWrite>,
     rgb_gain_writes: BTreeMap<MonitorId, PendingRgbGainWrite>,
+    contrast_writes: BTreeMap<MonitorId, PendingContrastWrite>,
     rgb_gain_capability_queries: BTreeMap<MonitorId, MonitorInfo>,
     power_writes: BTreeMap<MonitorId, PendingPowerWrite>,
     shutdown: bool,
@@ -118,6 +129,16 @@ pub struct PowerOffOutcome {
     pub result: Result<HardwareWriteStatus, DisplayError>,
 }
 
+/// Outcome of a DDC/CI contrast (`0x12`) worker write reported back to the
+/// coordinator (#65).
+#[derive(Debug)]
+pub struct ContrastWorkerOutcome {
+    pub seq: u64,
+    pub monitor_id: MonitorId,
+    pub requested_percent: u8,
+    pub result: Result<HardwareWriteStatus, DisplayError>,
+}
+
 /// Outcome of reading back a monitor's GDI gamma LUT during the watchdog pass.
 #[derive(Debug)]
 pub enum WatchdogFinding {
@@ -145,6 +166,7 @@ impl HardwareRunner {
         backend: Arc<dyn DisplayBackend>,
         outcome_tx: mpsc::UnboundedSender<HwWriteOutcome>,
         rgb_gain_outcome_tx: mpsc::UnboundedSender<RgbGainWorkerOutcome>,
+        contrast_outcome_tx: mpsc::UnboundedSender<ContrastWorkerOutcome>,
         power_off_outcome_tx: mpsc::UnboundedSender<PowerOffOutcome>,
     ) -> Self {
         let pending_color = Arc::new(Mutex::new(PendingColorState::default()));
@@ -266,13 +288,21 @@ impl HardwareRunner {
         let hw_wake = Arc::clone(&hw_notify);
         let hw_handle = tokio::spawn(async move {
             loop {
-                let (hw_writes, rgb_gain_writes, caps_queries, power_writes, should_stop) = {
+                let (
+                    hw_writes,
+                    rgb_gain_writes,
+                    contrast_writes,
+                    caps_queries,
+                    power_writes,
+                    should_stop,
+                ) = {
                     let mut st = hw_state.lock().unwrap_or_else(|p| p.into_inner());
                     let writes = std::mem::take(&mut st.hw_writes);
                     let gains = std::mem::take(&mut st.rgb_gain_writes);
+                    let contrasts = std::mem::take(&mut st.contrast_writes);
                     let caps = std::mem::take(&mut st.rgb_gain_capability_queries);
                     let powers = std::mem::take(&mut st.power_writes);
-                    (writes, gains, caps, powers, st.shutdown)
+                    (writes, gains, contrasts, caps, powers, st.shutdown)
                 };
 
                 if should_stop {
@@ -281,6 +311,7 @@ impl HardwareRunner {
 
                 if hw_writes.is_empty()
                     && rgb_gain_writes.is_empty()
+                    && contrast_writes.is_empty()
                     && caps_queries.is_empty()
                     && power_writes.is_empty()
                 {
@@ -291,6 +322,7 @@ impl HardwareRunner {
                 let b = Arc::clone(&hw_backend);
                 let tx = outcome_tx.clone();
                 let gain_tx = rgb_gain_outcome_tx.clone();
+                let contrast_tx = contrast_outcome_tx.clone();
                 let power_tx = power_off_outcome_tx.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     for (id, mon) in caps_queries {
@@ -331,6 +363,21 @@ impl HardwareRunner {
                             seq: req.seq,
                             monitor_id: id,
                             requested: req.percent,
+                            result: res,
+                        });
+                    }
+                    for (id, req) in contrast_writes {
+                        let res = b.set_contrast_with_policy(
+                            &req.monitor,
+                            req.percent,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = contrast_tx.send(ContrastWorkerOutcome {
+                            seq: req.seq,
+                            monitor_id: id,
+                            requested_percent: req.percent,
                             result: res,
                         });
                     }
@@ -475,6 +522,42 @@ impl HardwareRunner {
         self.hw_notify.notify_one();
     }
 
+    /// Enqueues a DDC/CI contrast (`0x12`) write (#65), coalescing pending
+    /// updates for `monitor.id` without downgrading an already-queued
+    /// interactive commit to scheduled when the percent matches.
+    pub fn queue_contrast(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let clamped = percent.min(100);
+        let preserve_interactive = st
+            .contrast_writes
+            .get(&monitor.id)
+            .is_some_and(|prev| prev.is_interactive_commit && prev.percent == clamped);
+
+        st.contrast_writes.insert(
+            monitor.id.clone(),
+            PendingContrastWrite {
+                seq,
+                monitor,
+                percent: clamped,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
     /// Enqueues an MCCS capabilities query for `monitor` (deduplicated while pending).
     pub fn queue_rgb_gain_capabilities_query(&self, monitor: MonitorInfo) {
         let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
@@ -547,6 +630,41 @@ impl HardwareRunner {
             .unwrap_or_default()
     }
 
+    /// Reads one monitor's live contrast percent off the Tokio loop (#65).
+    pub async fn read_hardware_contrast(&self, monitor: MonitorInfo) -> Result<u8, DisplayError> {
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || b.read_hardware_contrast(&monitor))
+            .await
+            .map_err(|e| {
+                DisplayError::BackendFailure(format!("contrast read task panicked: {e}"))
+            })?
+    }
+
+    /// Reads live contrast percents for `monitors` off the Tokio loop (#65),
+    /// used to seed first-edit defaults and status without a write.
+    pub async fn read_initial_contrast_for(
+        &self,
+        monitors: Vec<MonitorInfo>,
+    ) -> BTreeMap<MonitorId, u8> {
+        if monitors.is_empty() {
+            return BTreeMap::new();
+        }
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || {
+            let mut out = BTreeMap::new();
+            for mon in &monitors {
+                if mon.supports_ddcci
+                    && let Ok(pct) = b.read_hardware_contrast(mon)
+                {
+                    out.insert(mon.id.clone(), pct.min(100));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Refreshes monitor topology off the Tokio loop.
     pub async fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>, DisplayError> {
         let b = Arc::clone(&self.backend);
@@ -610,6 +728,7 @@ impl HardwareRunner {
             let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
             st.shutdown = true;
             st.hw_writes.clear();
+            st.contrast_writes.clear();
             st.power_writes.clear();
         }
         self.hw_notify.notify_one();

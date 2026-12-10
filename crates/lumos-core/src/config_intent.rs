@@ -634,6 +634,35 @@ pub fn build_monitor_rgb_gain_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Clamps a saved contrast percent into `0..=100` (`None` stays `None`).
+#[must_use]
+pub fn clamp_contrast_percent(percent: Option<u8>) -> Option<u8> {
+    percent.map(|v| v.min(100))
+}
+
+/// First-edit contrast seed (#65): the saved percent wins, then a live
+/// panel read, else the neutral default `50`.
+#[must_use]
+pub fn seeded_contrast_percent(saved: Option<u8>, live_percent: Option<u8>) -> u8 {
+    clamp_contrast_percent(saved)
+        .or_else(|| clamp_contrast_percent(live_percent))
+        .unwrap_or(50)
+}
+
+/// Builds a patch setting a Monitor's saved DDC/CI contrast percent,
+/// clamped to `0..=100` (`None` clears the saved value).
+#[must_use]
+pub fn build_monitor_contrast_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    contrast_percent: Option<u8>,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_contrast_percent = clamp_contrast_percent(contrast_percent);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 /// Builds a patch toggling a Monitor's Sync with Master.
 #[must_use]
 pub fn build_monitor_sync_patch(
@@ -1007,6 +1036,36 @@ mod tests {
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["r"], 1.0);
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["g"], 1.0);
         assert_eq!(tint_patch["monitors"]["M1"]["custom_tint"]["b"], 0.0);
+    }
+
+    #[test]
+    fn monitor_contrast_patch_clamps_preserves_entry_and_seeds_first_edit() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                hardware_contrast_percent: Some(80),
+                ..MonitorConfig::default()
+            },
+        );
+
+        let patch = build_monitor_contrast_patch(&cfg, "M1", "Primary", Some(150));
+        assert_eq!(patch["monitors"]["M1"]["hardware_contrast_percent"], 100);
+        assert_eq!(patch["monitors"]["M1"]["sync_with_master"], false);
+
+        let clear = build_monitor_contrast_patch(&cfg, "M1", "Primary", None);
+        assert_eq!(
+            clear["monitors"]["M1"]["hardware_contrast_percent"],
+            Value::Null
+        );
+
+        // First-edit seeding: saved wins, then live read, else 50.
+        assert_eq!(seeded_contrast_percent(Some(80), Some(33)), 80);
+        assert_eq!(seeded_contrast_percent(None, Some(33)), 33);
+        assert_eq!(seeded_contrast_percent(None, None), 50);
+        assert_eq!(seeded_contrast_percent(Some(250), None), 100);
     }
 
     #[test]

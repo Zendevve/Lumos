@@ -232,6 +232,24 @@ pub trait DisplayBackend: Send + Sync {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
 
+    /// Reads the panel's current DDC/CI contrast (`0x12`) percent,
+    /// normalized against its reported range (#65). Read-only. Expensive
+    /// DDC/CI reads must only be called from hardware worker threads,
+    /// never the UI thread. Required: no default bypass.
+    fn read_hardware_contrast(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError>;
+
+    /// Applies DDC/CI contrast percent enforcing the contrast EEPROM
+    /// guard policy and retries (#65). Required: no default bypass. Must
+    /// only be called from hardware worker tasks, never the UI thread.
+    fn set_contrast_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError>;
+
     /// Updates the stored DDC/CI EEPROM protection configuration.
     fn update_ddcci_config(&self, _config: DdcciConfig) {}
 
@@ -327,12 +345,14 @@ pub struct MockDisplayBackend {
     gamma_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
     hardware_brightness: Mutex<BTreeMap<MonitorId, u8>>,
+    contrasts: Mutex<BTreeMap<MonitorId, u8>>,
     rgb_gains: Mutex<BTreeMap<MonitorId, RgbGainPercent>>,
     rgb_gain_capabilities: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
     ddc_capabilities: Mutex<BTreeMap<MonitorId, DdcCapabilities>>,
     capabilities_strings: Mutex<BTreeMap<MonitorId, String>>,
     connection_types: Mutex<BTreeMap<MonitorId, String>>,
     guard: Mutex<HardwareBrightnessGuard>,
+    contrast_guard: Mutex<crate::guard::HardwareContrastGuard>,
     rgb_gain_guard: Mutex<crate::guard::HardwareRgbGainGuard>,
     power_guard: Mutex<crate::guard::HardwarePowerGuard>,
     ddc_power_capable: Mutex<BTreeMap<MonitorId, bool>>,
@@ -352,6 +372,7 @@ pub struct MockDisplayBackend {
     apply_mhc2_calls: AtomicUsize,
     restore_mhc2_calls: AtomicUsize,
     set_hardware_calls: AtomicUsize,
+    set_contrast_calls: AtomicUsize,
     set_rgb_gain_calls: AtomicUsize,
     set_power_off_calls: AtomicUsize,
     sdr_white_attempts: AtomicUsize,
@@ -389,12 +410,14 @@ impl MockDisplayBackend {
             gamma_ramps: Mutex::new(ramps),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
             hardware_brightness: Mutex::new(hw),
+            contrasts: Mutex::new(BTreeMap::new()),
             rgb_gains: Mutex::new(rgb_gains),
             rgb_gain_capabilities: Mutex::new(rgb_caps),
             ddc_capabilities: Mutex::new(BTreeMap::new()),
             capabilities_strings: Mutex::new(BTreeMap::new()),
             connection_types: Mutex::new(BTreeMap::new()),
             guard: Mutex::new(HardwareBrightnessGuard::default()),
+            contrast_guard: Mutex::new(crate::guard::HardwareContrastGuard::default()),
             rgb_gain_guard: Mutex::new(crate::guard::HardwareRgbGainGuard::default()),
             power_guard: Mutex::new(crate::guard::HardwarePowerGuard::default()),
             ddc_power_capable: Mutex::new(BTreeMap::new()),
@@ -414,6 +437,7 @@ impl MockDisplayBackend {
             apply_mhc2_calls: AtomicUsize::new(0),
             restore_mhc2_calls: AtomicUsize::new(0),
             set_hardware_calls: AtomicUsize::new(0),
+            set_contrast_calls: AtomicUsize::new(0),
             set_rgb_gain_calls: AtomicUsize::new(0),
             set_power_off_calls: AtomicUsize::new(0),
             sdr_white_attempts: AtomicUsize::new(0),
@@ -580,6 +604,27 @@ impl MockDisplayBackend {
 
     pub fn set_rgb_gain_call_count(&self) -> usize {
         self.set_rgb_gain_calls.load(Ordering::SeqCst)
+    }
+
+    /// Seeds the mock live-panel contrast percent for `id` (the value a
+    /// read returns once caps report contrast).
+    pub fn set_contrast(&self, id: &MonitorId, percent: u8) {
+        self.contrasts
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), percent.min(100));
+    }
+
+    pub fn contrast(&self, id: &MonitorId) -> Option<u8> {
+        self.contrasts
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+    }
+
+    pub fn set_contrast_call_count(&self) -> usize {
+        self.set_contrast_calls.load(Ordering::SeqCst)
     }
 
     pub fn set_ddc_power_capable(&self, id: &MonitorId, capable: bool) {
@@ -944,6 +989,61 @@ impl DisplayBackend for MockDisplayBackend {
         )
     }
 
+    fn read_hardware_contrast(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        if self.ddc_capabilities(monitor).contrast.is_none() {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        Ok(self
+            .contrasts
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or(50)
+            .min(100))
+    }
+
+    fn set_contrast_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        if self.ddc_capabilities(monitor).contrast.is_none() {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+
+        let mut guard = self.contrast_guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+            |pct| {
+                self.set_contrast_calls.fetch_add(1, Ordering::SeqCst);
+                self.contrasts
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .insert(monitor.id.clone(), pct.min(100));
+                Ok(())
+            },
+        )
+    }
+
     fn supports_ddc_power_off(&self, monitor: &MonitorInfo) -> bool {
         if !monitor.supports_ddcci {
             return false;
@@ -993,6 +1093,10 @@ impl DisplayBackend for MockDisplayBackend {
 
     fn update_ddcci_config(&self, config: DdcciConfig) {
         self.guard
+            .lock()
+            .expect("mock lock poisoned")
+            .set_config(config.clone());
+        self.contrast_guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config.clone());
@@ -1410,6 +1514,84 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, DisplayError::Unsupported(_)));
         assert_eq!(backend.set_power_off_call_count_for(&wmi_only.id), 0);
+    }
+
+    #[test]
+    fn mock_contrast_is_capability_gated_guarded_and_counted() {
+        use chrono::{Duration, TimeZone as _};
+        let mon = sample_monitor();
+        let mut wmi_only = sample_monitor();
+        wmi_only.id = MonitorId("WMI_ONLY".to_string());
+        wmi_only.supports_ddcci = false;
+        wmi_only.supports_wmi_brightness = true;
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone(), wmi_only.clone()]);
+        let t0 = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 27, 12, 0, 0)
+            .unwrap();
+
+        // No caps reported yet: reads and writes are unsupported with zero writes.
+        assert!(matches!(
+            backend.read_hardware_contrast(&mon),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.set_contrast_with_policy(&mon, 60, t0, true, None),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert_eq!(backend.set_contrast_call_count(), 0);
+
+        // Caps report a contrast range: seeding from a live read works.
+        backend.set_ddc_capabilities(
+            &mon.id,
+            DdcCapabilities {
+                contrast: Some(VcpRange::new(0, 100)),
+                ..DdcCapabilities::default()
+            },
+        );
+        backend.set_contrast(&mon.id, 33);
+        assert_eq!(backend.read_hardware_contrast(&mon).unwrap(), 33);
+
+        let status = backend
+            .set_contrast_with_policy(&mon, 60, t0, false, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.set_contrast_call_count(), 1);
+        assert_eq!(backend.contrast(&mon.id), Some(60));
+        assert_eq!(backend.read_hardware_contrast(&mon).unwrap(), 60);
+
+        // Scheduled floors hold through the mock seam (1% delta, cooldown).
+        let status = backend
+            .set_contrast_with_policy(&mon, 59, t0 + Duration::seconds(120), false, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        let status = backend
+            .set_contrast_with_policy(&mon, 40, t0 + Duration::seconds(30), false, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.set_contrast_call_count(), 1);
+
+        // Interactive bypass writes, and the contrast clock is independent
+        // of the hardware-brightness clock (brightness still at its seed).
+        let status = backend
+            .set_contrast_with_policy(&mon, 41, t0 + Duration::seconds(31), true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.set_contrast_call_count(), 2);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 80);
+
+        // Non-DDC monitor: unsupported, zero counted writes.
+        backend.set_ddc_capabilities(
+            &wmi_only.id,
+            DdcCapabilities {
+                contrast: Some(VcpRange::new(0, 100)),
+                ..DdcCapabilities::default()
+            },
+        );
+        assert!(matches!(
+            backend.set_contrast_with_policy(&wmi_only, 60, t0, true, None),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert_eq!(backend.set_contrast_call_count(), 2);
     }
 
     #[test]
