@@ -19,13 +19,13 @@ use lumos_core::color_backend::{
     input_source_label, select_color_backend,
 };
 use lumos_core::config::{
-    BackendOverride, CustomTintConfig, LumosConfig, MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET,
-    MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET, MonitorConfig, clamp_brightness_offset,
-    clamp_kelvin_offset,
+    BackendOverride, CustomTintConfig, GenericVcpFeatureConfig, LumosConfig, MAX_BRIGHTNESS_OFFSET,
+    MAX_KELVIN_OFFSET, MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET, MonitorConfig,
+    clamp_brightness_offset, clamp_kelvin_offset,
 };
 use lumos_core::ipc::{
     ColorBackendKind, DaemonStatus, GetColorPresetParams, GetInputSourceParams, MonitorStatus,
-    SetColorPresetParams, SetInputSourceParams,
+    SetColorPresetParams, SetGenericVcpParams, SetInputSourceParams,
 };
 use lumos_core::mapping::{CurvePoint, MAX_CURVE_POINTS, MIN_CURVE_POINTS, sanitize_curve_points};
 use lumos_display::mhc2::CustomMhc2Key;
@@ -34,10 +34,12 @@ use serde_json::Value;
 
 pub use lumos_core::config_intent::{
     build_monitor_backend_override_patch, build_monitor_block_ddcci_patch,
-    build_monitor_brightness_offset_patch, build_monitor_custom_tint_patch,
-    build_monitor_display_name_patch, build_monitor_entry_patch, build_monitor_hidden_patch,
+    build_monitor_brightness_offset_patch, build_monitor_brightness_vcp_patch,
+    build_monitor_custom_tint_patch, build_monitor_display_name_patch, build_monitor_entry_patch,
+    build_monitor_generic_vcp_features_patch, build_monitor_hidden_patch,
     build_monitor_hw_curve_patch, build_monitor_hw_range_patch, build_monitor_kelvin_offset_patch,
-    build_monitor_skip_auto_apply_patch, monitor_config_base, sanitize_custom_tint,
+    build_monitor_skip_auto_apply_patch, monitor_config_base, sanitize_brightness_vcp,
+    sanitize_custom_tint, sanitize_generic_vcp_features,
 };
 
 use crate::app_state::UiSharedState;
@@ -216,6 +218,13 @@ pub struct MonitorCalibrationDraft {
     pub brightness_offset: i32,
     pub custom_tint: CustomTintConfig,
     pub hardware_rgb_gain: RgbGainPercent,
+    /// User-added generic VCP features (#67), sanitized from config.
+    pub generic_vcp_features: Vec<GenericVcpFeatureConfig>,
+    /// Draft generic slider percents by VCP code (#67); seeded from
+    /// daemon-applied values, defaulting to 50 for newly added codes.
+    pub generic_percents: BTreeMap<u8, u8>,
+    /// Brightness VCP override (#67); `None` = luminance `0x10`.
+    pub brightness_vcp: Option<u16>,
     /// Saved DDC contrast percent (`None` until first edit; the slider
     /// seeds from the live read where possible, else 50).
     pub hardware_contrast_percent: Option<u8>,
@@ -228,6 +237,7 @@ pub struct MonitorCalibrationDraft {
     brightness_guard: SliderSyncGuard,
     tint_guards: [SliderSyncGuard; 3],
     gain_guards: [SliderSyncGuard; 3],
+    generic_guards: BTreeMap<u8, SliderSyncGuard>,
     contrast_guard: SliderSyncGuard,
     range_low_guard: SliderSyncGuard,
     range_high_guard: SliderSyncGuard,
@@ -242,6 +252,9 @@ impl Default for MonitorCalibrationDraft {
             brightness_offset: 0,
             custom_tint: CustomTintConfig::default(),
             hardware_rgb_gain: RgbGainPercent::NEUTRAL,
+            generic_vcp_features: Vec::new(),
+            generic_percents: BTreeMap::new(),
+            brightness_vcp: None,
             hardware_contrast_percent: None,
             hw_range_low: 0,
             hw_range_high: 100,
@@ -250,6 +263,7 @@ impl Default for MonitorCalibrationDraft {
             brightness_guard: SliderSyncGuard::default(),
             tint_guards: Default::default(),
             gain_guards: Default::default(),
+            generic_guards: BTreeMap::new(),
             contrast_guard: SliderSyncGuard::default(),
             range_low_guard: SliderSyncGuard::default(),
             range_high_guard: SliderSyncGuard::default(),
@@ -311,6 +325,11 @@ impl MonitorCalibrationDraft {
             draft.brightness_offset = clamp_brightness_offset(c.brightness_offset);
             draft.custom_tint = sanitize_custom_tint(c.custom_tint.clone());
             draft.hardware_rgb_gain = RgbGainPercent::new(c.hardware_rgb_gain.0);
+            draft.generic_vcp_features = sanitize_generic_vcp_features(&c.generic_vcp_features);
+            for feature in &draft.generic_vcp_features {
+                draft.generic_percents.insert(feature.code, 50);
+            }
+            draft.brightness_vcp = sanitize_brightness_vcp(c.brightness_vcp);
             draft.hardware_contrast_percent =
                 lumos_core::config_intent::clamp_contrast_percent(c.hardware_contrast_percent);
             let low = c.hardware_brightness_range_low.min(100);
@@ -367,6 +386,25 @@ impl MonitorCalibrationDraft {
         ) {
             changed = true;
         }
+        let target_features = cfg.map_or_else(Vec::new, |c| {
+            sanitize_generic_vcp_features(&c.generic_vcp_features)
+        });
+        if self.generic_vcp_features != target_features {
+            self.generic_vcp_features = target_features;
+            let codes: std::collections::BTreeSet<u8> =
+                self.generic_vcp_features.iter().map(|f| f.code).collect();
+            self.generic_percents.retain(|code, _| codes.contains(code));
+            self.generic_guards.retain(|code, _| codes.contains(code));
+            for feature in &self.generic_vcp_features {
+                self.generic_percents.entry(feature.code).or_insert(50);
+            }
+            changed = true;
+        }
+        let target_brightness_vcp = cfg.and_then(|c| sanitize_brightness_vcp(c.brightness_vcp));
+        if self.brightness_vcp != target_brightness_vcp {
+            self.brightness_vcp = target_brightness_vcp;
+            changed = true;
+        }
         let target_contrast = cfg.and_then(|c| {
             lumos_core::config_intent::clamp_contrast_percent(c.hardware_contrast_percent)
         });
@@ -398,6 +436,30 @@ impl MonitorCalibrationDraft {
         if !self.is_hw_curve_suppressed(now) && self.hw_curve != target_curve {
             self.hw_curve = target_curve;
             changed = true;
+        }
+        changed
+    }
+
+    /// Seeds generic slider percents from daemon-applied status values
+    /// (#67), honoring per-code drag guards like the other sliders.
+    pub fn sync_generic_from_status(&mut self, mon: &MonitorStatus, now: Instant) -> bool {
+        let mut changed = false;
+        for value in &mon.generic_vcp_values {
+            if !self
+                .generic_vcp_features
+                .iter()
+                .any(|f| f.code == value.code)
+            {
+                continue;
+            }
+            if self.is_generic_suppressed(value.code, now) {
+                continue;
+            }
+            let current = self.generic_percents.entry(value.code).or_insert(50);
+            if *current != value.percent {
+                *current = value.percent;
+                changed = true;
+            }
         }
         changed
     }
@@ -503,6 +565,55 @@ impl MonitorCalibrationDraft {
             friendly_name,
             self.hardware_rgb_gain,
         )
+    }
+
+    pub fn on_generic_change(&mut self, code: u8, raw: f32, now: Instant) -> Option<u8> {
+        if !self.generic_vcp_features.iter().any(|f| f.code == code) {
+            return None;
+        }
+        let val = snap_rgb_gain_percent(raw);
+        self.generic_percents.insert(code, val);
+        self.generic_guards.entry(code).or_default().on_change(now);
+        Some(val)
+    }
+
+    /// Release-only commit (#67): returns the percent to send as a guarded
+    /// interactive generic write; drags alone never reach the daemon.
+    pub fn on_generic_release(&mut self, code: u8, raw: f32, now: Instant) -> Option<u8> {
+        if !self.generic_vcp_features.iter().any(|f| f.code == code) {
+            return None;
+        }
+        let val = snap_rgb_gain_percent(raw);
+        self.generic_percents.insert(code, val);
+        self.generic_guards.entry(code).or_default().on_release(now);
+        Some(val)
+    }
+
+    /// Appends a user-added generic feature (#67) after intent sanitizing
+    /// (denylisted/duplicate codes rejected). Capability eligibility is
+    /// checked by the caller against the live caps snapshot.
+    pub fn add_generic_feature(&mut self, code: u8, label: &str) -> bool {
+        let sanitized = sanitize_generic_vcp_features(&[GenericVcpFeatureConfig {
+            code,
+            label: label.to_owned(),
+        }]);
+        let Some(feature) = sanitized.into_iter().next() else {
+            return false;
+        };
+        if self.generic_vcp_features.iter().any(|f| f.code == code) {
+            return false;
+        }
+        self.generic_vcp_features.push(feature);
+        self.generic_percents.entry(code).or_insert(50);
+        true
+    }
+
+    pub fn remove_generic_feature(&mut self, code: u8) -> bool {
+        let before = self.generic_vcp_features.len();
+        self.generic_vcp_features.retain(|f| f.code != code);
+        self.generic_percents.remove(&code);
+        self.generic_guards.remove(&code);
+        self.generic_vcp_features.len() != before
     }
 
     /// Slider value to display (#65): saved percent, else the live panel
@@ -659,6 +770,7 @@ impl MonitorCalibrationDraft {
         for g in &mut self.gain_guards {
             g.reset();
         }
+        self.generic_guards.clear();
         self.contrast_guard.reset();
         self.range_low_guard.reset();
         self.range_high_guard.reset();
@@ -705,6 +817,13 @@ impl MonitorCalibrationDraft {
     pub fn is_rgb_gain_suppressed(&self, channel: usize, now: Instant) -> bool {
         self.gain_guards
             .get(channel)
+            .is_some_and(|g| g.should_suppress_external_sync(now))
+    }
+
+    #[must_use]
+    pub fn is_generic_suppressed(&self, code: u8, now: Instant) -> bool {
+        self.generic_guards
+            .get(&code)
             .is_some_and(|g| g.should_suppress_external_sync(now))
     }
 }
@@ -905,7 +1024,9 @@ pub fn reconcile_monitor_drafts(
     for mon in &st.monitors {
         let mon_cfg = config.and_then(|c| c.monitors.get(&mon.id));
         if let Some(existing) = drafts.get_mut(&mon.id) {
-            if existing.sync_from_config(mon_cfg, now) {
+            let from_config = existing.sync_from_config(mon_cfg, now);
+            let from_status = existing.sync_generic_from_status(mon, now);
+            if from_config || from_status {
                 changed_ids.push(mon.id.clone());
             }
         } else {
@@ -933,6 +1054,12 @@ struct MonitorControlEntry {
     brightness_offset_slider: Entity<SliderState>,
     tint_sliders: [Entity<SliderState>; 3],
     rgb_gain_sliders: [Entity<SliderState>; 3],
+    /// Generic VCP sliders by code (#67), created at entry creation and
+    /// lazily for features added while this entry stays alive.
+    generic_sliders: BTreeMap<u8, Entity<SliderState>>,
+    generic_code_input: Entity<InputState>,
+    generic_label_input: Entity<InputState>,
+    brightness_vcp_input: Entity<InputState>,
     contrast_slider: Entity<SliderState>,
     hw_range_low_slider: Entity<SliderState>,
     hw_range_high_slider: Entity<SliderState>,
@@ -989,10 +1116,13 @@ impl DisplaysTabState {
                 let prev_b = entry.draft.brightness_offset;
                 let prev_tint = entry.draft.custom_tint.clone();
                 let prev_gain = entry.draft.hardware_rgb_gain;
+                let prev_generic = entry.draft.generic_percents.clone();
                 let prev_contrast = entry.draft.hardware_contrast_percent;
                 let prev_range = (entry.draft.hw_range_low, entry.draft.hw_range_high);
                 let prev_curve = entry.draft.hw_curve.clone();
-                if entry.draft.sync_from_config(mon_cfg, now) {
+                let synced = entry.draft.sync_from_config(mon_cfg, now);
+                let generic_synced = entry.draft.sync_generic_from_status(mon, now);
+                if synced || generic_synced {
                     if entry.draft.kelvin_offset != prev_k {
                         let val = entry.draft.kelvin_offset as f32;
                         entry
@@ -1024,6 +1154,69 @@ impl DisplaysTabState {
                             entry.rgb_gain_sliders[ch]
                                 .update(cx, |s, cx| s.set_value(val, window, cx));
                         }
+                    }
+                    // Generic VCP sliders (#67): create entities lazily for
+                    // features added since entry creation, sync values, and
+                    // prune sliders for removed features.
+                    let feature_codes: Vec<u8> = entry
+                        .draft
+                        .generic_vcp_features
+                        .iter()
+                        .map(|f| f.code)
+                        .collect();
+                    for code in &feature_codes {
+                        if !entry.generic_sliders.contains_key(code) {
+                            let start = f32::from(
+                                entry
+                                    .draft
+                                    .generic_percents
+                                    .get(code)
+                                    .copied()
+                                    .unwrap_or(50),
+                            );
+                            let slider = cx.new(move |_| {
+                                SliderState::new()
+                                    .min(0.0)
+                                    .max(100.0)
+                                    .step(1.0)
+                                    .default_value(start)
+                            });
+                            let id_lazy = mon.id.clone();
+                            let code_copy = *code;
+                            entry._subscriptions.push(cx.subscribe_in(
+                                &slider,
+                                window,
+                                move |view, _, event: &SliderEvent, _window, cx| {
+                                    Self::on_generic_slider_event(
+                                        view, &id_lazy, code_copy, event, cx,
+                                    );
+                                },
+                            ));
+                            entry.generic_sliders.insert(*code, slider);
+                        }
+                        let cur = entry
+                            .draft
+                            .generic_percents
+                            .get(code)
+                            .copied()
+                            .unwrap_or(50);
+                        if prev_generic.get(code).copied() != Some(cur)
+                            && let Some(slider) = entry.generic_sliders.get(code)
+                        {
+                            slider.update(cx, |s, cx| s.set_value(f32::from(cur), window, cx));
+                        }
+                    }
+                    entry
+                        .generic_sliders
+                        .retain(|code, _| feature_codes.contains(code));
+                    let brightness_text =
+                        entry.draft.brightness_vcp.map_or_else(String::new, |code| {
+                            lumos_core::color_backend::format_vcp_code(code as u8)
+                        });
+                    if entry.brightness_vcp_input.read(cx).value() != brightness_text {
+                        entry
+                            .brightness_vcp_input
+                            .update(cx, |s, cx| s.set_value(brightness_text, window, cx));
                     }
                     if entry.draft.hardware_contrast_percent != prev_contrast
                         && !entry.draft.is_contrast_suppressed(now)
@@ -1211,6 +1404,37 @@ impl DisplaysTabState {
                 .try_into()
                 .expect("five curve output sliders");
 
+        let mut generic_sliders: BTreeMap<u8, Entity<SliderState>> = BTreeMap::new();
+        for feature in &draft.generic_vcp_features {
+            let start = f32::from(
+                draft
+                    .generic_percents
+                    .get(&feature.code)
+                    .copied()
+                    .unwrap_or(50),
+            );
+            let slider = cx.new(move |_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(start)
+            });
+            generic_sliders.insert(feature.code, slider);
+        }
+        let generic_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("VCP code (e.g. 0x62)"));
+        let generic_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Label (optional)"));
+        let brightness_vcp_text = draft.brightness_vcp.map_or_else(String::new, |code| {
+            lumos_core::color_backend::format_vcp_code(code as u8)
+        });
+        let brightness_vcp_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0x10 = luminance (default)")
+                .default_value(brightness_vcp_text.clone())
+        });
+
         let mut subscriptions = Vec::new();
 
         let id_k = monitor_id.to_owned();
@@ -1249,6 +1473,18 @@ impl DisplaysTabState {
                 window,
                 move |view, _, event: &SliderEvent, _window, cx| {
                     Self::on_rgb_gain_slider_event(view, &id_g, channel, event, cx);
+                },
+            ));
+        }
+
+        for (code, slider) in &generic_sliders {
+            let id_gen = monitor_id.to_owned();
+            let code_copy = *code;
+            subscriptions.push(cx.subscribe_in(
+                slider,
+                window,
+                move |view, _, event: &SliderEvent, _window, cx| {
+                    Self::on_generic_slider_event(view, &id_gen, code_copy, event, cx);
                 },
             ));
         }
@@ -1300,6 +1536,37 @@ impl DisplaysTabState {
             ));
         }
 
+        let id_add_code = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &generic_code_input,
+            window,
+            move |view, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    Self::on_add_generic_feature(view, &id_add_code, cx);
+                }
+            },
+        ));
+        let id_add_label = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &generic_label_input,
+            window,
+            move |view, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    Self::on_add_generic_feature(view, &id_add_label, cx);
+                }
+            },
+        ));
+        let id_brightness = monitor_id.to_owned();
+        subscriptions.push(cx.subscribe_in(
+            &brightness_vcp_input,
+            window,
+            move |view, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    Self::on_commit_brightness_vcp(view, &id_brightness, cx);
+                }
+            },
+        ));
+
         let tint_sliders = [tint_r, tint_g, tint_b];
         for (channel, slider) in tint_sliders.iter().enumerate() {
             let id_t = monitor_id.to_owned();
@@ -1319,6 +1586,10 @@ impl DisplaysTabState {
             brightness_offset_slider,
             tint_sliders,
             rgb_gain_sliders,
+            generic_sliders,
+            generic_code_input,
+            generic_label_input,
+            brightness_vcp_input,
             contrast_slider,
             hw_range_low_slider,
             hw_range_high_slider,
@@ -1511,6 +1782,42 @@ impl DisplaysTabState {
         }
     }
 
+    fn on_generic_slider_event(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        code: u8,
+        event: &SliderEvent,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let now = Instant::now();
+        match event {
+            SliderEvent::Change(val) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry.draft.on_generic_change(code, val.start(), now);
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(val) => {
+                let percent = {
+                    let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                        return;
+                    };
+                    entry.draft.on_generic_release(code, val.start(), now)
+                };
+                let Some(percent) = percent else { return };
+                view.shared_entity().update(cx, |s, _| {
+                    s.send_ipc(UiCommand::SetGenericVcp(SetGenericVcpParams {
+                        monitor_id: monitor_id.to_owned(),
+                        code,
+                        percent,
+                        interactive: true,
+                    }));
+                });
+                cx.notify();
+            }
+        }
+    }
+
     fn on_contrast_slider_event(
         view: &mut LumosDashboardView,
         monitor_id: &str,
@@ -1546,6 +1853,116 @@ impl DisplaysTabState {
                 Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
             }
         }
+    }
+
+    fn on_add_generic_feature(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let (code_raw, label_raw) = {
+            let Some(entry) = view.displays.monitors.get(monitor_id) else {
+                return;
+            };
+            (
+                entry.generic_code_input.read(cx).value().to_string(),
+                entry.generic_label_input.read(cx).value().to_string(),
+            )
+        };
+        let Some(code) = lumos_core::color_backend::parse_vcp_code_hex(&code_raw) else {
+            return;
+        };
+        let code = code as u8;
+        // Capability gate (#67): only panel-reported, non-denylisted codes
+        // may be added; unknown caps mean "not yet probed" — wait.
+        let eligible = {
+            let s = view.shared_entity().read(cx);
+            s.status
+                .as_ref()
+                .and_then(|st| st.monitors.iter().find(|m| m.id == monitor_id))
+                .and_then(|m| m.ddc_capabilities.as_ref())
+                .is_some_and(|caps| {
+                    matches!(
+                        lumos_core::color_backend::generic_vcp_eligibility(code, caps),
+                        lumos_core::color_backend::GenericVcpEligibility::Eligible { .. }
+                    )
+                })
+        };
+        if !eligible {
+            return;
+        }
+        let features = {
+            let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                return;
+            };
+            if !entry.draft.add_generic_feature(code, &label_raw) {
+                return;
+            }
+            entry.draft.generic_vcp_features.clone()
+        };
+        let patch =
+            build_monitor_generic_vcp_features_patch(&cfg, monitor_id, &friendly_name, &features);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.generic_vcp_features = features;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_remove_generic_feature(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        code: u8,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let features = {
+            let Some(entry) = view.displays.monitors.get_mut(monitor_id) else {
+                return;
+            };
+            if !entry.draft.remove_generic_feature(code) {
+                return;
+            }
+            entry.draft.generic_vcp_features.clone()
+        };
+        let patch =
+            build_monitor_generic_vcp_features_patch(&cfg, monitor_id, &friendly_name, &features);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.generic_vcp_features = features;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    fn on_commit_brightness_vcp(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let raw = {
+            let Some(entry) = view.displays.monitors.get(monitor_id) else {
+                return;
+            };
+            entry.brightness_vcp_input.read(cx).value().to_string()
+        };
+        let Some(override_code) = lumos_core::color_backend::parse_brightness_vcp_hex(&raw) else {
+            return;
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.brightness_vcp = override_code;
+        }
+        let patch =
+            build_monitor_brightness_vcp_patch(&cfg, monitor_id, &friendly_name, override_code);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.brightness_vcp = override_code;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
     }
 
     fn on_reset_rgb_gain(
@@ -2719,6 +3136,190 @@ impl DisplaysTabState {
         let mon_id_hidden = mon.id.clone();
         let mon_id_skip = mon.id.clone();
         let mon_id_block = mon.id.clone();
+        let mon_id_generic_add = mon.id.clone();
+        let mon_id_brightness_apply = mon.id.clone();
+
+        // Generic VCP section (#67): capability-gated labelled sliders for
+        // user-added codes, mirroring the RGB-gain capability pattern.
+        let generic_caps = mon.ddc_capabilities.as_ref();
+        let generic_caption = if block_ddcci_flag {
+            "DDC/CI blocked for this monitor: generic VCP writes are disabled."
+        } else {
+            match generic_caps {
+                Some(caps) if caps.any() => {
+                    "User-added panel VCP codes (guarded EEPROM writes on release)."
+                }
+                Some(_) => "No VCP codes reported by this Monitor.",
+                None => "Probing panel capabilities…",
+            }
+        };
+        let generic_eligible = |code: u8| {
+            generic_caps.is_some_and(|caps| {
+                matches!(
+                    lumos_core::color_backend::generic_vcp_eligibility(code, caps),
+                    lumos_core::color_backend::GenericVcpEligibility::Eligible { .. }
+                )
+            })
+        };
+        let mut generic_rows: Vec<gpui_kit::gpui::Div> = Vec::new();
+        for feature in &entry.draft.generic_vcp_features {
+            let code = feature.code;
+            let pct = entry
+                .draft
+                .generic_percents
+                .get(&code)
+                .copied()
+                .unwrap_or(50);
+            let label = if feature.label.trim().is_empty() {
+                lumos_core::color_backend::format_vcp_code(code)
+            } else {
+                feature.label.clone()
+            };
+            let disabled = !online || block_ddcci_flag || !generic_eligible(code);
+            let mon_id_remove = mon.id.clone();
+            let mut row = div().flex().items_center().gap(px(8.0)).child(
+                div()
+                    .w(px(120.0))
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme::text_primary())
+                    .child(SharedString::from(label)),
+            );
+            if let Some(slider) = entry.generic_sliders.get(&code) {
+                row = row.child(
+                    div().flex_1().min_w_0().child(
+                        Slider::new(slider)
+                            .horizontal()
+                            .disabled(disabled)
+                            .text_color(theme::text_primary()),
+                    ),
+                );
+            } else {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            row = row
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(SharedString::from(format!("{pct}%"))),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "disp-generic-remove-{:02X}-{}",
+                        code, mon.id
+                    )))
+                    .compact()
+                    .xsmall()
+                    .custom(reset_tint_style)
+                    .border_1()
+                    .border_color(reset_tint_border)
+                    .label("Remove")
+                    .disabled(!online)
+                    .on_click(cx.listener(move |view, _ev, _window, cx| {
+                        Self::on_remove_generic_feature(view, &mon_id_remove, code, cx);
+                    })),
+                );
+            generic_rows.push(row);
+        }
+        let generic_add_disabled = !online || block_ddcci_flag || generic_caps.is_none();
+        let generic_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme::text_primary())
+                            .child("Generic VCP Features"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(generic_caption),
+                    ),
+            )
+            .children(generic_rows)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .flex_none()
+                            .child(Input::new(&entry.generic_code_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&entry.generic_label_input).xsmall()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("disp-generic-add-{}", mon.id)))
+                            .compact()
+                            .xsmall()
+                            .custom(reset_tint_style)
+                            .border_1()
+                            .border_color(reset_tint_border)
+                            .label("Add")
+                            .disabled(generic_add_disabled)
+                            .on_click(cx.listener(move |view, _ev, _window, cx| {
+                                Self::on_add_generic_feature(view, &mon_id_generic_add, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme::text_primary())
+                            .child("Brightness VCP"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&entry.brightness_vcp_input).xsmall()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "disp-brightness-vcp-apply-{}",
+                            mon.id
+                        )))
+                        .compact()
+                        .xsmall()
+                        .custom(reset_tint_style)
+                        .border_1()
+                        .border_color(reset_tint_border)
+                        .label("Apply")
+                        .disabled(!online)
+                        .on_click(cx.listener(
+                            move |view, _ev, _window, cx| {
+                                Self::on_commit_brightness_vcp(view, &mon_id_brightness_apply, cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(div().text_xs().text_color(theme::text_muted()).child(
+                "Empty = 0x10 luminance. A remap routes brightness reads/writes through that code.",
+            ));
 
         div()
             .p(px(12.0))
@@ -3483,6 +4084,7 @@ impl DisplaysTabState {
                         rgb_gain_ch_disabled(2),
                     )),
             )
+            .child(generic_section)
             .when(contrast_reports, |this| {
                 this.child(
                     div()
@@ -4008,6 +4610,9 @@ mod tests {
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),
+            generic_vcp_features: Vec::new(),
+            generic_vcp_values: Vec::new(),
+            brightness_vcp: None,
         }
     }
 
@@ -4179,6 +4784,65 @@ mod tests {
                 .abs()
                 < 1e-5
         );
+    }
+
+    #[test]
+    fn generic_draft_add_remove_release_and_status_seed_follow_config() {
+        let t0 = Instant::now();
+        let mut mon_cfg = MonitorConfig {
+            generic_vcp_features: vec![GenericVcpFeatureConfig {
+                code: 0x62,
+                label: "Volume".to_owned(),
+            }],
+            brightness_vcp: Some(0x12),
+            ..MonitorConfig::default()
+        };
+        let mut draft = MonitorCalibrationDraft::from_config(Some(&mon_cfg));
+        assert_eq!(draft.generic_vcp_features.len(), 1);
+        assert_eq!(draft.generic_percents.get(&0x62), Some(&50));
+        assert_eq!(draft.brightness_vcp, Some(0x12));
+
+        // Add: denylisted and duplicate codes rejected, valid appends.
+        assert!(!draft.add_generic_feature(0x10, "Luminance"));
+        assert!(!draft.add_generic_feature(0x62, "Again"));
+        assert!(draft.add_generic_feature(0x20, "  Backlight  "));
+        assert_eq!(draft.generic_vcp_features.len(), 2);
+        assert_eq!(draft.generic_vcp_features[1].label, "Backlight");
+        assert_eq!(draft.generic_percents.get(&0x20), Some(&50));
+
+        // Change/release only affect added codes and snap to percent.
+        assert_eq!(draft.on_generic_change(0x99, 10.0, t0), None);
+        assert_eq!(draft.on_generic_change(0x62, 33.6, t0), Some(34));
+        assert!(draft.is_generic_suppressed(0x62, t0 + Duration::from_millis(50)));
+        assert_eq!(draft.on_generic_release(0x62, 40.2, t0), Some(40));
+        assert_eq!(draft.generic_percents.get(&0x62), Some(&40));
+
+        // Status seeding respects the drag guard, then applies after release.
+        let mut mon = mk_monitor("M1", false, false, true, false);
+        mon.generic_vcp_values = vec![lumos_core::ipc::GenericVcpStatusValue {
+            code: 0x62,
+            percent: 77,
+        }];
+        assert!(!draft.sync_generic_from_status(&mon, t0 + Duration::from_millis(50)));
+        assert_eq!(draft.generic_percents.get(&0x62), Some(&40));
+        draft.reset_guards();
+        assert!(draft.sync_generic_from_status(&mon, t0 + Duration::from_millis(60)));
+        assert_eq!(draft.generic_percents.get(&0x62), Some(&77));
+
+        // Config sync replaces features/brightness and prunes percents.
+        mon_cfg.generic_vcp_features.clear();
+        mon_cfg.brightness_vcp = None;
+        assert!(draft.sync_from_config(Some(&mon_cfg), t0 + Duration::from_secs(5)));
+        assert!(draft.generic_vcp_features.is_empty());
+        assert!(draft.generic_percents.is_empty());
+        assert_eq!(draft.brightness_vcp, None);
+
+        // Remove path on a fresh draft.
+        let mut draft2 = MonitorCalibrationDraft::from_config(None);
+        assert!(draft2.add_generic_feature(0x62, ""));
+        assert!(draft2.remove_generic_feature(0x62));
+        assert!(!draft2.remove_generic_feature(0x62));
+        assert!(draft2.generic_percents.is_empty());
     }
 
     #[test]

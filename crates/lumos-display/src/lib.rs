@@ -155,7 +155,7 @@ pub trait DisplayBackend: Send + Sync {
     }
 
     /// Applies hardware brightness enforcing the EEPROM protection policy and retries.
-    /// Required: no default bypass — every adapter must route through the guard.
+    /// Required: no default bypass ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â every adapter must route through the guard.
     fn set_hardware_brightness_with_policy(
         &self,
         monitor: &MonitorInfo,
@@ -280,6 +280,44 @@ pub trait DisplayBackend: Send + Sync {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
 
+    /// Reads the raw current value of generic VCP `code` on `monitor`
+    /// (#67). Read-only: never issues hardware writes. Must only be called
+    /// from hardware worker tasks. Default: unsupported.
+    fn read_generic_vcp(&self, _monitor: &MonitorInfo, _code: u8) -> Result<u16, DisplayError> {
+        Err(DisplayError::Unsupported(
+            "generic VCP read unsupported".to_string(),
+        ))
+    }
+
+    /// Reads generic VCP `code` as a `0..=100` percent of its
+    /// capability-reported range (missing range = `0..=100` convention).
+    fn read_generic_vcp_percent(
+        &self,
+        monitor: &MonitorInfo,
+        code: u8,
+    ) -> Result<u8, DisplayError> {
+        let caps = self.ddc_capabilities(monitor);
+        let range = lumos_core::color_backend::brightness_vcp_range(code, &caps);
+        let raw = self.read_generic_vcp(monitor, code)?;
+        Ok(lumos_core::color_backend::generic_raw_to_percent(
+            raw, range,
+        ))
+    }
+
+    /// Writes generic VCP `code` as a `0..=100` percent enforcing the
+    /// per-monitor generic EEPROM guard (#67) and capability eligibility.
+    /// Required: no default bypass. Must only be called from hardware
+    /// worker tasks, never the UI/message-pump thread.
+    fn set_generic_vcp_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        code: u8,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError>;
+
     /// Reads the panel's current DDC/CI contrast (`0x12`) percent,
     /// normalized against its reported range (#65). Read-only. Expensive
     /// DDC/CI reads must only be called from hardware worker threads,
@@ -297,6 +335,19 @@ pub trait DisplayBackend: Send + Sync {
         is_interactive_commit: bool,
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError>;
+
+    /// Pushes per-monitor brightness VCP overrides (#67) keyed by monitor
+    /// ID. Cheap/cached map update only: implementations must not issue
+    /// hardware reads or writes here, so the coordinator loop may call it.
+    /// Monitors absent from the map (or mapped to `None`) use luminance
+    /// `0x10` exactly as before the remap existed.
+    fn set_brightness_vcp_overrides(&self, _overrides: &BTreeMap<MonitorId, Option<u8>>) {}
+
+    /// Effective brightness VCP code for `monitor` (#67): the configured
+    /// override when set, else luminance `0x10`. Cheap/cached.
+    fn brightness_vcp_code(&self, _monitor: &MonitorInfo) -> u8 {
+        lumos_core::color_backend::VCP_CODE_LUMINANCE
+    }
 
     /// Updates the stored DDC/CI EEPROM protection configuration.
     fn update_ddcci_config(&self, _config: DdcciConfig) {}
@@ -406,6 +457,10 @@ pub struct MockDisplayBackend {
     discrete_guard: Mutex<crate::guard::HardwareDiscreteGuard>,
     input_sources: Mutex<BTreeMap<MonitorId, u8>>,
     color_presets: Mutex<BTreeMap<MonitorId, u8>>,
+    generic_guard: Mutex<crate::guard::HardwareGenericVcpGuard>,
+    generic_values: Mutex<BTreeMap<(MonitorId, u8), u16>>,
+    brightness_overrides: Mutex<BTreeMap<MonitorId, u8>>,
+    brightness_vcp_used: Mutex<BTreeMap<MonitorId, u8>>,
     ddc_power_capable: Mutex<BTreeMap<MonitorId, bool>>,
     power_off_calls: Mutex<BTreeMap<MonitorId, usize>>,
     sdr_white_path_available: Mutex<BTreeMap<MonitorId, bool>>,
@@ -428,6 +483,7 @@ pub struct MockDisplayBackend {
     set_power_off_calls: AtomicUsize,
     set_input_source_calls: AtomicUsize,
     set_color_preset_calls: AtomicUsize,
+    set_generic_calls: AtomicUsize,
     sdr_white_attempts: AtomicUsize,
     sdr_white_writes: AtomicUsize,
 }
@@ -476,6 +532,10 @@ impl MockDisplayBackend {
             discrete_guard: Mutex::new(crate::guard::HardwareDiscreteGuard::default()),
             input_sources: Mutex::new(BTreeMap::new()),
             color_presets: Mutex::new(BTreeMap::new()),
+            generic_guard: Mutex::new(crate::guard::HardwareGenericVcpGuard::default()),
+            generic_values: Mutex::new(BTreeMap::new()),
+            brightness_overrides: Mutex::new(BTreeMap::new()),
+            brightness_vcp_used: Mutex::new(BTreeMap::new()),
             ddc_power_capable: Mutex::new(BTreeMap::new()),
             power_off_calls: Mutex::new(BTreeMap::new()),
             sdr_white_path_available: Mutex::new(BTreeMap::new()),
@@ -498,6 +558,7 @@ impl MockDisplayBackend {
             set_power_off_calls: AtomicUsize::new(0),
             set_input_source_calls: AtomicUsize::new(0),
             set_color_preset_calls: AtomicUsize::new(0),
+            set_generic_calls: AtomicUsize::new(0),
             sdr_white_attempts: AtomicUsize::new(0),
             sdr_white_writes: AtomicUsize::new(0),
         }
@@ -747,6 +808,36 @@ impl MockDisplayBackend {
         self.set_color_preset_calls.load(Ordering::SeqCst)
     }
 
+    /// Seeds a raw generic VCP value returned by mock reads (#67).
+    pub fn set_generic_vcp_value(&self, id: &MonitorId, code: u8, raw: u16) {
+        self.generic_values
+            .lock()
+            .expect("mock lock poisoned")
+            .insert((id.clone(), code), raw);
+    }
+
+    pub fn generic_vcp_raw(&self, id: &MonitorId, code: u8) -> Option<u16> {
+        self.generic_values
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&(id.clone(), code))
+            .copied()
+    }
+
+    pub fn set_generic_call_count(&self) -> usize {
+        self.set_generic_calls.load(Ordering::SeqCst)
+    }
+
+    /// Last brightness VCP code the mock read/wrote for `id` (#67 remap
+    /// assertion seam): `0x10` when no override is configured.
+    pub fn brightness_vcp_used_for(&self, id: &MonitorId) -> Option<u8> {
+        self.brightness_vcp_used
+            .lock()
+            .expect("mock lock poisoned")
+            .get(id)
+            .copied()
+    }
+
     pub fn last_command(&self, id: &MonitorId) -> Option<DisplayCommand> {
         self.applied_commands
             .lock()
@@ -820,6 +911,20 @@ impl DisplayBackend for MockDisplayBackend {
             && !self.sdr_white_capable(monitor)
         {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let code = self.brightness_vcp_code(monitor);
+        self.brightness_vcp_used
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(monitor.id.clone(), code);
+        if code != lumos_core::color_backend::VCP_CODE_LUMINANCE
+            && let Some(raw) = self.generic_vcp_raw(&monitor.id, code)
+        {
+            let caps = self.ddc_capabilities(monitor);
+            let range = lumos_core::color_backend::brightness_vcp_range(code, &caps);
+            return Ok(lumos_core::color_backend::generic_raw_to_percent(
+                raw, range,
+            ));
         }
         self.hardware_brightness
             .lock()
@@ -990,6 +1095,20 @@ impl DisplayBackend for MockDisplayBackend {
                 }
                 if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
                     return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+                }
+                let code = self.brightness_vcp_code(monitor);
+                self.brightness_vcp_used
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .insert(monitor.id.clone(), code);
+                if code != lumos_core::color_backend::VCP_CODE_LUMINANCE {
+                    let caps = self.ddc_capabilities(monitor);
+                    let range = lumos_core::color_backend::brightness_vcp_range(code, &caps);
+                    let raw = lumos_core::color_backend::generic_percent_to_raw(pct, range);
+                    self.generic_values
+                        .lock()
+                        .expect("mock lock poisoned")
+                        .insert((monitor.id.clone(), code), raw);
                 }
                 self.set_hardware_calls.fetch_add(1, Ordering::SeqCst);
                 self.hardware_brightness
@@ -1289,6 +1408,94 @@ impl DisplayBackend for MockDisplayBackend {
         )
     }
 
+    fn read_generic_vcp(&self, monitor: &MonitorInfo, code: u8) -> Result<u16, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let caps = self.ddc_capabilities(monitor);
+        match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { .. } => {}
+            lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
+            | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
+                return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+            }
+        }
+        self.generic_values
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&(monitor.id.clone(), code))
+            .copied()
+            .ok_or_else(|| DisplayError::Unsupported(monitor.id.0.clone()))
+    }
+
+    fn set_generic_vcp_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        code: u8,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        let monitors = self.monitors.lock().expect("mock lock poisoned");
+        if !monitors.iter().any(|m| m.id == monitor.id) {
+            return Err(DisplayError::MonitorNotFound(monitor.id.0.clone()));
+        }
+        drop(monitors);
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let caps = self.ddc_capabilities(monitor);
+        let range = match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { range } => range,
+            lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
+            | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
+                return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+            }
+        };
+
+        let mut guard = self.generic_guard.lock().expect("mock lock poisoned");
+        guard.write_guarded_with_config(
+            &monitor.id,
+            code,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+            |_code, pct| {
+                self.set_generic_calls.fetch_add(1, Ordering::SeqCst);
+                let raw = lumos_core::color_backend::generic_percent_to_raw(pct, range);
+                self.generic_values
+                    .lock()
+                    .expect("mock lock poisoned")
+                    .insert((monitor.id.clone(), code), raw);
+                Ok(())
+            },
+        )
+    }
+
+    fn set_brightness_vcp_overrides(&self, overrides: &BTreeMap<MonitorId, Option<u8>>) {
+        let mut map = self
+            .brightness_overrides
+            .lock()
+            .expect("mock lock poisoned");
+        map.clear();
+        for (id, code) in overrides {
+            if let Some(code) = code {
+                map.insert(id.clone(), *code);
+            }
+        }
+    }
+
+    fn brightness_vcp_code(&self, monitor: &MonitorInfo) -> u8 {
+        self.brightness_overrides
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or(lumos_core::color_backend::VCP_CODE_LUMINANCE)
+    }
+
     fn update_ddcci_config(&self, config: DdcciConfig) {
         self.guard
             .lock()
@@ -1307,6 +1514,10 @@ impl DisplayBackend for MockDisplayBackend {
             .expect("mock lock poisoned")
             .set_config(config.clone());
         self.discrete_guard
+            .lock()
+            .expect("mock lock poisoned")
+            .set_config(config.clone());
+        self.generic_guard
             .lock()
             .expect("mock lock poisoned")
             .set_config(config);
@@ -1716,6 +1927,122 @@ mod tests {
         ));
         assert_eq!(backend.set_input_source_call_count(), 1);
         assert_eq!(backend.set_color_preset_call_count(), 1);
+    }
+
+    #[test]
+    fn mock_generic_vcp_writes_are_eligibility_gated_guarded_and_counted() {
+        use chrono::{Duration, TimeZone as _};
+        let mon = sample_monitor();
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        let t0 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+            .unwrap();
+        backend.set_ddc_capabilities(
+            &mon.id,
+            DdcCapabilities {
+                vcp_codes: vec![0x10, 0x62, 0x20],
+                vcp_ranges: vec![ReportedVcpRange {
+                    code: 0x62,
+                    min: 0,
+                    max: 255,
+                }],
+                ..DdcCapabilities::default()
+            },
+        );
+
+        // Eligible: writes once, percent normalizes against the caps range.
+        let status = backend
+            .set_generic_vcp_with_policy(&mon, 0x62, 50, t0, true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.set_generic_call_count(), 1);
+        assert_eq!(backend.generic_vcp_raw(&mon.id, 0x62), Some(128));
+        assert_eq!(backend.read_generic_vcp(&mon, 0x62).unwrap(), 128);
+        assert_eq!(backend.read_generic_vcp_percent(&mon, 0x62).unwrap(), 50);
+
+        // Denylisted and unreported codes: Unsupported with zero new writes.
+        assert!(matches!(
+            backend.set_generic_vcp_with_policy(&mon, 0x10, 50, t0, true, None),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.set_generic_vcp_with_policy(&mon, 0x99, 50, t0, true, None),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert_eq!(backend.set_generic_call_count(), 1);
+
+        // Scheduled-class floors: 1% delta and cooldown both defer.
+        let status = backend
+            .set_generic_vcp_with_policy(&mon, 0x62, 49, t0 + Duration::seconds(120), false, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        let status = backend
+            .set_generic_vcp_with_policy(&mon, 0x20, 10, t0 + Duration::seconds(30), false, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
+        assert_eq!(backend.set_generic_call_count(), 1);
+
+        // Interactive bypass still writes (bare-code range 0..=100).
+        let status = backend
+            .set_generic_vcp_with_policy(&mon, 0x20, 25, t0 + Duration::seconds(31), true, None)
+            .unwrap();
+        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
+        assert_eq!(backend.generic_vcp_raw(&mon.id, 0x20), Some(25));
+        assert_eq!(backend.set_generic_call_count(), 2);
+    }
+
+    #[test]
+    fn mock_brightness_remap_uses_override_code_and_caps_range_unset_is_luminance() {
+        use chrono::TimeZone as _;
+        let mon = sample_monitor();
+        let backend = MockDisplayBackend::with_monitors(vec![mon.clone()]);
+        let t0 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+            .unwrap();
+        backend.set_ddc_capabilities(
+            &mon.id,
+            DdcCapabilities {
+                vcp_codes: vec![0x10, 0x12],
+                vcp_ranges: vec![ReportedVcpRange {
+                    code: 0x12,
+                    min: 0,
+                    max: 255,
+                }],
+                ..DdcCapabilities::default()
+            },
+        );
+
+        // Unset: byte-identical 0x10 behaviour through the percent store.
+        assert_eq!(backend.brightness_vcp_code(&mon), 0x10);
+        backend
+            .set_hardware_brightness_with_policy(&mon, 60, t0, true, None)
+            .unwrap();
+        assert_eq!(backend.brightness_vcp_used_for(&mon.id), Some(0x10));
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 60);
+        assert_eq!(backend.generic_vcp_raw(&mon.id, 0x12), None);
+
+        // Set: writes/reads route through 0x12 normalized by its caps range.
+        let mut overrides = BTreeMap::new();
+        overrides.insert(mon.id.clone(), Some(0x12));
+        backend.set_brightness_vcp_overrides(&overrides);
+        assert_eq!(backend.brightness_vcp_code(&mon), 0x12);
+        backend
+            .set_hardware_brightness_with_policy(
+                &mon,
+                50,
+                t0 + chrono::Duration::seconds(5),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(backend.brightness_vcp_used_for(&mon.id), Some(0x12));
+        assert_eq!(backend.generic_vcp_raw(&mon.id, 0x12), Some(128));
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 50);
+
+        // Clearing the override restores luminance exactly.
+        backend.set_brightness_vcp_overrides(&BTreeMap::new());
+        assert_eq!(backend.brightness_vcp_code(&mon), 0x10);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 50);
     }
 
     #[test]

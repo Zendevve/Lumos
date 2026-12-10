@@ -1068,6 +1068,9 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         hidden: false,
         connection_type: String::new(),
         bounds: lumos_core::ipc::MonitorBounds::default(),
+        generic_vcp_features: Vec::new(),
+        generic_vcp_values: Vec::new(),
+        brightness_vcp: None,
     };
     let sample_status = DaemonStatus {
         version: "0.2.0".to_string(),

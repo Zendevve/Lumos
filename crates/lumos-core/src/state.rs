@@ -1126,6 +1126,74 @@ impl RgbGainGuardState {
     }
 }
 
+/// Per-monitor generic VCP protection state (#67), mirroring
+/// [`RgbGainGuardState`] with one shared clock per Monitor: a generic write
+/// of any code consumes the cooldown window for every generic code on that
+/// Monitor (ADR-0007), while the delta floor only compares same-code values
+/// (percents of different codes are not comparable). Interactive commits
+/// bypass the scheduled floors exactly like brightness/RGB gain; the
+/// interactive slider debounce itself is enforced upstream (UI release
+/// commit / coordinator pending deadline) at the Rule 4 floor.
+#[derive(Debug, Clone, Default)]
+pub struct GenericVcpGuardState {
+    last_written: Option<(u8, u8)>,
+    last_written_at: Option<DateTime<Utc>>,
+}
+
+impl GenericVcpGuardState {
+    pub fn should_write(
+        &self,
+        code: u8,
+        target_percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        cfg: &DdcciConfig,
+    ) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        let target = target_percent.min(100);
+        if self.last_written == Some((code, target)) {
+            return false;
+        }
+        if is_interactive_commit {
+            return true;
+        }
+        let (min_delta, min_interval) = effective_eeprom_floors(cfg);
+
+        if let Some((prev_code, prev)) = self.last_written
+            && prev_code == code
+            && prev.abs_diff(target) < min_delta
+        {
+            return false;
+        }
+
+        if let Some(prev_at) = self.last_written_at {
+            let elapsed = if now >= prev_at {
+                now - prev_at
+            } else {
+                prev_at - now
+            };
+            let elapsed_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
+            if elapsed_secs < min_interval {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    pub fn record_write(&mut self, code: u8, percent: u8, now: DateTime<Utc>) {
+        self.last_written = Some((code, percent.min(100)));
+        self.last_written_at = Some(now);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_written = None;
+        self.last_written_at = None;
+    }
+}
+
 /// Per-monitor DDC/CI contrast (`0x12`) protection state (#65), mirroring
 /// [`RgbGainGuardState`] semantics for a single percent target with its own
 /// cooldown clock (ADR-0007): a contrast write does not consume the
@@ -2370,5 +2438,46 @@ mod tests {
         assert!(!guard.should_write(g([70, 80, 80]), t0 + Duration::seconds(30), false, &cfg));
         assert!(guard.should_write(g([70, 80, 80]), t0 + Duration::seconds(61), false, &cfg));
         assert!(guard.should_write(g([81, 80, 80]), t0 + Duration::seconds(10), true, &cfg));
+    }
+
+    #[test]
+    fn generic_vcp_guard_mirrors_rgb_gain_floors_bypass_and_shared_clock() {
+        let cfg = DdcciConfig::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut guard = GenericVcpGuardState::default();
+        assert!(guard.should_write(0x62, 80, t0, false, &cfg));
+        guard.record_write(0x62, 80, t0);
+        // Same code + same percent never rewrites.
+        assert!(!guard.should_write(0x62, 80, t0 + Duration::hours(1), true, &cfg));
+        // Scheduled: 1% delta is below the Rule 4 floor even after cooldown.
+        assert!(!guard.should_write(0x62, 79, t0 + Duration::hours(1), false, &cfg));
+        // Scheduled: large delta inside the 60s cooldown is deferred.
+        assert!(!guard.should_write(0x62, 50, t0 + Duration::seconds(30), false, &cfg));
+        assert!(guard.should_write(0x62, 50, t0 + Duration::seconds(61), false, &cfg));
+        // One shared clock: a different code is still inside the cooldown.
+        assert!(!guard.should_write(0x20, 50, t0 + Duration::seconds(30), false, &cfg));
+        assert!(guard.should_write(0x20, 50, t0 + Duration::seconds(61), false, &cfg));
+        // Interactive commits bypass delta + cooldown floors.
+        assert!(guard.should_write(0x62, 81, t0 + Duration::seconds(10), true, &cfg));
+        assert!(guard.should_write(0x20, 81, t0 + Duration::seconds(10), true, &cfg));
+        // Disabled DDC/CI config blocks every class.
+        let disabled = DdcciConfig {
+            enabled: false,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(0x62, 10, t0 + Duration::hours(2), true, &disabled));
+        assert!(!guard.should_write(0x62, 10, t0 + Duration::hours(2), false, &disabled));
+        // Weakened configured floors cannot go below the Rule 4 floors.
+        let weak = DdcciConfig {
+            enabled: true,
+            eeprom_min_delta_percent: 0,
+            eeprom_min_interval_secs: 0,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(0x62, 79, t0 + Duration::hours(1), false, &weak));
+        assert!(!guard.should_write(0x62, 50, t0 + Duration::seconds(30), false, &weak));
+        // Invalidate resets the clock.
+        guard.invalidate();
+        assert!(guard.should_write(0x62, 80, t0, false, &cfg));
     }
 }
