@@ -13,7 +13,10 @@ use tracing::{debug, warn};
 use windows::Win32::Foundation::LUID;
 
 use crate::ddcci::DdcCiWorker;
-use crate::ddcci::{VCP_CODE_POWER_OFF, capabilities_report_vcp_code, parse_rgb_gain_capabilities};
+use crate::ddcci::{
+    VCP_CODE_POWER_OFF, capabilities_report_vcp_code, parse_ddc_capabilities,
+    parse_rgb_gain_capabilities,
+};
 use crate::gdi_gamma::GdiGammaWorker;
 use crate::guard::{
     HardwareBrightnessGuard, HardwarePowerGuard, HardwareRgbGainGuard, HardwareWriteStatus, utc_now,
@@ -22,8 +25,8 @@ use crate::registry::is_extended_gamma_unlocked;
 use crate::topology::enumerate_display_topology;
 use crate::wmi::{WmiBacklightWorker, matches_wmi_instance};
 use crate::{
-    DisplayBackend, DisplayCommand, DisplayError, Mhc2ColorMode, MonitorId, MonitorInfo,
-    RgbGainCapabilities,
+    DdcCapabilities, DisplayBackend, DisplayCommand, DisplayError, Mhc2ColorMode, MonitorId,
+    MonitorInfo, RgbGainCapabilities,
 };
 
 #[derive(Debug, Clone)]
@@ -55,6 +58,7 @@ pub struct WindowsDisplayBackend {
     rgb_gain_guard: Mutex<HardwareRgbGainGuard>,
     power_guard: Mutex<HardwarePowerGuard>,
     rgb_gain_caps: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
+    ddc_caps: Mutex<BTreeMap<MonitorId, DdcCapabilities>>,
     raw_capabilities: Mutex<BTreeMap<MonitorId, String>>,
     cache: Mutex<BTreeMap<MonitorId, CachedMonitorMeta>>,
     last_applied_ramps: Mutex<BTreeMap<MonitorId, GammaRamp>>,
@@ -82,6 +86,7 @@ impl WindowsDisplayBackend {
             rgb_gain_guard: Mutex::new(HardwareRgbGainGuard::new(ddcci_config.clone())),
             power_guard: Mutex::new(HardwarePowerGuard::new(ddcci_config)),
             rgb_gain_caps: Mutex::new(BTreeMap::new()),
+            ddc_caps: Mutex::new(BTreeMap::new()),
             raw_capabilities: Mutex::new(BTreeMap::new()),
             cache: Mutex::new(BTreeMap::new()),
             last_applied_ramps: Mutex::new(BTreeMap::new()),
@@ -191,6 +196,12 @@ impl WindowsDisplayBackend {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .insert(monitor.id.clone(), caps_str.clone());
+                            // Parse the expanded capability facts (#63)
+                            // from the same read; no extra hardware access.
+                            self.ddc_caps
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(monitor.id.clone(), parse_ddc_capabilities(&caps_str));
                             parse_rgb_gain_capabilities(&caps_str)
                         }
                         Err(err) => {
@@ -249,6 +260,10 @@ impl WindowsDisplayBackend {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(monitor.id.clone(), parse_rgb_gain_capabilities(&caps_str));
+                self.ddc_caps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(monitor.id.clone(), parse_ddc_capabilities(&caps_str));
                 Some(caps_str)
             }
             Err(err) => {
@@ -260,6 +275,31 @@ impl WindowsDisplayBackend {
                 None
             }
         }
+    }
+
+    /// Returns cached parsed DDC/CI capabilities for `monitor` (#63),
+    /// reading and parsing the MCCS capabilities string on first use via
+    /// [`WindowsDisplayBackend::capabilities_string`] (which also
+    /// populates the RGB-gain cache). Must only be called off the
+    /// UI/message-pump thread (DDC/CI I2C can block).
+    pub fn ddc_capabilities(&self, monitor: &MonitorInfo) -> DdcCapabilities {
+        if let Some(cached) = self
+            .ddc_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&monitor.id)
+            .cloned()
+        {
+            return cached;
+        }
+        let caps = self
+            .capabilities_string(monitor)
+            .map_or_else(DdcCapabilities::default, |raw| parse_ddc_capabilities(&raw));
+        self.ddc_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(monitor.id.clone(), caps.clone());
+        caps
     }
 
     /// Returns the connection type retained from topology enumeration.
@@ -854,6 +894,10 @@ impl DisplayBackend for WindowsDisplayBackend {
         WindowsDisplayBackend::rgb_gain_capabilities(self, monitor)
     }
 
+    fn ddc_capabilities(&self, monitor: &MonitorInfo) -> DdcCapabilities {
+        WindowsDisplayBackend::ddc_capabilities(self, monitor)
+    }
+
     fn capabilities_string(&self, monitor: &MonitorInfo) -> Option<String> {
         WindowsDisplayBackend::capabilities_string(self, monitor)
     }
@@ -1080,6 +1124,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            ddc_capabilities: None,
         };
         assert!(matches!(
             backend.apply_color(&hdr_mon, &DisplayCommand::neutral()),
@@ -1111,6 +1156,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            ddc_capabilities: None,
         };
         assert!(
             backend

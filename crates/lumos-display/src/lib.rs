@@ -39,7 +39,9 @@ pub mod wmi;
 #[cfg(windows)]
 pub use windows_backend::WindowsDisplayBackend;
 
-pub use lumos_core::color_backend::{RgbGainCapabilities, RgbGainPercent};
+pub use lumos_core::color_backend::{
+    DdcCapabilities, ReportedVcpRange, RgbGainCapabilities, RgbGainPercent, VcpRange,
+};
 
 /// Stable display identifier derived from EDID or Windows device path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -67,6 +69,11 @@ pub struct MonitorInfo {
     pub supports_ddcci: bool,
     pub supports_wmi_brightness: bool,
     pub bounds: RectI32,
+    /// Parsed DDC/CI capabilities (#63) once probed for this Monitor;
+    /// `None` until a capabilities probe lands (topology enumeration
+    /// never reads the MCCS string).
+    #[serde(default)]
+    pub ddc_capabilities: Option<DdcCapabilities>,
 }
 
 impl MonitorInfo {
@@ -170,6 +177,16 @@ pub trait DisplayBackend: Send + Sync {
     /// raw maximum when the VCP code exists). Expensive DDC/CI reads must
     /// only be called from hardware worker threads, never the UI thread.
     fn rgb_gain_capabilities(&self, monitor: &MonitorInfo) -> RgbGainCapabilities;
+
+    /// Returns the Monitor's parsed DDC/CI capabilities (#63): contrast
+    /// range, colour-preset/input valid values, and the generic reported
+    /// VCP code list. Read-only: must never issue hardware writes.
+    /// Expensive DDC/CI reads must only be called from hardware worker
+    /// threads, never the UI thread. The default implementation returns
+    /// the capabilities carried on [`MonitorInfo`] (empty when unprobed).
+    fn ddc_capabilities(&self, monitor: &MonitorInfo) -> DdcCapabilities {
+        monitor.ddc_capabilities.clone().unwrap_or_default()
+    }
 
     /// Returns the raw MCCS capabilities string for `monitor` when available.
     /// Read-only: must never issue hardware writes. Expensive DDC/CI reads
@@ -312,6 +329,7 @@ pub struct MockDisplayBackend {
     hardware_brightness: Mutex<BTreeMap<MonitorId, u8>>,
     rgb_gains: Mutex<BTreeMap<MonitorId, RgbGainPercent>>,
     rgb_gain_capabilities: Mutex<BTreeMap<MonitorId, RgbGainCapabilities>>,
+    ddc_capabilities: Mutex<BTreeMap<MonitorId, DdcCapabilities>>,
     capabilities_strings: Mutex<BTreeMap<MonitorId, String>>,
     connection_types: Mutex<BTreeMap<MonitorId, String>>,
     guard: Mutex<HardwareBrightnessGuard>,
@@ -373,6 +391,7 @@ impl MockDisplayBackend {
             hardware_brightness: Mutex::new(hw),
             rgb_gains: Mutex::new(rgb_gains),
             rgb_gain_capabilities: Mutex::new(rgb_caps),
+            ddc_capabilities: Mutex::new(BTreeMap::new()),
             capabilities_strings: Mutex::new(BTreeMap::new()),
             connection_types: Mutex::new(BTreeMap::new()),
             guard: Mutex::new(HardwareBrightnessGuard::default()),
@@ -539,6 +558,13 @@ impl MockDisplayBackend {
 
     pub fn set_rgb_gain_capabilities(&self, id: &MonitorId, caps: RgbGainCapabilities) {
         self.rgb_gain_capabilities
+            .lock()
+            .expect("mock lock poisoned")
+            .insert(id.clone(), caps);
+    }
+
+    pub fn set_ddc_capabilities(&self, id: &MonitorId, caps: DdcCapabilities) {
+        self.ddc_capabilities
             .lock()
             .expect("mock lock poisoned")
             .insert(id.clone(), caps);
@@ -842,6 +868,22 @@ impl DisplayBackend for MockDisplayBackend {
             .unwrap_or_default()
     }
 
+    fn ddc_capabilities(&self, monitor: &MonitorInfo) -> DdcCapabilities {
+        if !monitor.supports_ddcci {
+            return DdcCapabilities::default();
+        }
+        if let Some(caps) = self
+            .ddc_capabilities
+            .lock()
+            .expect("mock lock poisoned")
+            .get(&monitor.id)
+            .cloned()
+        {
+            return caps;
+        }
+        monitor.ddc_capabilities.clone().unwrap_or_default()
+    }
+
     fn capabilities_string(&self, monitor: &MonitorInfo) -> Option<String> {
         self.capabilities_strings
             .lock()
@@ -1093,6 +1135,7 @@ mod tests {
                 right: 3840,
                 bottom: 2160,
             },
+            ddc_capabilities: None,
         }
     }
 

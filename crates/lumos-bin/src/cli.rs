@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use clap::{ArgGroup, Subcommand, ValueEnum};
 use lumos_core::color_backend::{
-    ColorBackendFacts, RgbChannel, RgbGainPercent, select_color_backend,
+    ColorBackendFacts, DdcCapabilities, RgbChannel, RgbGainPercent, select_color_backend,
 };
 use lumos_core::config::{
     AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
@@ -1410,6 +1410,8 @@ struct MergedMonitorView {
     skip_auto_apply: bool,
     block_ddcci: bool,
     connection_type: String,
+    /// Parsed DDC/CI capabilities (#63) when a probe has landed.
+    ddc_capabilities: Option<DdcCapabilities>,
 }
 
 /// Builds the daemon-backed merged monitor view: live status merged with
@@ -1444,6 +1446,7 @@ fn build_merged_monitor_view(mon: &MonitorStatus, cfg: &LumosConfig) -> MergedMo
         skip_auto_apply: mc.skip_auto_apply,
         block_ddcci: mc.block_ddcci,
         connection_type: mon.connection_type.clone(),
+        ddc_capabilities: mon.ddc_capabilities.clone(),
     }
 }
 
@@ -1471,6 +1474,7 @@ fn backend_direct_merged_view(
         hardware_brightness,
         override_source: OverrideSource::Scheduled,
         rgb_gain_capabilities: None,
+        ddc_capabilities: info.ddc_capabilities.clone(),
         active_backend: ColorBackendKind::None,
         hidden: false,
         connection_type: connection_type.unwrap_or_default(),
@@ -2454,6 +2458,7 @@ mod tests {
             hardware_brightness: None,
             override_source: OverrideSource::Scheduled,
             rgb_gain_capabilities: None,
+            ddc_capabilities: None,
             active_backend: ColorBackendKind::Mhc2,
             hidden: false,
             connection_type: String::new(),
@@ -2594,6 +2599,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            ddc_capabilities: None,
         };
         let mut cfg = LumosConfig::default();
         cfg.monitors.insert(

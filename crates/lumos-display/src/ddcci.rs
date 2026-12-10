@@ -17,9 +17,9 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 
 use crate::DisplayError;
-use crate::RgbGainCapabilities;
 use crate::guard::{percent_to_raw_brightness, raw_brightness_to_percent};
 use crate::topology::enumerate_hmonitors;
+use crate::{DdcCapabilities, ReportedVcpRange, RgbGainCapabilities, VcpRange};
 
 const VCP_CODE_LUMINANCE: u8 = 0x10;
 /// Hardware RGB Gain VCP codes (MCCS): R / G / B gain.
@@ -39,6 +39,23 @@ pub fn capabilities_report_vcp_code(caps: &str, code: u8) -> bool {
     parse_vcp_entries(&inner).iter().any(|(c, _)| *c == code)
 }
 
+/// Contrast VCP code (MCCS): range-style, normalized against its range.
+const VCP_CODE_CONTRAST: u8 = 0x12;
+/// Colour-temperature preset VCP code (MCCS): the parenthesised group is
+/// a list of valid discrete values, not a `(min max)` range.
+const VCP_CODE_COLOR_PRESET: u8 = 0x14;
+/// Input-source VCP code (MCCS): the parenthesised group is a list of
+/// valid discrete values, not a `(min max)` range.
+const VCP_CODE_INPUT_SOURCE: u8 = 0x60;
+
+/// One parsed `vcp(...)` entry: a code plus every numeric token of its
+/// optional parenthesised group (empty for a bare code). Interpretation
+/// of the group (range vs value list) is the caller's branch.
+struct ParsedVcpEntry {
+    code: u8,
+    group: Vec<u16>,
+}
+
 /// Parses Hardware RGB Gain presence + raw maximum per channel from an
 /// MCCS capabilities string's `vcp(...)` section. Codes without an explicit
 /// `(min max)` range default to a maximum of 100.
@@ -54,6 +71,78 @@ pub fn parse_rgb_gain_capabilities(caps: &str) -> RgbGainCapabilities {
             0x18 => out.g = Some(max),
             0x1A => out.b = Some(max),
             _ => {}
+        }
+    }
+    out
+}
+
+/// Parses the expanded DDC/CI capability facts from an MCCS capabilities
+/// string's `vcp(...)` section (#63): contrast (`0x12`) presence + range,
+/// colour-preset (`0x14`) and input-source (`0x60`) valid values, and the
+/// generic list of every reported VCP code with its range.
+///
+/// Parser branch: `0x14`/`0x60` groups are value lists; every other code
+/// is range-style, where `(min max)` is taken from the first two group
+/// values and a missing/short group degrades to `(0, 100)` (the same
+/// default the RGB-gain parser applies to bare codes). Duplicate codes
+/// keep the last entry; value lists dedupe in first-seen order. Absent
+/// or malformed sections yield [`DdcCapabilities::default()`].
+#[must_use]
+pub fn parse_ddc_capabilities(caps: &str) -> DdcCapabilities {
+    let mut out = DdcCapabilities::default();
+    let Some(inner) = extract_vcp_section(caps) else {
+        return out;
+    };
+    let mut ranges: std::collections::BTreeMap<u8, VcpRange> = std::collections::BTreeMap::new();
+    for entry in parse_vcp_entries_full(&inner) {
+        if !out.vcp_codes.contains(&entry.code) {
+            out.vcp_codes.push(entry.code);
+        }
+        match entry.code {
+            VCP_CODE_COLOR_PRESET => out.color_presets = value_list(&entry.group),
+            VCP_CODE_INPUT_SOURCE => out.input_sources = value_list(&entry.group),
+            _ => {
+                let range = range_of(&entry.group);
+                if entry.code == VCP_CODE_CONTRAST {
+                    out.contrast = Some(range);
+                }
+                ranges.insert(entry.code, range);
+            }
+        }
+    }
+    out.vcp_codes.sort_unstable();
+    out.vcp_ranges = ranges
+        .into_iter()
+        .map(|(code, range)| ReportedVcpRange {
+            code,
+            min: range.min,
+            max: range.max,
+        })
+        .collect();
+    out
+}
+
+/// Range interpretation of a range-style group: the first two values are
+/// `(min max)`; anything shorter degrades to the `(0, 100)` default.
+fn range_of(group: &[u16]) -> VcpRange {
+    if group.len() >= 2 {
+        VcpRange::new(group[0], group[1])
+    } else {
+        VcpRange::new(0, 100)
+    }
+}
+
+/// Value-list interpretation: group values that fit in a `u8`,
+/// deduplicated in first-seen order.
+fn value_list(group: &[u16]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &raw in group {
+        if raw > u16::from(u8::MAX) {
+            continue;
+        }
+        let value = raw as u8;
+        if !out.contains(&value) {
+            out.push(value);
         }
     }
     out
@@ -83,6 +172,20 @@ fn extract_vcp_section(caps: &str) -> Option<String> {
 /// Parses `(code, max)` pairs from the inside of a `vcp(...)` section.
 /// Codes are two hex digits; an optional `(min max)` group follows.
 fn parse_vcp_entries(inner: &str) -> Vec<(u8, u16)> {
+    parse_vcp_entries_full(inner)
+        .into_iter()
+        .map(|entry| {
+            let max = entry.group.get(1).copied().unwrap_or(100);
+            (entry.code, max)
+        })
+        .collect()
+}
+
+/// Parses every `vcp(...)` entry with its full parenthesised group.
+/// Codes are two hex digits; the optional group (hexadecimal values per
+/// MCCS) is kept whole so callers can branch range-style codes
+/// (`(min max)`) from value-list codes (`0x14`/`0x60`).
+fn parse_vcp_entries_full(inner: &str) -> Vec<ParsedVcpEntry> {
     let bytes = inner.as_bytes();
     let mut entries = Vec::new();
     let mut i = 0usize;
@@ -106,29 +209,26 @@ fn parse_vcp_entries(inner: &str) -> Vec<(u8, u16)> {
             continue;
         };
         i += 2;
-        // Optional "(min max)" range group (hexadecimal values per MCCS).
+        // Optional "(...)" group (hexadecimal values per MCCS).
         let mut j = i;
         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
-        let mut max: u16 = 100;
+        let mut group: Vec<u16> = Vec::new();
         if j < bytes.len() && bytes[j] == b'(' {
             if let Some(close) = inner[j..].find(')') {
                 let range = &inner[j + 1..j + close];
-                // MCCS capability-string range values are hexadecimal.
-                let nums: Vec<u32> = range
+                group = range
                     .split_whitespace()
                     .filter_map(|tok| u32::from_str_radix(tok, 16).ok())
+                    .map(|v| v.min(u32::from(u16::MAX)) as u16)
                     .collect();
-                if let Some(&mx) = nums.get(1) {
-                    max = mx.min(u32::from(u16::MAX)) as u16;
-                }
                 i = j + close + 1;
             } else {
                 i = j + 1;
             }
         }
-        entries.push((code, max));
+        entries.push(ParsedVcpEntry { code, group });
     }
     entries
 }
@@ -663,6 +763,74 @@ mod tests {
             VCP_CODE_POWER_OFF
         ));
         assert!(!capabilities_report_vcp_code("", VCP_CODE_POWER_OFF));
+    }
+
+    #[test]
+    fn parse_ddc_capabilities_extracts_contrast_presets_inputs_and_code_list() {
+        let caps = "(prot(monitor)type(LCD)model(TEST)cmds(01 02 03)vcp(10(00 64) 12(00 64) 14(01 02 03 04 05 08 09 0A 0B 0C 0D) 16(01 64) 18(00 64) 1A(00 FF) 20(00 64) 60(01 03 04 11 12))mccs_ver(2.2)";
+        let parsed = parse_ddc_capabilities(caps);
+        assert_eq!(parsed.contrast, Some(VcpRange::new(0, 100)));
+        assert_eq!(
+            parsed.color_presets,
+            vec![1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]
+        );
+        assert_eq!(parsed.input_sources, vec![1, 3, 4, 0x11, 0x12]);
+        assert_eq!(
+            parsed.vcp_codes,
+            vec![0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x20, 0x60]
+        );
+        assert_eq!(parsed.range_for(0x10), Some(VcpRange::new(0, 100)));
+        assert_eq!(parsed.range_for(0x1A), Some(VcpRange::new(0, 255)));
+        assert_eq!(parsed.range_for(0x14), None);
+        assert_eq!(parsed.range_for(0x60), None);
+        assert!(parsed.reports_code(0x60));
+        assert!(!parsed.reports_code(0xE1));
+        // RGB-gain parsing on the same string is unchanged.
+        assert_eq!(
+            parse_rgb_gain_capabilities(caps),
+            RgbGainCapabilities {
+                r: Some(100),
+                g: Some(100),
+                b: Some(255),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_ddc_capabilities_bare_value_list_codes_degrade_to_presence_only() {
+        let parsed = parse_ddc_capabilities("vcp(10 12 14 60)");
+        assert_eq!(parsed.contrast, Some(VcpRange::new(0, 100)));
+        assert!(parsed.color_presets.is_empty());
+        assert!(parsed.input_sources.is_empty());
+        assert_eq!(parsed.vcp_codes, vec![0x10, 0x12, 0x14, 0x60]);
+        assert_eq!(parsed.range_for(0x12), Some(VcpRange::new(0, 100)));
+        assert_eq!(parsed.range_for(0x14), None);
+        assert_eq!(parsed.range_for(0x60), None);
+    }
+
+    #[test]
+    fn parse_ddc_capabilities_absent_and_malformed_sections_degrade_to_defaults() {
+        assert_eq!(parse_ddc_capabilities(""), DdcCapabilities::default());
+        assert_eq!(
+            parse_ddc_capabilities("(model(X))"),
+            DdcCapabilities::default()
+        );
+        assert_eq!(parse_ddc_capabilities("vcp()"), DdcCapabilities::default());
+        // Unclosed vcp section: no section extracted, no error.
+        assert_eq!(
+            parse_ddc_capabilities("vcp(10 12(00 64"),
+            DdcCapabilities::default()
+        );
+        // Single-value range group degrades to the default (0, 100) range.
+        let single = parse_ddc_capabilities("vcp(12(00))");
+        assert_eq!(single.contrast, Some(VcpRange::new(0, 100)));
+        // Reversed range normalizes so max >= min.
+        let reversed = parse_ddc_capabilities("vcp(12(64 00))");
+        assert_eq!(reversed.contrast, Some(VcpRange::new(100, 100)));
+        // Duplicate codes/values collapse; first-seen value order is kept.
+        let dupes = parse_ddc_capabilities("vcp(10 60(0F 01 0F) 10)");
+        assert_eq!(dupes.vcp_codes, vec![0x10, 0x60]);
+        assert_eq!(dupes.input_sources, vec![0x0F, 0x01]);
     }
 
     #[test]

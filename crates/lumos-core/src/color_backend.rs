@@ -113,6 +113,90 @@ impl RgbGainCapabilities {
     }
 }
 
+/// Inclusive raw `(min, max)` range for a range-style VCP code, as
+/// reported in the MCCS capabilities string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcpRange {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl VcpRange {
+    /// Normalizing constructor: `max` is raised to at least `min` so a
+    /// malformed reversed range can never invert percent normalization.
+    #[must_use]
+    pub const fn new(min: u16, max: u16) -> Self {
+        Self {
+            min,
+            max: if max < min { min } else { max },
+        }
+    }
+}
+
+/// Per-code range reported for one range-style VCP code in the generic
+/// reported-code list (presence plus its `(min, max)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedVcpRange {
+    pub code: u8,
+    pub min: u16,
+    pub max: u16,
+}
+
+/// DDC/CI capability facts parsed from one Monitor's MCCS capabilities
+/// string (#63), additive alongside [`RgbGainCapabilities`]: contrast
+/// (VCP `0x12`) presence/range, colour-temperature preset (`0x14`) and
+/// input-source (`0x60`) valid values, and the generic list of every
+/// reported VCP code with its range. The default (empty) value means
+/// "unknown or unsupported" and is safe for every consumer to query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DdcCapabilities {
+    /// Contrast (`0x12`) range when the panel reports the code.
+    #[serde(default)]
+    pub contrast: Option<VcpRange>,
+    /// Valid colour-temperature preset values (`0x14`); empty when the
+    /// code is absent or the panel reports no value list.
+    #[serde(default)]
+    pub color_presets: Vec<u8>,
+    /// Valid input-source values (`0x60`); empty when the code is absent
+    /// or the panel reports no value list.
+    #[serde(default)]
+    pub input_sources: Vec<u8>,
+    /// Every VCP code present in the capabilities string, sorted.
+    #[serde(default)]
+    pub vcp_codes: Vec<u8>,
+    /// `(code, min, max)` for every reported range-style code (all codes
+    /// except the value-list codes `0x14`/`0x60`), sorted by code. Bare
+    /// codes carry the degraded default range `(0, 100)`.
+    #[serde(default)]
+    pub vcp_ranges: Vec<ReportedVcpRange>,
+}
+
+impl DdcCapabilities {
+    /// Whether the panel reported any VCP code at all.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        !self.vcp_codes.is_empty()
+    }
+
+    /// Whether `code` appears in the panel's reported VCP code list.
+    #[must_use]
+    pub fn reports_code(&self, code: u8) -> bool {
+        self.vcp_codes.contains(&code)
+    }
+
+    /// Reported `(min, max)` for a range-style `code`, when present.
+    #[must_use]
+    pub fn range_for(&self, code: u8) -> Option<VcpRange> {
+        self.vcp_ranges
+            .iter()
+            .find(|entry| entry.code == code)
+            .map(|entry| VcpRange {
+                min: entry.min,
+                max: entry.max,
+            })
+    }
+}
+
 /// Plain facts needed to select a Color Backend for one Monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorBackendFacts {
@@ -303,6 +387,45 @@ mod tests {
         );
         assert!(caps.any());
         assert!(!RgbGainCapabilities::default().any());
+    }
+
+    #[test]
+    fn ddc_capabilities_default_reports_nothing() {
+        let caps = DdcCapabilities::default();
+        assert!(!caps.any());
+        assert!(!caps.reports_code(0x12));
+        assert_eq!(caps.range_for(0x12), None);
+        assert_eq!(caps.contrast, None);
+    }
+
+    #[test]
+    fn ddc_capabilities_lookup_finds_reported_codes_and_ranges() {
+        let caps = DdcCapabilities {
+            contrast: Some(VcpRange::new(0, 100)),
+            color_presets: vec![1, 3, 5],
+            input_sources: vec![0x11, 0x12],
+            vcp_codes: vec![0x10, 0x12, 0x14, 0x60],
+            vcp_ranges: vec![
+                ReportedVcpRange {
+                    code: 0x10,
+                    min: 0,
+                    max: 100,
+                },
+                ReportedVcpRange {
+                    code: 0x12,
+                    min: 0,
+                    max: 100,
+                },
+            ],
+        };
+        assert!(caps.any());
+        assert!(caps.reports_code(0x60));
+        assert!(!caps.reports_code(0xE1));
+        assert_eq!(caps.range_for(0x10), Some(VcpRange::new(0, 100)));
+        // Value-list codes have no range entry.
+        assert_eq!(caps.range_for(0x60), None);
+        // Reversed ranges normalize so max >= min.
+        assert_eq!(VcpRange::new(80, 10), VcpRange { min: 80, max: 80 });
     }
 
     #[test]

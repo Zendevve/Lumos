@@ -13,8 +13,8 @@ use chrono::{DateTime, Utc};
 use lumos_core::color::GammaRamp;
 use lumos_core::config::DdcciConfig;
 use lumos_display::guard::HardwareWriteStatus;
+use lumos_display::{DdcCapabilities, RgbGainCapabilities, RgbGainPercent};
 use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
-use lumos_display::{RgbGainCapabilities, RgbGainPercent};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -97,6 +97,9 @@ pub enum RgbGainWorkerOutcome {
     Capabilities {
         monitor_id: MonitorId,
         capabilities: RgbGainCapabilities,
+        /// Expanded DDC/CI capabilities (#63) parsed from the same
+        /// capabilities-string read.
+        ddc_capabilities: DdcCapabilities,
     },
     Write {
         seq: u64,
@@ -292,9 +295,13 @@ impl HardwareRunner {
                 let _ = tokio::task::spawn_blocking(move || {
                     for (id, mon) in caps_queries {
                         let capabilities = b.rgb_gain_capabilities(&mon);
+                        // Cache hit after the RGB read above on the
+                        // Windows backend; no second hardware access.
+                        let ddc_capabilities = b.ddc_capabilities(&mon);
                         let _ = gain_tx.send(RgbGainWorkerOutcome::Capabilities {
                             monitor_id: id,
                             capabilities,
+                            ddc_capabilities,
                         });
                     }
                     for (id, req) in hw_writes {

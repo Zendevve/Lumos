@@ -1421,6 +1421,7 @@ mod tests {
             override_source: OverrideSource::Scheduled,
             active_backend: lumos_core::ipc::ColorBackendKind::None,
             rgb_gain_capabilities: None,
+            ddc_capabilities: None,
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),

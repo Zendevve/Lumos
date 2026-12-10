@@ -413,6 +413,11 @@ pub struct MonitorStatus {
     /// Hardware RGB Gain capabilities when known for this Monitor.
     #[serde(default)]
     pub rgb_gain_capabilities: Option<crate::color_backend::RgbGainCapabilities>,
+    /// Parsed DDC/CI capabilities (#63: contrast range, colour-preset /
+    /// input-source valid values, generic reported-code list) when a
+    /// capabilities probe has landed for this Monitor.
+    #[serde(default)]
+    pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
     /// Hidden from Flyout/Dashboard lists (presentation only; CLI listings
@@ -478,6 +483,10 @@ pub struct MonitorDiagnostics {
     pub connection_type: Option<String>,
     #[serde(default)]
     pub capabilities_string: Option<String>,
+    /// Parsed DDC/CI capabilities (#63) when the capabilities probe has
+    /// landed for this Monitor.
+    #[serde(default)]
+    pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
 }
@@ -508,6 +517,25 @@ impl DiagnosticsReport {
                 mon.active_backend.label(),
                 mon.capabilities_string.as_deref().unwrap_or("unavailable"),
             ));
+            if let Some(ddc) = &mon.ddc_capabilities {
+                let hex = |codes: &[u8]| {
+                    codes
+                        .iter()
+                        .map(|c| format!("{c:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                out.push_str(&format!(
+                    "  DDC capabilities: contrast {}, color presets [{}], inputs [{}], reported VCP codes [{}]\n",
+                    ddc.contrast.map_or_else(
+                        || "absent".to_string(),
+                        |r| format!("{}-{}", r.min, r.max),
+                    ),
+                    hex(&ddc.color_presets),
+                    hex(&ddc.input_sources),
+                    hex(&ddc.vcp_codes),
+                ));
+            }
         }
         out
     }
@@ -656,6 +684,17 @@ mod tests {
                 friendly_name: "Dell U2723QE".to_owned(),
                 connection_type: Some("HDMI".to_owned()),
                 capabilities_string: Some("vcp(10 16(0 255) 18(0 255) 1A(0 255))".to_owned()),
+                ddc_capabilities: Some(crate::color_backend::DdcCapabilities {
+                    contrast: Some(crate::color_backend::VcpRange::new(0, 100)),
+                    color_presets: vec![1, 3],
+                    input_sources: vec![0x11],
+                    vcp_codes: vec![0x10, 0x12],
+                    vcp_ranges: vec![crate::color_backend::ReportedVcpRange {
+                        code: 0x12,
+                        min: 0,
+                        max: 100,
+                    }],
+                }),
                 active_backend: ColorBackendKind::Gdi,
             }],
             operation_log: vec!["2026-12-09T00:00:00Z rescan".to_owned()],
@@ -668,6 +707,10 @@ mod tests {
             "HDMI",
             "GDI",
             "vcp(10 16(0 255) 18(0 255) 1A(0 255))",
+            "contrast 0-100",
+            "color presets [01 03]",
+            "inputs [11]",
+            "reported VCP codes [10 12]",
         ] {
             assert!(
                 text.contains(needle),
