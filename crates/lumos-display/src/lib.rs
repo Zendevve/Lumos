@@ -290,19 +290,41 @@ pub trait DisplayBackend: Send + Sync {
     }
 
     /// Reads generic VCP `code` as a `0..=100` percent of its
-    /// capability-reported range (missing range = `0..=100` convention).
+    /// capability-reported range. Percent mapping requires a parsed
+    /// range: a reported-but-rangeless code is
+    /// [`DisplayError::Unsupported`] here (raw reads still work via
+    /// [`Self::read_generic_vcp`]); a range is never invented.
     fn read_generic_vcp_percent(
         &self,
         monitor: &MonitorInfo,
         code: u8,
     ) -> Result<u8, DisplayError> {
         let caps = self.ddc_capabilities(monitor);
-        let range = lumos_core::color_backend::brightness_vcp_range(code, &caps);
+        let range = match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { range } => range,
+            lumos_core::color_backend::GenericVcpEligibility::ReportedWithoutRange => {
+                return Err(DisplayError::Unsupported(format!(
+                    "generic VCP 0x{code:02X} reported without a range on '{}'; percent read unavailable",
+                    monitor.id.0
+                )));
+            }
+            lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
+            | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
+                return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+            }
+        };
         let raw = self.read_generic_vcp(monitor, code)?;
         Ok(lumos_core::color_backend::generic_raw_to_percent(
             raw, range,
         ))
     }
+
+    /// Forgets last-applied hardware-write guard state for `monitor`
+    /// (brightness/contrast/generic) so the next reconcile rewrites its
+    /// targets even at the same percent (wake-restore after power-off).
+    /// Cheap map updates only: no hardware access, safe on the
+    /// coordinator loop. Default: no-op.
+    fn invalidate_hardware_apply_caches(&self, _monitor: &MonitorInfo) {}
 
     /// Writes generic VCP `code` as a `0..=100` percent enforcing the
     /// per-monitor generic EEPROM guard (#67) and capability eligibility.
@@ -912,16 +934,20 @@ impl DisplayBackend for MockDisplayBackend {
         {
             return Err(DisplayError::Unsupported(monitor.id.0.clone()));
         }
-        let code = self.brightness_vcp_code(monitor);
+        let caps = self.ddc_capabilities(monitor);
+        // Remap to a code without a parsed range falls back to legacy 0x10.
+        let code = lumos_core::color_backend::resolve_brightness_vcp_code(
+            self.brightness_vcp_code(monitor),
+            &caps,
+        );
         self.brightness_vcp_used
             .lock()
             .expect("mock lock poisoned")
             .insert(monitor.id.clone(), code);
         if code != lumos_core::color_backend::VCP_CODE_LUMINANCE
             && let Some(raw) = self.generic_vcp_raw(&monitor.id, code)
+            && let Some(range) = lumos_core::color_backend::brightness_vcp_range(code, &caps)
         {
-            let caps = self.ddc_capabilities(monitor);
-            let range = lumos_core::color_backend::brightness_vcp_range(code, &caps);
             return Ok(lumos_core::color_backend::generic_raw_to_percent(
                 raw, range,
             ));
@@ -1096,14 +1122,20 @@ impl DisplayBackend for MockDisplayBackend {
                 if !monitor.supports_ddcci && !monitor.supports_wmi_brightness {
                     return Err(DisplayError::Unsupported(monitor.id.0.clone()));
                 }
-                let code = self.brightness_vcp_code(monitor);
+                let caps = self.ddc_capabilities(monitor);
+                // Remap to a code without a parsed range falls back to legacy 0x10.
+                let code = lumos_core::color_backend::resolve_brightness_vcp_code(
+                    self.brightness_vcp_code(monitor),
+                    &caps,
+                );
                 self.brightness_vcp_used
                     .lock()
                     .expect("mock lock poisoned")
                     .insert(monitor.id.clone(), code);
-                if code != lumos_core::color_backend::VCP_CODE_LUMINANCE {
-                    let caps = self.ddc_capabilities(monitor);
-                    let range = lumos_core::color_backend::brightness_vcp_range(code, &caps);
+                if code != lumos_core::color_backend::VCP_CODE_LUMINANCE
+                    && let Some(range) =
+                        lumos_core::color_backend::brightness_vcp_range(code, &caps)
+                {
                     let raw = lumos_core::color_backend::generic_percent_to_raw(pct, range);
                     self.generic_values
                         .lock()
@@ -1414,7 +1446,9 @@ impl DisplayBackend for MockDisplayBackend {
         }
         let caps = self.ddc_capabilities(monitor);
         match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
-            lumos_core::color_backend::GenericVcpEligibility::Eligible { .. } => {}
+            // Raw reads work without a parsed range.
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { .. }
+            | lumos_core::color_backend::GenericVcpEligibility::ReportedWithoutRange => {}
             lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
             | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
                 return Err(DisplayError::Unsupported(monitor.id.0.clone()));
@@ -1448,7 +1482,9 @@ impl DisplayBackend for MockDisplayBackend {
         let caps = self.ddc_capabilities(monitor);
         let range = match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
             lumos_core::color_backend::GenericVcpEligibility::Eligible { range } => range,
-            lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
+            // Percent writes require a parsed range; never invent one.
+            lumos_core::color_backend::GenericVcpEligibility::ReportedWithoutRange
+            | lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
             | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
                 return Err(DisplayError::Unsupported(monitor.id.0.clone()));
             }
@@ -1472,6 +1508,21 @@ impl DisplayBackend for MockDisplayBackend {
                 Ok(())
             },
         )
+    }
+
+    fn invalidate_hardware_apply_caches(&self, monitor: &MonitorInfo) {
+        self.guard
+            .lock()
+            .expect("mock lock poisoned")
+            .invalidate(&monitor.id);
+        self.contrast_guard
+            .lock()
+            .expect("mock lock poisoned")
+            .invalidate(&monitor.id);
+        self.generic_guard
+            .lock()
+            .expect("mock lock poisoned")
+            .invalidate(&monitor.id);
     }
 
     fn set_brightness_vcp_overrides(&self, overrides: &BTreeMap<MonitorId, Option<u8>>) {
@@ -1976,19 +2027,41 @@ mod tests {
             .set_generic_vcp_with_policy(&mon, 0x62, 49, t0 + Duration::seconds(120), false, None)
             .unwrap();
         assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
-        let status = backend
-            .set_generic_vcp_with_policy(&mon, 0x20, 10, t0 + Duration::seconds(30), false, None)
-            .unwrap();
-        assert_eq!(status, HardwareWriteStatus::SkippedByGuard);
         assert_eq!(backend.set_generic_call_count(), 1);
 
-        // Interactive bypass still writes (bare-code range 0..=100).
-        let status = backend
-            .set_generic_vcp_with_policy(&mon, 0x20, 25, t0 + Duration::seconds(31), true, None)
-            .unwrap();
-        assert_eq!(status, HardwareWriteStatus::Written { attempts: 1 });
-        assert_eq!(backend.generic_vcp_raw(&mon.id, 0x20), Some(25));
-        assert_eq!(backend.set_generic_call_count(), 2);
+        // Bare code 0x20 (reported, no parsed range): percent writes are
+        // Unsupported with zero writes in both classes — never an invented
+        // (0, 100) range — while raw reads still work without a range.
+        assert!(matches!(
+            backend.set_generic_vcp_with_policy(
+                &mon,
+                0x20,
+                10,
+                t0 + Duration::seconds(30),
+                false,
+                None
+            ),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.set_generic_vcp_with_policy(
+                &mon,
+                0x20,
+                25,
+                t0 + Duration::seconds(31),
+                true,
+                None
+            ),
+            Err(DisplayError::Unsupported(_))
+        ));
+        assert_eq!(backend.set_generic_call_count(), 1);
+        assert_eq!(backend.generic_vcp_raw(&mon.id, 0x20), None);
+        backend.set_generic_vcp_value(&mon.id, 0x20, 42);
+        assert_eq!(backend.read_generic_vcp(&mon, 0x20).unwrap(), 42);
+        assert!(matches!(
+            backend.read_generic_vcp_percent(&mon, 0x20),
+            Err(DisplayError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -2043,6 +2116,31 @@ mod tests {
         backend.set_brightness_vcp_overrides(&BTreeMap::new());
         assert_eq!(backend.brightness_vcp_code(&mon), 0x10);
         assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 50);
+
+        // Remap to a bare code (reported, no parsed range) falls back to
+        // legacy 0x10 behavior for reads/writes.
+        backend.set_ddc_capabilities(
+            &mon.id,
+            DdcCapabilities {
+                vcp_codes: vec![0x10, 0x12],
+                ..DdcCapabilities::default()
+            },
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert(mon.id.clone(), Some(0x12));
+        backend.set_brightness_vcp_overrides(&overrides);
+        assert_eq!(backend.brightness_vcp_code(&mon), 0x12);
+        backend
+            .set_hardware_brightness_with_policy(
+                &mon,
+                60,
+                t0 + chrono::Duration::seconds(20),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(backend.brightness_vcp_used_for(&mon.id), Some(0x10));
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 60);
     }
 
     #[test]

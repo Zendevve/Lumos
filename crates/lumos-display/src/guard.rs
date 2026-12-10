@@ -243,6 +243,14 @@ impl HardwareContrastGuard {
         self.config = config;
     }
 
+    /// Forgets the recorded contrast write for `monitor_id` so the next
+    /// write re-arms regardless of delta/cooldown (wake-restore).
+    pub fn invalidate(&mut self, monitor_id: &MonitorId) {
+        if let Some(state) = self.per_monitor.get_mut(monitor_id) {
+            state.invalidate();
+        }
+    }
+
     /// Executes `write_fn` only if [`ContrastGuardState::should_write`]
     /// permits, retrying transient failures and recording only on success.
     pub fn write_guarded_with_config<F>(
@@ -432,6 +440,14 @@ impl HardwareGenericVcpGuard {
 
     pub fn set_config(&mut self, config: DdcciConfig) {
         self.config = config;
+    }
+
+    /// Forgets the recorded generic writes for `monitor_id` so the next
+    /// write re-arms regardless of delta/cooldown (wake-restore).
+    pub fn invalidate(&mut self, monitor_id: &MonitorId) {
+        if let Some(state) = self.per_monitor.get_mut(monitor_id) {
+            state.invalidate();
+        }
     }
 
     /// Executes `write_fn(code, percent)` only if the generic guard permits,

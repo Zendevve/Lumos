@@ -1,11 +1,20 @@
 //! HDR SDR-white-level brightness via `DisplayConfigSetDeviceInfo`.
 //!
+//! Attestation: the behaviour of this module (type-11 packet reuse for
+//! SET, `SDRWhiteLevel` scaling, fallback posture) is derived from
+//! Monitorian's HDR SDR-white approach (MIT-licensed competitor, adopted
+//! under ADR-0009's MIT tier) as observed in the project's research
+//! inventory; this implementation is original Lumos code written from
+//! that observed behaviour, with no Monitorian source copied.
+//!
 //! The SDR-white path is undocumented: `windows` 0.62.2 exports only
 //! `DISPLAYCONFIG_DEVICE_INFO_TYPE(11)` (`..._GET_SDR_WHITE_LEVEL`) and the
 //! `DISPLAYCONFIG_SDR_WHITE_LEVEL` packet — there is no SET constant. The
-//! established competitor approach reuses type 11 with
+//! Monitorian-observed approach reuses type 11 with
 //! `DisplayConfigSetDeviceInfo`; `SDRWhiteLevel` is nits × 10000 (80 nits =
-//! 800_000). Any failure here degrades to the DDC/CI route in the caller;
+//! 800_000). Any failure here degrades to the DDC/CI route in the caller
+//! (the guard fallback in `WindowsDisplayBackend`: a failed SDR-white
+//! attempt falls through to DDC/CI luminance in the same write);
 //! this module never panics.
 //!
 //! All entry points are plain synchronous Win32 calls: callers must run

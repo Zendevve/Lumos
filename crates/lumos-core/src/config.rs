@@ -182,8 +182,8 @@ pub struct TurnOffMonitorFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnOffMonitorIntent {
     pub monitor_id: String,
-    /// Covered by the software monitor-power broadcast (requested by the
-    /// setting, or as the only available path for this monitor).
+    /// Covered by the software monitor-power broadcast (only when the
+    /// setting itself requests the software signal).
     pub send_software_signal: bool,
     pub send_ddc_power_off: bool,
 }
@@ -198,11 +198,14 @@ pub struct TurnOffDisplaysIntent {
 
 /// Builds the Turn Off Displays routing intent for `signal` over `facts`.
 ///
-/// The software broadcast is global, so it fires once when the setting
-/// requests it or when any monitor can only be reached that way (block-DDC,
-/// no DDC/CI, or no reported `0xE1` while the setting asks for DDC): such
-/// monitors get the software signal only and never a DDC power write. The
-/// DDC path fires only per setting + capability.
+/// The software broadcast fires ONLY when the setting asks for it
+/// (`Software`|`Both`) — never as a fallback in `Ddc`-only mode: a monitor
+/// the DDC path cannot reach simply does not power off. The DDC path
+/// attempts `0xE1` whenever the setting asks (`Ddc`|`Both`) and the
+/// monitor is not block-DDC, regardless of the cached
+/// `supports_ddcci`/`ddc_power_capable` facts (a cold caps cache must not
+/// leak a software signal or skip the attempt): the worker's fresh caps
+/// re-check decides, writing nothing when `0xE1` is truly absent.
 #[must_use]
 pub fn build_turn_off_intent(
     signal: TurnOffDisplaysSignal,
@@ -210,16 +213,10 @@ pub fn build_turn_off_intent(
 ) -> TurnOffDisplaysIntent {
     let monitors: Vec<TurnOffMonitorIntent> = facts
         .iter()
-        .map(|fact| {
-            let ddc_eligible = !fact.block_ddcci && fact.supports_ddcci && fact.ddc_power_capable;
-            let send_ddc_power_off = signal.uses_ddc() && ddc_eligible;
-            let send_software_signal =
-                signal.uses_software() || (signal.uses_ddc() && !ddc_eligible);
-            TurnOffMonitorIntent {
-                monitor_id: fact.monitor_id.clone(),
-                send_software_signal,
-                send_ddc_power_off,
-            }
+        .map(|fact| TurnOffMonitorIntent {
+            monitor_id: fact.monitor_id.clone(),
+            send_software_signal: signal.uses_software(),
+            send_ddc_power_off: signal.uses_ddc() && !fact.block_ddcci,
         })
         .collect();
     let send_software_signal = monitors.iter().any(|m| m.send_software_signal);
@@ -1415,42 +1412,53 @@ brightness_down = "Ctrl+Alt+Left"
     }
 
     #[test]
-    fn turn_off_intent_ddc_only_gates_on_capability_and_falls_back_to_software() {
+    fn turn_off_intent_ddc_only_never_leaks_software_and_attempts_regardless_of_cached_caps() {
         let intent = build_turn_off_intent(
             TurnOffDisplaysSignal::Ddc,
             &[
                 turn_off_fact("CAPABLE", false, true, true),
                 turn_off_fact("INCAPABLE", false, true, false),
                 turn_off_fact("WMI_ONLY", false, false, true),
+                turn_off_fact("BLOCKED", true, true, true),
             ],
         );
-        // The capable monitor alone would take the pure DDC path.
-        let capable_only = build_turn_off_intent(
-            TurnOffDisplaysSignal::Ddc,
-            &[turn_off_fact("C", false, true, true)],
-        );
-        assert!(!capable_only.send_software_signal);
-        assert!(capable_only.monitors[0].send_ddc_power_off);
-        // With incapable monitors present their software fallback makes the
-        // single global software broadcast fire for the whole set.
-        assert!(intent.send_software_signal);
+        // Ddc-only never fires the software broadcast, even for monitors
+        // the cached facts call incapable: they simply do not power off.
+        assert!(!intent.send_software_signal);
+        for mon in &intent.monitors {
+            assert!(
+                !mon.send_software_signal,
+                "{} must get no software signal",
+                mon.monitor_id
+            );
+        }
+        // Non-blocked monitors get a DDC attempt regardless of the cached
+        // supports/power-capable flags; the worker's fresh caps re-check
+        // decides and writes nothing when truly absent.
         assert!(intent.monitors[0].send_ddc_power_off);
-        assert!(!intent.monitors[0].send_software_signal);
-        assert!(!intent.monitors[1].send_ddc_power_off);
-        assert!(intent.monitors[1].send_software_signal);
-        assert!(!intent.monitors[2].send_ddc_power_off);
-        assert!(intent.monitors[2].send_software_signal);
+        assert!(intent.monitors[1].send_ddc_power_off);
+        assert!(intent.monitors[2].send_ddc_power_off);
+        // Blocked monitors never get a DDC attempt.
+        assert!(!intent.monitors[3].send_ddc_power_off);
     }
 
     #[test]
-    fn turn_off_intent_block_ddc_monitors_get_software_signal_only() {
-        for signal in [TurnOffDisplaysSignal::Ddc, TurnOffDisplaysSignal::Both] {
-            let intent =
-                build_turn_off_intent(signal, &[turn_off_fact("BLOCKED", true, true, true)]);
-            assert!(intent.send_software_signal, "{signal:?} blocked falls back");
-            assert!(!intent.monitors[0].send_ddc_power_off);
-            assert!(intent.monitors[0].send_software_signal);
-        }
+    fn turn_off_intent_block_ddc_monitors_get_software_signal_only_in_both_mode() {
+        let intent = build_turn_off_intent(
+            TurnOffDisplaysSignal::Both,
+            &[turn_off_fact("BLOCKED", true, true, true)],
+        );
+        assert!(intent.send_software_signal, "blocked falls back");
+        assert!(!intent.monitors[0].send_ddc_power_off);
+        assert!(intent.monitors[0].send_software_signal);
+        // Ddc-only + blocked: no attempt, no software leak.
+        let ddc_blocked = build_turn_off_intent(
+            TurnOffDisplaysSignal::Ddc,
+            &[turn_off_fact("BLOCKED", true, true, true)],
+        );
+        assert!(!ddc_blocked.send_software_signal);
+        assert!(!ddc_blocked.monitors[0].send_ddc_power_off);
+        assert!(!ddc_blocked.monitors[0].send_software_signal);
         let both = build_turn_off_intent(
             TurnOffDisplaysSignal::Both,
             &[turn_off_fact("FREE", false, true, true)],

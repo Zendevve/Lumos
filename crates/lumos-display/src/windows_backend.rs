@@ -172,6 +172,24 @@ impl WindowsDisplayBackend {
         caps.range_for(code).map(|range| (range.min, range.max))
     }
 
+    /// Forgets brightness/contrast/generic guard state for `monitor` so
+    /// the next writes re-arm (wake-restore after power-off). Map updates
+    /// only: no hardware access, safe on the coordinator loop.
+    pub fn invalidate_hardware_apply_caches(&self, monitor: &MonitorInfo) {
+        self.guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate(&monitor.id);
+        self.contrast_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate(&monitor.id);
+        self.generic_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate(&monitor.id);
+    }
+
     /// Writes generic VCP `code` percent (#67) through the per-monitor
     /// generic guard after capability/denylist eligibility. Must only be
     /// called from hardware worker tasks.
@@ -194,6 +212,14 @@ impl WindowsDisplayBackend {
         let caps = self.ddc_capabilities(&meta.info);
         let range = match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
             lumos_core::color_backend::GenericVcpEligibility::Eligible { range } => range,
+            lumos_core::color_backend::GenericVcpEligibility::ReportedWithoutRange => {
+                warn!(
+                    monitor_id = %monitor.id.0,
+                    code = format!("0x{code:02X}"),
+                    "Generic VCP code reported without a range; refusing percent write"
+                );
+                return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+            }
             lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated => {
                 warn!(
                     monitor_id = %monitor.id.0,
@@ -244,7 +270,9 @@ impl WindowsDisplayBackend {
         }
         let caps = self.ddc_capabilities(&meta.info);
         match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
-            lumos_core::color_backend::GenericVcpEligibility::Eligible { .. } => {}
+            // Raw reads work without a parsed range.
+            lumos_core::color_backend::GenericVcpEligibility::Eligible { .. }
+            | lumos_core::color_backend::GenericVcpEligibility::ReportedWithoutRange => {}
             lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
             | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
                 warn!(
@@ -792,12 +820,22 @@ impl WindowsDisplayBackend {
 
         // Brightness VCP remap (#67): resolved before the guard lock so a
         // caps probe never runs inside the guarded retry closure. Unset
-        // resolves to luminance with no hint â€” the legacy path untouched.
+        // resolves to luminance with no hint — the legacy path untouched.
+        // A remap to a code without a parsed range also falls back to
+        // legacy 0x10 (documented in
+        // `lumos_core::color_backend::resolve_brightness_vcp_code`).
         let brightness_code = self.brightness_vcp_code(&meta.info);
         let range_hint = if meta.info.supports_ddcci {
             self.brightness_range_hint(&meta.info, brightness_code)
         } else {
             None
+        };
+        let brightness_code = if brightness_code != lumos_core::color_backend::VCP_CODE_LUMINANCE
+            && range_hint.is_none()
+        {
+            lumos_core::color_backend::VCP_CODE_LUMINANCE
+        } else {
+            brightness_code
         };
 
         let mut guard = self.guard.lock().expect("hardware guard mutex poisoned");
@@ -1128,6 +1166,12 @@ impl DisplayBackend for WindowsDisplayBackend {
         if meta.info.supports_ddcci {
             let code = self.brightness_vcp_code(&meta.info);
             let hint = self.brightness_range_hint(&meta.info, code);
+            // Remap without a parsed range falls back to legacy 0x10.
+            let code = if code != lumos_core::color_backend::VCP_CODE_LUMINANCE && hint.is_none() {
+                lumos_core::color_backend::VCP_CODE_LUMINANCE
+            } else {
+                code
+            };
             return self.ddc_worker.read_brightness_with_code(
                 &meta.info.device_name,
                 meta.target_index_on_gdi,
@@ -1374,6 +1418,10 @@ impl DisplayBackend for WindowsDisplayBackend {
             is_interactive_commit,
             config_override,
         )
+    }
+
+    fn invalidate_hardware_apply_caches(&self, monitor: &MonitorInfo) {
+        WindowsDisplayBackend::invalidate_hardware_apply_caches(self, monitor);
     }
 
     fn set_brightness_vcp_overrides(&self, overrides: &BTreeMap<MonitorId, Option<u8>>) {
