@@ -49,11 +49,11 @@ use crate::logic::{
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
     CurveDragTarget, CurveEditLayer, CurveHitQuery, DayNightLevels, PLAYBACK_STEP_INTERVAL,
-    ScheduleCurve24h, ScheduleCurveDragTracker, SchedulePreviewTracker,
+    ScheduleCurve24h, ScheduleCurveDragTracker, SchedulePreviewTracker, build_bedtime_patch,
     build_day_night_levels_patch, build_minute_offset_patch,
     build_schedule_hardware_brightness_patch, build_transition_minutes_patch,
     build_transition_offset_patch, build_transition_seconds_patch, is_curve_click,
-    minute_of_day_from_x_frac, parse_day_night_levels, parse_minute_offset,
+    minute_of_day_from_x_frac, parse_bedtime_fields, parse_day_night_levels, parse_minute_offset,
     parse_transition_minutes, resolve_curve_drag_target, sample_schedule_curve_24h,
     synthetic_time_from_minute,
 };
@@ -155,6 +155,9 @@ pub(crate) struct LumosDashboardView {
     /// where the pre-change config could otherwise snap the thumb back.
     transition_offset_sync_suppressed_until: Option<Instant>,
     minute_offset_input: Entity<InputState>,
+    wake_time_input: Entity<InputState>,
+    sleep_hours_input: Entity<InputState>,
+    bedtime_kelvin_input: Entity<InputState>,
     day_kelvin_input: Entity<InputState>,
     night_kelvin_input: Entity<InputState>,
     day_brightness_input: Entity<InputState>,
@@ -221,6 +224,11 @@ impl LumosDashboardView {
                 .default_value(0.5)
         });
         let minute_offset_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let wake_time_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("07:00 (blank = off)"));
+        let sleep_hours_input = cx.new(|cx| InputState::new(window, cx).placeholder("8"));
+        let bedtime_kelvin_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("blank = night - 400K"));
         let day_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("6500"));
         let night_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("3400"));
         let day_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("80"));
@@ -300,6 +308,18 @@ impl LumosDashboardView {
                 }
             },
         ));
+
+        for bedtime_input in [&wake_time_input, &sleep_hours_input, &bedtime_kelvin_input] {
+            subscriptions.push(cx.subscribe_in(
+                bedtime_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.on_apply_bedtime(window, cx);
+                    }
+                },
+            ));
+        }
 
         for levels_input in [
             &day_kelvin_input,
@@ -395,6 +415,9 @@ impl LumosDashboardView {
             transition_offset_dragging: false,
             transition_offset_sync_suppressed_until: None,
             minute_offset_input,
+            wake_time_input,
+            sleep_hours_input,
+            bedtime_kelvin_input,
             day_kelvin_input,
             night_kelvin_input,
             day_brightness_input,
@@ -492,6 +515,9 @@ impl LumosDashboardView {
             &self.sunset_input,
             &self.transition_input,
             &self.minute_offset_input,
+            &self.wake_time_input,
+            &self.sleep_hours_input,
+            &self.bedtime_kelvin_input,
             &self.day_kelvin_input,
             &self.night_kelvin_input,
             &self.day_brightness_input,
@@ -516,6 +542,13 @@ impl LumosDashboardView {
         let sunset_text = config.schedule.manual_sunset.clone();
         let transition_text = config.schedule.transition_minutes.to_string();
         let minute_offset_text = config.schedule.minute_offset.to_string();
+        let wake_time_text = config.schedule.wake_time.clone().unwrap_or_default();
+        let sleep_hours_text = format!("{}", config.schedule.sleep_hours);
+        let bedtime_kelvin_text = config
+            .schedule
+            .bedtime_kelvin
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         let day_kelvin_text = config.schedule.day_kelvin.to_string();
         let night_kelvin_text = config.schedule.night_kelvin.to_string();
         let day_brightness_text = config.schedule.day_brightness.to_string();
@@ -533,6 +566,12 @@ impl LumosDashboardView {
             .update(cx, |s, cx| s.set_value(transition_text, window, cx));
         self.minute_offset_input
             .update(cx, |s, cx| s.set_value(minute_offset_text, window, cx));
+        self.wake_time_input
+            .update(cx, |s, cx| s.set_value(wake_time_text, window, cx));
+        self.sleep_hours_input
+            .update(cx, |s, cx| s.set_value(sleep_hours_text, window, cx));
+        self.bedtime_kelvin_input
+            .update(cx, |s, cx| s.set_value(bedtime_kelvin_text, window, cx));
         let sync_suppressed = self
             .transition_offset_sync_suppressed_until
             .is_some_and(|until| Instant::now() < until);
@@ -797,6 +836,36 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_minute_offset_patch(minutes), cx);
+    }
+
+    fn on_apply_bedtime(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let fields = parse_bedtime_fields(
+            &self.wake_time_input.read(cx).value(),
+            &self.sleep_hours_input.read(cx).value(),
+            &self.bedtime_kelvin_input.read(cx).value(),
+        );
+        match fields {
+            Ok(fields) => self.apply_bedtime_fields(fields, cx),
+            Err(err) => {
+                self.local_feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_bedtime_fields(
+        &mut self,
+        fields: crate::schedule_curve::BedtimeFields,
+        cx: &mut Context<Self>,
+    ) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.wake_time = fields.wake_time.clone();
+                cfg.schedule.sleep_hours = fields.sleep_hours;
+                cfg.schedule.bedtime_kelvin = fields.bedtime_kelvin;
+            }
+        });
+        self.send_config_patch(build_bedtime_patch(&fields), cx);
     }
 
     fn on_apply_day_night_levels(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1510,6 +1579,7 @@ impl LumosDashboardView {
 
         let (apply_minute_offset_style, apply_minute_offset_border) =
             icon_surface_variant(false, cx);
+        let (apply_bedtime_style, apply_bedtime_border) = icon_surface_variant(false, cx);
 
         div()
             .flex()
@@ -2184,6 +2254,74 @@ impl LumosDashboardView {
                             ),
                     ),
             )
+            // 4. Bedtime (wake-anchored) Card (#54; Solar/Manual only,
+            // hidden in Static where the evaluator ignores it by design)
+            .when(schedule_mode != ScheduleMode::Static, |this| {
+                this.child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Bedtime (wake-anchored)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Optional extra-warm segment: ramps to Bedtime Kelvin over the transition duration ending at sleep start (wake − sleep hours), holds through wake, then ramps back. Leave Wake Time blank to disable."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(8.0))
+                                .child(labeled_input_field(
+                                    "Wake Time (HH:MM)",
+                                    &self.wake_time_input,
+                                    None,
+                                ))
+                                .child(labeled_input_field(
+                                    "Sleep Hours (1–16)",
+                                    &self.sleep_hours_input,
+                                    None,
+                                ))
+                                .child(labeled_input_field(
+                                    "Bedtime Kelvin (1000–10000)",
+                                    &self.bedtime_kelvin_input,
+                                    None,
+                                ))
+                                .child(
+                                    Button::new("dash-apply-bedtime")
+                                        .compact()
+                                        .small()
+                                        .custom(apply_bedtime_style)
+                                        .border_1()
+                                        .border_color(apply_bedtime_border)
+                                        .label("Apply Bedtime")
+                                        .disabled(config.is_none())
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.on_apply_bedtime(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn apply_hotkey_binding_patch(
@@ -2788,6 +2926,7 @@ fn phase_band_fill(phase: SolarPhase) -> Hsla {
             a: 0.16,
         },
         SolarPhase::Static => theme::bg_elevated().opacity(0.45),
+        SolarPhase::Bedtime => theme::accent_warm().opacity(0.22),
     }
 }
 

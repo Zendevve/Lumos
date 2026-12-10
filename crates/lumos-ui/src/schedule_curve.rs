@@ -843,6 +843,63 @@ pub fn build_minute_offset_patch(minute_offset: i32) -> Value {
     lumos_core::config_intent::build_minute_offset_patch(minute_offset)
 }
 
+/// Inclusive `sleep_hours` bounds (#54), mirroring `lumos_core::config`.
+pub const MIN_SLEEP_HOURS: f64 = lumos_core::config::MIN_SLEEP_HOURS;
+pub const MAX_SLEEP_HOURS: f64 = lumos_core::config::MAX_SLEEP_HOURS;
+
+/// Validated Bedtime inputs from the Dashboard Schedule tab (#54).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BedtimeFields {
+    pub wake_time: Option<String>,
+    pub sleep_hours: f64,
+    pub bedtime_kelvin: Option<u32>,
+}
+
+/// Parses and validates the three Bedtime inputs: wake `HH:MM` (blank =
+/// off, normalized zero-padded), sleep hours (`MIN..=MAX`, fractional
+/// allowed), and bedtime Kelvin (blank = auto `night - 400` resolution).
+pub fn parse_bedtime_fields(
+    wake_raw: &str,
+    sleep_raw: &str,
+    bedtime_raw: &str,
+) -> Result<BedtimeFields, String> {
+    let wake_time = if wake_raw.trim().is_empty() {
+        None
+    } else {
+        Some(crate::logic::normalize_hhmm(wake_raw, "Wake time")?)
+    };
+    let sleep_hours: f64 = sleep_raw
+        .trim()
+        .parse()
+        .map_err(|_| "Sleep hours must be a number (1–16)".to_owned())?;
+    if !sleep_hours.is_finite() || !(MIN_SLEEP_HOURS..=MAX_SLEEP_HOURS).contains(&sleep_hours) {
+        return Err(format!(
+            "Sleep hours must be between {MIN_SLEEP_HOURS} and {MAX_SLEEP_HOURS}"
+        ));
+    }
+    let bedtime_kelvin = if bedtime_raw.trim().is_empty() {
+        None
+    } else {
+        Some(parse_kelvin_field("Bedtime Kelvin", bedtime_raw)?)
+    };
+    Ok(BedtimeFields {
+        wake_time,
+        sleep_hours,
+        bedtime_kelvin,
+    })
+}
+
+/// Builds a JSON Merge Patch updating the Bedtime fields (#54) via the
+/// `config_intent` home (same delegation pattern as the other builders).
+#[must_use]
+pub fn build_bedtime_patch(fields: &BedtimeFields) -> Value {
+    lumos_core::config_intent::build_bedtime_patch(
+        fields.wake_time.as_deref(),
+        fields.sleep_hours,
+        fields.bedtime_kelvin,
+    )
+}
+
 /// Validated Day/Night Kelvin + Brightness levels from the Schedule tab numeric inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DayNightLevels {
@@ -922,6 +979,9 @@ mod tests {
             transition_seconds: None,
             transition_offset: 0.5,
             minute_offset: 0,
+            wake_time: None,
+            sleep_hours: 8.0,
+            bedtime_kelvin: None,
             day_kelvin: 6500,
             night_kelvin: 3200,
             day_brightness: 80,
@@ -1112,6 +1172,49 @@ mod tests {
         assert_eq!(
             minute_patch["schedule"]["minute_offset"],
             -MAX_MINUTE_OFFSET
+        );
+    }
+
+    #[test]
+    fn bedtime_fields_parse_and_patch_delegate() {
+        let fields = parse_bedtime_fields("7:00", "7.5", "").expect("bedtime fields");
+        assert_eq!(fields.wake_time.as_deref(), Some("07:00"));
+        assert_eq!(fields.sleep_hours, 7.5);
+        assert_eq!(fields.bedtime_kelvin, None);
+
+        let off = parse_bedtime_fields("", "8", "2400").expect("bedtime off");
+        assert_eq!(off.wake_time, None);
+        assert_eq!(off.bedtime_kelvin, Some(2400));
+
+        assert!(parse_bedtime_fields("25:00", "8", "").is_err());
+        assert!(parse_bedtime_fields("07:00", "0.5", "").is_err());
+        assert!(parse_bedtime_fields("07:00", "17", "").is_err());
+        assert!(parse_bedtime_fields("07:00", "abc", "").is_err());
+        assert!(parse_bedtime_fields("07:00", "8", "999").is_err());
+        assert!(parse_bedtime_fields("07:00", "8", "10001").is_err());
+
+        let patch = build_bedtime_patch(&fields);
+        assert_eq!(patch["schedule"]["wake_time"], "07:00");
+        assert_eq!(patch["schedule"]["sleep_hours"], 7.5);
+        assert!(patch["schedule"]["bedtime_kelvin"].is_null());
+
+        // The 24h curve shows the Bedtime band when a wake time is set.
+        let mut cfg = sample_manual_schedule();
+        cfg.wake_time = Some("07:00".to_string());
+        cfg.bedtime_kelvin = Some(2400);
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let curve = sample_schedule_curve_24h(&cfg, now, 0, 15);
+        assert!(
+            curve
+                .phase_bands
+                .iter()
+                .any(|band| band.phase == SolarPhase::Bedtime),
+            "expected a Bedtime band in {:?}",
+            curve
+                .phase_bands
+                .iter()
+                .map(|b| b.phase)
+                .collect::<Vec<_>>()
         );
     }
 

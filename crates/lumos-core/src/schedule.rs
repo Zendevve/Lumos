@@ -17,6 +17,10 @@ pub enum SolarPhase {
     PolarDay,
     PolarNight,
     Static,
+    /// Wake-time Bedtime segment (#54): ramp-in, hold, or ramp-out
+    /// described on [`evaluate_schedule`]. Only produced when
+    /// `schedule.wake_time` is set, in Solar/Manual modes.
+    Bedtime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,12 +135,22 @@ pub fn evaluate_schedule_with_context(
         .night_factor
         .clamp(prev_night_factor - allowed, prev_night_factor + allowed);
     if smoothed != evaluation.night_factor {
+        // Preserve any Bedtime kelvin offset (#54): the raw kelvin may sit
+        // below/above the day-night lerp during a Bedtime segment while
+        // `night_factor` stays clamped to `0..=1`. Recomputing from the
+        // smoothed factor alone would drop that offset until catch-up.
+        let bedtime_delta = evaluation.kelvin
+            - lerp(
+                f64::from(config.day_kelvin),
+                f64::from(config.night_kelvin),
+                evaluation.night_factor,
+            );
         evaluation.night_factor = smoothed;
         evaluation.kelvin = lerp(
             f64::from(config.day_kelvin),
             f64::from(config.night_kelvin),
             smoothed,
-        );
+        ) + bedtime_delta;
         evaluation.brightness = lerp(
             f64::from(config.day_brightness),
             f64::from(config.night_brightness),
@@ -301,7 +315,7 @@ fn evaluate_schedule_inner(
         .find(|ev| ev.kind == SolarEventKind::Sunrise && ev.at > now)
         .map(|ev| ev.at);
 
-    ScheduleEvaluation {
+    let mut evaluation = ScheduleEvaluation {
         phase,
         kelvin: lerp(day_kelvin, night_kelvin, night_factor),
         brightness: lerp(day_brightness, night_brightness, night_factor),
@@ -309,7 +323,105 @@ fn evaluate_schedule_inner(
         next_event,
         next_sunrise,
         used_manual_fallback,
+    };
+    apply_bedtime(config, now, utc_offset_seconds, local_date, &mut evaluation);
+    evaluation
+}
+
+/// Applies the wake-time Bedtime segment (#54) on top of the base
+/// Solar/Manual evaluation. Window choice (documented semantics):
+///
+/// - Sleep start is `wake - sleep_hours` (both shifted by
+///   `minute_offset`, like every other schedule event).
+/// - Ramp-in runs over the resolved transition duration *ending at*
+///   sleep start: `[sleep_start - D, sleep_start)`, blending the base
+///   kelvin at `now` toward the resolved bedtime kelvin.
+/// - Hold runs `[sleep_start, wake)` at the bedtime kelvin.
+/// - Ramp-out runs `[wake, wake + D)`, blending the bedtime kelvin back
+///   toward the base kelvin at `now` (so a sunrise already under way is
+///   joined smoothly rather than stepped to).
+/// - `D == 0` collapses both ramps: an instant step at sleep start, and
+///   the base schedule resumes exactly at wake.
+///
+/// Brightness and `next_event`/`next_sunrise` are untouched (bedtime
+/// boundaries are not schedule events). `night_factor` is re-derived as
+/// the day-night equivalent of the blended kelvin, clamped to `0..=1`.
+/// Unset (or unparseable) `wake_time` leaves the evaluation untouched;
+/// Static mode, the `sunrise == sunset` static return, and the polar
+/// (no-events) plateau return earlier and are likewise unaffected.
+fn apply_bedtime(
+    config: &ScheduleConfig,
+    now: DateTime<Utc>,
+    utc_offset_seconds: i32,
+    local_date: NaiveDate,
+    evaluation: &mut ScheduleEvaluation,
+) {
+    let Some(target_kelvin) = bedtime_target_kelvin(
+        config,
+        now,
+        utc_offset_seconds,
+        local_date,
+        evaluation.kelvin,
+    ) else {
+        return;
+    };
+    let day_kelvin = f64::from(config.day_kelvin);
+    let night_kelvin = f64::from(config.night_kelvin);
+    evaluation.phase = SolarPhase::Bedtime;
+    evaluation.kelvin = target_kelvin;
+    if day_kelvin != night_kelvin {
+        evaluation.night_factor =
+            ((day_kelvin - target_kelvin) / (day_kelvin - night_kelvin)).clamp(0.0, 1.0);
     }
+}
+
+fn bedtime_target_kelvin(
+    config: &ScheduleConfig,
+    now: DateTime<Utc>,
+    utc_offset_seconds: i32,
+    local_date: NaiveDate,
+    base_kelvin: f64,
+) -> Option<f64> {
+    let wake_time = config.parsed_wake_time().ok().flatten()?;
+    let bedtime_kelvin = f64::from(config.resolved_bedtime_kelvin());
+    let duration_ns = i64::from(config.resolved_transition_seconds()) * 1_000_000_000;
+    let sleep_duration =
+        Duration::milliseconds((config.resolved_sleep_hours() * 3_600_000.0).round() as i64);
+    let shift = Duration::minutes(i64::from(config.resolved_minute_offset()));
+
+    // Precedence when oversized durations make windows overlap: a hold
+    // beats any ramp, and a ramp-in (next bedtime approaching) beats a
+    // ramp-out (previous bedtime expiring).
+    let mut best: Option<(u8, f64)> = None;
+    for delta_days in [-1, 0, 1] {
+        let wake_date = local_date + Duration::days(delta_days);
+        let wake = local_to_utc(wake_date, wake_time, utc_offset_seconds) + shift;
+        let sleep_start = wake - sleep_duration;
+        let candidate: Option<(u8, f64)> = if duration_ns > 0
+            && (sleep_start - Duration::nanoseconds(duration_ns)..sleep_start).contains(&now)
+        {
+            let ramp_start = sleep_start - Duration::nanoseconds(duration_ns);
+            let u = ((now - ramp_start).num_nanoseconds().unwrap_or(0) as f64 / duration_ns as f64)
+                .clamp(0.0, 1.0);
+            Some((2, lerp(base_kelvin, bedtime_kelvin, smooth_cosine(u))))
+        } else if (sleep_start..wake).contains(&now) {
+            Some((3, bedtime_kelvin))
+        } else if duration_ns > 0
+            && (wake..wake + Duration::nanoseconds(duration_ns)).contains(&now)
+        {
+            let u = ((now - wake).num_nanoseconds().unwrap_or(0) as f64 / duration_ns as f64)
+                .clamp(0.0, 1.0);
+            Some((1, lerp(bedtime_kelvin, base_kelvin, smooth_cosine(u))))
+        } else {
+            None
+        };
+        if let Some(candidate) = candidate
+            && candidate.0 >= best.map_or(0, |(rank, _)| rank)
+        {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, kelvin)| kelvin)
 }
 
 fn eval_from_events(
@@ -437,6 +549,9 @@ mod tests {
             transition_seconds: None,
             transition_offset: 0.5,
             minute_offset: 0,
+            wake_time: None,
+            sleep_hours: 8.0,
+            bedtime_kelvin: None,
             day_kelvin: 6500,
             night_kelvin: 3200,
             day_brightness: 80,
@@ -787,6 +902,124 @@ mod tests {
 
         // No context: raw step, exactly like evaluate_schedule.
         assert_eq!(evaluate_schedule_with_context(&cfg, now, 3600, None), raw);
+    }
+
+    fn bedtime_config() -> ScheduleConfig {
+        let mut cfg = manual_config();
+        cfg.wake_time = Some("07:00".to_string());
+        cfg.sleep_hours = 8.0;
+        cfg.bedtime_kelvin = Some(2400);
+        cfg
+    }
+
+    #[test]
+    fn bedtime_ramps_in_holds_and_ramps_out_in_manual_mode() {
+        let cfg = bedtime_config();
+        // Sleep start (wake 07:00 - 8h) is 23:00 on 2026-06-15; the 60m
+        // resolved transition ramps in over [22:00, 23:00), holds
+        // [23:00, 07:00), and ramps back out over [07:00, 08:00) toward
+        // the base schedule (day plateau after the 06:30 sunrise ramp).
+        let cases = [
+            // (day, h, m, phase, kelvin)
+            (15, 21, 59, SolarPhase::Night, 3200.0),
+            (15, 22, 0, SolarPhase::Bedtime, 3200.0),
+            (15, 22, 30, SolarPhase::Bedtime, 2800.0),
+            (15, 23, 0, SolarPhase::Bedtime, 2400.0),
+            (16, 2, 0, SolarPhase::Bedtime, 2400.0),
+            (16, 6, 59, SolarPhase::Bedtime, 2400.0),
+            (16, 7, 0, SolarPhase::Bedtime, 2400.0),
+            (16, 7, 30, SolarPhase::Bedtime, 4450.0),
+            (16, 8, 0, SolarPhase::Day, 6500.0),
+        ];
+        for (day, h, m, phase, kelvin) in cases {
+            let now = Utc.with_ymd_and_hms(2026, 6, day, h, m, 0).unwrap();
+            let eval = evaluate_schedule(&cfg, now, 0);
+            assert_eq!(eval.phase, phase, "bedtime phase at {day} {h}:{m:02}");
+            assert!(
+                (eval.kelvin - kelvin).abs() < 1e-3,
+                "bedtime kelvin at {day} {h}:{m:02}: {} != {kelvin}",
+                eval.kelvin
+            );
+        }
+        // Brightness is untouched by bedtime: the night level holds.
+        let hold = Utc.with_ymd_and_hms(2026, 6, 16, 2, 0, 0).unwrap();
+        let hold_eval = evaluate_schedule(&cfg, hold, 0);
+        assert!((hold_eval.brightness - 30.0).abs() < 1e-6);
+        assert!((0.0..=1.0).contains(&hold_eval.night_factor));
+    }
+
+    #[test]
+    fn bedtime_applies_in_solar_mode_and_unset_wake_is_parity() {
+        let mut cfg = ScheduleConfig {
+            mode: ScheduleMode::Solar,
+            latitude: Some(51.5),
+            longitude: Some(0.0),
+            wake_time: Some("07:00".to_string()),
+            sleep_hours: 8.0,
+            bedtime_kelvin: Some(2400),
+            ..ScheduleConfig::default()
+        };
+        let night = Utc.with_ymd_and_hms(2026, 6, 16, 2, 0, 0).unwrap();
+        let eval = evaluate_schedule(&cfg, night, 0);
+        assert_eq!(eval.phase, SolarPhase::Bedtime);
+        assert!((eval.kelvin - 2400.0).abs() < 1e-3);
+
+        let midday = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let day_eval = evaluate_schedule(&cfg, midday, 0);
+        assert!((day_eval.kelvin - 6500.0).abs() < 1e-6);
+
+        // Unset wake_time reproduces the pre-bedtime behaviour exactly,
+        // regardless of the (inert) sleep_hours/bedtime_kelvin fields.
+        let mut parity = bedtime_config();
+        parity.wake_time = None;
+        parity.sleep_hours = 3.0;
+        parity.bedtime_kelvin = Some(1500);
+        let late = Utc.with_ymd_and_hms(2026, 6, 15, 22, 30, 0).unwrap();
+        let parity_eval = evaluate_schedule(&parity, late, 0);
+        assert_eq!(parity_eval.phase, SolarPhase::Night);
+        assert!((parity_eval.kelvin - 3200.0).abs() < 1e-6);
+        let early = Utc.with_ymd_and_hms(2026, 6, 16, 2, 0, 0).unwrap();
+        let early_eval = evaluate_schedule(&parity, early, 0);
+        assert_eq!(early_eval.phase, SolarPhase::Night);
+        assert!((early_eval.kelvin - 3200.0).abs() < 1e-6);
+        // Static mode is unaffected even with a wake time set.
+        cfg.mode = ScheduleMode::Static;
+        let static_eval = evaluate_schedule(&cfg, night, 0);
+        assert_eq!(static_eval.phase, SolarPhase::Static);
+        assert!((static_eval.kelvin - 6500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bedtime_kelvin_defaults_to_night_minus_400_clamped_at_1000() {
+        let mut cfg = bedtime_config();
+        cfg.bedtime_kelvin = None;
+        let hold = Utc.with_ymd_and_hms(2026, 6, 16, 2, 0, 0).unwrap();
+        // night 3200 - 400 = 2800, resolved at evaluation time.
+        assert!((evaluate_schedule(&cfg, hold, 0).kelvin - 2800.0).abs() < 1e-3);
+        // Night edits flow through the resolution helper.
+        cfg.night_kelvin = 3000;
+        assert!((evaluate_schedule(&cfg, hold, 0).kelvin - 2600.0).abs() < 1e-3);
+        // Clamped at 1000.
+        cfg.night_kelvin = 1200;
+        assert!((evaluate_schedule(&cfg, hold, 0).kelvin - 1000.0).abs() < 1e-3);
+
+        // Zero resolved duration: instant step into the hold at sleep start.
+        let mut instant = bedtime_config();
+        instant.transition_seconds = Some(0);
+        let before = Utc.with_ymd_and_hms(2026, 6, 15, 22, 59, 0).unwrap();
+        assert_eq!(
+            evaluate_schedule(&instant, before, 0).phase,
+            SolarPhase::Night
+        );
+        let at_sleep = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let sleep_eval = evaluate_schedule(&instant, at_sleep, 0);
+        assert_eq!(sleep_eval.phase, SolarPhase::Bedtime);
+        assert!((sleep_eval.kelvin - 2400.0).abs() < 1e-3);
+        let at_wake = Utc.with_ymd_and_hms(2026, 6, 16, 7, 0, 0).unwrap();
+        assert_eq!(
+            evaluate_schedule(&instant, at_wake, 0).phase,
+            SolarPhase::Day
+        );
     }
 
     #[test]

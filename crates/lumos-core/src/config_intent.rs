@@ -149,6 +149,34 @@ pub fn build_minute_offset_patch(minute_offset: i32) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating the Bedtime fields (#54):
+/// `wake_time` (local `HH:MM`; `None` clears it via merge-patch null, so
+/// bedtime is off and evaluation returns to parity), `sleep_hours`
+/// (clamped to `MIN_SLEEP_HOURS..=MAX_SLEEP_HOURS`, non-finite settles on
+/// the default), and `bedtime_kelvin` (`None` clears it, restoring the
+/// evaluation-time `night_kelvin - 400` resolution; `Some` clamps to
+/// `1000..=10000`).
+#[must_use]
+pub fn build_bedtime_patch(
+    wake_time: Option<&str>,
+    sleep_hours: f64,
+    bedtime_kelvin: Option<u32>,
+) -> Value {
+    use crate::config::{DEFAULT_SLEEP_HOURS, MAX_SLEEP_HOURS, MIN_SLEEP_HOURS};
+    let sleep = if sleep_hours.is_finite() {
+        sleep_hours.clamp(MIN_SLEEP_HOURS, MAX_SLEEP_HOURS)
+    } else {
+        DEFAULT_SLEEP_HOURS
+    };
+    json!({
+        "schedule": {
+            "wake_time": wake_time,
+            "sleep_hours": sleep,
+            "bedtime_kelvin": bedtime_kelvin.map(|k| k.clamp(1000, 10_000)),
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `schedule.schedule_hardware_brightness`.
 #[must_use]
 pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
@@ -1020,6 +1048,22 @@ mod tests {
             .pinned_to_tray = true;
         let patch = build_profile_pinned_to_tray_patch(&cfg, "FOCUS", false).expect("unpin patch");
         assert_eq!(patch["profiles"]["Focus"]["pinned_to_tray"], false);
+    }
+
+    #[test]
+    fn bedtime_patch_sets_and_clears_fields() {
+        let patch = build_bedtime_patch(Some("07:00"), 7.5, Some(2400));
+        assert_eq!(patch["schedule"]["wake_time"], "07:00");
+        assert_eq!(patch["schedule"]["sleep_hours"], 7.5);
+        assert_eq!(patch["schedule"]["bedtime_kelvin"], 2400);
+
+        // Clearing: null wake removes the key under JSON Merge Patch
+        // (bedtime off, evaluation back to parity); null bedtime kelvin
+        // restores the night-400 resolution; sleep hours clamp to range.
+        let cleared = build_bedtime_patch(None, 99.0, None);
+        assert_eq!(cleared["schedule"]["wake_time"], Value::Null);
+        assert_eq!(cleared["schedule"]["sleep_hours"], 16.0);
+        assert_eq!(cleared["schedule"]["bedtime_kelvin"], Value::Null);
     }
 
     #[test]

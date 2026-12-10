@@ -166,6 +166,19 @@ pub struct ScheduleConfig {
     pub transition_offset: f64,
     /// Shifts every schedule event by this many minutes (`-180..=180`).
     pub minute_offset: i32,
+    /// Optional local wake time (`HH:MM`) anchoring the Bedtime segment
+    /// (#54). `None` disables bedtime and reproduces the pre-bedtime
+    /// evaluation exactly; `sleep_hours`/`bedtime_kelvin` are inert then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_time: Option<String>,
+    /// Hours slept before `wake_time`; sleep start is `wake - sleep_hours`.
+    /// Fractional hours are allowed. Default `8.0`.
+    pub sleep_hours: f64,
+    /// Optional Bedtime hold temperature. `None` resolves at evaluation
+    /// time to `night_kelvin - 400` clamped to `>= 1000`, so night-kelvin
+    /// edits flow through without rewriting this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedtime_kelvin: Option<u32>,
     pub day_kelvin: u32,
     pub night_kelvin: u32,
     pub day_brightness: u8,
@@ -185,6 +198,9 @@ impl Default for ScheduleConfig {
             transition_seconds: None,
             transition_offset: 0.5,
             minute_offset: 0,
+            wake_time: None,
+            sleep_hours: DEFAULT_SLEEP_HOURS,
+            bedtime_kelvin: None,
             day_kelvin: 6500,
             night_kelvin: 3400,
             day_brightness: 80,
@@ -201,6 +217,13 @@ pub const MAX_RESOLVED_TRANSITION_SECONDS: u32 = 86_400;
 pub const DEFAULT_TRANSITION_OFFSET: f64 = 0.5;
 /// Inclusive bound for `minute_offset`.
 pub const MAX_MINUTE_OFFSET: i32 = 180;
+/// Default `sleep_hours` when a config carries no wake/bedtime fields.
+pub const DEFAULT_SLEEP_HOURS: f64 = 8.0;
+/// Inclusive `sleep_hours` validation/sanitization bounds (#54).
+pub const MIN_SLEEP_HOURS: f64 = 1.0;
+pub const MAX_SLEEP_HOURS: f64 = 16.0;
+/// Default Bedtime offset below `night_kelvin` when `bedtime_kelvin` is unset.
+pub const BEDTIME_KELVIN_DROP: u32 = 400;
 
 impl ScheduleConfig {
     /// Resolved transition duration in seconds: explicit
@@ -237,6 +260,45 @@ impl ScheduleConfig {
                 self.manual_sunrise
             ))
         })
+    }
+
+    /// Sanitized sleep duration: non-finite → default, otherwise clamped
+    /// to `MIN_SLEEP_HOURS..=MAX_SLEEP_HOURS`, so unvalidated configs
+    /// (e.g. in-memory test fixtures) cannot produce degenerate windows.
+    #[must_use]
+    pub fn resolved_sleep_hours(&self) -> f64 {
+        if self.sleep_hours.is_finite() {
+            self.sleep_hours.clamp(MIN_SLEEP_HOURS, MAX_SLEEP_HOURS)
+        } else {
+            DEFAULT_SLEEP_HOURS
+        }
+    }
+
+    /// Resolved Bedtime hold temperature, computed at evaluation time:
+    /// explicit `bedtime_kelvin` wins, otherwise `night_kelvin - 400`
+    /// clamped to `>= 1000` (and the whole result to `1000..=10000`).
+    #[must_use]
+    pub fn resolved_bedtime_kelvin(&self) -> u32 {
+        self.bedtime_kelvin
+            .unwrap_or_else(|| {
+                self.night_kelvin
+                    .saturating_sub(BEDTIME_KELVIN_DROP)
+                    .max(1000)
+            })
+            .clamp(1000, 10_000)
+    }
+
+    /// Parsed optional wake time: `Ok(None)` when unset, `Ok(Some(t))`
+    /// for a well-formed `HH:MM`, error otherwise.
+    pub fn parsed_wake_time(&self) -> Result<Option<NaiveTime>, ConfigError> {
+        match &self.wake_time {
+            None => Ok(None),
+            Some(raw) => NaiveTime::parse_from_str(raw.trim(), "%H:%M")
+                .map(Some)
+                .map_err(|e| {
+                    ConfigError::Validation(format!("invalid schedule.wake_time '{raw}': {e}"))
+                }),
+        }
     }
 
     pub fn parsed_manual_sunset(&self) -> Result<NaiveTime, ConfigError> {
@@ -785,6 +847,20 @@ impl LumosConfig {
 
         self.schedule.parsed_manual_sunrise()?;
         self.schedule.parsed_manual_sunset()?;
+        self.schedule.parsed_wake_time()?;
+
+        if !self.schedule.sleep_hours.is_finite()
+            || !(MIN_SLEEP_HOURS..=MAX_SLEEP_HOURS).contains(&self.schedule.sleep_hours)
+        {
+            return Err(ConfigError::Validation(format!(
+                "schedule.sleep_hours ({}) must be finite and within {MIN_SLEEP_HOURS}..={MAX_SLEEP_HOURS}",
+                self.schedule.sleep_hours
+            )));
+        }
+
+        if let Some(bedtime_kelvin) = self.schedule.bedtime_kelvin {
+            validate_kelvin("schedule.bedtime_kelvin", bedtime_kelvin)?;
+        }
 
         if self.ddcci.eeprom_min_delta_percent > 100 {
             return Err(ConfigError::Validation(
@@ -1256,6 +1332,51 @@ mode = "manual"
 latitude = 14.2783
 "#;
         assert!(LumosConfig::from_toml_str(manual_partial).is_ok());
+    }
+
+    #[test]
+    fn bedtime_fields_validate_and_default_additively() {
+        // Old configs without bedtime fields load with defaults (schema 1).
+        let legacy = r#"
+schema_version = 1
+[schedule]
+mode = "manual"
+"#;
+        let parsed = LumosConfig::from_toml_str(legacy).expect("legacy config");
+        assert_eq!(parsed.schedule.wake_time, None);
+        assert_eq!(parsed.schedule.sleep_hours, DEFAULT_SLEEP_HOURS);
+        assert_eq!(parsed.schedule.bedtime_kelvin, None);
+        assert_eq!(parsed.schedule.resolved_bedtime_kelvin(), 3000);
+
+        for bad in [
+            "wake_time = \"25:00\"",
+            "wake_time = \"7am\"",
+            "sleep_hours = 0.5",
+            "sleep_hours = 17.0",
+            "sleep_hours = nan",
+            "bedtime_kelvin = 999",
+            "bedtime_kelvin = 10001",
+        ] {
+            let toml = format!("schema_version = 1\n[schedule]\nmode = \"manual\"\n{bad}\n");
+            let res = LumosConfig::from_toml_str(&toml);
+            assert!(
+                matches!(res, Err(ConfigError::Validation(_))),
+                "expected validation error for {bad:?}, got {res:?}"
+            );
+        }
+
+        let good = r#"
+schema_version = 1
+[schedule]
+mode = "manual"
+wake_time = "06:45"
+sleep_hours = 7.5
+bedtime_kelvin = 2200
+"#;
+        let parsed = LumosConfig::from_toml_str(good).expect("bedtime config");
+        assert_eq!(parsed.schedule.wake_time.as_deref(), Some("06:45"));
+        assert_eq!(parsed.schedule.resolved_sleep_hours(), 7.5);
+        assert_eq!(parsed.schedule.resolved_bedtime_kelvin(), 2200);
     }
 
     #[test]
