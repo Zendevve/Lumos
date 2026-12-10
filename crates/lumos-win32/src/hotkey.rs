@@ -28,11 +28,12 @@ pub enum HotkeyAction {
     ResetOffset,
     QuickProfileCycle,
     ActivateProfile,
+    TurnOffDisplays,
 }
 
 impl HotkeyAction {
     /// Canonical list of all hotkey slots in configuration order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
@@ -42,6 +43,7 @@ impl HotkeyAction {
         Self::ResetOffset,
         Self::QuickProfileCycle,
         Self::ActivateProfile,
+        Self::TurnOffDisplays,
     ];
 
     /// Corresponding field name on [`HotkeysConfig`] and key in `DaemonStatus.hotkey_errors`.
@@ -57,6 +59,7 @@ impl HotkeyAction {
             Self::ResetOffset => "reset_offset",
             Self::QuickProfileCycle => "quick_profile_cycle",
             Self::ActivateProfile => "activate_profile",
+            Self::TurnOffDisplays => "turn_off_displays",
         }
     }
 
@@ -73,6 +76,7 @@ impl HotkeyAction {
             "reset_offset" => Some(Self::ResetOffset),
             "quick_profile_cycle" => Some(Self::QuickProfileCycle),
             "activate_profile" => Some(Self::ActivateProfile),
+            "turn_off_displays" => Some(Self::TurnOffDisplays),
             _ => None,
         }
     }
@@ -90,6 +94,7 @@ impl HotkeyAction {
             Self::ResetOffset => cfg.reset_offset.as_str(),
             Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
             Self::ActivateProfile => cfg.activate_profile.as_str(),
+            Self::TurnOffDisplays => cfg.turn_off_displays.as_str(),
         }
     }
 }
@@ -333,7 +338,7 @@ mod tests {
 
     #[test]
     fn new_actions_have_keys_and_bindings() {
-        assert_eq!(HotkeyAction::ALL.len(), 9);
+        assert_eq!(HotkeyAction::ALL.len(), 10);
         for action in HotkeyAction::ALL {
             assert_eq!(
                 HotkeyAction::from_config_key(action.config_key()),
@@ -346,6 +351,7 @@ mod tests {
             quick_profile_cycle: "Ctrl+Alt+C".to_string(),
             activate_profile: "Ctrl+Alt+1".to_string(),
             activate_profile_name: "reading".to_string(),
+            turn_off_displays: "Ctrl+Alt+O".to_string(),
             ..HotkeysConfig::default()
         };
         assert_eq!(
@@ -358,6 +364,29 @@ mod tests {
             "Ctrl+Alt+C"
         );
         assert_eq!(HotkeyAction::ActivateProfile.binding_in(&cfg), "Ctrl+Alt+1");
+        assert_eq!(HotkeyAction::TurnOffDisplays.binding_in(&cfg), "Ctrl+Alt+O");
+        assert_eq!(
+            HotkeyAction::from_config_key("turn_off_displays"),
+            Some(HotkeyAction::TurnOffDisplays)
+        );
+    }
+
+    #[test]
+    fn hotkey_surface_has_no_input_source_or_color_preset_action() {
+        // #66: input-source switching (and colour presets) are explicit
+        // Displays/CLI verbs only — deliberately no hotkey binding, so
+        // neither the registry keys nor config lookups may name them.
+        for action in HotkeyAction::ALL {
+            let key = action.config_key();
+            assert!(
+                !key.contains("input") && !key.contains("preset"),
+                "hotkey surface must not offer an input/preset action, got {key}"
+            );
+        }
+        assert_eq!(HotkeyAction::from_config_key("input_source"), None);
+        assert_eq!(HotkeyAction::from_config_key("set_input"), None);
+        assert_eq!(HotkeyAction::from_config_key("color_preset"), None);
+        assert_eq!(HotkeyAction::from_config_key("colour_preset"), None);
     }
 
     #[test]

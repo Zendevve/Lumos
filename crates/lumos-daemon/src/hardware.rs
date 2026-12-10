@@ -13,8 +13,8 @@ use chrono::{DateTime, Utc};
 use lumos_core::color::GammaRamp;
 use lumos_core::config::DdcciConfig;
 use lumos_display::guard::HardwareWriteStatus;
+use lumos_display::{DdcCapabilities, RgbGainCapabilities, RgbGainPercent};
 use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
-use lumos_display::{RgbGainCapabilities, RgbGainPercent};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -64,11 +64,100 @@ struct PendingRgbGainWrite {
     ddcci_config: DdcciConfig,
 }
 
+#[derive(Debug, Clone)]
+struct PendingContrastWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    percent: u8,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPowerWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+}
+
+/// Which discrete DDC/CI quantity a one-shot verb addresses (#66).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscreteVcpKind {
+    InputSource,
+    ColorPreset,
+}
+
+impl DiscreteVcpKind {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::InputSource => lumos_display::VCP_CODE_INPUT_SOURCE,
+            Self::ColorPreset => lumos_display::VCP_CODE_COLOR_PRESET,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InputSource => "input source (0x60)",
+            Self::ColorPreset => "colour preset (0x14)",
+        }
+    }
+
+    #[must_use]
+    pub fn value_label(self, value: u8) -> String {
+        match self {
+            Self::InputSource => lumos_display::input_source_label(value),
+            Self::ColorPreset => lumos_display::color_preset_label(value),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingDiscreteWrite {
+    seq: u64,
+    kind: DiscreteVcpKind,
+    monitor: MonitorInfo,
+    value: u8,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+    reply: Option<oneshot::Sender<Result<HardwareWriteStatus, DisplayError>>>,
+}
+
+#[derive(Debug)]
+struct PendingDiscreteRead {
+    kind: DiscreteVcpKind,
+    monitor: MonitorInfo,
+    reply: Option<oneshot::Sender<Result<u8, DisplayError>>>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingGenericVcpWrite {
+    seq: u64,
+    monitor: MonitorInfo,
+    percent: u8,
+    now: DateTime<Utc>,
+    is_interactive_commit: bool,
+    ddcci_config: DdcciConfig,
+}
+
 #[derive(Debug, Default)]
 struct PendingHwState {
     hw_writes: BTreeMap<MonitorId, PendingHwWrite>,
     rgb_gain_writes: BTreeMap<MonitorId, PendingRgbGainWrite>,
+    contrast_writes: BTreeMap<MonitorId, PendingContrastWrite>,
     rgb_gain_capability_queries: BTreeMap<MonitorId, MonitorInfo>,
+    power_writes: BTreeMap<MonitorId, PendingPowerWrite>,
+    // Discrete one-shot verbs (#66) are FIFO queues, never coalesced:
+    // each RPC request owns its reply channel and must hear its own
+    // outcome, unlike the coalescing continuous-quantity writes.
+    discrete_writes: Vec<PendingDiscreteWrite>,
+    discrete_reads: Vec<PendingDiscreteRead>,
+    generic_writes: BTreeMap<(MonitorId, u8), PendingGenericVcpWrite>,
     shutdown: bool,
 }
 
@@ -87,11 +176,71 @@ pub enum RgbGainWorkerOutcome {
     Capabilities {
         monitor_id: MonitorId,
         capabilities: RgbGainCapabilities,
+        /// Expanded DDC/CI capabilities (#63) parsed from the same
+        /// capabilities-string read.
+        ddc_capabilities: DdcCapabilities,
     },
     Write {
         seq: u64,
         monitor_id: MonitorId,
         requested: RgbGainPercent,
+        result: Result<HardwareWriteStatus, DisplayError>,
+    },
+}
+
+/// Outcome of a generic VCP worker write reported back to the coordinator
+/// (#67).
+#[derive(Debug)]
+pub struct GenericVcpOutcome {
+    pub seq: u64,
+    pub monitor_id: MonitorId,
+    pub code: u8,
+    pub requested_percent: u8,
+    pub result: Result<HardwareWriteStatus, DisplayError>,
+}
+
+/// Live generic VCP readback (#67): raw panel value plus its percent of the
+/// capability-reported range (percent reads require a parsed range).
+#[derive(Debug, Clone, Copy)]
+pub struct GenericVcpRead {
+    pub raw: u16,
+    pub percent: u8,
+    pub range: lumos_core::color_backend::VcpRange,
+}
+
+/// Outcome of a DDC/CI power-off (`0xE1`) worker write reported back to the
+/// coordinator (#69).
+#[derive(Debug)]
+pub struct PowerOffOutcome {
+    pub seq: u64,
+    pub monitor_id: MonitorId,
+    pub result: Result<HardwareWriteStatus, DisplayError>,
+}
+
+/// Outcome of a DDC/CI contrast (`0x12`) worker write reported back to the
+/// coordinator (#65).
+#[derive(Debug)]
+pub struct ContrastWorkerOutcome {
+    pub seq: u64,
+    pub monitor_id: MonitorId,
+    pub requested_percent: u8,
+    pub result: Result<HardwareWriteStatus, DisplayError>,
+}
+
+/// Outcome of a discrete input/preset worker operation (#66) reported
+/// back to the coordinator (in addition to the per-request reply).
+#[derive(Debug)]
+pub enum DiscreteWorkerOutcome {
+    Read {
+        monitor_id: MonitorId,
+        kind: DiscreteVcpKind,
+        result: Result<u8, DisplayError>,
+    },
+    Write {
+        seq: u64,
+        monitor_id: MonitorId,
+        kind: DiscreteVcpKind,
+        requested_value: u8,
         result: Result<HardwareWriteStatus, DisplayError>,
     },
 }
@@ -123,6 +272,10 @@ impl HardwareRunner {
         backend: Arc<dyn DisplayBackend>,
         outcome_tx: mpsc::UnboundedSender<HwWriteOutcome>,
         rgb_gain_outcome_tx: mpsc::UnboundedSender<RgbGainWorkerOutcome>,
+        contrast_outcome_tx: mpsc::UnboundedSender<ContrastWorkerOutcome>,
+        power_off_outcome_tx: mpsc::UnboundedSender<PowerOffOutcome>,
+        discrete_outcome_tx: mpsc::UnboundedSender<DiscreteWorkerOutcome>,
+        generic_vcp_outcome_tx: mpsc::UnboundedSender<GenericVcpOutcome>,
     ) -> Self {
         let pending_color = Arc::new(Mutex::new(PendingColorState::default()));
         let color_notify = Arc::new(Notify::new());
@@ -243,19 +396,52 @@ impl HardwareRunner {
         let hw_wake = Arc::clone(&hw_notify);
         let hw_handle = tokio::spawn(async move {
             loop {
-                let (hw_writes, rgb_gain_writes, caps_queries, should_stop) = {
+                let (
+                    hw_writes,
+                    rgb_gain_writes,
+                    contrast_writes,
+                    caps_queries,
+                    power_writes,
+                    discrete_writes,
+                    discrete_reads,
+                    generic_writes,
+                    should_stop,
+                ) = {
                     let mut st = hw_state.lock().unwrap_or_else(|p| p.into_inner());
                     let writes = std::mem::take(&mut st.hw_writes);
                     let gains = std::mem::take(&mut st.rgb_gain_writes);
+                    let contrasts = std::mem::take(&mut st.contrast_writes);
                     let caps = std::mem::take(&mut st.rgb_gain_capability_queries);
-                    (writes, gains, caps, st.shutdown)
+                    let powers = std::mem::take(&mut st.power_writes);
+                    let disc_writes = std::mem::take(&mut st.discrete_writes);
+                    let disc_reads = std::mem::take(&mut st.discrete_reads);
+                    let generics = std::mem::take(&mut st.generic_writes);
+                    (
+                        writes,
+                        gains,
+                        contrasts,
+                        caps,
+                        powers,
+                        disc_writes,
+                        disc_reads,
+                        generics,
+                        st.shutdown,
+                    )
                 };
 
                 if should_stop {
                     break;
                 }
 
-                if hw_writes.is_empty() && rgb_gain_writes.is_empty() && caps_queries.is_empty() {
+                if hw_writes.is_empty()
+                    && rgb_gain_writes.is_empty()
+                    && contrast_writes.is_empty()
+                    && caps_queries.is_empty()
+                    && power_writes.is_empty()
+                    && discrete_writes.is_empty()
+                    && discrete_reads.is_empty()
+                    && generic_writes.is_empty()
+                {
                     hw_wake.notified().await;
                     continue;
                 }
@@ -263,12 +449,20 @@ impl HardwareRunner {
                 let b = Arc::clone(&hw_backend);
                 let tx = outcome_tx.clone();
                 let gain_tx = rgb_gain_outcome_tx.clone();
+                let contrast_tx = contrast_outcome_tx.clone();
+                let power_tx = power_off_outcome_tx.clone();
+                let discrete_tx = discrete_outcome_tx.clone();
+                let generic_tx = generic_vcp_outcome_tx.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     for (id, mon) in caps_queries {
                         let capabilities = b.rgb_gain_capabilities(&mon);
+                        // Cache hit after the RGB read above on the
+                        // Windows backend; no second hardware access.
+                        let ddc_capabilities = b.ddc_capabilities(&mon);
                         let _ = gain_tx.send(RgbGainWorkerOutcome::Capabilities {
                             monitor_id: id,
                             capabilities,
+                            ddc_capabilities,
                         });
                     }
                     for (id, req) in hw_writes {
@@ -298,6 +492,93 @@ impl HardwareRunner {
                             seq: req.seq,
                             monitor_id: id,
                             requested: req.percent,
+                            result: res,
+                        });
+                    }
+                    for (id, req) in contrast_writes {
+                        let res = b.set_contrast_with_policy(
+                            &req.monitor,
+                            req.percent,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = contrast_tx.send(ContrastWorkerOutcome {
+                            seq: req.seq,
+                            monitor_id: id,
+                            requested_percent: req.percent,
+                            result: res,
+                        });
+                    }
+                    for (id, req) in power_writes {
+                        let res = b.set_display_power_off_with_policy(
+                            &req.monitor,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = power_tx.send(PowerOffOutcome {
+                            seq: req.seq,
+                            monitor_id: id,
+                            result: res,
+                        });
+                    }
+                    for req in discrete_reads {
+                        let res = match req.kind {
+                            DiscreteVcpKind::InputSource => b.read_input_source(&req.monitor),
+                            DiscreteVcpKind::ColorPreset => b.read_color_preset(&req.monitor),
+                        };
+                        let _ = discrete_tx.send(DiscreteWorkerOutcome::Read {
+                            monitor_id: req.monitor.id.clone(),
+                            kind: req.kind,
+                            result: res.clone(),
+                        });
+                        if let Some(reply) = req.reply {
+                            let _ = reply.send(res);
+                        }
+                    }
+                    for req in discrete_writes {
+                        let res = match req.kind {
+                            DiscreteVcpKind::InputSource => b.set_input_source_with_policy(
+                                &req.monitor,
+                                req.value,
+                                req.now,
+                                req.is_interactive_commit,
+                                Some(&req.ddcci_config),
+                            ),
+                            DiscreteVcpKind::ColorPreset => b.set_color_preset_with_policy(
+                                &req.monitor,
+                                req.value,
+                                req.now,
+                                req.is_interactive_commit,
+                                Some(&req.ddcci_config),
+                            ),
+                        };
+                        let _ = discrete_tx.send(DiscreteWorkerOutcome::Write {
+                            seq: req.seq,
+                            monitor_id: req.monitor.id.clone(),
+                            kind: req.kind,
+                            requested_value: req.value,
+                            result: res.clone(),
+                        });
+                        if let Some(reply) = req.reply {
+                            let _ = reply.send(res);
+                        }
+                    }
+                    for ((id, code), req) in generic_writes {
+                        let res = b.set_generic_vcp_with_policy(
+                            &req.monitor,
+                            code,
+                            req.percent,
+                            req.now,
+                            req.is_interactive_commit,
+                            Some(&req.ddcci_config),
+                        );
+                        let _ = generic_tx.send(GenericVcpOutcome {
+                            seq: req.seq,
+                            monitor_id: id,
+                            code,
+                            requested_percent: req.percent,
                             result: res,
                         });
                     }
@@ -429,6 +710,42 @@ impl HardwareRunner {
         self.hw_notify.notify_one();
     }
 
+    /// Enqueues a DDC/CI contrast (`0x12`) write (#65), coalescing pending
+    /// updates for `monitor.id` without downgrading an already-queued
+    /// interactive commit to scheduled when the percent matches.
+    pub fn queue_contrast(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let clamped = percent.min(100);
+        let preserve_interactive = st
+            .contrast_writes
+            .get(&monitor.id)
+            .is_some_and(|prev| prev.is_interactive_commit && prev.percent == clamped);
+
+        st.contrast_writes.insert(
+            monitor.id.clone(),
+            PendingContrastWrite {
+                seq,
+                monitor,
+                percent: clamped,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
     /// Enqueues an MCCS capabilities query for `monitor` (deduplicated while pending).
     pub fn queue_rgb_gain_capabilities_query(&self, monitor: MonitorInfo) {
         let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
@@ -439,6 +756,176 @@ impl HardwareRunner {
             .entry(monitor.id.clone())
             .or_insert(monitor);
         self.hw_notify.notify_one();
+    }
+
+    /// Enqueues a DDC/CI power-off (`0xE1`) write (#69), coalescing pending
+    /// writes for `monitor.id` without downgrading an interactive commit.
+    pub fn queue_display_power_off(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let preserve_interactive = st
+            .power_writes
+            .get(&monitor.id)
+            .is_some_and(|prev| prev.is_interactive_commit);
+
+        st.power_writes.insert(
+            monitor.id.clone(),
+            PendingPowerWrite {
+                seq,
+                monitor,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
+    /// Enqueues a discrete read (#66) on the hardware worker and returns
+    /// the per-request reply receiver. Never coalesced: concurrent reads
+    /// each hear their own outcome.
+    pub fn queue_discrete_read(
+        &self,
+        kind: DiscreteVcpKind,
+        monitor: MonitorInfo,
+    ) -> oneshot::Receiver<Result<u8, DisplayError>> {
+        let (tx, rx) = oneshot::channel();
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return rx;
+        }
+        st.discrete_reads.push(PendingDiscreteRead {
+            kind,
+            monitor,
+            reply: Some(tx),
+        });
+        self.hw_notify.notify_one();
+        rx
+    }
+
+    /// Enqueues a discrete write (#66) on the hardware worker behind the
+    /// shared EEPROM floors and returns the per-request reply receiver.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_discrete_write(
+        &self,
+        seq: u64,
+        kind: DiscreteVcpKind,
+        monitor: MonitorInfo,
+        value: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) -> oneshot::Receiver<Result<HardwareWriteStatus, DisplayError>> {
+        let (tx, rx) = oneshot::channel();
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return rx;
+        }
+        st.discrete_writes.push(PendingDiscreteWrite {
+            seq,
+            kind,
+            monitor,
+            value,
+            now,
+            is_interactive_commit,
+            ddcci_config,
+            reply: Some(tx),
+        });
+        self.hw_notify.notify_one();
+        rx
+    }
+
+    /// Enqueues a generic VCP write (#67), coalescing pending updates for
+    /// `(monitor.id, code)` without downgrading an already-queued
+    /// interactive commit to scheduled when the percent matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_generic_vcp(
+        &self,
+        seq: u64,
+        monitor: MonitorInfo,
+        code: u8,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        ddcci_config: DdcciConfig,
+    ) {
+        let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return;
+        }
+        let clamped = percent.min(100);
+        let key = (monitor.id.clone(), code);
+        let preserve_interactive = st
+            .generic_writes
+            .get(&key)
+            .is_some_and(|prev| prev.is_interactive_commit && prev.percent == clamped);
+
+        st.generic_writes.insert(
+            key,
+            PendingGenericVcpWrite {
+                seq,
+                monitor,
+                percent: clamped,
+                now,
+                is_interactive_commit: is_interactive_commit || preserve_interactive,
+                ddcci_config,
+            },
+        );
+        self.hw_notify.notify_one();
+    }
+
+    /// Probes parsed DDC/CI capabilities for `monitor` off the Tokio loop
+    /// (#67 eligibility checks on explicit get/set actions).
+    pub async fn probe_ddc_capabilities(&self, monitor: MonitorInfo) -> DdcCapabilities {
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || b.ddc_capabilities(&monitor))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Reads one generic VCP code live off the Tokio loop (#67): raw value
+    /// plus percent of its capability range. Percent requires a parsed
+    /// range (raw reads via the backend still work without one).
+    pub async fn read_generic_vcp_value(
+        &self,
+        monitor: MonitorInfo,
+        code: u8,
+    ) -> Result<GenericVcpRead, DisplayError> {
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || {
+            let caps = b.ddc_capabilities(&monitor);
+            let range = match lumos_core::color_backend::generic_vcp_eligibility(code, &caps) {
+                lumos_core::color_backend::GenericVcpEligibility::Eligible { range } => range,
+                lumos_core::color_backend::GenericVcpEligibility::ReportedWithoutRange => {
+                    return Err(DisplayError::Unsupported(format!(
+                        "generic VCP 0x{code:02X} reported without a range on '{}'; percent read unavailable",
+                        monitor.id.0
+                    )));
+                }
+                lumos_core::color_backend::GenericVcpEligibility::DeniedDedicated
+                | lumos_core::color_backend::GenericVcpEligibility::NotReported => {
+                    return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+                }
+            };
+            let raw = b.read_generic_vcp(&monitor, code)?;
+            let percent = lumos_core::color_backend::generic_raw_to_percent(raw, range);
+            Ok(GenericVcpRead {
+                raw,
+                percent,
+                range,
+            })
+        })
+        .await
+        .map_err(|e| DisplayError::BackendFailure(format!("generic VCP read task panicked: {e}")))?
     }
 
     /// Enumerates monitors and probes initial hardware brightness off the Tokio loop.
@@ -467,6 +954,45 @@ impl HardwareRunner {
         tokio::task::spawn_blocking(move || read_hw_for_list(&*b, &monitors))
             .await
             .unwrap_or_default()
+    }
+
+    /// Reads one monitor's live contrast percent off the Tokio loop (#65).
+    pub async fn read_hardware_contrast(&self, monitor: MonitorInfo) -> Result<u8, DisplayError> {
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || b.read_hardware_contrast(&monitor))
+            .await
+            .map_err(|e| {
+                DisplayError::BackendFailure(format!("contrast read task panicked: {e}"))
+            })?
+    }
+
+    /// Reads live contrast percents for `monitors` off the Tokio loop (#65),
+    /// used to seed first-edit defaults and status without a write.
+    /// Block-DDC monitors (`blocked`) are never read proactively.
+    pub async fn read_initial_contrast_for(
+        &self,
+        monitors: Vec<MonitorInfo>,
+        blocked: &std::collections::BTreeSet<MonitorId>,
+    ) -> BTreeMap<MonitorId, u8> {
+        if monitors.is_empty() {
+            return BTreeMap::new();
+        }
+        let blocked = blocked.clone();
+        let b = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || {
+            let mut out = BTreeMap::new();
+            for mon in &monitors {
+                if mon.supports_ddcci
+                    && !blocked.contains(&mon.id)
+                    && let Ok(pct) = b.read_hardware_contrast(mon)
+                {
+                    out.insert(mon.id.clone(), pct.min(100));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Refreshes monitor topology off the Tokio loop.
@@ -532,6 +1058,14 @@ impl HardwareRunner {
             let mut st = self.pending_hw.lock().unwrap_or_else(|p| p.into_inner());
             st.shutdown = true;
             st.hw_writes.clear();
+            st.contrast_writes.clear();
+            st.power_writes.clear();
+            // Clearing drops the per-request reply senders, so any RPC
+            // waiter queued at teardown resolves with a closed-channel
+            // error instead of hanging.
+            st.discrete_writes.clear();
+            st.discrete_reads.clear();
+            st.generic_writes.clear();
         }
         self.hw_notify.notify_one();
 
@@ -575,7 +1109,7 @@ fn read_hw_for_list(
 ) -> BTreeMap<MonitorId, u8> {
     let mut hw = BTreeMap::new();
     for mon in monitors {
-        if (mon.supports_ddcci || mon.supports_wmi_brightness)
+        if (mon.supports_ddcci || mon.supports_wmi_brightness || backend.sdr_white_capable(mon))
             && let Ok(pct) = backend.read_hardware_brightness(mon)
         {
             hw.insert(mon.id.clone(), pct.min(100));

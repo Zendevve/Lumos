@@ -170,9 +170,104 @@ pub struct SetTimedProfileParams {
     pub minutes: u32,
 }
 
+/// Read one generic VCP code on one monitor (#67): live panel read,
+/// capability/denylist-gated daemon-side; zero hardware writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetGenericVcpParams {
+    pub monitor_id: String,
+    pub code: u8,
+}
+
+/// Write one generic VCP code on one monitor (#67) as a `0..=100` percent of
+/// the panel-reported range, through the per-monitor generic guard clock.
+/// `interactive: true` marks an explicit user commit (slider release / CLI
+/// set) that bypasses the scheduled delta/cooldown floors; the slider
+/// debounce floor is enforced by the coordinator pending deadline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetGenericVcpParams {
+    pub monitor_id: String,
+    pub code: u8,
+    pub percent: u8,
+    #[serde(default)]
+    pub interactive: bool,
+}
+
+/// Last-applied generic VCP percent for one code on one monitor (#67),
+/// mirrored into [`MonitorStatus`] so Displays sliders seed from daemon
+/// state instead of a live read on every status poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericVcpStatusValue {
+    pub code: u8,
+    pub percent: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateConfigParams {
     pub patch: serde_json::Value,
+}
+
+/// Reads one Monitor's live DDC/CI contrast percent (#65).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetContrastParams {
+    pub monitor_id: String,
+}
+
+/// Sets (and saves) one Monitor's DDC/CI contrast percent `0..=100` (#65).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetContrastParams {
+    pub monitor_id: String,
+    pub percent: u8,
+}
+
+/// Read one discrete DDC/CI value (#66): input source (`0x60`) or
+/// colour preset (`0x14`) for one monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetInputSourceParams {
+    pub monitor_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetColorPresetParams {
+    pub monitor_id: String,
+}
+
+/// Write one caps-enumerated discrete DDC/CI value (#66). One-shot
+/// panel verbs: never persisted and never re-applied by reconcile, so
+/// they cannot fight the panel OSD state or Lumos's Kelvin path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetInputSourceParams {
+    pub monitor_id: String,
+    pub value: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetColorPresetParams {
+    pub monitor_id: String,
+    pub value: u8,
+}
+
+/// Result payload for discrete-value reads (#66).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetDiscreteVcpResponse {
+    pub monitor_id: String,
+    pub value: u8,
+    pub label: String,
+    /// Caps-enumerated valid values; empty for bare-code panels
+    /// (present-but-unenumerated: reads allowed, sets not).
+    pub valid_values: Vec<u8>,
+}
+
+/// Result payload for discrete-value writes (#66).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDiscreteVcpResponse {
+    pub monitor_id: String,
+    pub value: u8,
+    pub label: String,
+    pub valid_values: Vec<u8>,
+    /// `"written"` or `"skipped_by_guard"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
 }
 
 /// Strongly typed Lumos IPC commands mapped to JSON-RPC method names.
@@ -199,6 +294,23 @@ pub enum LumosCommand {
     GetDiagnostics,
     /// Re-run the existing topology refresh, then return a fresh diagnostics report.
     Rescan,
+    /// Live read of one generic VCP code (#67; zero hardware writes).
+    GetGenericVcp(GetGenericVcpParams),
+    /// Guarded write of one generic VCP code (#67).
+    SetGenericVcp(SetGenericVcpParams),
+    /// Read one Monitor's live DDC/CI contrast percent (#65).
+    GetContrast(GetContrastParams),
+    /// Set (and save) one Monitor's DDC/CI contrast percent (#65).
+    SetContrast(SetContrastParams),
+    /// Read the panel input source (`0x60`) for one monitor (#66).
+    GetInputSource(GetInputSourceParams),
+    /// Switch the panel input source (`0x60`) to a caps-valid value (#66).
+    SetInputSource(SetInputSourceParams),
+    /// Read the panel colour preset (`0x14`) for one monitor (#66).
+    GetColorPreset(GetColorPresetParams),
+    /// Write one caps-valid panel colour preset (`0x14`, #66). Panel
+    /// internal only; Lumos Kelvin targets are untouched.
+    SetColorPreset(SetColorPresetParams),
 }
 
 impl LumosCommand {
@@ -219,6 +331,14 @@ impl LumosCommand {
             Self::ClearSchedulePreview => ("clear_schedule_preview", serde_json::json!({})),
             Self::GetDiagnostics => ("get_diagnostics", serde_json::json!({})),
             Self::Rescan => ("rescan", serde_json::json!({})),
+            Self::GetGenericVcp(p) => ("get_generic_vcp", serde_json::to_value(p)?),
+            Self::SetGenericVcp(p) => ("set_generic_vcp", serde_json::to_value(p)?),
+            Self::GetContrast(p) => ("get_contrast", serde_json::to_value(p)?),
+            Self::SetContrast(p) => ("set_contrast", serde_json::to_value(p)?),
+            Self::GetInputSource(p) => ("get_input_source", serde_json::to_value(p)?),
+            Self::SetInputSource(p) => ("set_input_source", serde_json::to_value(p)?),
+            Self::GetColorPreset(p) => ("get_color_preset", serde_json::to_value(p)?),
+            Self::SetColorPreset(p) => ("set_color_preset", serde_json::to_value(p)?),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -273,6 +393,30 @@ impl LumosCommand {
             "clear_schedule_preview" => Ok(Self::ClearSchedulePreview),
             "get_diagnostics" => Ok(Self::GetDiagnostics),
             "rescan" => Ok(Self::Rescan),
+            "get_generic_vcp" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetGenericVcp)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_generic_vcp" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetGenericVcp)
+                .map_err(|e| invalid_params(e.to_string())),
+            "get_contrast" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetContrast)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_contrast" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetContrast)
+                .map_err(|e| invalid_params(e.to_string())),
+            "get_input_source" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetInputSource)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_input_source" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetInputSource)
+                .map_err(|e| invalid_params(e.to_string())),
+            "get_color_preset" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::GetColorPreset)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_color_preset" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetColorPreset)
+                .map_err(|e| invalid_params(e.to_string())),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -413,6 +557,26 @@ pub struct MonitorStatus {
     /// Hardware RGB Gain capabilities when known for this Monitor.
     #[serde(default)]
     pub rgb_gain_capabilities: Option<crate::color_backend::RgbGainCapabilities>,
+    /// Parsed DDC/CI capabilities (#63: contrast range, colour-preset /
+    /// input-source valid values, generic reported-code list) when a
+    /// capabilities probe has landed for this Monitor.
+    #[serde(default)]
+    pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
+    /// Last known DDC/CI contrast (`0x12`) percent for this Monitor (#65):
+    /// the daemon-tracked applied value, else a live read taken at
+    /// enumeration, else `None` until a read/write lands. `None` also
+    /// means unsupported/unprobed — pair with `ddc_capabilities`.
+    #[serde(default)]
+    pub hardware_contrast_percent: Option<u8>,
+    /// Last-known current input source (`0x60`, #66) from a successful
+    /// read/write through Lumos; `None` until then (never probed on the
+    /// status path, to keep status builds free of DDC traffic).
+    #[serde(default)]
+    pub input_source: Option<u8>,
+    /// Last-known current colour preset (`0x14`, #66), same lifecycle
+    /// as [`Self::input_source`].
+    #[serde(default)]
+    pub color_preset: Option<u8>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
     /// Hidden from Flyout/Dashboard lists (presentation only; CLI listings
@@ -427,6 +591,18 @@ pub struct MonitorStatus {
     /// topology did not report a position (discovery-order fallback).
     #[serde(default)]
     pub bounds: MonitorBounds,
+    /// User-added generic VCP features from this Monitor's config (#67);
+    /// Displays renders one labelled slider per entry, capability-gated.
+    #[serde(default)]
+    pub generic_vcp_features: Vec<crate::config::GenericVcpFeatureConfig>,
+    /// Last-applied generic VCP percents (#67), sorted by code; seeds the
+    /// Displays generic sliders.
+    #[serde(default)]
+    pub generic_vcp_values: Vec<GenericVcpStatusValue>,
+    /// Brightness VCP override from this Monitor's config (#67); `None`
+    /// means luminance `0x10` drives brightness as before.
+    #[serde(default)]
+    pub brightness_vcp: Option<u16>,
 }
 
 impl MonitorStatus {
@@ -478,6 +654,10 @@ pub struct MonitorDiagnostics {
     pub connection_type: Option<String>,
     #[serde(default)]
     pub capabilities_string: Option<String>,
+    /// Parsed DDC/CI capabilities (#63) when the capabilities probe has
+    /// landed for this Monitor.
+    #[serde(default)]
+    pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
 }
@@ -508,6 +688,25 @@ impl DiagnosticsReport {
                 mon.active_backend.label(),
                 mon.capabilities_string.as_deref().unwrap_or("unavailable"),
             ));
+            if let Some(ddc) = &mon.ddc_capabilities {
+                let hex = |codes: &[u8]| {
+                    codes
+                        .iter()
+                        .map(|c| format!("{c:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                out.push_str(&format!(
+                    "  DDC capabilities: contrast {}, color presets [{}], inputs [{}], reported VCP codes [{}]\n",
+                    ddc.contrast.map_or_else(
+                        || "absent".to_string(),
+                        |r| format!("{}-{}", r.min, r.max),
+                    ),
+                    hex(&ddc.color_presets),
+                    hex(&ddc.input_sources),
+                    hex(&ddc.vcp_codes),
+                ));
+            }
         }
         out
     }
@@ -619,6 +818,34 @@ mod tests {
     }
 
     #[test]
+    fn generic_vcp_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (
+                LumosCommand::GetGenericVcp(GetGenericVcpParams {
+                    monitor_id: "MON_1".to_string(),
+                    code: 0x62,
+                }),
+                "get_generic_vcp",
+            ),
+            (
+                LumosCommand::SetGenericVcp(SetGenericVcpParams {
+                    monitor_id: "MON_1".to_string(),
+                    code: 0x62,
+                    percent: 40,
+                    interactive: true,
+                }),
+                "set_generic_vcp",
+            ),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(3))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
     fn status_timed_fields_default_from_v1_json() {
         let v1_json = serde_json::json!({
             "version": "0.1.0",
@@ -649,6 +876,76 @@ mod tests {
     }
 
     #[test]
+    fn contrast_and_discrete_vcp_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (
+                LumosCommand::GetContrast(GetContrastParams {
+                    monitor_id: "M1".to_owned(),
+                }),
+                "get_contrast",
+            ),
+            (
+                LumosCommand::SetContrast(SetContrastParams {
+                    monitor_id: "M1".to_owned(),
+                    percent: 65,
+                }),
+                "set_contrast",
+            ),
+            (
+                LumosCommand::GetInputSource(GetInputSourceParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                }),
+                "get_input_source",
+            ),
+            (
+                LumosCommand::SetInputSource(SetInputSourceParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                    value: 0x12,
+                }),
+                "set_input_source",
+            ),
+            (
+                LumosCommand::GetColorPreset(GetColorPresetParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                }),
+                "get_color_preset",
+            ),
+            (
+                LumosCommand::SetColorPreset(SetColorPresetParams {
+                    monitor_id: "DEL_41A2".to_owned(),
+                    value: 0x08,
+                }),
+                "set_color_preset",
+            ),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn monitor_status_discrete_fields_default_from_v1_json() {
+        let v1_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": false,
+            "supports_ddcci": true,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "scheduled"
+        });
+        let decoded: MonitorStatus = serde_json::from_value(v1_json).expect("decode v1 monitor");
+        assert_eq!(decoded.input_source, None);
+        assert_eq!(decoded.color_preset, None);
+    }
+
+    #[test]
     fn diagnostics_report_text_contains_per_monitor_probe_fields_and_log() {
         let report = DiagnosticsReport {
             monitors: vec![MonitorDiagnostics {
@@ -656,6 +953,17 @@ mod tests {
                 friendly_name: "Dell U2723QE".to_owned(),
                 connection_type: Some("HDMI".to_owned()),
                 capabilities_string: Some("vcp(10 16(0 255) 18(0 255) 1A(0 255))".to_owned()),
+                ddc_capabilities: Some(crate::color_backend::DdcCapabilities {
+                    contrast: Some(crate::color_backend::VcpRange::new(0, 100)),
+                    color_presets: vec![1, 3],
+                    input_sources: vec![0x11],
+                    vcp_codes: vec![0x10, 0x12],
+                    vcp_ranges: vec![crate::color_backend::ReportedVcpRange {
+                        code: 0x12,
+                        min: 0,
+                        max: 100,
+                    }],
+                }),
                 active_backend: ColorBackendKind::Gdi,
             }],
             operation_log: vec!["2026-12-09T00:00:00Z rescan".to_owned()],
@@ -668,6 +976,10 @@ mod tests {
             "HDMI",
             "GDI",
             "vcp(10 16(0 255) 18(0 255) 1A(0 255))",
+            "contrast 0-100",
+            "color presets [01 03]",
+            "inputs [11]",
+            "reported VCP codes [10 12]",
         ] {
             assert!(
                 text.contains(needle),

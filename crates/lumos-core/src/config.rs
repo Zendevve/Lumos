@@ -136,6 +136,94 @@ pub struct GeneralConfig {
     pub extended_gamma_acknowledged: bool,
     /// Show the transient OSD Toast after hotkey-driven state changes.
     pub show_hotkey_osd: bool,
+    /// Power signal used by Turn Off Displays (tray item / hotkey): the
+    /// software monitor-power broadcast, DDC/CI power (`0xE1`), or both.
+    /// Default software-only; the DDC path is capability-gated per monitor.
+    pub turn_off_displays_signal: TurnOffDisplaysSignal,
+}
+
+/// Which power signal(s) Turn Off Displays sends (#69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOffDisplaysSignal {
+    /// `SC_MONITORPOWER` broadcast only (the OS standby signal every panel obeys).
+    #[default]
+    Software,
+    /// DDC/CI VCP `0xE1` standby/off only, where the panel reports it.
+    Ddc,
+    /// Software broadcast plus DDC/CI power where capable.
+    Both,
+}
+
+impl TurnOffDisplaysSignal {
+    #[must_use]
+    pub const fn uses_software(self) -> bool {
+        matches!(self, Self::Software | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn uses_ddc(self) -> bool {
+        matches!(self, Self::Ddc | Self::Both)
+    }
+}
+
+/// Per-monitor facts the Turn Off Displays intent builder routes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOffMonitorFacts {
+    pub monitor_id: String,
+    /// Per-monitor `block_ddcci` config: DDC writes are suppressed for it.
+    pub block_ddcci: bool,
+    pub supports_ddcci: bool,
+    /// The panel's capabilities report DDC power (`0xE1`) support.
+    pub ddc_power_capable: bool,
+}
+
+/// Routing decision for one monitor under Turn Off Displays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOffMonitorIntent {
+    pub monitor_id: String,
+    /// Covered by the software monitor-power broadcast (only when the
+    /// setting itself requests the software signal).
+    pub send_software_signal: bool,
+    pub send_ddc_power_off: bool,
+}
+
+/// Routing decision for a whole Turn Off Displays invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOffDisplaysIntent {
+    /// Fire the single global software broadcast once.
+    pub send_software_signal: bool,
+    pub monitors: Vec<TurnOffMonitorIntent>,
+}
+
+/// Builds the Turn Off Displays routing intent for `signal` over `facts`.
+///
+/// The software broadcast fires ONLY when the setting asks for it
+/// (`Software`|`Both`) — never as a fallback in `Ddc`-only mode: a monitor
+/// the DDC path cannot reach simply does not power off. The DDC path
+/// attempts `0xE1` whenever the setting asks (`Ddc`|`Both`) and the
+/// monitor is not block-DDC, regardless of the cached
+/// `supports_ddcci`/`ddc_power_capable` facts (a cold caps cache must not
+/// leak a software signal or skip the attempt): the worker's fresh caps
+/// re-check decides, writing nothing when `0xE1` is truly absent.
+#[must_use]
+pub fn build_turn_off_intent(
+    signal: TurnOffDisplaysSignal,
+    facts: &[TurnOffMonitorFacts],
+) -> TurnOffDisplaysIntent {
+    let monitors: Vec<TurnOffMonitorIntent> = facts
+        .iter()
+        .map(|fact| TurnOffMonitorIntent {
+            monitor_id: fact.monitor_id.clone(),
+            send_software_signal: signal.uses_software(),
+            send_ddc_power_off: signal.uses_ddc() && !fact.block_ddcci,
+        })
+        .collect();
+    let send_software_signal = monitors.iter().any(|m| m.send_software_signal);
+    TurnOffDisplaysIntent {
+        send_software_signal,
+        monitors,
+    }
 }
 
 impl Default for GeneralConfig {
@@ -147,6 +235,7 @@ impl Default for GeneralConfig {
             gamma_watchdog_interval_secs: 5,
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
+            turn_off_displays_signal: TurnOffDisplaysSignal::default(),
         }
     }
 }
@@ -446,7 +535,44 @@ pub struct MonitorConfig {
     /// Block DDC/CI for this Monitor: no hardware brightness or RGB gain
     /// writes; brightness falls back to the software path.
     pub block_ddcci: bool,
+    /// User-added generic VCP features (#67): capability-reported,
+    /// non-denylisted codes shown as labelled sliders in Displays.
+    #[serde(default)]
+    pub generic_vcp_features: Vec<GenericVcpFeatureConfig>,
+    /// Per-monitor brightness VCP override (#67): replaces luminance
+    /// `0x10` for this Monitor's brightness reads/writes (including caps
+    /// normalization). `None` = `0x10` exactly as before.
+    #[serde(default)]
+    pub brightness_vcp: Option<u16>,
+    /// Saved DDC/CI contrast (`0x12`) percent (`None` = never edited; the
+    /// panel value is left untouched until the first edit, which seeds
+    /// from a live read where possible, else 50 — see
+    /// `config_intent::seeded_contrast_percent`).
+    #[serde(default)]
+    pub hardware_contrast_percent: Option<u8>,
+    /// Hardware-brightness output mapping (#68): linear range low endpoint
+    /// (input `0` maps here). Default `0` = identity.
+    pub hardware_brightness_range_low: u8,
+    /// Hardware-brightness output mapping (#68): linear range high endpoint
+    /// (input `100` maps here). Default `100` = identity.
+    pub hardware_brightness_range_high: u8,
+    /// Hardware-brightness calibration curve (#68): 2-5 strictly monotonic
+    /// input->output points; a configured curve wins over the range remap.
+    /// Empty = no curve.
+    pub hardware_brightness_curve: Vec<crate::mapping::CurvePoint>,
 }
+
+/// One user-added generic VCP feature (#67): a VCP `code` plus an optional
+/// user label (`""` shows the hex code in the UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct GenericVcpFeatureConfig {
+    pub code: u8,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Maximum length (in characters) of a generic VCP feature label (#67).
+pub const MAX_GENERIC_VCP_LABEL_CHARS: usize = 64;
 
 /// Maximum length (in characters) of a per-monitor user display-name override.
 pub const MAX_MONITOR_DISPLAY_NAME_CHARS: usize = 128;
@@ -470,6 +596,18 @@ impl MonitorConfig {
         }
         monitor_id.to_owned()
     }
+
+    /// The final hardware-brightness output mapping (#68) for this Monitor:
+    /// Calibration Offsets apply first (in the state machine), then this
+    /// mapping, then backend normalization.
+    #[must_use]
+    pub fn hw_output_mapping(&self) -> crate::mapping::HwBrightnessMapping {
+        crate::mapping::HwBrightnessMapping::new(
+            self.hardware_brightness_range_low,
+            self.hardware_brightness_range_high,
+            self.hardware_brightness_curve.clone(),
+        )
+    }
 }
 
 impl Default for MonitorConfig {
@@ -486,6 +624,12 @@ impl Default for MonitorConfig {
             hidden: false,
             skip_auto_apply: false,
             block_ddcci: false,
+            generic_vcp_features: Vec::new(),
+            brightness_vcp: None,
+            hardware_contrast_percent: None,
+            hardware_brightness_range_low: 0,
+            hardware_brightness_range_high: 100,
+            hardware_brightness_curve: Vec::new(),
         }
     }
 }
@@ -632,6 +776,8 @@ pub struct HotkeysConfig {
     /// Preset Profile activated by `activate_profile` (`""` = none; unknown
     /// names are a warned no-op at runtime, never a validation failure).
     pub activate_profile_name: String,
+    /// Momentary all-displays power-off binding (`""` = unbound, #69).
+    pub turn_off_displays: String,
 }
 
 impl Default for HotkeysConfig {
@@ -647,6 +793,7 @@ impl Default for HotkeysConfig {
             quick_profile_cycle: String::new(),
             activate_profile: String::new(),
             activate_profile_name: String::new(),
+            turn_off_displays: String::new(),
         }
     }
 }
@@ -971,11 +1118,31 @@ impl LumosConfig {
                 &format!("monitors.{id}.hardware_rgb_gain"),
                 mon.hardware_rgb_gain,
             )?;
+            if let Some(contrast) = mon.hardware_contrast_percent
+                && contrast > 100
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.hardware_contrast_percent ({contrast}) must be <= 100"
+                )));
+            }
             if mon.display_name.chars().count() > MAX_MONITOR_DISPLAY_NAME_CHARS
                 || mon.display_name.chars().any(|c| c.is_control())
             {
                 return Err(ConfigError::Validation(format!(
                     "monitors.{id}.display_name must be at most {MAX_MONITOR_DISPLAY_NAME_CHARS} characters with no control characters"
+                )));
+            }
+            validate_generic_vcp_features(id, &mon.generic_vcp_features)?;
+            if let Some(code) = mon.brightness_vcp
+                && !(1..=0xFF).contains(&code)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.brightness_vcp (0x{code:X}) must be a valid VCP code in 0x01..=0xFF"
+                )));
+            }
+            if let Err(detail) = mon.hw_output_mapping().validate() {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.hardware_brightness_mapping: {detail}"
                 )));
             }
         }
@@ -1010,6 +1177,37 @@ impl LumosConfig {
 
         Ok(())
     }
+}
+
+fn validate_generic_vcp_features(
+    monitor_id: &str,
+    features: &[GenericVcpFeatureConfig],
+) -> Result<(), ConfigError> {
+    let mut seen: Vec<u8> = Vec::with_capacity(features.len());
+    for feature in features {
+        if crate::color_backend::is_generic_vcp_denied(feature.code) {
+            return Err(ConfigError::Validation(format!(
+                "monitors.{monitor_id}.generic_vcp_features code 0x{:02X} has a dedicated surface and cannot be a generic feature",
+                feature.code
+            )));
+        }
+        if seen.contains(&feature.code) {
+            return Err(ConfigError::Validation(format!(
+                "monitors.{monitor_id}.generic_vcp_features contains duplicate code 0x{:02X}",
+                feature.code
+            )));
+        }
+        seen.push(feature.code);
+        if feature.label.chars().count() > MAX_GENERIC_VCP_LABEL_CHARS
+            || feature.label.chars().any(|c| c.is_control())
+        {
+            return Err(ConfigError::Validation(format!(
+                "monitors.{monitor_id}.generic_vcp_features label for 0x{:02X} must be at most {MAX_GENERIC_VCP_LABEL_CHARS} characters with no control characters",
+                feature.code
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_kelvin(field: &str, kelvin: u32) -> Result<(), ConfigError> {
@@ -1157,6 +1355,123 @@ brightness_down = "Ctrl+Alt+Left"
     }
 
     #[test]
+    fn turn_off_signal_defaults_to_software_only_for_default_and_legacy_toml() {
+        assert_eq!(
+            LumosConfig::default().general.turn_off_displays_signal,
+            TurnOffDisplaysSignal::Software
+        );
+        let legacy =
+            LumosConfig::from_toml_str("schema_version = 1\n[general]\nautostart = true\n")
+                .expect("legacy toml parses");
+        assert_eq!(
+            legacy.general.turn_off_displays_signal,
+            TurnOffDisplaysSignal::Software
+        );
+    }
+
+    #[test]
+    fn turn_off_signal_parses_each_variant_and_rejects_unknown_values() {
+        for (raw, expected) in [
+            ("software", TurnOffDisplaysSignal::Software),
+            ("ddc", TurnOffDisplaysSignal::Ddc),
+            ("both", TurnOffDisplaysSignal::Both),
+        ] {
+            let toml =
+                format!("schema_version = 1\n[general]\nturn_off_displays_signal = \"{raw}\"\n");
+            let cfg = LumosConfig::from_toml_str(&toml).expect("variant toml parses");
+            assert_eq!(cfg.general.turn_off_displays_signal, expected);
+        }
+        let bad = "schema_version = 1\n[general]\nturn_off_displays_signal = \"bogus\"\n";
+        assert!(LumosConfig::from_toml_str(bad).is_err());
+    }
+
+    fn turn_off_fact(
+        id: &str,
+        block: bool,
+        ddcci: bool,
+        power_capable: bool,
+    ) -> TurnOffMonitorFacts {
+        TurnOffMonitorFacts {
+            monitor_id: id.to_owned(),
+            block_ddcci: block,
+            supports_ddcci: ddcci,
+            ddc_power_capable: power_capable,
+        }
+    }
+
+    #[test]
+    fn turn_off_intent_software_only_never_sends_ddc() {
+        let intent = build_turn_off_intent(
+            TurnOffDisplaysSignal::Software,
+            &[turn_off_fact("M1", false, true, true)],
+        );
+        assert!(intent.send_software_signal);
+        assert_eq!(intent.monitors.len(), 1);
+        assert!(intent.monitors[0].send_software_signal);
+        assert!(!intent.monitors[0].send_ddc_power_off);
+    }
+
+    #[test]
+    fn turn_off_intent_ddc_only_never_leaks_software_and_attempts_regardless_of_cached_caps() {
+        let intent = build_turn_off_intent(
+            TurnOffDisplaysSignal::Ddc,
+            &[
+                turn_off_fact("CAPABLE", false, true, true),
+                turn_off_fact("INCAPABLE", false, true, false),
+                turn_off_fact("WMI_ONLY", false, false, true),
+                turn_off_fact("BLOCKED", true, true, true),
+            ],
+        );
+        // Ddc-only never fires the software broadcast, even for monitors
+        // the cached facts call incapable: they simply do not power off.
+        assert!(!intent.send_software_signal);
+        for mon in &intent.monitors {
+            assert!(
+                !mon.send_software_signal,
+                "{} must get no software signal",
+                mon.monitor_id
+            );
+        }
+        // Non-blocked monitors get a DDC attempt regardless of the cached
+        // supports/power-capable flags; the worker's fresh caps re-check
+        // decides and writes nothing when truly absent.
+        assert!(intent.monitors[0].send_ddc_power_off);
+        assert!(intent.monitors[1].send_ddc_power_off);
+        assert!(intent.monitors[2].send_ddc_power_off);
+        // Blocked monitors never get a DDC attempt.
+        assert!(!intent.monitors[3].send_ddc_power_off);
+    }
+
+    #[test]
+    fn turn_off_intent_block_ddc_monitors_get_software_signal_only_in_both_mode() {
+        let intent = build_turn_off_intent(
+            TurnOffDisplaysSignal::Both,
+            &[turn_off_fact("BLOCKED", true, true, true)],
+        );
+        assert!(intent.send_software_signal, "blocked falls back");
+        assert!(!intent.monitors[0].send_ddc_power_off);
+        assert!(intent.monitors[0].send_software_signal);
+        // Ddc-only + blocked: no attempt, no software leak.
+        let ddc_blocked = build_turn_off_intent(
+            TurnOffDisplaysSignal::Ddc,
+            &[turn_off_fact("BLOCKED", true, true, true)],
+        );
+        assert!(!ddc_blocked.send_software_signal);
+        assert!(!ddc_blocked.monitors[0].send_ddc_power_off);
+        assert!(!ddc_blocked.monitors[0].send_software_signal);
+        let both = build_turn_off_intent(
+            TurnOffDisplaysSignal::Both,
+            &[turn_off_fact("FREE", false, true, true)],
+        );
+        assert!(both.send_software_signal);
+        assert!(both.monitors[0].send_software_signal);
+        assert!(both.monitors[0].send_ddc_power_off);
+        let empty = build_turn_off_intent(TurnOffDisplaysSignal::Both, &[]);
+        assert!(!empty.send_software_signal);
+        assert!(empty.monitors.is_empty());
+    }
+
+    #[test]
     fn rejects_unsupported_schema_version_and_bad_values() {
         let future = "schema_version = 99\n";
         let err = LumosConfig::from_toml_str(future).unwrap_err();
@@ -1277,6 +1592,116 @@ friendly_name = "Desk"
     }
 
     #[test]
+    fn generic_vcp_and_brightness_vcp_config_fields_are_additive_and_validated() {
+        // Legacy TOML without the #67 fields parses with safe defaults.
+        let legacy = r#"
+schema_version = 1
+[monitors."MON_1"]
+friendly_name = "Desk"
+"#;
+        let cfg = LumosConfig::from_toml_str(legacy).expect("legacy TOML must parse");
+        let mon = &cfg.monitors["MON_1"];
+        assert!(mon.generic_vcp_features.is_empty());
+        assert_eq!(mon.brightness_vcp, None);
+        assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+
+        let feature = |code: u8, label: &str| GenericVcpFeatureConfig {
+            code,
+            label: label.to_owned(),
+        };
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                generic_vcp_features: vec![feature(0x62, "Volume")],
+                brightness_vcp: Some(0x12),
+                ..MonitorConfig::default()
+            },
+        );
+        cfg.validate().expect("valid generic + remap fields");
+
+        // Denylisted (dedicated-surface) codes are rejected.
+        for denied in crate::color_backend::GENERIC_VCP_DENYLIST {
+            cfg.monitors
+                .get_mut("MON_1")
+                .expect("inserted")
+                .generic_vcp_features = vec![feature(denied, "")];
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "denylisted {denied:#04X} must fail validation"
+            );
+        }
+        // Duplicates rejected.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features = vec![feature(0x62, "a"), feature(0x62, "b")];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        // Overlong / control-char labels rejected.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features =
+            vec![feature(0x62, &"x".repeat(MAX_GENERIC_VCP_LABEL_CHARS + 1))];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features = vec![feature(0x62, "bad\tlabel")];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        // Brightness override must be a valid VCP code.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .generic_vcp_features
+            .clear();
+        for invalid in [0u16, 0x100, 0xFFFF] {
+            cfg.monitors
+                .get_mut("MON_1")
+                .expect("inserted")
+                .brightness_vcp = Some(invalid);
+            assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        }
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .brightness_vcp = Some(0xFF);
+        cfg.validate().expect("0xFF override is valid");
+    }
+
+    #[test]
+    fn monitor_contrast_percent_defaults_none_validates_range_and_is_additive() {
+        assert_eq!(MonitorConfig::default().hardware_contrast_percent, None);
+        // Additive: persisted entries without the field deserialize to None.
+        let legacy: MonitorConfig = serde_json::from_str("{}").expect("legacy entry");
+        assert_eq!(legacy.hardware_contrast_percent, None);
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                hardware_contrast_percent: Some(101),
+                ..MonitorConfig::default()
+            },
+        );
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("hardware_contrast_percent"),
+            "unexpected validation error: {err}"
+        );
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_contrast_percent = Some(100);
+        assert!(cfg.validate().is_ok());
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_contrast_percent = Some(0);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
     fn effective_display_name_precedence_is_rename_then_friendly_then_id() {
         let renamed = MonitorConfig {
             display_name: "  Desk Left  ".to_owned(),
@@ -1300,6 +1725,60 @@ friendly_name = "Desk"
 
         let bare = MonitorConfig::default();
         assert_eq!(bare.effective_display_name("", "MON_1"), "MON_1");
+    }
+
+    #[test]
+    fn monitor_hw_mapping_fields_default_to_identity_and_validate() {
+        use crate::mapping::CurvePoint;
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                ..MonitorConfig::default()
+            },
+        );
+        // Additive defaults: identity range, empty curve, config validates.
+        let mon = cfg.monitors.get("MON_1").expect("inserted");
+        assert_eq!(mon.hardware_brightness_range_low, 0);
+        assert_eq!(mon.hardware_brightness_range_high, 100);
+        assert!(mon.hardware_brightness_curve.is_empty());
+        assert!(mon.hw_output_mapping().is_identity());
+        assert!(cfg.validate().is_ok());
+
+        // Inverted range rejects.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_brightness_range_low = 90;
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_brightness_range_high = 10;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+
+        // Valid range + valid curve validate; curve wins in the mapping.
+        {
+            let mon = cfg.monitors.get_mut("MON_1").expect("inserted");
+            mon.hardware_brightness_range_low = 20;
+            mon.hardware_brightness_range_high = 80;
+            mon.hardware_brightness_curve = vec![
+                CurvePoint::new(0, 0),
+                CurvePoint::new(50, 80),
+                CurvePoint::new(100, 100),
+            ];
+            assert_eq!(mon.hw_output_mapping().map_percent(50), 80);
+        }
+        assert!(cfg.validate().is_ok());
+        let mon = cfg.monitors.get_mut("MON_1").expect("inserted");
+
+        // Non-monotonic curve rejects.
+        mon.hardware_brightness_curve = vec![
+            CurvePoint::new(0, 0),
+            CurvePoint::new(50, 90),
+            CurvePoint::new(100, 40),
+        ];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
     }
 
     #[test]

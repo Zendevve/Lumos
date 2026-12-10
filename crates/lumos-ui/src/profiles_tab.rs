@@ -3080,9 +3080,16 @@ mod tests {
                 override_source: OverrideSource::Scheduled,
                 active_backend: ColorBackendKind::Gdi,
                 rgb_gain_capabilities: None,
+                ddc_capabilities: None,
+                hardware_contrast_percent: None,
+                input_source: None,
+                color_preset: None,
                 hidden: false,
                 connection_type: String::new(),
                 bounds: lumos_core::ipc::MonitorBounds::default(),
+                generic_vcp_features: Vec::new(),
+                generic_vcp_values: Vec::new(),
+                brightness_vcp: None,
             }],
             ..sample_status(OverrideSource::Scheduled)
         };

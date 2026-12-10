@@ -181,6 +181,7 @@ pub enum TrayAction {
     TogglePause,
     ReturnToAuto,
     ActivateProfile(String),
+    TurnOffDisplays,
     Exit,
 }
 
@@ -449,6 +450,7 @@ pub struct LumosTray {
     profile_items: RefCell<Vec<(String, CheckMenuItem)>>,
     toggle_pause: CheckMenuItem,
     return_to_auto: MenuItem,
+    turn_off_displays: MenuItem,
     exit_id: MenuId,
     last_open_ui: Cell<Option<Instant>>,
     last_open_dashboard: Cell<Option<Instant>>,
@@ -508,6 +510,8 @@ impl LumosTray {
             CheckMenuItem::with_id("lumos_toggle_pause", "Pause Lumos", true, false, None);
         let return_to_auto =
             MenuItem::with_id("lumos_return_to_auto", "Return to Auto", false, None);
+        let turn_off_displays =
+            MenuItem::with_id("lumos_turn_off_displays", "Turn Off Displays", true, None);
         let exit_item = MenuItem::with_id("lumos_exit", "Exit", true, None);
 
         let sep1 = PredefinedMenuItem::separator();
@@ -520,6 +524,7 @@ impl LumosTray {
         menu_items.push(&profiles_submenu);
         menu_items.push(&toggle_pause);
         menu_items.push(&return_to_auto);
+        menu_items.push(&turn_off_displays);
         menu_items.push(&sep2);
         menu_items.push(&exit_item);
         menu.append_items(&menu_items)
@@ -554,6 +559,7 @@ impl LumosTray {
             profile_items: RefCell::new(profile_items),
             toggle_pause,
             return_to_auto,
+            turn_off_displays,
             exit_id,
             last_open_ui: Cell::new(None),
             last_open_dashboard: Cell::new(None),
@@ -818,6 +824,8 @@ impl LumosTray {
                 actions.push(TrayAction::TogglePause);
             } else if id == self.return_to_auto.id() {
                 actions.push(TrayAction::ReturnToAuto);
+            } else if id == self.turn_off_displays.id() {
+                actions.push(TrayAction::TurnOffDisplays);
             } else if id == &self.exit_id {
                 actions.push(TrayAction::Exit);
             }
@@ -1162,6 +1170,15 @@ mod tests {
         tray.apply_state(&TrayStateUpdate::default());
         assert!(tray.profile_items.borrow().is_empty());
         assert!(!tray.profiles_submenu.is_enabled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_menu_includes_enabled_turn_off_displays_item() {
+        let tray = LumosTray::new(&TrayStateUpdate::default()).expect("create tray");
+        assert_eq!(tray.turn_off_displays.text(), "Turn Off Displays");
+        assert!(tray.turn_off_displays.is_enabled());
+        assert_eq!(tray.turn_off_displays.id().0, "lumos_turn_off_displays");
     }
 
     #[cfg(windows)]

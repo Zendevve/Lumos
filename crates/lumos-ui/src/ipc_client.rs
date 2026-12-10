@@ -13,9 +13,10 @@ use std::time::Duration;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
-    ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, IPC_PIPE_NAME, LumosCommand,
-    MonitorStatus, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
-    SetTimedProfileParams, UpdateConfigParams,
+    ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, GetColorPresetParams,
+    GetInputSourceParams, IPC_PIPE_NAME, LumosCommand, MonitorStatus, SetColorPresetParams,
+    SetGenericVcpParams, SetInputSourceParams, SetOverrideParams, SetPauseParams,
+    SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -54,6 +55,15 @@ pub enum UiCommand {
     GetDiagnostics,
     /// Ask the daemon to re-run its topology refresh and return a fresh report.
     Rescan,
+    /// Discrete panel verbs (#66): read/switch input (`0x60`) or read/write
+    /// colour preset (`0x14`). Replies carry no status payload, so
+    /// dispatch refreshes the snapshot afterwards.
+    GetInputSource(GetInputSourceParams),
+    SetInputSource(SetInputSourceParams),
+    GetColorPreset(GetColorPresetParams),
+    SetColorPreset(SetColorPresetParams),
+    /// Guarded generic VCP write (#67), sent on slider release.
+    SetGenericVcp(SetGenericVcpParams),
 }
 
 /// Events pushed from the background Named Pipe worker into GPUI's async task loop.
@@ -458,6 +468,52 @@ async fn dispatch_command(
             call_diagnostics_rpc(rpc_client, LumosCommand::GetDiagnostics, event_tx).await
         }
         UiCommand::Rescan => call_diagnostics_rpc(rpc_client, LumosCommand::Rescan, event_tx).await,
+        UiCommand::GetInputSource(params) => {
+            call_discrete_rpc(rpc_client, LumosCommand::GetInputSource(params), event_tx).await
+        }
+        UiCommand::SetInputSource(params) => {
+            call_discrete_rpc(rpc_client, LumosCommand::SetInputSource(params), event_tx).await
+        }
+        UiCommand::GetColorPreset(params) => {
+            call_discrete_rpc(rpc_client, LumosCommand::GetColorPreset(params), event_tx).await
+        }
+        UiCommand::SetColorPreset(params) => {
+            call_discrete_rpc(rpc_client, LumosCommand::SetColorPreset(params), event_tx).await
+        }
+        UiCommand::SetGenericVcp(params) => {
+            match call_rpc(rpc_client, LumosCommand::SetGenericVcp(params)).await {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    if err.starts_with("RPC error:") {
+                        let _ = event_tx.unbounded_send(UiBridgeEvent::RpcError(err));
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Discrete verbs (#66) reply with their own small payload, not a status:
+/// after a successful call, refresh the snapshot so published current
+/// values (`MonitorStatus.input_source`/`color_preset`) reach the UI.
+async fn call_discrete_rpc(
+    rpc_client: &mut PipeClient,
+    cmd: LumosCommand,
+    event_tx: &UnboundedSender<UiBridgeEvent>,
+) -> Result<(), String> {
+    match call_rpc(rpc_client, cmd).await {
+        Ok(_) => refresh_snapshot(rpc_client, event_tx).await,
+        Err(err) => {
+            if err.starts_with("RPC error:") {
+                let _ = event_tx.unbounded_send(UiBridgeEvent::RpcError(err));
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -656,9 +712,16 @@ mod tests {
                                     override_source: OverrideSource::Scheduled,
                                     active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                     rgb_gain_capabilities: None,
+                                    ddc_capabilities: None,
+                                    hardware_contrast_percent: None,
+                                    input_source: None,
+                                    color_preset: None,
                                     hidden: false,
                                     connection_type: String::new(),
                                     bounds: lumos_core::ipc::MonitorBounds::default(),
+                                    generic_vcp_features: Vec::new(),
+                                    generic_vcp_values: Vec::new(),
+                                    brightness_vcp: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -840,9 +903,16 @@ mod tests {
                                     override_source: OverrideSource::ManualInteractive,
                                     active_backend: lumos_core::ipc::ColorBackendKind::Gdi,
                                     rgb_gain_capabilities: None,
+                                    ddc_capabilities: None,
+                                    hardware_contrast_percent: None,
+                                    input_source: None,
+                                    color_preset: None,
                                     hidden: false,
                                     connection_type: String::new(),
                                     bounds: lumos_core::ipc::MonitorBounds::default(),
+                                    generic_vcp_features: Vec::new(),
+                                    generic_vcp_values: Vec::new(),
+                                    brightness_vcp: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())

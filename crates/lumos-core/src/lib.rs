@@ -14,6 +14,7 @@ pub mod config_intent;
 pub mod config_path;
 pub mod coordinates;
 pub mod ipc;
+pub mod mapping;
 pub mod osd;
 pub mod schedule;
 pub mod solar;

@@ -803,10 +803,17 @@ mod tests {
                 hardware_brightness: Some(80),
                 override_source: OverrideSource::Scheduled,
                 rgb_gain_capabilities: None,
+                ddc_capabilities: None,
+                hardware_contrast_percent: None,
+                input_source: None,
+                color_preset: None,
                 active_backend: ColorBackendKind::Gdi,
                 hidden: false,
                 connection_type: String::new(),
                 bounds: lumos_core::ipc::MonitorBounds::default(),
+                generic_vcp_features: Vec::new(),
+                generic_vcp_values: Vec::new(),
+                brightness_vcp: None,
             }],
         };
 

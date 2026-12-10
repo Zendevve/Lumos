@@ -9,9 +9,9 @@
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, HotkeysConfig, LumosConfig,
-    MonitorConfig, ProfileConfig, ScheduleConfig, ScheduleMode, canonical_builtin_profile_name,
-    clamp_brightness_offset, clamp_kelvin_offset,
+    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, GenericVcpFeatureConfig,
+    HotkeysConfig, LumosConfig, MonitorConfig, ProfileConfig, ScheduleConfig, ScheduleMode,
+    canonical_builtin_profile_name, clamp_brightness_offset, clamp_kelvin_offset,
 };
 use crate::state::{EEPROM_MIN_DELTA_PERCENT_FLOOR, EEPROM_MIN_INTERVAL_SECS_FLOOR};
 
@@ -347,6 +347,16 @@ pub fn build_gamma_watchdog_interval_patch(interval_secs: u64) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.turn_off_displays_signal`.
+#[must_use]
+pub fn build_turn_off_displays_signal_patch(signal: crate::config::TurnOffDisplaysSignal) -> Value {
+    json!({
+        "general": {
+            "turn_off_displays_signal": signal
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `ddcci.enabled`.
 #[must_use]
 pub fn build_ddcci_enabled_patch(enabled: bool) -> Value {
@@ -624,6 +634,35 @@ pub fn build_monitor_rgb_gain_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Clamps a saved contrast percent into `0..=100` (`None` stays `None`).
+#[must_use]
+pub fn clamp_contrast_percent(percent: Option<u8>) -> Option<u8> {
+    percent.map(|v| v.min(100))
+}
+
+/// First-edit contrast seed (#65): the saved percent wins, then a live
+/// panel read, else the neutral default `50`.
+#[must_use]
+pub fn seeded_contrast_percent(saved: Option<u8>, live_percent: Option<u8>) -> u8 {
+    clamp_contrast_percent(saved)
+        .or_else(|| clamp_contrast_percent(live_percent))
+        .unwrap_or(50)
+}
+
+/// Builds a patch setting a Monitor's saved DDC/CI contrast percent,
+/// clamped to `0..=100` (`None` clears the saved value).
+#[must_use]
+pub fn build_monitor_contrast_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    contrast_percent: Option<u8>,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_contrast_percent = clamp_contrast_percent(contrast_percent);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 /// Builds a patch toggling a Monitor's Sync with Master.
 #[must_use]
 pub fn build_monitor_sync_patch(
@@ -693,6 +732,109 @@ pub fn build_monitor_block_ddcci_patch(
 ) -> Value {
     let mut entry = monitor_config_base(config, monitor_id, friendly_name);
     entry.block_ddcci = block_ddcci;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Sanitizes a generic VCP feature list (#67) for intent patches: drops
+/// denylisted (dedicated-surface) codes and duplicates (first wins), trims
+/// labels, caps them at [`MAX_GENERIC_VCP_LABEL_CHARS`], and strips control
+/// characters so the result always passes config validation.
+#[must_use]
+pub fn sanitize_generic_vcp_features(
+    features: &[GenericVcpFeatureConfig],
+) -> Vec<GenericVcpFeatureConfig> {
+    let mut out: Vec<GenericVcpFeatureConfig> = Vec::with_capacity(features.len());
+    for feature in features {
+        if crate::color_backend::is_generic_vcp_denied(feature.code) {
+            continue;
+        }
+        if out.iter().any(|existing| existing.code == feature.code) {
+            continue;
+        }
+        let label: String = feature
+            .label
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(crate::config::MAX_GENERIC_VCP_LABEL_CHARS)
+            .collect();
+        out.push(GenericVcpFeatureConfig {
+            code: feature.code,
+            label,
+        });
+    }
+    out
+}
+
+/// Sanitizes a brightness VCP override (#67): only valid VCP codes
+/// (`0x01..=0xFF`) survive; anything else clears to `None` (luminance).
+#[must_use]
+pub fn sanitize_brightness_vcp(override_code: Option<u16>) -> Option<u16> {
+    match override_code {
+        Some(raw) if (1..=0xFF).contains(&raw) => Some(raw),
+        _ => None,
+    }
+}
+
+/// Builds a patch setting a Monitor's user-added generic VCP feature list,
+/// sanitized (see [`sanitize_generic_vcp_features`]).
+#[must_use]
+pub fn build_monitor_generic_vcp_features_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    features: &[GenericVcpFeatureConfig],
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.generic_vcp_features = sanitize_generic_vcp_features(features);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting (or clearing, with `None`) a Monitor's
+/// brightness VCP override, sanitized (see [`sanitize_brightness_vcp`]).
+#[must_use]
+pub fn build_monitor_brightness_vcp_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    brightness_vcp: Option<u16>,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.brightness_vcp = sanitize_brightness_vcp(brightness_vcp);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's hardware-brightness range remap
+/// (#68). The pair is clamped to `0..=100` and ordered (`low <= high`) so
+/// the builder never emits a config the daemon validation would reject.
+#[must_use]
+pub fn build_monitor_hw_range_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    range_low: u8,
+    range_high: u8,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    let low = range_low.min(100);
+    let high = range_high.min(100);
+    entry.hardware_brightness_range_low = low.min(high);
+    entry.hardware_brightness_range_high = low.max(high);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's hardware-brightness calibration
+/// curve (#68). Points are sanitized (clamped, sorted, strictly monotonic,
+/// at most 5); an empty result clears the curve back to the range remap.
+#[must_use]
+pub fn build_monitor_hw_curve_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    curve: &[crate::mapping::CurvePoint],
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_brightness_curve = crate::mapping::sanitize_curve_points(curve);
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
@@ -906,6 +1048,19 @@ mod tests {
     }
 
     #[test]
+    fn turn_off_displays_signal_patch_sets_general_field() {
+        use crate::config::TurnOffDisplaysSignal;
+        assert_eq!(
+            build_turn_off_displays_signal_patch(TurnOffDisplaysSignal::Ddc)["general"]["turn_off_displays_signal"],
+            "ddc"
+        );
+        assert_eq!(
+            build_turn_off_displays_signal_patch(TurnOffDisplaysSignal::Software)["general"]["turn_off_displays_signal"],
+            "software"
+        );
+    }
+
+    #[test]
     fn save_profile_rename_nulls_old_key_and_repoints_rules() {
         let mut cfg = LumosConfig::default();
         cfg.profiles.insert("warm".to_owned(), profile(2900));
@@ -987,6 +1142,36 @@ mod tests {
     }
 
     #[test]
+    fn monitor_contrast_patch_clamps_preserves_entry_and_seeds_first_edit() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                hardware_contrast_percent: Some(80),
+                ..MonitorConfig::default()
+            },
+        );
+
+        let patch = build_monitor_contrast_patch(&cfg, "M1", "Primary", Some(150));
+        assert_eq!(patch["monitors"]["M1"]["hardware_contrast_percent"], 100);
+        assert_eq!(patch["monitors"]["M1"]["sync_with_master"], false);
+
+        let clear = build_monitor_contrast_patch(&cfg, "M1", "Primary", None);
+        assert_eq!(
+            clear["monitors"]["M1"]["hardware_contrast_percent"],
+            Value::Null
+        );
+
+        // First-edit seeding: saved wins, then live read, else 50.
+        assert_eq!(seeded_contrast_percent(Some(80), Some(33)), 80);
+        assert_eq!(seeded_contrast_percent(None, Some(33)), 33);
+        assert_eq!(seeded_contrast_percent(None, None), 50);
+        assert_eq!(seeded_contrast_percent(Some(250), None), 100);
+    }
+
+    #[test]
     fn monitor_identity_patches_trim_rename_and_preserve_entry() {
         let mut cfg = LumosConfig::default();
         cfg.monitors.insert(
@@ -1011,6 +1196,98 @@ mod tests {
 
         let block = build_monitor_block_ddcci_patch(&cfg, "M1", "Primary", true);
         assert_eq!(block["monitors"]["M1"]["block_ddcci"], true);
+    }
+
+    #[test]
+    fn generic_vcp_and_brightness_vcp_intents_sanitize_and_preserve_entry() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+
+        let features = vec![
+            GenericVcpFeatureConfig {
+                code: 0x62,
+                label: "  Volume\t".to_owned(),
+            },
+            GenericVcpFeatureConfig {
+                code: 0x10,
+                label: "denylisted".to_owned(),
+            },
+            GenericVcpFeatureConfig {
+                code: 0x62,
+                label: "duplicate".to_owned(),
+            },
+            GenericVcpFeatureConfig {
+                code: 0x20,
+                label: "x".repeat(80),
+            },
+        ];
+        let patch = build_monitor_generic_vcp_features_patch(&cfg, "M1", "Primary", &features);
+        let saved: Vec<GenericVcpFeatureConfig> =
+            serde_json::from_value(patch["monitors"]["M1"]["generic_vcp_features"].clone())
+                .expect("patch features deserialize");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].code, 0x62);
+        assert_eq!(saved[0].label, "Volume");
+        assert_eq!(saved[1].code, 0x20);
+        assert_eq!(saved[1].label.chars().count(), 64);
+        assert_eq!(patch["monitors"]["M1"]["sync_with_master"], false);
+
+        let remap = build_monitor_brightness_vcp_patch(&cfg, "M1", "Primary", Some(0x12));
+        assert_eq!(remap["monitors"]["M1"]["brightness_vcp"], 0x12);
+        let cleared = build_monitor_brightness_vcp_patch(&cfg, "M1", "Primary", Some(0x100));
+        assert_eq!(cleared["monitors"]["M1"]["brightness_vcp"], Value::Null);
+        assert_eq!(sanitize_brightness_vcp(Some(0)), None);
+        assert_eq!(sanitize_brightness_vcp(Some(0xFF)), Some(0xFF));
+    }
+
+    #[test]
+    fn monitor_hw_mapping_patches_normalize_and_preserve_entry() {
+        use crate::mapping::CurvePoint;
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+
+        // Inverted/clamped range input normalizes to an ordered pair.
+        let range = build_monitor_hw_range_patch(&cfg, "M1", "Primary", 90, 10);
+        let entry = &range["monitors"]["M1"];
+        assert_eq!(entry["hardware_brightness_range_low"], 10);
+        assert_eq!(entry["hardware_brightness_range_high"], 90);
+        assert_eq!(entry["sync_with_master"], false);
+
+        // Curve patches sanitize: non-monotonic points drop out.
+        let curve_patch = build_monitor_hw_curve_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            &[
+                CurvePoint::new(0, 0),
+                CurvePoint::new(50, 90),
+                CurvePoint::new(100, 40),
+            ],
+        );
+        let curve_entry = &curve_patch["monitors"]["M1"];
+        assert_eq!(
+            curve_entry["hardware_brightness_curve"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(curve_entry["hardware_brightness_curve"][1]["input"], 50);
+        assert_eq!(curve_entry["sync_with_master"], false);
     }
 
     #[test]

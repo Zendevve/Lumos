@@ -35,10 +35,11 @@ pub enum HotkeySlot {
     ResetOffset,
     QuickProfileCycle,
     ActivateProfile,
+    TurnOffDisplays,
 }
 
 impl HotkeySlot {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
@@ -48,6 +49,7 @@ impl HotkeySlot {
         Self::ResetOffset,
         Self::QuickProfileCycle,
         Self::ActivateProfile,
+        Self::TurnOffDisplays,
     ];
 
     #[must_use]
@@ -62,6 +64,7 @@ impl HotkeySlot {
             Self::ResetOffset => "reset_offset",
             Self::QuickProfileCycle => "quick_profile_cycle",
             Self::ActivateProfile => "activate_profile",
+            Self::TurnOffDisplays => "turn_off_displays",
         }
     }
 
@@ -77,6 +80,7 @@ impl HotkeySlot {
             Self::ResetOffset => "Reset Offset",
             Self::QuickProfileCycle => "Quick Profile Cycle",
             Self::ActivateProfile => "Activate Profile",
+            Self::TurnOffDisplays => "Turn Off Displays",
         }
     }
 
@@ -94,6 +98,7 @@ impl HotkeySlot {
             }
             Self::QuickProfileCycle => "Step to the next Preset Profile (built-ins, then customs)",
             Self::ActivateProfile => "Activate the profile selected below in one keypress",
+            Self::TurnOffDisplays => "Power every display off momentarily (any input wakes them)",
         }
     }
 
@@ -109,6 +114,7 @@ impl HotkeySlot {
             Self::ResetOffset => cfg.reset_offset.as_str(),
             Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
             Self::ActivateProfile => cfg.activate_profile.as_str(),
+            Self::TurnOffDisplays => cfg.turn_off_displays.as_str(),
         }
     }
 
@@ -123,6 +129,7 @@ impl HotkeySlot {
             Self::ResetOffset => cfg.reset_offset = value,
             Self::QuickProfileCycle => cfg.quick_profile_cycle = value,
             Self::ActivateProfile => cfg.activate_profile = value,
+            Self::TurnOffDisplays => cfg.turn_off_displays = value,
         }
     }
 
@@ -1909,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn all_nine_slots_build_patches_and_update_config_cleanly() {
+    fn all_ten_slots_build_patches_and_update_config_cleanly() {
         let mut cfg = HotkeysConfig::default();
         let expected_keys = [
             "toggle_pause",
@@ -1921,8 +1928,9 @@ mod tests {
             "reset_offset",
             "quick_profile_cycle",
             "activate_profile",
+            "turn_off_displays",
         ];
-        assert_eq!(HotkeySlot::ALL.len(), 9);
+        assert_eq!(HotkeySlot::ALL.len(), 10);
 
         for (slot, key) in HotkeySlot::ALL.into_iter().zip(expected_keys) {
             assert_eq!(slot.config_key(), key);
@@ -2035,6 +2043,7 @@ mod tests {
                 friendly_name: "Dell U2723QE".to_owned(),
                 connection_type: Some("HDMI".to_owned()),
                 capabilities_string: Some("vcp(10 16(0 255))".to_owned()),
+                ddc_capabilities: None,
                 active_backend: ColorBackendKind::Gdi,
             }],
             operation_log: vec![

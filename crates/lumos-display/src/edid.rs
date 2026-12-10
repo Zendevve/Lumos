@@ -275,6 +275,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            ddc_capabilities: None,
         };
         let mut second = base.clone();
         second.device_name = r"\\.\DISPLAY2".to_string();

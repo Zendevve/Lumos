@@ -56,6 +56,9 @@ pub struct DaemonOptions {
     pub sync_autostart: bool,
     pub install_panic_hook: bool,
     pub utc_offset_fn: Arc<dyn Fn() -> i32 + Send + Sync>,
+    /// Software monitor-power broadcast override (#69); `None` uses the
+    /// production `SC_MONITORPOWER` broadcast. Tests inject a counter here.
+    pub monitor_power_off_signal: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for DaemonOptions {
@@ -72,6 +75,7 @@ impl Default for DaemonOptions {
             sync_autostart: true,
             install_panic_hook: true,
             utc_offset_fn: Arc::new(local_utc_offset_seconds),
+            monitor_power_off_signal: None,
         }
     }
 }
@@ -403,6 +407,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            ddc_capabilities: None,
         }]
     }
 
@@ -419,6 +424,7 @@ mod tests {
             sync_autostart: false,
             install_panic_hook: false,
             utc_offset_fn: Arc::new(|| 0),
+            monitor_power_off_signal: None,
         }
     }
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use clap::{ArgGroup, Subcommand, ValueEnum};
 use lumos_core::color_backend::{
-    ColorBackendFacts, RgbChannel, RgbGainPercent, select_color_backend,
+    ColorBackendFacts, DdcCapabilities, RgbChannel, RgbGainPercent, select_color_backend,
 };
 use lumos_core::config::{
     AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
@@ -17,9 +17,12 @@ use lumos_core::config::{
     normalize_executable_name,
 };
 use lumos_core::ipc::{
-    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, IPC_PIPE_NAME, LumosCommand,
-    MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode, RPC_INVALID_PARAMS, RpcError,
-    SetOverrideParams, SetPauseParams, SetTimedProfileParams, UpdateConfigParams,
+    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, GetColorPresetParams,
+    GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, GetInputSourceParams,
+    IPC_PIPE_NAME, LumosCommand, MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode,
+    RPC_INVALID_PARAMS, RpcError, SetColorPresetParams, SetContrastParams, SetDiscreteVcpResponse,
+    SetGenericVcpParams, SetInputSourceParams, SetOverrideParams, SetPauseParams,
+    SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -123,6 +126,18 @@ pub(crate) enum CliAction {
     },
     /// Gracefully shut down the running Lumos daemon.
     Shutdown {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read (`vcp <monitor> <code>`) or write (`vcp <monitor> <code> <percent>`) one generic VCP code on a monitor (#67).
+    Vcp {
+        /// Monitor ID (see `lumos cli monitors`).
+        monitor: String,
+        /// VCP code in hex (e.g. `0x62`).
+        code: String,
+        /// Percent `0..=100` of the panel-reported range; omit to read.
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        value: Option<u8>,
         #[arg(long)]
         json: bool,
     },
@@ -272,6 +287,49 @@ pub(crate) enum MonitorAction {
         #[arg(long)]
         json: bool,
     },
+    /// Read or set one Monitor's DDC/CI contrast (`0x12`) percent via the daemon.
+    Contrast {
+        #[command(subcommand)]
+        action: ContrastAction,
+    },
+    /// Get or set the panel input source (`0x60`). Without `--set`, reads and
+    /// lists the caps-valid values. `--set` accepts a decimal or `0x` hex
+    /// value, or a standard label (`hdmi-1`, `displayport-2`, `usb-c`).
+    Input {
+        monitor_id: String,
+        #[arg(long, value_name = "VALUE")]
+        set: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Get or set the panel colour-temperature preset (`0x14`, panel-internal
+    /// presets only; independent of Lumos Kelvin). Without `--set`, reads and
+    /// lists the caps-valid values. `--set` accepts a decimal or `0x` hex value.
+    Preset {
+        monitor_id: String,
+        #[arg(long, value_name = "VALUE")]
+        set: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ContrastAction {
+    /// Show the Monitor's live contrast percent (and saved value, when any).
+    Get {
+        monitor_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set (and save) the Monitor's contrast percent `0..=100`.
+    Set {
+        monitor_id: String,
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        percent: u8,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -294,6 +352,8 @@ pub(crate) enum HotkeyActionArg {
     QuickProfileCycle,
     #[value(name = "activate_profile", alias = "activate-profile")]
     ActivateProfile,
+    #[value(name = "turn_off_displays", alias = "turn-off-displays")]
+    TurnOffDisplays,
 }
 
 impl From<HotkeyActionArg> for HotkeyAction {
@@ -308,13 +368,14 @@ impl From<HotkeyActionArg> for HotkeyAction {
             HotkeyActionArg::ResetOffset => Self::ResetOffset,
             HotkeyActionArg::QuickProfileCycle => Self::QuickProfileCycle,
             HotkeyActionArg::ActivateProfile => Self::ActivateProfile,
+            HotkeyActionArg::TurnOffDisplays => Self::TurnOffDisplays,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HotkeyActionSub {
-    /// List all 9 Hotkey Binding slots and any active OS conflict/parse errors.
+    /// List all 10 Hotkey Binding slots and any active OS conflict/parse errors.
     List {
         #[arg(long)]
         json: bool,
@@ -373,6 +434,71 @@ pub(crate) fn resolve_ipc_pipe_name_from(env_val: Option<&OsStr>) -> String {
 
 /// Maps `profile <name> [--minutes <n>]` to its IPC command (#58): timed
 /// activation when minutes are given, plain apply otherwise.
+/// Maps `vcp <monitor> <code> [percent]` to its IPC command (#67):
+/// a value-less invocation reads live, a value writes guarded-interactive.
+fn vcp_command(monitor: &str, code: u8, value: Option<u8>) -> LumosCommand {
+    match value {
+        Some(percent) => LumosCommand::SetGenericVcp(SetGenericVcpParams {
+            monitor_id: monitor.to_owned(),
+            code,
+            percent,
+            interactive: true,
+        }),
+        None => LumosCommand::GetGenericVcp(GetGenericVcpParams {
+            monitor_id: monitor.to_owned(),
+            code,
+        }),
+    }
+}
+
+fn handle_cli_vcp(monitor: String, code_raw: String, value: Option<u8>, json: bool) -> ExitCode {
+    let Some(code) = lumos_core::color_backend::parse_vcp_code_hex(&code_raw) else {
+        return fail_cli_error(
+            format!("invalid VCP code '{code_raw}' (expected hex in 0x01..=0xFF, e.g. 0x62)"),
+            json,
+            ExitCode::from(2),
+        );
+    };
+    let code = code as u8;
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(session) => session,
+        Err(code) => return code,
+    };
+    let is_get = value.is_none();
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        vcp_command(&monitor, code, value),
+        json,
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    if is_get {
+        println!(
+            "{} VCP {}: raw {} ({}%, range {}..={})",
+            result["monitor_id"].as_str().unwrap_or(&monitor),
+            result["code_hex"].as_str().unwrap_or("0x??"),
+            result["raw"],
+            result["percent"],
+            result["min"],
+            result["max"],
+        );
+    } else {
+        println!(
+            "Queued VCP {} = {}% on {}",
+            result["code_hex"].as_str().unwrap_or("0x??"),
+            result["percent"],
+            result["monitor_id"].as_str().unwrap_or(&monitor),
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn profile_command(name: &str, minutes: Option<u32>) -> LumosCommand {
     match minutes {
         Some(m) => LumosCommand::SetTimedProfile(SetTimedProfileParams {
@@ -446,6 +572,12 @@ pub(crate) fn handle_cli(action: CliAction) -> ExitCode {
             json,
         } => run_status_cmd(profile_command(&name, minutes), json, false),
         CliAction::Shutdown { json } => run_status_cmd(LumosCommand::Shutdown, json, true),
+        CliAction::Vcp {
+            monitor,
+            code,
+            value,
+            json,
+        } => handle_cli_vcp(monitor, code, value, json),
     }
 }
 
@@ -584,6 +716,179 @@ pub(crate) fn parse_rgb_gain_percent(raw: &str) -> Result<[u8; 3], String> {
         out[idx] = v as u8;
     }
     Ok(out)
+}
+
+/// Parses a discrete VCP value (#66): `0x`-prefixed hex or decimal.
+pub(crate) fn parse_discrete_vcp_value(raw: &str) -> Result<u8, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("discrete VCP value cannot be empty".to_owned());
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u8::from_str_radix(hex, 16)
+            .map_err(|_| format!("discrete VCP value '{raw}' must be within 0..=255"));
+    }
+    trimmed
+        .parse::<u32>()
+        .ok()
+        .and_then(|v| u8::try_from(v).ok())
+        .ok_or_else(|| format!("discrete VCP value '{raw}' must be within 0..=255"))
+}
+
+/// Parses an input-source (`0x60`) value (#66): numeric forms via
+/// [`parse_discrete_vcp_value`], otherwise a standard label
+/// (`hdmi-1`, `displayport-2`, `usb-c`, ...).
+pub(crate) fn parse_input_source_value(raw: &str) -> Result<u8, String> {
+    if let Ok(value) = parse_discrete_vcp_value(raw) {
+        return Ok(value);
+    }
+    lumos_core::color_backend::input_source_from_label(raw).ok_or_else(|| {
+        format!(
+            "input source '{raw}' is not a value in 0..=255 or a standard label (hdmi-1, hdmi-2, displayport-1, displayport-2, usb-c)"
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscreteCliKind {
+    Input,
+    Preset,
+}
+
+impl DiscreteCliKind {
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Preset => "colour preset",
+        }
+    }
+
+    fn value_label(self, value: u8) -> String {
+        match self {
+            Self::Input => lumos_core::color_backend::input_source_label(value),
+            Self::Preset => lumos_core::color_backend::color_preset_label(value),
+        }
+    }
+}
+
+/// Handles `monitor input|preset <id> [--set VALUE]` (#66) over the daemon
+/// IPC: a guarded one-shot panel verb, never a config patch.
+fn handle_cli_discrete(
+    kind: DiscreteCliKind,
+    monitor_id: &str,
+    set: Option<String>,
+    json: bool,
+) -> ExitCode {
+    let trimmed_id = monitor_id.trim();
+    if trimmed_id.is_empty() {
+        return fail_cli_error("Monitor ID cannot be empty.", json, ExitCode::from(2));
+    }
+    let set_value = match (&kind, &set) {
+        (DiscreteCliKind::Input, Some(raw)) => match parse_input_source_value(raw) {
+            Ok(v) => Some(v),
+            Err(msg) => return fail_cli_error(msg, json, ExitCode::from(2)),
+        },
+        (DiscreteCliKind::Preset, Some(raw)) => match parse_discrete_vcp_value(raw) {
+            Ok(v) => Some(v),
+            Err(msg) => return fail_cli_error(msg, json, ExitCode::from(2)),
+        },
+        _ => None,
+    };
+
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match set_value {
+        None => {
+            let command = match kind {
+                DiscreteCliKind::Input => LumosCommand::GetInputSource(GetInputSourceParams {
+                    monitor_id: trimmed_id.to_owned(),
+                }),
+                DiscreteCliKind::Preset => LumosCommand::GetColorPreset(GetColorPresetParams {
+                    monitor_id: trimmed_id.to_owned(),
+                }),
+            };
+            let payload = match session_call(&mut session, &pipe_name, command, json) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            let response: GetDiscreteVcpResponse = match serde_json::from_value(payload) {
+                Ok(r) => r,
+                Err(err) => {
+                    return fail_cli_error(
+                        format!("Failed to parse daemon response: {err}"),
+                        json,
+                        ExitCode::FAILURE,
+                    );
+                }
+            };
+            if json {
+                return print_json_pretty(&response);
+            }
+            let valid = if response.valid_values.is_empty() {
+                "no valid values reported (set unavailable)".to_owned()
+            } else {
+                let listed: Vec<String> = response
+                    .valid_values
+                    .iter()
+                    .map(|v| format!("{} (0x{v:02X})", kind.value_label(*v)))
+                    .collect();
+                format!("valid: {}", listed.join(", "))
+            };
+            println!(
+                "Monitor {} {}: {} (0x{:02X}); {}",
+                response.monitor_id,
+                kind.noun(),
+                response.label,
+                response.value,
+                valid
+            );
+            ExitCode::SUCCESS
+        }
+        Some(value) => {
+            let command = match kind {
+                DiscreteCliKind::Input => LumosCommand::SetInputSource(SetInputSourceParams {
+                    monitor_id: trimmed_id.to_owned(),
+                    value,
+                }),
+                DiscreteCliKind::Preset => LumosCommand::SetColorPreset(SetColorPresetParams {
+                    monitor_id: trimmed_id.to_owned(),
+                    value,
+                }),
+            };
+            let payload = match session_call(&mut session, &pipe_name, command, json) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            let response: SetDiscreteVcpResponse = match serde_json::from_value(payload) {
+                Ok(r) => r,
+                Err(err) => {
+                    return fail_cli_error(
+                        format!("Failed to parse daemon response: {err}"),
+                        json,
+                        ExitCode::FAILURE,
+                    );
+                }
+            };
+            if json {
+                return print_json_pretty(&response);
+            }
+            println!(
+                "Monitor {} {} set to {} (0x{:02X}): {}",
+                response.monitor_id,
+                kind.noun(),
+                response.label,
+                response.value,
+                response.status
+            );
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1407,6 +1712,17 @@ struct MergedMonitorView {
     skip_auto_apply: bool,
     block_ddcci: bool,
     connection_type: String,
+    /// Parsed DDC/CI capabilities (#63) when a probe has landed.
+    ddc_capabilities: Option<DdcCapabilities>,
+    /// Saved DDC contrast percent from config (`None` = never edited, #65).
+    hardware_contrast_percent: Option<u8>,
+    /// Last known live/applied contrast percent from daemon status (#65).
+    live_contrast_percent: Option<u8>,
+    /// Last-known current input source (`0x60`, #66); `None` until a
+    /// discrete read/write through Lumos succeeded.
+    input_source: Option<u8>,
+    /// Last-known current colour preset (`0x14`, #66).
+    color_preset: Option<u8>,
 }
 
 /// Builds the daemon-backed merged monitor view: live status merged with
@@ -1441,6 +1757,11 @@ fn build_merged_monitor_view(mon: &MonitorStatus, cfg: &LumosConfig) -> MergedMo
         skip_auto_apply: mc.skip_auto_apply,
         block_ddcci: mc.block_ddcci,
         connection_type: mon.connection_type.clone(),
+        ddc_capabilities: mon.ddc_capabilities.clone(),
+        hardware_contrast_percent: mc.hardware_contrast_percent,
+        live_contrast_percent: mon.hardware_contrast_percent,
+        input_source: mon.input_source,
+        color_preset: mon.color_preset,
     }
 }
 
@@ -1468,6 +1789,10 @@ fn backend_direct_merged_view(
         hardware_brightness,
         override_source: OverrideSource::Scheduled,
         rgb_gain_capabilities: None,
+        ddc_capabilities: info.ddc_capabilities.clone(),
+        hardware_contrast_percent: None,
+        input_source: None,
+        color_preset: None,
         active_backend: ColorBackendKind::None,
         hidden: false,
         connection_type: connection_type.unwrap_or_default(),
@@ -1477,6 +1802,13 @@ fn backend_direct_merged_view(
             right: info.bounds.right,
             bottom: info.bounds.bottom,
         },
+        generic_vcp_features: cfg
+            .monitors
+            .get(&info.id.0)
+            .map(|c| c.generic_vcp_features.clone())
+            .unwrap_or_default(),
+        generic_vcp_values: Vec::new(),
+        brightness_vcp: cfg.monitors.get(&info.id.0).and_then(|c| c.brightness_vcp),
     };
     build_merged_monitor_view(&synthetic, cfg)
 }
@@ -1835,6 +2167,124 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             if let Some(h) = hint {
                 println!("Hint: {h}");
             }
+            ExitCode::SUCCESS
+        }
+        MonitorAction::Contrast { action } => handle_cli_monitor_contrast(action),
+        MonitorAction::Input {
+            monitor_id,
+            set,
+            json,
+        } => handle_cli_discrete(DiscreteCliKind::Input, &monitor_id, set, json),
+        MonitorAction::Preset {
+            monitor_id,
+            set,
+            json,
+        } => handle_cli_discrete(DiscreteCliKind::Preset, &monitor_id, set, json),
+    }
+}
+
+fn handle_cli_monitor_contrast(action: ContrastAction) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    match action {
+        ContrastAction::Get { monitor_id, json } => {
+            let trimmed_id = monitor_id.trim();
+            if trimmed_id.is_empty() {
+                return fail_cli_error("Monitor ID cannot be empty.", json, ExitCode::from(2));
+            }
+            let mut session = match connect_session(&pipe_name) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let result = match session_call(
+                &mut session,
+                &pipe_name,
+                LumosCommand::GetContrast(GetContrastParams {
+                    monitor_id: trimmed_id.to_owned(),
+                }),
+                json,
+            ) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if json {
+                return print_json_pretty(&result);
+            }
+            let block_ddcci = result
+                .get("block_ddcci")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let supported = result
+                .get("supported")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let percent = result.get("percent").and_then(Value::as_u64);
+            let saved = result.get("saved_percent").and_then(Value::as_u64);
+            let range_note = result
+                .get("range")
+                .and_then(|r| {
+                    Some(format!(
+                        " (raw range {}..{})",
+                        r.get("min")?.as_u64()?,
+                        r.get("max")?.as_u64()?
+                    ))
+                })
+                .unwrap_or_default();
+            let saved_note = match (saved, percent) {
+                (Some(s), Some(p)) if s != p => format!(" (saved {s}%)"),
+                _ => String::new(),
+            };
+            if block_ddcci {
+                println!(
+                    "Contrast for '{trimmed_id}': unavailable (DDC/CI blocked for this monitor)."
+                );
+            } else if !supported {
+                println!(
+                    "Contrast for '{trimmed_id}': unsupported (panel does not report contrast 0x12)."
+                );
+            } else {
+                match percent {
+                    Some(p) => {
+                        println!("Contrast for '{trimmed_id}': {p}%{saved_note}{range_note}")
+                    }
+                    None => println!(
+                        "Contrast for '{trimmed_id}': unknown (live read unavailable){saved_note}{range_note}"
+                    ),
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ContrastAction::Set {
+            monitor_id,
+            percent,
+            json,
+        } => {
+            let trimmed_id = monitor_id.trim();
+            if trimmed_id.is_empty() {
+                return fail_cli_error("Monitor ID cannot be empty.", json, ExitCode::from(2));
+            }
+            let mut session = match connect_session(&pipe_name) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let result = match session_call(
+                &mut session,
+                &pipe_name,
+                LumosCommand::SetContrast(SetContrastParams {
+                    monitor_id: trimmed_id.to_owned(),
+                    percent: percent.min(100),
+                }),
+                json,
+            ) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if json {
+                return print_json_pretty(&result);
+            }
+            println!(
+                "Set contrast for '{trimmed_id}' to {}% (saved; queued on panel).",
+                percent.min(100)
+            );
             ExitCode::SUCCESS
         }
     }
@@ -2421,6 +2871,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vcp_command_maps_value_to_guarded_set_and_none_to_get() {
+        assert_eq!(
+            vcp_command("MON_1", 0x62, Some(40)),
+            LumosCommand::SetGenericVcp(SetGenericVcpParams {
+                monitor_id: "MON_1".to_string(),
+                code: 0x62,
+                percent: 40,
+                interactive: true,
+            })
+        );
+        assert_eq!(
+            vcp_command("MON_1", 0x62, None),
+            LumosCommand::GetGenericVcp(GetGenericVcpParams {
+                monitor_id: "MON_1".to_string(),
+                code: 0x62,
+            })
+        );
+    }
+
+    #[test]
     fn profile_command_maps_minutes_to_timed_and_none_to_apply() {
         assert_eq!(
             profile_command("movie", Some(150)),
@@ -2437,6 +2907,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn discrete_value_parsing_accepts_decimal_hex_and_input_labels() {
+        assert_eq!(parse_discrete_vcp_value("17"), Ok(17));
+        assert_eq!(parse_discrete_vcp_value("0x11"), Ok(0x11));
+        assert_eq!(parse_discrete_vcp_value("0Xff"), Ok(255));
+        assert!(parse_discrete_vcp_value("256").is_err());
+        assert!(parse_discrete_vcp_value("0x100").is_err());
+        assert!(parse_discrete_vcp_value("").is_err());
+        assert!(parse_discrete_vcp_value("-1").is_err());
+
+        assert_eq!(parse_input_source_value("0x12"), Ok(0x12));
+        assert_eq!(parse_input_source_value("18"), Ok(18));
+        assert_eq!(parse_input_source_value("hdmi-2"), Ok(0x12));
+        assert_eq!(parse_input_source_value("DisplayPort 1"), Ok(0x0F));
+        assert_eq!(parse_input_source_value("usb-c"), Ok(0x1B));
+        assert!(parse_input_source_value("scart").is_err());
+    }
+
+    #[test]
+    fn hotkey_cli_surface_has_no_input_or_preset_action() {
+        // #66 input switching is deliberately NOT a hotkey action: the
+        // CLI hotkey binder must offer no input/preset slot.
+        for variant in HotkeyActionArg::value_variants() {
+            let possible = variant
+                .to_possible_value()
+                .expect("every hotkey variant has a clap possible value");
+            let name = possible.get_name();
+            assert!(
+                !name.contains("input") && !name.contains("preset"),
+                "hotkey surface must not offer input/preset action, got {name}"
+            );
+        }
+    }
+
     fn plan_test_monitor(hdr_active: bool) -> MonitorStatus {
         MonitorStatus {
             id: "HDR_1".to_string(),
@@ -2451,10 +2955,17 @@ mod tests {
             hardware_brightness: None,
             override_source: OverrideSource::Scheduled,
             rgb_gain_capabilities: None,
+            ddc_capabilities: None,
+            hardware_contrast_percent: None,
+            input_source: None,
+            color_preset: None,
             active_backend: ColorBackendKind::Mhc2,
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),
+            generic_vcp_features: Vec::new(),
+            generic_vcp_values: Vec::new(),
+            brightness_vcp: None,
         }
     }
 
@@ -2591,6 +3102,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            ddc_capabilities: None,
         };
         let mut cfg = LumosConfig::default();
         cfg.monitors.insert(

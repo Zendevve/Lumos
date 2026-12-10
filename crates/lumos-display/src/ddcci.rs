@@ -17,13 +17,44 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 
 use crate::DisplayError;
-use crate::RgbGainCapabilities;
 use crate::guard::{percent_to_raw_brightness, raw_brightness_to_percent};
 use crate::topology::enumerate_hmonitors;
+use crate::{DdcCapabilities, ReportedVcpRange, RgbGainCapabilities, VcpRange};
 
 const VCP_CODE_LUMINANCE: u8 = 0x10;
 /// Hardware RGB Gain VCP codes (MCCS): R / G / B gain.
 const VCP_CODES_RGB_GAIN: [u8; 3] = [0x16, 0x18, 0x1A];
+/// DDC/CI power standby/off VCP code (#69).
+pub const VCP_CODE_POWER_OFF: u8 = 0xE1;
+/// Value written to [`VCP_CODE_POWER_OFF`] for standby/off.
+const VCP_POWER_OFF_VALUE: u32 = 1;
+
+/// Returns `true` when the MCCS capabilities string's `vcp(...)` section
+/// reports `code` (bare or with a following range/value group).
+#[must_use]
+pub fn capabilities_report_vcp_code(caps: &str, code: u8) -> bool {
+    let Some(inner) = extract_vcp_section(caps) else {
+        return false;
+    };
+    parse_vcp_entries(&inner).iter().any(|(c, _)| *c == code)
+}
+
+/// Contrast VCP code (MCCS): range-style, normalized against its range.
+const VCP_CODE_CONTRAST: u8 = 0x12;
+/// Colour-temperature preset VCP code (MCCS): the parenthesised group is
+/// a list of valid discrete values, not a `(min max)` range.
+const VCP_CODE_COLOR_PRESET: u8 = 0x14;
+/// Input-source VCP code (MCCS): the parenthesised group is a list of
+/// valid discrete values, not a `(min max)` range.
+const VCP_CODE_INPUT_SOURCE: u8 = 0x60;
+
+/// One parsed `vcp(...)` entry: a code plus every numeric token of its
+/// optional parenthesised group (empty for a bare code). Interpretation
+/// of the group (range vs value list) is the caller's branch.
+struct ParsedVcpEntry {
+    code: u8,
+    group: Vec<u16>,
+}
 
 /// Parses Hardware RGB Gain presence + raw maximum per channel from an
 /// MCCS capabilities string's `vcp(...)` section. Codes without an explicit
@@ -40,6 +71,88 @@ pub fn parse_rgb_gain_capabilities(caps: &str) -> RgbGainCapabilities {
             0x18 => out.g = Some(max),
             0x1A => out.b = Some(max),
             _ => {}
+        }
+    }
+    out
+}
+
+/// Parses the expanded DDC/CI capability facts from an MCCS capabilities
+/// string's `vcp(...)` section (#63): contrast (`0x12`) presence + range,
+/// colour-preset (`0x14`) and input-source (`0x60`) valid values, and the
+/// generic list of every reported VCP code with its range.
+///
+/// Parser branch: `0x14`/`0x60` groups are value lists; every other code
+/// is range-style, where `(min max)` is taken from the first two group
+/// values only when the group is well-formed (`min <= max`). Bare, short,
+/// or reversed groups degrade to presence WITHOUT a range (`None` in
+/// `contrast`/`vcp_ranges`, code still in `vcp_codes`) — a range is never
+/// invented. Duplicate codes keep the last entry (including its
+/// presence-only shape); value lists dedupe in first-seen order. Absent
+/// or malformed sections yield [`DdcCapabilities::default()`].
+#[must_use]
+pub fn parse_ddc_capabilities(caps: &str) -> DdcCapabilities {
+    let mut out = DdcCapabilities::default();
+    let Some(inner) = extract_vcp_section(caps) else {
+        return out;
+    };
+    let mut ranges: std::collections::BTreeMap<u8, VcpRange> = std::collections::BTreeMap::new();
+    for entry in parse_vcp_entries_full(&inner) {
+        if !out.vcp_codes.contains(&entry.code) {
+            out.vcp_codes.push(entry.code);
+        }
+        match entry.code {
+            VCP_CODE_COLOR_PRESET => out.color_presets = value_list(&entry.group),
+            VCP_CODE_INPUT_SOURCE => out.input_sources = value_list(&entry.group),
+            _ => match range_of(&entry.group) {
+                Some(range) => {
+                    if entry.code == VCP_CODE_CONTRAST {
+                        out.contrast = Some(range);
+                    }
+                    ranges.insert(entry.code, range);
+                }
+                None => {
+                    ranges.remove(&entry.code);
+                    if entry.code == VCP_CODE_CONTRAST {
+                        out.contrast = None;
+                    }
+                }
+            },
+        }
+    }
+    out.vcp_codes.sort_unstable();
+    out.vcp_ranges = ranges
+        .into_iter()
+        .map(|(code, range)| ReportedVcpRange {
+            code,
+            min: range.min,
+            max: range.max,
+        })
+        .collect();
+    out
+}
+
+/// Range interpretation of a range-style group: the first two values are
+/// `(min max)` when well-formed (`min <= max`). Bare, single-value, or
+/// reversed groups yield `None` (presence without a range) — never an
+/// invented `(0, 100)` and never a normalized reversed pair.
+fn range_of(group: &[u16]) -> Option<VcpRange> {
+    match group {
+        [min, max, ..] if min <= max => Some(VcpRange::new(*min, *max)),
+        _ => None,
+    }
+}
+
+/// Value-list interpretation: group values that fit in a `u8`,
+/// deduplicated in first-seen order.
+fn value_list(group: &[u16]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &raw in group {
+        if raw > u16::from(u8::MAX) {
+            continue;
+        }
+        let value = raw as u8;
+        if !out.contains(&value) {
+            out.push(value);
         }
     }
     out
@@ -69,6 +182,20 @@ fn extract_vcp_section(caps: &str) -> Option<String> {
 /// Parses `(code, max)` pairs from the inside of a `vcp(...)` section.
 /// Codes are two hex digits; an optional `(min max)` group follows.
 fn parse_vcp_entries(inner: &str) -> Vec<(u8, u16)> {
+    parse_vcp_entries_full(inner)
+        .into_iter()
+        .map(|entry| {
+            let max = entry.group.get(1).copied().unwrap_or(100);
+            (entry.code, max)
+        })
+        .collect()
+}
+
+/// Parses every `vcp(...)` entry with its full parenthesised group.
+/// Codes are two hex digits; the optional group (hexadecimal values per
+/// MCCS) is kept whole so callers can branch range-style codes
+/// (`(min max)`) from value-list codes (`0x14`/`0x60`).
+fn parse_vcp_entries_full(inner: &str) -> Vec<ParsedVcpEntry> {
     let bytes = inner.as_bytes();
     let mut entries = Vec::new();
     let mut i = 0usize;
@@ -92,29 +219,26 @@ fn parse_vcp_entries(inner: &str) -> Vec<(u8, u16)> {
             continue;
         };
         i += 2;
-        // Optional "(min max)" range group (hexadecimal values per MCCS).
+        // Optional "(...)" group (hexadecimal values per MCCS).
         let mut j = i;
         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
-        let mut max: u16 = 100;
+        let mut group: Vec<u16> = Vec::new();
         if j < bytes.len() && bytes[j] == b'(' {
             if let Some(close) = inner[j..].find(')') {
                 let range = &inner[j + 1..j + close];
-                // MCCS capability-string range values are hexadecimal.
-                let nums: Vec<u32> = range
+                group = range
                     .split_whitespace()
                     .filter_map(|tok| u32::from_str_radix(tok, 16).ok())
+                    .map(|v| v.min(u32::from(u16::MAX)) as u16)
                     .collect();
-                if let Some(&mx) = nums.get(1) {
-                    max = mx.min(u32::from(u16::MAX)) as u16;
-                }
                 i = j + close + 1;
             } else {
                 i = j + 1;
             }
         }
-        entries.push((code, max));
+        entries.push(ParsedVcpEntry { code, group });
     }
     entries
 }
@@ -191,12 +315,31 @@ enum DdcWorkerMsg {
     ReadBrightness {
         device_name: String,
         target_index: usize,
+        /// Brightness VCP code (#67 remap; `0x10` = legacy path).
+        code: u8,
+        /// Caps-reported `(min, max)` hint for `code` when known (#67).
+        range: Option<(u16, u16)>,
         reply: SyncSender<Result<u8, DisplayError>>,
     },
     SetBrightness {
         device_name: String,
         target_index: usize,
         percent: u8,
+        code: u8,
+        range: Option<(u16, u16)>,
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
+    ReadGenericVcp {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        reply: SyncSender<Result<u16, DisplayError>>,
+    },
+    SetGenericVcp {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        raw: u32,
         reply: SyncSender<Result<(), DisplayError>>,
     },
     ReadCapabilities {
@@ -208,6 +351,35 @@ enum DdcWorkerMsg {
         device_name: String,
         target_index: usize,
         raw_values: [Option<u16>; 3],
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
+    SetPowerOff {
+        device_name: String,
+        target_index: usize,
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
+    ReadContrast {
+        device_name: String,
+        target_index: usize,
+        reply: SyncSender<Result<u16, DisplayError>>,
+    },
+    SetContrast {
+        device_name: String,
+        target_index: usize,
+        raw_value: u16,
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
+    ReadVcpFeature {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        reply: SyncSender<Result<u32, DisplayError>>,
+    },
+    SetVcpFeature {
+        device_name: String,
+        target_index: usize,
+        code: u8,
+        value: u8,
         reply: SyncSender<Result<(), DisplayError>>,
     },
     Shutdown,
@@ -266,9 +438,57 @@ impl DdcCiWorker {
         device_name: &str,
         target_index: usize,
     ) -> Result<u8, DisplayError> {
+        self.read_brightness_with_code(device_name, target_index, VCP_CODE_LUMINANCE, None)
+    }
+
+    /// Reads brightness percent from VCP `code` (#67 remap): `0x10` keeps
+    /// the legacy high-level-first path byte-identical; any other code
+    /// reads raw VCP normalized against `range` (or the reply maximum).
+    pub fn read_brightness_with_code(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+        range: Option<(u16, u16)>,
+    ) -> Result<u8, DisplayError> {
         self.call_worker(|reply| DdcWorkerMsg::ReadBrightness {
             device_name: device_name.to_string(),
             target_index,
+            code,
+            range,
+            reply,
+        })?
+    }
+
+    /// Reads the raw current value of generic VCP `code` (#67).
+    pub fn read_generic_vcp(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+    ) -> Result<u16, DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::ReadGenericVcp {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            reply,
+        })?
+    }
+
+    /// Writes raw `raw` to generic VCP `code` (#67). Callers must
+    /// capability/denylist-gate and guard before queueing.
+    pub fn set_generic_vcp(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+        raw: u32,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetGenericVcp {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            raw,
             reply,
         })?
     }
@@ -299,16 +519,109 @@ impl DdcCiWorker {
         })?
     }
 
+    /// Writes VCP `0xE1` standby/off on the DDC worker thread (#69). Callers
+    /// must capability-gate (`capabilities_report_vcp_code`) before queueing.
+    pub fn set_power_off(
+        &self,
+        device_name: &str,
+        target_index: usize,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetPowerOff {
+            device_name: device_name.to_string(),
+            target_index,
+            reply,
+        })?
+    }
+
+    /// Reads the raw current value of VCP `0x12` (contrast) on the worker (#65).
+    pub fn read_contrast(
+        &self,
+        device_name: &str,
+        target_index: usize,
+    ) -> Result<u16, DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::ReadContrast {
+            device_name: device_name.to_string(),
+            target_index,
+            reply,
+        })?
+    }
+
+    /// Reads one raw VCP feature value on the DDC worker thread (#66).
+    /// Callers must capability-gate (`reports_code`) before queueing.
+    pub fn read_vcp_feature(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+    ) -> Result<u32, DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::ReadVcpFeature {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            reply,
+        })?
+    }
+
+    /// Writes a raw value to VCP `0x12` (contrast) on the worker (#65).
+    /// Callers normalize percent against the reported caps range first.
+    pub fn set_contrast(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        raw_value: u16,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetContrast {
+            device_name: device_name.to_string(),
+            target_index,
+            raw_value,
+            reply,
+        })?
+    }
+
+    /// Writes one discrete VCP feature value on the DDC worker thread
+    /// (#66). Callers must capability- and value-gate before queueing.
+    pub fn set_vcp_feature(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        code: u8,
+        value: u8,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetVcpFeature {
+            device_name: device_name.to_string(),
+            target_index,
+            code,
+            value,
+            reply,
+        })?
+    }
+
     pub fn set_brightness(
         &self,
         device_name: &str,
         target_index: usize,
         percent: u8,
     ) -> Result<(), DisplayError> {
+        self.set_brightness_with_code(device_name, target_index, percent, VCP_CODE_LUMINANCE, None)
+    }
+
+    /// Writes brightness percent to VCP `code` (#67 remap): `0x10` keeps
+    /// the legacy path byte-identical; other codes write raw VCP
+    /// normalized against `range` (or a live-read maximum).
+    pub fn set_brightness_with_code(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        percent: u8,
+        code: u8,
+        range: Option<(u16, u16)>,
+    ) -> Result<(), DisplayError> {
         self.call_worker(|reply| DdcWorkerMsg::SetBrightness {
             device_name: device_name.to_string(),
             target_index,
             percent: percent.min(100),
+            code,
+            range,
             reply,
         })?
     }
@@ -350,17 +663,54 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
             DdcWorkerMsg::ReadBrightness {
                 device_name,
                 target_index,
+                code,
+                range,
                 reply,
             } => {
-                let _ = reply.send(read_brightness_blocking(&device_name, target_index));
+                let _ = reply.send(read_brightness_blocking_with(
+                    &device_name,
+                    target_index,
+                    code,
+                    range,
+                ));
             }
             DdcWorkerMsg::SetBrightness {
                 device_name,
                 target_index,
                 percent,
+                code,
+                range,
                 reply,
             } => {
-                let _ = reply.send(set_brightness_blocking(&device_name, target_index, percent));
+                let _ = reply.send(set_brightness_blocking_with(
+                    &device_name,
+                    target_index,
+                    percent,
+                    code,
+                    range,
+                ));
+            }
+            DdcWorkerMsg::ReadGenericVcp {
+                device_name,
+                target_index,
+                code,
+                reply,
+            } => {
+                let _ = reply.send(read_generic_vcp_blocking(&device_name, target_index, code));
+            }
+            DdcWorkerMsg::SetGenericVcp {
+                device_name,
+                target_index,
+                code,
+                raw,
+                reply,
+            } => {
+                let _ = reply.send(set_generic_vcp_blocking(
+                    &device_name,
+                    target_index,
+                    code,
+                    raw,
+                ));
             }
             DdcWorkerMsg::ReadCapabilities {
                 device_name,
@@ -380,6 +730,45 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
                     target_index,
                     raw_values,
                 ));
+            }
+            DdcWorkerMsg::SetPowerOff {
+                device_name,
+                target_index,
+                reply,
+            } => {
+                let _ = reply.send(set_power_off_blocking(&device_name, target_index));
+            }
+            DdcWorkerMsg::ReadContrast {
+                device_name,
+                target_index,
+                reply,
+            } => {
+                let _ = reply.send(read_contrast_blocking(&device_name, target_index));
+            }
+            DdcWorkerMsg::SetContrast {
+                device_name,
+                target_index,
+                raw_value,
+                reply,
+            } => {
+                let _ = reply.send(set_contrast_blocking(&device_name, target_index, raw_value));
+            }
+            DdcWorkerMsg::ReadVcpFeature {
+                device_name,
+                target_index,
+                code,
+                reply,
+            } => {
+                let _ = reply.send(read_vcp_blocking(&device_name, target_index, code));
+            }
+            DdcWorkerMsg::SetVcpFeature {
+                device_name,
+                target_index,
+                code,
+                value,
+                reply,
+            } => {
+                let _ = reply.send(set_vcp_blocking(&device_name, target_index, code, value));
             }
             DdcWorkerMsg::Shutdown => break,
         }
@@ -476,6 +865,143 @@ fn set_brightness_blocking(
     )))
 }
 
+/// Raw `(min, current, max)` for remapped brightness code `code` (#67):
+/// raw VCP read only (the high-level brightness API always targets
+/// luminance), normalized against the caps `range` hint when present,
+/// else against the reply maximum with a zero minimum — the same shape
+/// the legacy `0x10` fallback uses.
+fn read_raw_for_code(
+    handle: HANDLE,
+    code: u8,
+    range: Option<(u16, u16)>,
+    device_name: &str,
+) -> Result<(u32, u32, u32), DisplayError> {
+    let mut vcp_cur = 0u32;
+    let mut vcp_max = 0u32;
+    // SAFETY: `handle` is valid and out pointers point to local `u32`s.
+    let vcp_ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut vcp_cur, Some(&mut vcp_max))
+    };
+    if vcp_ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x{code:02X}) failed for '{device_name}'"
+        )));
+    }
+    let (min, max) = match range {
+        Some((lo, hi)) => (u32::from(lo), u32::from(hi)),
+        None => (0, vcp_max),
+    };
+    if max <= min {
+        return Err(DisplayError::Unsupported(format!(
+            "monitor did not report a valid range for VCP 0x{code:02X} on '{device_name}'"
+        )));
+    }
+    Ok((min, vcp_cur, max))
+}
+
+fn read_brightness_blocking_with(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+    range: Option<(u16, u16)>,
+) -> Result<u8, DisplayError> {
+    if code == VCP_CODE_LUMINANCE {
+        return read_brightness_blocking(device_name, target_index);
+    }
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let (min, cur, max) = read_raw_for_code(handle, code, range, device_name)?;
+    raw_brightness_to_percent(min, cur, max)
+}
+
+fn set_brightness_blocking_with(
+    device_name: &str,
+    target_index: usize,
+    percent: u8,
+    code: u8,
+    range: Option<(u16, u16)>,
+) -> Result<(), DisplayError> {
+    if code == VCP_CODE_LUMINANCE {
+        return set_brightness_blocking(device_name, target_index, percent);
+    }
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let (min, _, max) = read_raw_for_code(handle, code, range, device_name)?;
+    let target_raw = percent_to_raw_brightness(percent, min, max)?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let vcp_ok = unsafe { SetVCPFeature(handle, code, target_raw) };
+    if vcp_ok != 0 {
+        return Ok(());
+    }
+    Err(DisplayError::BackendFailure(format!(
+        "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
+    )))
+}
+
+fn read_generic_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+) -> Result<u16, DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let mut vcp_cur = 0u32;
+    let mut vcp_max = 0u32;
+    // SAFETY: `handle` is valid and out pointers point to local `u32`s.
+    let vcp_ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut vcp_cur, Some(&mut vcp_max))
+    };
+    if vcp_ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x{code:02X}) failed for '{device_name}'"
+        )));
+    }
+    Ok(u16::try_from(vcp_cur).unwrap_or(u16::MAX))
+}
+
+fn set_generic_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+    raw: u32,
+) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let vcp_ok = unsafe { SetVCPFeature(handle, code, raw) };
+    if vcp_ok != 0 {
+        return Ok(());
+    }
+    Err(DisplayError::BackendFailure(format!(
+        "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
+    )))
+}
+
 fn read_capabilities_blocking(
     device_name: &str,
     target_index: usize,
@@ -535,6 +1061,129 @@ fn set_rgb_gain_blocking(
     Ok(())
 }
 
+fn read_contrast_blocking(device_name: &str, target_index: usize) -> Result<u16, DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let mut raw_cur = 0u32;
+    let mut raw_max = 0u32;
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`; out pointers are local.
+    let ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(
+            handle,
+            VCP_CODE_CONTRAST,
+            None,
+            &mut raw_cur,
+            Some(&mut raw_max),
+        )
+    };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x12) failed for '{device_name}'"
+        )));
+    }
+    Ok(raw_cur.min(u32::from(u16::MAX)) as u16)
+}
+
+fn set_contrast_blocking(
+    device_name: &str,
+    target_index: usize,
+    raw_value: u16,
+) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let ok = unsafe { SetVCPFeature(handle, VCP_CODE_CONTRAST, u32::from(raw_value)) };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "SetVCPFeature(0x12) failed for '{device_name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn set_power_off_blocking(device_name: &str, target_index: usize) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let ok = unsafe { SetVCPFeature(handle, VCP_CODE_POWER_OFF, VCP_POWER_OFF_VALUE) };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "SetVCPFeature(0xE1) failed for '{device_name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn read_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+) -> Result<u32, DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let mut current = 0u32;
+    let mut maximum = 0u32;
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`; out
+    // pointers target stack storage for the call duration.
+    let ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut current, Some(&mut maximum))
+    };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x{code:02X}) failed for '{device_name}'"
+        )));
+    }
+    Ok(current)
+}
+
+fn set_vcp_blocking(
+    device_name: &str,
+    target_index: usize,
+    code: u8,
+    value: u8,
+) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let ok = unsafe { SetVCPFeature(handle, code, u32::from(value)) };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +1232,104 @@ mod tests {
                 b: Some(100),
             }
         );
+    }
+
+    #[test]
+    fn capabilities_report_vcp_code_detects_power_off_presence() {
+        assert!(capabilities_report_vcp_code(
+            "vcp(10 12 E1(01 02) 20)",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(capabilities_report_vcp_code(
+            "vcp(10 e1)",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(!capabilities_report_vcp_code(
+            "vcp(10 12 20(00 64))",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(!capabilities_report_vcp_code(
+            "(model(NO_VCP_SECTION)cmds(01 02 E1))",
+            VCP_CODE_POWER_OFF
+        ));
+        assert!(!capabilities_report_vcp_code("", VCP_CODE_POWER_OFF));
+    }
+
+    #[test]
+    fn parse_ddc_capabilities_extracts_contrast_presets_inputs_and_code_list() {
+        let caps = "(prot(monitor)type(LCD)model(TEST)cmds(01 02 03)vcp(10(00 64) 12(00 64) 14(01 02 03 04 05 08 09 0A 0B 0C 0D) 16(01 64) 18(00 64) 1A(00 FF) 20(00 64) 60(01 03 04 11 12))mccs_ver(2.2)";
+        let parsed = parse_ddc_capabilities(caps);
+        assert_eq!(parsed.contrast, Some(VcpRange::new(0, 100)));
+        assert_eq!(
+            parsed.color_presets,
+            vec![1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]
+        );
+        assert_eq!(parsed.input_sources, vec![1, 3, 4, 0x11, 0x12]);
+        assert_eq!(
+            parsed.vcp_codes,
+            vec![0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x20, 0x60]
+        );
+        assert_eq!(parsed.range_for(0x10), Some(VcpRange::new(0, 100)));
+        assert_eq!(parsed.range_for(0x1A), Some(VcpRange::new(0, 255)));
+        assert_eq!(parsed.range_for(0x14), None);
+        assert_eq!(parsed.range_for(0x60), None);
+        assert!(parsed.reports_code(0x60));
+        assert!(!parsed.reports_code(0xE1));
+        // RGB-gain parsing on the same string is unchanged.
+        assert_eq!(
+            parse_rgb_gain_capabilities(caps),
+            RgbGainCapabilities {
+                r: Some(100),
+                g: Some(100),
+                b: Some(255),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_ddc_capabilities_bare_value_list_codes_degrade_to_presence_only() {
+        let parsed = parse_ddc_capabilities("vcp(10 12 14 60)");
+        // Bare range-style codes are presence WITHOUT a range: never an
+        // invented (0, 100).
+        assert_eq!(parsed.contrast, None);
+        assert!(parsed.reports_code(0x12));
+        assert!(parsed.color_presets.is_empty());
+        assert!(parsed.input_sources.is_empty());
+        assert_eq!(parsed.vcp_codes, vec![0x10, 0x12, 0x14, 0x60]);
+        assert_eq!(parsed.range_for(0x12), None);
+        assert_eq!(parsed.range_for(0x10), None);
+        assert_eq!(parsed.range_for(0x14), None);
+        assert_eq!(parsed.range_for(0x60), None);
+        assert!(parsed.vcp_ranges.is_empty());
+    }
+
+    #[test]
+    fn parse_ddc_capabilities_absent_and_malformed_sections_degrade_to_defaults() {
+        assert_eq!(parse_ddc_capabilities(""), DdcCapabilities::default());
+        assert_eq!(
+            parse_ddc_capabilities("(model(X))"),
+            DdcCapabilities::default()
+        );
+        assert_eq!(parse_ddc_capabilities("vcp()"), DdcCapabilities::default());
+        // Unclosed vcp section: no section extracted, no error.
+        assert_eq!(
+            parse_ddc_capabilities("vcp(10 12(00 64"),
+            DdcCapabilities::default()
+        );
+        // Single-value range group: presence without a range, never (0, 100).
+        let single = parse_ddc_capabilities("vcp(12(00))");
+        assert_eq!(single.contrast, None);
+        assert!(single.reports_code(0x12));
+        assert_eq!(single.range_for(0x12), None);
+        // Reversed range: presence without a range, never normalized/invented.
+        let reversed = parse_ddc_capabilities("vcp(12(64 00))");
+        assert_eq!(reversed.contrast, None);
+        assert!(reversed.reports_code(0x12));
+        assert_eq!(reversed.range_for(0x12), None);
+        // Duplicate codes/values collapse; first-seen value order is kept.
+        let dupes = parse_ddc_capabilities("vcp(10 60(0F 01 0F) 10)");
+        assert_eq!(dupes.vcp_codes, vec![0x10, 0x60]);
+        assert_eq!(dupes.input_sources, vec![0x0F, 0x01]);
     }
 
     #[test]
