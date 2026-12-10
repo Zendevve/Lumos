@@ -2064,6 +2064,8 @@ mod tests {
             solar_phase: lumos_core::schedule::SolarPhase::Day,
             next_event: None,
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: false,
             hotkey_errors: errors,

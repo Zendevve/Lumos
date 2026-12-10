@@ -783,6 +783,8 @@ mod tests {
             solar_phase: SolarPhase::SunsetTransition,
             next_event: None,
             pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
             extended_gamma_unlocked: false,
             hdr_profiles_installed: true,
             hotkey_errors: hk_errors,

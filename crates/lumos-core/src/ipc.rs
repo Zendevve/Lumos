@@ -154,6 +154,14 @@ pub struct ApplyProfileParams {
     pub name: String,
 }
 
+/// Timed profile activation (#58): apply `name` for `minutes`, then expire
+/// back to the otherwise-winning source. Runtime-only, never persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTimedProfileParams {
+    pub name: String,
+    pub minutes: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateConfigParams {
     pub patch: serde_json::Value,
@@ -167,6 +175,7 @@ pub enum LumosCommand {
     SetOverride(SetOverrideParams),
     SetPause(SetPauseParams),
     ApplyProfile(ApplyProfileParams),
+    SetTimedProfile(SetTimedProfileParams),
     ReturnToAuto,
     /// Clears only manual temperature/brightness overrides (see
     /// [`crate::state::StateMachine::reset_offset`]).
@@ -188,6 +197,7 @@ impl LumosCommand {
             Self::SetOverride(p) => ("set_override", serde_json::to_value(p)?),
             Self::SetPause(p) => ("set_pause", serde_json::to_value(p)?),
             Self::ApplyProfile(p) => ("apply_profile", serde_json::to_value(p)?),
+            Self::SetTimedProfile(p) => ("set_timed_profile", serde_json::to_value(p)?),
             Self::ReturnToAuto => ("return_to_auto", serde_json::json!({})),
             Self::ResetOffset => ("reset_offset", serde_json::json!({})),
             Self::UpdateConfig(p) => ("update_config", serde_json::to_value(p)?),
@@ -232,6 +242,9 @@ impl LumosCommand {
                 .map_err(|e| invalid_params(e.to_string())),
             "apply_profile" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::ApplyProfile)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_timed_profile" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetTimedProfile)
                 .map_err(|e| invalid_params(e.to_string())),
             "return_to_auto" => Ok(Self::ReturnToAuto),
             "reset_offset" => Ok(Self::ResetOffset),
@@ -412,6 +425,12 @@ pub struct DaemonStatus {
     pub solar_phase: SolarPhase,
     pub next_event: Option<NextSolarEvent>,
     pub pause_remaining_secs: Option<u64>,
+    /// Active timed profile name (#58), mirrored from the state machine even
+    /// when a higher tier (Pause/App Rule) masks its resolved source.
+    #[serde(default)]
+    pub timed_profile_name: Option<String>,
+    #[serde(default)]
+    pub timed_profile_remaining_secs: Option<u64>,
     pub extended_gamma_unlocked: bool,
     #[serde(default)]
     pub hdr_profiles_installed: bool,
@@ -541,6 +560,35 @@ mod tests {
         let reset_json = serde_json::to_string(&reset_req).unwrap();
         let decoded_reset: JsonRpcRequest = serde_json::from_str(&reset_json).unwrap();
         assert_eq!(LumosCommand::from_request(&decoded_reset).unwrap(), reset);
+    }
+
+    #[test]
+    fn set_timed_profile_round_trips_over_json_rpc() {
+        let cmd = LumosCommand::SetTimedProfile(SetTimedProfileParams {
+            name: "movie".to_string(),
+            minutes: 150,
+        });
+        let req = cmd.clone().into_request(Some(RpcId::Number(9))).unwrap();
+        assert_eq!(req.method, "set_timed_profile");
+        let decoded: JsonRpcRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+    }
+
+    #[test]
+    fn status_timed_fields_default_from_v1_json() {
+        let v1_json = serde_json::json!({
+            "version": "0.1.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "monitors": []
+        });
+        let status: DaemonStatus = serde_json::from_value(v1_json).expect("decode v1 status");
+        assert_eq!(status.timed_profile_name, None);
+        assert_eq!(status.timed_profile_remaining_secs, None);
     }
 
     #[test]
