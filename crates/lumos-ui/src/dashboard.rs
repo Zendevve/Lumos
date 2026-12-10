@@ -1929,6 +1929,7 @@ impl LumosDashboardView {
                                     .child(labeled_input_field(
                                         "Minute Offset (-180–180)",
                                         &self.minute_offset_input,
+                                        None,
                                     )),
                             )
                             .child(
