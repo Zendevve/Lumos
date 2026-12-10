@@ -16,6 +16,7 @@ use lumos_core::ipc::{
     RPC_INVALID_PARAMS, RpcError, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
     SetTimedProfileParams, UpdateConfigParams,
 };
+use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::state::{
@@ -567,6 +568,17 @@ impl Coordinator {
         seq
     }
 
+    /// Final output-stage mapping (#68): Calibration Offsets have already
+    /// been applied by core resolution; the per-monitor range/curve map
+    /// converts the input-space percent to the backend percent. Runs only
+    /// on hardware queue paths (never for block-DDC software folds).
+    fn mapped_hw_percent(&self, monitor_id: &str, percent: u8) -> u8 {
+        self.config
+            .monitors
+            .get(monitor_id)
+            .map_or(percent, |c| c.hw_output_mapping().map_percent(percent))
+    }
+
     fn flush_mature_hw_debounces(&mut self) {
         let now_inst = Instant::now();
         let now_utc = utc_now();
@@ -579,7 +591,7 @@ impl Coordinator {
             if now_inst < pending.deadline {
                 continue;
             }
-            let pct = pending.percent;
+            let pct = self.mapped_hw_percent(&self.monitors[idx].info.id.0, pending.percent);
             self.monitors[idx].pending_hw_commit = None;
 
             let interactive_allowed = matches!(
@@ -965,7 +977,10 @@ impl Coordinator {
                                     resolved.target.hw_brightness
                                 } else {
                                     pending.map(|p| p.percent)
-                                };
+                                }
+                                .map(|pct| {
+                                    self.mapped_hw_percent(&self.monitors[idx].info.id.0, pct)
+                                });
                                 if let Some(pct) = pct_opt {
                                     let seq = self.alloc_hw_seq();
                                     let mon = &mut self.monitors[idx];
@@ -996,8 +1011,10 @@ impl Coordinator {
                             OverrideSource::ManualInteractive
                                 | OverrideSource::ManualProfile { .. }
                                 | OverrideSource::TimedProfile { .. }
-                        ) && let Some(pct) = resolved.target.hw_brightness
+                        ) && let Some(raw_pct) = resolved.target.hw_brightness
                         {
+                            let pct =
+                                self.mapped_hw_percent(&self.monitors[idx].info.id.0, raw_pct);
                             self.monitors[idx].pending_hw_commit = None;
                             let seq = self.alloc_hw_seq();
                             let mon = &mut self.monitors[idx];
@@ -1023,7 +1040,10 @@ impl Coordinator {
                 && self.monitors[idx].in_flight_hw.is_none()
                 && !self.monitors[idx].transition.is_animating()
                 && hw_capable
-                && let Some(hw_pct) = resolved.target.hw_brightness
+                && let Some(hw_pct) = resolved
+                    .target
+                    .hw_brightness
+                    .map(|pct| self.mapped_hw_percent(&self.monitors[idx].info.id.0, pct))
             {
                 let should_check = allow_scheduled_hw
                     || prev_source != resolved.source
@@ -1587,9 +1607,14 @@ impl Coordinator {
             .kelvin
             .round()
             .clamp(MIN_KELVIN, MAX_KELVIN) as u32;
-        let percent = mon.resolved.target.hw_brightness.unwrap_or_else(|| {
-            (mon.resolved.target.sw_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
-        });
+        let percent = mon
+            .resolved
+            .target
+            .hw_brightness
+            .map(|pct| self.mapped_hw_percent(&mon.info.id.0, pct))
+            .unwrap_or_else(|| {
+                (mon.resolved.target.sw_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
+            });
         (kelvin, percent.min(100))
     }
 
@@ -1736,8 +1761,25 @@ impl Coordinator {
                                         .monitors
                                         .get(&m.info.id.0)
                                         .map_or(0, |c| c.brightness_offset);
+                                    // `last_hw_brightness` is a backend
+                                    // (mapped) percent: inverse-map it to
+                                    // input space so the hotkey step moves
+                                    // in mapped input space (#68). The
+                                    // resolved fallback is already
+                                    // input-space (post-offset, pre-map).
+                                    let mapping = self
+                                        .config
+                                        .monitors
+                                        .get(&m.info.id.0)
+                                        .map_or_else(HwBrightnessMapping::identity, |c| {
+                                            c.hw_output_mapping()
+                                        });
                                     m.last_hw_brightness
-                                        .map(|hw| (i32::from(hw) - offset).clamp(0, 100) as u8)
+                                        .map(|hw| {
+                                            (i32::from(mapping.inverse_percent(hw)) - offset)
+                                                .clamp(0, 100)
+                                                as u8
+                                        })
                                         .or(m.resolved.target.hw_brightness)
                                 })
                         })
@@ -2216,7 +2258,14 @@ impl Coordinator {
                     supports_wmi_brightness: m.info.supports_wmi_brightness,
                     current_kelvin: cur.kelvin.round().clamp(MIN_KELVIN, MAX_KELVIN) as u32,
                     software_brightness: cur.sw_brightness,
-                    hardware_brightness: m.last_hw_brightness.or(m.resolved.target.hw_brightness),
+                    // Status percent is backend (mapped) space (#68); the
+                    // resolved fallback is input-space, so map it here.
+                    hardware_brightness: m.last_hw_brightness.or_else(|| {
+                        m.resolved
+                            .target
+                            .hw_brightness
+                            .map(|pct| self.mapped_hw_percent(&m.info.id.0, pct))
+                    }),
                     override_source: m.resolved.source.clone(),
                     rgb_gain_capabilities: m.rgb_gain_capabilities,
                     active_backend: m.active_backend,
@@ -4969,6 +5018,67 @@ mod tests {
         cfg.general.gamma_watchdog_interval_secs = 0;
         cfg.automation.transition_on_pause_ms = 0;
         cfg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hw_range_mapping_reaches_backend_and_hotkey_steps_in_input_space() {
+        // Range 20..80 with a +10 brightness offset (#68): the mapped
+        // percent (not the raw input percent) must reach the backend, and
+        // hotkey steps must move in mapped input space.
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                brightness_offset: 10,
+                hardware_brightness_range_low: 20,
+                hardware_brightness_range_high: 80,
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Explicit per-monitor hardware set at input 100%: the range maps
+        // it to 80% at the backend (offset is bypassed on explicit sets).
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: Some(4000),
+                sw_brightness: None,
+                hw_brightness: Some(100),
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            backend.read_hardware_brightness(&mon).unwrap(),
+            80,
+            "range-mapped percent must reach the backend write path"
+        );
+
+        // BrightnessDown: last_hw 80 inverse-maps to input 100, un-offset
+        // (-10) -> 90, step -5 -> master input 85; master resolution
+        // re-applies the offset (95) and the range maps 95 -> 77.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::BrightnessDown))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            backend.read_hardware_brightness(&mon).unwrap(),
+            77,
+            "hotkey step must move in mapped input space (offsets before mapping)"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
