@@ -22,6 +22,7 @@ use gpui_kit::gpui::{
     size,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
+use lumos_core::config_intent::{SchedulePreset, build_schedule_preset_patch};
 use lumos_core::coordinates::build_map_search_url;
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
@@ -655,6 +656,18 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_schedule_mode_patch(mode), cx);
+    }
+
+    /// Applies a named schedule preset bundle (#57) through the existing
+    /// schedule patch path. Classic restores the default schedule levels,
+    /// so Working-late is visibly reversible from this tab.
+    fn on_schedule_preset(&mut self, preset: SchedulePreset, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                preset.apply_to(&mut cfg.schedule);
+            }
+        });
+        self.send_config_patch(build_schedule_preset_patch(preset), cx);
     }
 
     fn on_apply_solar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2016,7 +2029,72 @@ impl LumosDashboardView {
                                 .text_color(theme::text_secondary())
                                 .child("Static mode holds your Day Color Temperature and Brightness continuously without sunrise/sunset transitions."),
                         )
-                    }),
+                    })
+                    .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Schedule Presets"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Classic restores the default Solar schedule (6500K day / 3400K night); Working-late holds Static 6500K / 80."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("dash-sched-preset-classic")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(apply_style)
+                                            .border_1()
+                                            .border_color(apply_border)
+                                            .label("Classic")
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.on_schedule_preset(
+                                                    SchedulePreset::Classic,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dash-sched-preset-working-late")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(apply_manual_style)
+                                            .border_1()
+                                            .border_color(apply_manual_border)
+                                            .label("Working-late")
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.on_schedule_preset(
+                                                    SchedulePreset::WorkingLate,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    ),
             )
             // 3. Transitions & Hardware Brightness Card
             .child(

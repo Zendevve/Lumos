@@ -724,6 +724,13 @@ pub fn format_profile_display_name(name: &str) -> String {
         Some("darkroom") => "Darkroom".to_owned(),
         Some("movie") => "Movie".to_owned(),
         Some("neutral") => "Neutral".to_owned(),
+        Some("ember") => "Ember".to_owned(),
+        Some("candle") => "Candle".to_owned(),
+        Some("warm_incandescent") => "Warm Incandescent".to_owned(),
+        Some("incandescent") => "Incandescent".to_owned(),
+        Some("halogen") => "Halogen".to_owned(),
+        Some("fluorescent") => "Fluorescent".to_owned(),
+        Some("sunlight") => "Sunlight".to_owned(),
         _ => trimmed.to_owned(),
     }
 }
@@ -1379,6 +1386,23 @@ impl UiLifecycleState {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn lighting_type_builtin_display_names() {
+        // Lighting-type built-ins (#57) display by their lighting names,
+        // not their snake_case canonical keys.
+        assert_eq!(format_profile_display_name("ember"), "Ember");
+        assert_eq!(format_profile_display_name("candle"), "Candle");
+        assert_eq!(
+            format_profile_display_name("warm_incandescent"),
+            "Warm Incandescent"
+        );
+        assert_eq!(format_profile_display_name("Incandescent"), "Incandescent");
+        assert_eq!(format_profile_display_name("halogen"), "Halogen");
+        assert_eq!(format_profile_display_name("fluorescent"), "Fluorescent");
+        assert_eq!(format_profile_display_name("sunlight"), "Sunlight");
+        assert_eq!(format_profile_display_name("warm"), "Warm");
+    }
 
     fn sample_monitor(id: &str, primary: bool, ddc: bool, wmi: bool, hdr: bool) -> MonitorStatus {
         MonitorStatus {

@@ -2687,7 +2687,8 @@ mod tests {
             name: "focus_warm".to_owned(),
         });
         let catalog = build_profile_catalog(Some(&cfg), Some(&status));
-        assert_eq!(catalog.len(), 6);
+        // Twelve canonical built-ins (#57) followed by the one custom profile.
+        assert_eq!(catalog.len(), 13);
 
         assert_eq!(catalog[0].name, "warm");
         assert!(catalog[0].is_builtin);
@@ -2699,7 +2700,7 @@ mod tests {
         assert!(catalog[2].is_builtin);
         assert!(!catalog[2].is_overridden);
 
-        let custom = &catalog[5];
+        let custom = &catalog[12];
         assert_eq!(custom.name, "focus_warm");
         assert!(!custom.is_builtin);
         assert!(!custom.is_overridden);
@@ -2995,6 +2996,13 @@ mod tests {
                 AppRuleTarget::Profile("darkroom".to_owned()),
                 AppRuleTarget::Profile("movie".to_owned()),
                 AppRuleTarget::Profile("neutral".to_owned()),
+                AppRuleTarget::Profile("ember".to_owned()),
+                AppRuleTarget::Profile("candle".to_owned()),
+                AppRuleTarget::Profile("warm_incandescent".to_owned()),
+                AppRuleTarget::Profile("incandescent".to_owned()),
+                AppRuleTarget::Profile("halogen".to_owned()),
+                AppRuleTarget::Profile("fluorescent".to_owned()),
+                AppRuleTarget::Profile("sunlight".to_owned()),
                 AppRuleTarget::Profile("focus_warm".to_owned()),
             ]
         );

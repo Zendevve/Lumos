@@ -72,7 +72,7 @@ cargo run -p lumos-bin -- cli auto | Out-Host
 cargo run -p lumos-bin -- cli set --kelvin 3400 --sw-brightness 0.9 | Out-Host
 cargo run -p lumos-bin -- cli set --monitor <MONITOR_ID> --hw-brightness 60 --commit-hardware | Out-Host
 
-# Apply a built-in preset (warm, reading, darkroom, movie, neutral) or custom config profile
+# Apply a built-in preset (warm, reading, darkroom, movie, neutral, ember, candle, warm_incandescent, incandescent, halogen, fluorescent, sunlight) or custom config profile
 cargo run -p lumos-bin -- cli profile reading | Out-Host
 
 # Gracefully stop the running daemon and restore neutral 6500K gamma
