@@ -547,6 +547,22 @@ pub struct MonitorConfig {
     /// normalization). `None` = `0x10` exactly as before.
     #[serde(default)]
     pub brightness_vcp: Option<u16>,
+    /// Saved DDC/CI contrast (`0x12`) percent (`None` = never edited; the
+    /// panel value is left untouched until the first edit, which seeds
+    /// from a live read where possible, else 50 — see
+    /// `config_intent::seeded_contrast_percent`).
+    #[serde(default)]
+    pub hardware_contrast_percent: Option<u8>,
+    /// Hardware-brightness output mapping (#68): linear range low endpoint
+    /// (input `0` maps here). Default `0` = identity.
+    pub hardware_brightness_range_low: u8,
+    /// Hardware-brightness output mapping (#68): linear range high endpoint
+    /// (input `100` maps here). Default `100` = identity.
+    pub hardware_brightness_range_high: u8,
+    /// Hardware-brightness calibration curve (#68): 2-5 strictly monotonic
+    /// input->output points; a configured curve wins over the range remap.
+    /// Empty = no curve.
+    pub hardware_brightness_curve: Vec<crate::mapping::CurvePoint>,
 }
 
 /// One user-added generic VCP feature (#67): a VCP `code` plus an optional
@@ -583,6 +599,18 @@ impl MonitorConfig {
         }
         monitor_id.to_owned()
     }
+
+    /// The final hardware-brightness output mapping (#68) for this Monitor:
+    /// Calibration Offsets apply first (in the state machine), then this
+    /// mapping, then backend normalization.
+    #[must_use]
+    pub fn hw_output_mapping(&self) -> crate::mapping::HwBrightnessMapping {
+        crate::mapping::HwBrightnessMapping::new(
+            self.hardware_brightness_range_low,
+            self.hardware_brightness_range_high,
+            self.hardware_brightness_curve.clone(),
+        )
+    }
 }
 
 impl Default for MonitorConfig {
@@ -601,6 +629,10 @@ impl Default for MonitorConfig {
             block_ddcci: false,
             generic_vcp_features: Vec::new(),
             brightness_vcp: None,
+            hardware_contrast_percent: None,
+            hardware_brightness_range_low: 0,
+            hardware_brightness_range_high: 100,
+            hardware_brightness_curve: Vec::new(),
         }
     }
 }
@@ -1089,6 +1121,13 @@ impl LumosConfig {
                 &format!("monitors.{id}.hardware_rgb_gain"),
                 mon.hardware_rgb_gain,
             )?;
+            if let Some(contrast) = mon.hardware_contrast_percent
+                && contrast > 100
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.hardware_contrast_percent ({contrast}) must be <= 100"
+                )));
+            }
             if mon.display_name.chars().count() > MAX_MONITOR_DISPLAY_NAME_CHARS
                 || mon.display_name.chars().any(|c| c.is_control())
             {
@@ -1102,6 +1141,11 @@ impl LumosConfig {
             {
                 return Err(ConfigError::Validation(format!(
                     "monitors.{id}.brightness_vcp (0x{code:X}) must be a valid VCP code in 0x01..=0xFF"
+                )));
+            }
+            if let Err(detail) = mon.hw_output_mapping().validate() {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.hardware_brightness_mapping: {detail}"
                 )));
             }
         }
@@ -1618,6 +1662,38 @@ friendly_name = "Desk"
     }
 
     #[test]
+    fn monitor_contrast_percent_defaults_none_validates_range_and_is_additive() {
+        assert_eq!(MonitorConfig::default().hardware_contrast_percent, None);
+        // Additive: persisted entries without the field deserialize to None.
+        let legacy: MonitorConfig = serde_json::from_str("{}").expect("legacy entry");
+        assert_eq!(legacy.hardware_contrast_percent, None);
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                hardware_contrast_percent: Some(101),
+                ..MonitorConfig::default()
+            },
+        );
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("hardware_contrast_percent"),
+            "unexpected validation error: {err}"
+        );
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_contrast_percent = Some(100);
+        assert!(cfg.validate().is_ok());
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_contrast_percent = Some(0);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
     fn effective_display_name_precedence_is_rename_then_friendly_then_id() {
         let renamed = MonitorConfig {
             display_name: "  Desk Left  ".to_owned(),
@@ -1641,6 +1717,60 @@ friendly_name = "Desk"
 
         let bare = MonitorConfig::default();
         assert_eq!(bare.effective_display_name("", "MON_1"), "MON_1");
+    }
+
+    #[test]
+    fn monitor_hw_mapping_fields_default_to_identity_and_validate() {
+        use crate::mapping::CurvePoint;
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "MON_1".to_owned(),
+            MonitorConfig {
+                ..MonitorConfig::default()
+            },
+        );
+        // Additive defaults: identity range, empty curve, config validates.
+        let mon = cfg.monitors.get("MON_1").expect("inserted");
+        assert_eq!(mon.hardware_brightness_range_low, 0);
+        assert_eq!(mon.hardware_brightness_range_high, 100);
+        assert!(mon.hardware_brightness_curve.is_empty());
+        assert!(mon.hw_output_mapping().is_identity());
+        assert!(cfg.validate().is_ok());
+
+        // Inverted range rejects.
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_brightness_range_low = 90;
+        cfg.monitors
+            .get_mut("MON_1")
+            .expect("inserted")
+            .hardware_brightness_range_high = 10;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+
+        // Valid range + valid curve validate; curve wins in the mapping.
+        {
+            let mon = cfg.monitors.get_mut("MON_1").expect("inserted");
+            mon.hardware_brightness_range_low = 20;
+            mon.hardware_brightness_range_high = 80;
+            mon.hardware_brightness_curve = vec![
+                CurvePoint::new(0, 0),
+                CurvePoint::new(50, 80),
+                CurvePoint::new(100, 100),
+            ];
+            assert_eq!(mon.hw_output_mapping().map_percent(50), 80);
+        }
+        assert!(cfg.validate().is_ok());
+        let mon = cfg.monitors.get_mut("MON_1").expect("inserted");
+
+        // Non-monotonic curve rejects.
+        mon.hardware_brightness_curve = vec![
+            CurvePoint::new(0, 0),
+            CurvePoint::new(50, 90),
+            CurvePoint::new(100, 40),
+        ];
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
     }
 
     #[test]

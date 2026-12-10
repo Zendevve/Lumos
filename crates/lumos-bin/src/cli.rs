@@ -17,10 +17,10 @@ use lumos_core::config::{
     normalize_executable_name,
 };
 use lumos_core::ipc::{
-    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, GetGenericVcpParams,
-    IPC_PIPE_NAME, LumosCommand, MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode,
-    RPC_INVALID_PARAMS, RpcError, SetGenericVcpParams, SetOverrideParams, SetPauseParams,
-    SetTimedProfileParams, UpdateConfigParams,
+    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, GetContrastParams,
+    GetGenericVcpParams, IPC_PIPE_NAME, LumosCommand, MonitorBounds, MonitorColorMode,
+    MonitorStatus, PauseMode, RPC_INVALID_PARAMS, RpcError, SetContrastParams, SetGenericVcpParams,
+    SetOverrideParams, SetPauseParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -282,6 +282,29 @@ pub(crate) enum MonitorAction {
         /// Reset Hardware RGB Gain to neutral (`100,100,100`).
         #[arg(long)]
         clear_rgb_gain: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read or set one Monitor's DDC/CI contrast (`0x12`) percent via the daemon.
+    Contrast {
+        #[command(subcommand)]
+        action: ContrastAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ContrastAction {
+    /// Show the Monitor's live contrast percent (and saved value, when any).
+    Get {
+        monitor_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set (and save) the Monitor's contrast percent `0..=100`.
+    Set {
+        monitor_id: String,
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        percent: u8,
         #[arg(long)]
         json: bool,
     },
@@ -1496,6 +1519,10 @@ struct MergedMonitorView {
     connection_type: String,
     /// Parsed DDC/CI capabilities (#63) when a probe has landed.
     ddc_capabilities: Option<DdcCapabilities>,
+    /// Saved DDC contrast percent from config (`None` = never edited, #65).
+    hardware_contrast_percent: Option<u8>,
+    /// Last known live/applied contrast percent from daemon status (#65).
+    live_contrast_percent: Option<u8>,
 }
 
 /// Builds the daemon-backed merged monitor view: live status merged with
@@ -1531,6 +1558,8 @@ fn build_merged_monitor_view(mon: &MonitorStatus, cfg: &LumosConfig) -> MergedMo
         block_ddcci: mc.block_ddcci,
         connection_type: mon.connection_type.clone(),
         ddc_capabilities: mon.ddc_capabilities.clone(),
+        hardware_contrast_percent: mc.hardware_contrast_percent,
+        live_contrast_percent: mon.hardware_contrast_percent,
     }
 }
 
@@ -1559,6 +1588,7 @@ fn backend_direct_merged_view(
         override_source: OverrideSource::Scheduled,
         rgb_gain_capabilities: None,
         ddc_capabilities: info.ddc_capabilities.clone(),
+        hardware_contrast_percent: None,
         active_backend: ColorBackendKind::None,
         hidden: false,
         connection_type: connection_type.unwrap_or_default(),
@@ -1933,6 +1963,114 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             if let Some(h) = hint {
                 println!("Hint: {h}");
             }
+            ExitCode::SUCCESS
+        }
+        MonitorAction::Contrast { action } => handle_cli_monitor_contrast(action),
+    }
+}
+
+fn handle_cli_monitor_contrast(action: ContrastAction) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    match action {
+        ContrastAction::Get { monitor_id, json } => {
+            let trimmed_id = monitor_id.trim();
+            if trimmed_id.is_empty() {
+                return fail_cli_error("Monitor ID cannot be empty.", json, ExitCode::from(2));
+            }
+            let mut session = match connect_session(&pipe_name) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let result = match session_call(
+                &mut session,
+                &pipe_name,
+                LumosCommand::GetContrast(GetContrastParams {
+                    monitor_id: trimmed_id.to_owned(),
+                }),
+                json,
+            ) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if json {
+                return print_json_pretty(&result);
+            }
+            let block_ddcci = result
+                .get("block_ddcci")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let supported = result
+                .get("supported")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let percent = result.get("percent").and_then(Value::as_u64);
+            let saved = result.get("saved_percent").and_then(Value::as_u64);
+            let range_note = result
+                .get("range")
+                .and_then(|r| {
+                    Some(format!(
+                        " (raw range {}..{})",
+                        r.get("min")?.as_u64()?,
+                        r.get("max")?.as_u64()?
+                    ))
+                })
+                .unwrap_or_default();
+            let saved_note = match (saved, percent) {
+                (Some(s), Some(p)) if s != p => format!(" (saved {s}%)"),
+                _ => String::new(),
+            };
+            if block_ddcci {
+                println!(
+                    "Contrast for '{trimmed_id}': unavailable (DDC/CI blocked for this monitor)."
+                );
+            } else if !supported {
+                println!(
+                    "Contrast for '{trimmed_id}': unsupported (panel does not report contrast 0x12)."
+                );
+            } else {
+                match percent {
+                    Some(p) => {
+                        println!("Contrast for '{trimmed_id}': {p}%{saved_note}{range_note}")
+                    }
+                    None => println!(
+                        "Contrast for '{trimmed_id}': unknown (live read unavailable){saved_note}{range_note}"
+                    ),
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ContrastAction::Set {
+            monitor_id,
+            percent,
+            json,
+        } => {
+            let trimmed_id = monitor_id.trim();
+            if trimmed_id.is_empty() {
+                return fail_cli_error("Monitor ID cannot be empty.", json, ExitCode::from(2));
+            }
+            let mut session = match connect_session(&pipe_name) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let result = match session_call(
+                &mut session,
+                &pipe_name,
+                LumosCommand::SetContrast(SetContrastParams {
+                    monitor_id: trimmed_id.to_owned(),
+                    percent: percent.min(100),
+                }),
+                json,
+            ) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if json {
+                return print_json_pretty(&result);
+            }
+            println!(
+                "Set contrast for '{trimmed_id}' to {}% (saved; queued on panel).",
+                percent.min(100)
+            );
             ExitCode::SUCCESS
         }
     }
@@ -2570,6 +2708,7 @@ mod tests {
             override_source: OverrideSource::Scheduled,
             rgb_gain_capabilities: None,
             ddc_capabilities: None,
+            hardware_contrast_percent: None,
             active_backend: ColorBackendKind::Mhc2,
             hidden: false,
             connection_type: String::new(),

@@ -1194,6 +1194,71 @@ impl GenericVcpGuardState {
     }
 }
 
+/// Per-monitor DDC/CI contrast (`0x12`) protection state (#65), mirroring
+/// [`RgbGainGuardState`] semantics for a single percent target with its own
+/// cooldown clock (ADR-0007): a contrast write does not consume the
+/// brightness/RGB-gain windows and vice versa. Scheduled-class writes obey
+/// the shared effective EEPROM floors (`max(configured, Rule 4 floor)`);
+/// interactive commits bypass the floors (the caller's debounce layer owns
+/// drag pacing) but never rewrite an identical value while DDC/CI is enabled.
+#[derive(Debug, Clone, Default)]
+pub struct ContrastGuardState {
+    last_written_percent: Option<u8>,
+    last_written_at: Option<DateTime<Utc>>,
+}
+
+impl ContrastGuardState {
+    pub fn should_write(
+        &self,
+        target_percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        cfg: &DdcciConfig,
+    ) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        let target = target_percent.min(100);
+        if self.last_written_percent == Some(target) {
+            return false;
+        }
+        if is_interactive_commit {
+            return true;
+        }
+        let (min_delta, min_interval) = effective_eeprom_floors(cfg);
+
+        if let Some(prev) = self.last_written_percent
+            && prev.abs_diff(target) < min_delta
+        {
+            return false;
+        }
+
+        if let Some(prev_at) = self.last_written_at {
+            let elapsed = if now >= prev_at {
+                now - prev_at
+            } else {
+                prev_at - now
+            };
+            let elapsed_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
+            if elapsed_secs < min_interval {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    pub fn record_write(&mut self, percent: u8, now: DateTime<Utc>) {
+        self.last_written_percent = Some(percent.min(100));
+        self.last_written_at = Some(now);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_written_percent = None;
+        self.last_written_at = None;
+    }
+}
+
 /// Per-monitor DDC/CI power-off (`0xE1`) protection state (#69), with its own
 /// clock like [`RgbGainGuardState`] (ADR-0007). Power-off is a discrete,
 /// momentary signal rather than a percent target, so the delta floor does
@@ -2212,6 +2277,49 @@ mod tests {
         assert_eq!(sm.active_profile.as_deref(), Some("warm"));
         assert_eq!(sm.foreground.process_name.as_deref(), Some("code.exe"));
         assert!(sm.foreground.is_fullscreen);
+    }
+
+    #[test]
+    fn contrast_guard_floors_interactive_bypass_and_independent_clock() {
+        let cfg = DdcciConfig::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut guard = ContrastGuardState::default();
+        assert!(guard.should_write(50, t0, false, &cfg));
+        guard.record_write(50, t0);
+        // No-write-when-equal, even interactively.
+        assert!(!guard.should_write(50, t0 + Duration::hours(1), true, &cfg));
+        // Scheduled floors: <2% delta and <60s cooldown both block.
+        assert!(!guard.should_write(51, t0 + Duration::hours(1), false, &cfg));
+        assert!(!guard.should_write(80, t0 + Duration::seconds(30), false, &cfg));
+        assert!(guard.should_write(80, t0 + Duration::seconds(61), false, &cfg));
+        guard.record_write(80, t0 + Duration::seconds(61));
+        // Interactive bypasses scheduled floors (debounce is the caller's layer).
+        assert!(guard.should_write(81, t0 + Duration::seconds(71), true, &cfg));
+        // Floors hold even when config tries to weaken them below Rule 4.
+        let weak = DdcciConfig {
+            enabled: true,
+            eeprom_min_delta_percent: 0,
+            eeprom_min_interval_secs: 0,
+            slider_debounce_ms: 0,
+            max_retries: 0,
+        };
+        assert!(!guard.should_write(81, t0 + Duration::hours(2), false, &weak));
+        assert!(!guard.should_write(90, t0 + Duration::seconds(70), false, &weak));
+        // Disabled config blocks everything.
+        let disabled = DdcciConfig {
+            enabled: false,
+            ..DdcciConfig::default()
+        };
+        assert!(!guard.should_write(90, t0 + Duration::hours(3), true, &disabled));
+        // Independent clock: a brightness guard recording at t0 neither
+        // consumes nor is consumed by the contrast cooldown window.
+        let mut brightness = EepromGuardState::default();
+        brightness.record_write(50, t0);
+        assert!(brightness.should_write(90, t0 + Duration::seconds(10), true, &cfg));
+        assert!(!guard.should_write(90, t0 + Duration::seconds(70), false, &cfg));
+        // Invalidate clears recorded state so the next scheduled write fires.
+        guard.invalidate();
+        assert!(guard.should_write(50, t0, false, &cfg));
     }
 
     #[test]

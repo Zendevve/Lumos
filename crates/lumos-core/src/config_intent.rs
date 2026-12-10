@@ -634,6 +634,35 @@ pub fn build_monitor_rgb_gain_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Clamps a saved contrast percent into `0..=100` (`None` stays `None`).
+#[must_use]
+pub fn clamp_contrast_percent(percent: Option<u8>) -> Option<u8> {
+    percent.map(|v| v.min(100))
+}
+
+/// First-edit contrast seed (#65): the saved percent wins, then a live
+/// panel read, else the neutral default `50`.
+#[must_use]
+pub fn seeded_contrast_percent(saved: Option<u8>, live_percent: Option<u8>) -> u8 {
+    clamp_contrast_percent(saved)
+        .or_else(|| clamp_contrast_percent(live_percent))
+        .unwrap_or(50)
+}
+
+/// Builds a patch setting a Monitor's saved DDC/CI contrast percent,
+/// clamped to `0..=100` (`None` clears the saved value).
+#[must_use]
+pub fn build_monitor_contrast_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    contrast_percent: Option<u8>,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_contrast_percent = clamp_contrast_percent(contrast_percent);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 /// Builds a patch toggling a Monitor's Sync with Master.
 #[must_use]
 pub fn build_monitor_sync_patch(
@@ -772,6 +801,40 @@ pub fn build_monitor_brightness_vcp_patch(
 ) -> Value {
     let mut entry = monitor_config_base(config, monitor_id, friendly_name);
     entry.brightness_vcp = sanitize_brightness_vcp(brightness_vcp);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's hardware-brightness range remap
+/// (#68). The pair is clamped to `0..=100` and ordered (`low <= high`) so
+/// the builder never emits a config the daemon validation would reject.
+#[must_use]
+pub fn build_monitor_hw_range_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    range_low: u8,
+    range_high: u8,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    let low = range_low.min(100);
+    let high = range_high.min(100);
+    entry.hardware_brightness_range_low = low.min(high);
+    entry.hardware_brightness_range_high = low.max(high);
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's hardware-brightness calibration
+/// curve (#68). Points are sanitized (clamped, sorted, strictly monotonic,
+/// at most 5); an empty result clears the curve back to the range remap.
+#[must_use]
+pub fn build_monitor_hw_curve_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    curve: &[crate::mapping::CurvePoint],
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.hardware_brightness_curve = crate::mapping::sanitize_curve_points(curve);
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
@@ -1079,6 +1142,36 @@ mod tests {
     }
 
     #[test]
+    fn monitor_contrast_patch_clamps_preserves_entry_and_seeds_first_edit() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                hardware_contrast_percent: Some(80),
+                ..MonitorConfig::default()
+            },
+        );
+
+        let patch = build_monitor_contrast_patch(&cfg, "M1", "Primary", Some(150));
+        assert_eq!(patch["monitors"]["M1"]["hardware_contrast_percent"], 100);
+        assert_eq!(patch["monitors"]["M1"]["sync_with_master"], false);
+
+        let clear = build_monitor_contrast_patch(&cfg, "M1", "Primary", None);
+        assert_eq!(
+            clear["monitors"]["M1"]["hardware_contrast_percent"],
+            Value::Null
+        );
+
+        // First-edit seeding: saved wins, then live read, else 50.
+        assert_eq!(seeded_contrast_percent(Some(80), Some(33)), 80);
+        assert_eq!(seeded_contrast_percent(None, Some(33)), 33);
+        assert_eq!(seeded_contrast_percent(None, None), 50);
+        assert_eq!(seeded_contrast_percent(Some(250), None), 100);
+    }
+
+    #[test]
     fn monitor_identity_patches_trim_rename_and_preserve_entry() {
         let mut cfg = LumosConfig::default();
         cfg.monitors.insert(
@@ -1152,6 +1245,49 @@ mod tests {
         assert_eq!(cleared["monitors"]["M1"]["brightness_vcp"], Value::Null);
         assert_eq!(sanitize_brightness_vcp(Some(0)), None);
         assert_eq!(sanitize_brightness_vcp(Some(0xFF)), Some(0xFF));
+    }
+
+    #[test]
+    fn monitor_hw_mapping_patches_normalize_and_preserve_entry() {
+        use crate::mapping::CurvePoint;
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                sync_with_master: false,
+                ..MonitorConfig::default()
+            },
+        );
+
+        // Inverted/clamped range input normalizes to an ordered pair.
+        let range = build_monitor_hw_range_patch(&cfg, "M1", "Primary", 90, 10);
+        let entry = &range["monitors"]["M1"];
+        assert_eq!(entry["hardware_brightness_range_low"], 10);
+        assert_eq!(entry["hardware_brightness_range_high"], 90);
+        assert_eq!(entry["sync_with_master"], false);
+
+        // Curve patches sanitize: non-monotonic points drop out.
+        let curve_patch = build_monitor_hw_curve_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            &[
+                CurvePoint::new(0, 0),
+                CurvePoint::new(50, 90),
+                CurvePoint::new(100, 40),
+            ],
+        );
+        let curve_entry = &curve_patch["monitors"]["M1"];
+        assert_eq!(
+            curve_entry["hardware_brightness_curve"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(curve_entry["hardware_brightness_curve"][1]["input"], 50);
+        assert_eq!(curve_entry["sync_with_master"], false);
     }
 
     #[test]

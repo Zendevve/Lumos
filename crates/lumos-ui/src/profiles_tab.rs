@@ -3081,6 +3081,7 @@ mod tests {
                 active_backend: ColorBackendKind::Gdi,
                 rgb_gain_capabilities: None,
                 ddc_capabilities: None,
+                hardware_contrast_percent: None,
                 hidden: false,
                 connection_type: String::new(),
                 bounds: lumos_core::ipc::MonitorBounds::default(),

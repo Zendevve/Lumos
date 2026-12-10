@@ -233,6 +233,15 @@ pub struct BrightnessControlState {
     pub hint: Option<&'static str>,
 }
 
+/// Converts a backend (mapped) hardware percent from `MonitorStatus`
+/// back to slider input space (#68) using the Monitor's configured
+/// output mapping; identity when unconfigured.
+fn input_space_percent(config: Option<&LumosConfig>, monitor_id: &str, output: u8) -> u8 {
+    config
+        .and_then(|c| c.monitors.get(monitor_id))
+        .map_or(output, |c| c.hw_output_mapping().inverse_percent(output))
+}
+
 fn sw_fraction_to_percent(frac: f32) -> u8 {
     if !frac.is_finite() {
         return 100;
@@ -521,7 +530,11 @@ pub fn resolve_brightness_for_target(
             {
                 BrightnessControlState {
                     method: BrightnessMethod::DdcCi,
-                    value: ddc.hardware_brightness.unwrap_or(100).min(100),
+                    value: input_space_percent(
+                        config,
+                        &ddc.id,
+                        ddc.hardware_brightness.unwrap_or(100).min(100),
+                    ),
                     enabled: true,
                     hint: unlinked_hint,
                 }
@@ -539,7 +552,11 @@ pub fn resolve_brightness_for_target(
             {
                 BrightnessControlState {
                     method: BrightnessMethod::Wmi,
-                    value: wmi.hardware_brightness.unwrap_or(100).min(100),
+                    value: input_space_percent(
+                        config,
+                        &wmi.id,
+                        wmi.hardware_brightness.unwrap_or(100).min(100),
+                    ),
                     enabled: true,
                     hint: unlinked_hint,
                 }
@@ -588,7 +605,11 @@ fn resolve_monitor_brightness(
     if monitor.supports_ddcci && !block_ddcci {
         BrightnessControlState {
             method: BrightnessMethod::DdcCi,
-            value: monitor.hardware_brightness.unwrap_or(100).min(100),
+            value: input_space_percent(
+                config,
+                &monitor.id,
+                monitor.hardware_brightness.unwrap_or(100).min(100),
+            ),
             enabled: true,
             hint: if mode.is_advanced() && !mhc2_sw_allowed {
                 match mode {
@@ -603,7 +624,11 @@ fn resolve_monitor_brightness(
     } else if monitor.supports_wmi_brightness && !block_ddcci {
         BrightnessControlState {
             method: BrightnessMethod::Wmi,
-            value: monitor.hardware_brightness.unwrap_or(100).min(100),
+            value: input_space_percent(
+                config,
+                &monitor.id,
+                monitor.hardware_brightness.unwrap_or(100).min(100),
+            ),
             enabled: true,
             hint: None,
         }
@@ -1422,6 +1447,7 @@ mod tests {
             active_backend: lumos_core::ipc::ColorBackendKind::None,
             rgb_gain_capabilities: None,
             ddc_capabilities: None,
+            hardware_contrast_percent: None,
             hidden: false,
             connection_type: String::new(),
             bounds: lumos_core::ipc::MonitorBounds::default(),
@@ -1580,6 +1606,41 @@ mod tests {
         );
         assert_eq!(state.method, BrightnessMethod::Software);
         assert_eq!(state.value, 45);
+    }
+
+    #[test]
+    fn hw_slider_shows_input_space_percent_under_output_mapping() {
+        // Status hardware percent is backend (mapped) space (#68); the
+        // slider position must be the inverse-mapped input percent so
+        // drags move in mapped input space.
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut mon = sample_monitor("m1", true, true, false, false);
+        mon.hardware_brightness = Some(80);
+        let status = sample_status(vec![mon], now);
+
+        let unmapped = resolve_brightness_for_target(
+            &status,
+            None,
+            &TargetSelection::Monitor("m1".to_owned()),
+        );
+        assert_eq!(unmapped.value, 80);
+
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                hardware_brightness_range_low: 20,
+                hardware_brightness_range_high: 80,
+                ..MonitorConfig::default()
+            },
+        );
+        let mapped = resolve_brightness_for_target(
+            &status,
+            Some(&cfg),
+            &TargetSelection::Monitor("m1".to_owned()),
+        );
+        assert_eq!(mapped.method, BrightnessMethod::DdcCi);
+        assert_eq!(mapped.value, 100);
     }
 
     #[test]

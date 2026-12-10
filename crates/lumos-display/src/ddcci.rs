@@ -348,6 +348,17 @@ enum DdcWorkerMsg {
         target_index: usize,
         reply: SyncSender<Result<(), DisplayError>>,
     },
+    ReadContrast {
+        device_name: String,
+        target_index: usize,
+        reply: SyncSender<Result<u16, DisplayError>>,
+    },
+    SetContrast {
+        device_name: String,
+        target_index: usize,
+        raw_value: u16,
+        reply: SyncSender<Result<(), DisplayError>>,
+    },
     Shutdown,
 }
 
@@ -499,6 +510,35 @@ impl DdcCiWorker {
         })?
     }
 
+    /// Reads the raw current value of VCP `0x12` (contrast) on the worker (#65).
+    pub fn read_contrast(
+        &self,
+        device_name: &str,
+        target_index: usize,
+    ) -> Result<u16, DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::ReadContrast {
+            device_name: device_name.to_string(),
+            target_index,
+            reply,
+        })?
+    }
+
+    /// Writes a raw value to VCP `0x12` (contrast) on the worker (#65).
+    /// Callers normalize percent against the reported caps range first.
+    pub fn set_contrast(
+        &self,
+        device_name: &str,
+        target_index: usize,
+        raw_value: u16,
+    ) -> Result<(), DisplayError> {
+        self.call_worker(|reply| DdcWorkerMsg::SetContrast {
+            device_name: device_name.to_string(),
+            target_index,
+            raw_value,
+            reply,
+        })?
+    }
+
     pub fn set_brightness(
         &self,
         device_name: &str,
@@ -640,6 +680,21 @@ fn worker_loop(rx: Receiver<DdcWorkerMsg>) {
                 reply,
             } => {
                 let _ = reply.send(set_power_off_blocking(&device_name, target_index));
+            }
+            DdcWorkerMsg::ReadContrast {
+                device_name,
+                target_index,
+                reply,
+            } => {
+                let _ = reply.send(read_contrast_blocking(&device_name, target_index));
+            }
+            DdcWorkerMsg::SetContrast {
+                device_name,
+                target_index,
+                raw_value,
+                reply,
+            } => {
+                let _ = reply.send(set_contrast_blocking(&device_name, target_index, raw_value));
             }
             DdcWorkerMsg::Shutdown => break,
         }
@@ -928,6 +983,58 @@ fn set_rgb_gain_blocking(
                 "SetVCPFeature(0x{code:02X}) failed for '{device_name}'"
             )));
         }
+    }
+    Ok(())
+}
+
+fn read_contrast_blocking(device_name: &str, target_index: usize) -> Result<u16, DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    let mut raw_cur = 0u32;
+    let mut raw_max = 0u32;
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`; out pointers are local.
+    let ok = unsafe {
+        GetVCPFeatureAndVCPFeatureReply(
+            handle,
+            VCP_CODE_CONTRAST,
+            None,
+            &mut raw_cur,
+            Some(&mut raw_max),
+        )
+    };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "GetVCPFeatureAndVCPFeatureReply(0x12) failed for '{device_name}'"
+        )));
+    }
+    Ok(raw_cur.min(u32::from(u16::MAX)) as u16)
+}
+
+fn set_contrast_blocking(
+    device_name: &str,
+    target_index: usize,
+    raw_value: u16,
+) -> Result<(), DisplayError> {
+    let hmonitor = resolve_hmonitor(device_name)?;
+    let guard = PhysicalMonitorsGuard::from_hmonitor(hmonitor)?;
+    let handle = guard.handle_at(target_index).ok_or_else(|| {
+        DisplayError::Unsupported(format!(
+            "no valid physical monitor handle for {device_name}"
+        ))
+    })?;
+
+    // SAFETY: `handle` is valid and owned by `PhysicalMonitorsGuard`.
+    let ok = unsafe { SetVCPFeature(handle, VCP_CODE_CONTRAST, u32::from(raw_value)) };
+    if ok == 0 {
+        return Err(DisplayError::BackendFailure(format!(
+            "SetVCPFeature(0x12) failed for '{device_name}'"
+        )));
     }
     Ok(())
 }

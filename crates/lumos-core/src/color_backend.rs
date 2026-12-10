@@ -131,6 +131,28 @@ impl VcpRange {
             max: if max < min { min } else { max },
         }
     }
+
+    /// Converts a `0..=100` percent into a raw value within this range,
+    /// rounding to nearest (a degenerate `min == max` range yields `min`).
+    #[must_use]
+    pub fn percent_to_raw(self, percent: u8) -> u16 {
+        let span = u32::from(self.max - self.min);
+        let pct = u32::from(percent.min(100));
+        (u32::from(self.min) + (pct * span + 50) / 100) as u16
+    }
+
+    /// Converts a raw value into a `0..=100` percent within this range,
+    /// clamping out-of-range raws (a degenerate range yields `0`).
+    #[must_use]
+    pub fn raw_to_percent(self, raw: u16) -> u8 {
+        let span = u32::from(self.max - self.min);
+        if span == 0 {
+            return 0;
+        }
+        let clamped = raw.clamp(self.min, self.max);
+        let pct = (u32::from(clamped - self.min) * 100 + span / 2) / span;
+        pct.min(100) as u8
+    }
 }
 
 /// Per-code range reported for one range-style VCP code in the generic
@@ -663,6 +685,22 @@ mod tests {
         assert_eq!(parse_brightness_vcp_hex("nope"), None);
         assert_eq!(format_vcp_code(0x62), "0x62");
         assert_eq!(format_vcp_code(0x0A), "0x0A");
+    }
+
+    #[test]
+    fn vcp_range_percent_normalization_endpoints_and_clamping() {
+        let range = VcpRange::new(10, 210);
+        assert_eq!(range.percent_to_raw(0), 10);
+        assert_eq!(range.percent_to_raw(100), 210);
+        assert_eq!(range.percent_to_raw(50), 110);
+        assert_eq!(range.percent_to_raw(255), 210);
+        assert_eq!(range.raw_to_percent(10), 0);
+        assert_eq!(range.raw_to_percent(210), 100);
+        assert_eq!(range.raw_to_percent(110), 50);
+        assert_eq!(range.raw_to_percent(0), 0);
+        assert_eq!(range.raw_to_percent(999), 100);
+        // Degenerate reversed range normalized by `new` to a single point.
+        assert_eq!(VcpRange::new(80, 10).percent_to_raw(50), 80);
     }
 
     #[test]

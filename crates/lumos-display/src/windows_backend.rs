@@ -19,8 +19,8 @@ use crate::ddcci::{
 };
 use crate::gdi_gamma::GdiGammaWorker;
 use crate::guard::{
-    HardwareBrightnessGuard, HardwareGenericVcpGuard, HardwarePowerGuard, HardwareRgbGainGuard,
-    HardwareWriteStatus, utc_now,
+    HardwareBrightnessGuard, HardwareContrastGuard, HardwareGenericVcpGuard, HardwarePowerGuard,
+    HardwareRgbGainGuard, HardwareWriteStatus, utc_now,
 };
 use crate::registry::is_extended_gamma_unlocked;
 use crate::topology::enumerate_display_topology;
@@ -56,6 +56,7 @@ pub struct WindowsDisplayBackend {
     ddc_worker: DdcCiWorker,
     wmi_worker: WmiBacklightWorker,
     guard: Mutex<HardwareBrightnessGuard>,
+    contrast_guard: Mutex<HardwareContrastGuard>,
     rgb_gain_guard: Mutex<HardwareRgbGainGuard>,
     power_guard: Mutex<HardwarePowerGuard>,
     generic_guard: Mutex<HardwareGenericVcpGuard>,
@@ -86,6 +87,7 @@ impl WindowsDisplayBackend {
             ddc_worker,
             wmi_worker,
             guard: Mutex::new(HardwareBrightnessGuard::new(ddcci_config.clone())),
+            contrast_guard: Mutex::new(HardwareContrastGuard::new(ddcci_config.clone())),
             rgb_gain_guard: Mutex::new(HardwareRgbGainGuard::new(ddcci_config.clone())),
             power_guard: Mutex::new(HardwarePowerGuard::new(ddcci_config.clone())),
             generic_guard: Mutex::new(HardwareGenericVcpGuard::new(ddcci_config)),
@@ -106,6 +108,12 @@ impl WindowsDisplayBackend {
         let mut guard = self.guard.lock().expect("hardware guard mutex poisoned");
         guard.set_config(config.clone());
         drop(guard);
+        let mut contrast_guard = self
+            .contrast_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        contrast_guard.set_config(config.clone());
+        drop(contrast_guard);
         let mut rgb_guard = self
             .rgb_gain_guard
             .lock()
@@ -486,6 +494,75 @@ impl WindowsDisplayBackend {
                 let raw = caps.percent_to_raw(pct);
                 self.ddc_worker
                     .set_rgb_gain(&meta.info.device_name, meta.target_index_on_gdi, raw)
+            },
+        )
+    }
+
+    /// Reads the panel's current contrast percent (#65), normalized
+    /// against the caps-reported `0x12` range. Must only be called from
+    /// hardware worker tasks (the caps query and VCP read both block).
+    pub fn read_hardware_contrast(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let meta = self.resolve_meta(monitor)?;
+        if !meta.info.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let Some(range) = self.ddc_capabilities(&meta.info).contrast else {
+            warn!(
+                monitor_id = %monitor.id.0,
+                "Panel does not report contrast (0x12); treating contrast read as unsupported"
+            );
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        };
+        let raw = self
+            .ddc_worker
+            .read_contrast(&meta.info.device_name, meta.target_index_on_gdi)?;
+        Ok(range.raw_to_percent(raw))
+    }
+
+    /// Applies contrast through its own EEPROM guard (#65), normalized
+    /// against the caps-reported `0x12` range. Must only be called from
+    /// hardware worker tasks.
+    pub fn set_contrast_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        if !monitor.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let meta = self.resolve_meta(monitor)?;
+        if !meta.info.supports_ddcci {
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        }
+        let Some(range) = self.ddc_capabilities(&meta.info).contrast else {
+            warn!(
+                monitor_id = %monitor.id.0,
+                "Panel does not report contrast (0x12); skipping contrast write"
+            );
+            return Err(DisplayError::Unsupported(monitor.id.0.clone()));
+        };
+
+        let clamped = percent.min(100);
+        let mut guard = self
+            .contrast_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.write_guarded_with_config(
+            &monitor.id,
+            clamped,
+            now,
+            is_interactive_commit,
+            config_override,
+            |pct| {
+                let raw = range.percent_to_raw(pct);
+                self.ddc_worker
+                    .set_contrast(&meta.info.device_name, meta.target_index_on_gdi, raw)
             },
         )
     }
@@ -1068,6 +1145,28 @@ impl DisplayBackend for WindowsDisplayBackend {
         config_override: Option<&DdcciConfig>,
     ) -> Result<HardwareWriteStatus, DisplayError> {
         WindowsDisplayBackend::set_rgb_gain_with_policy(
+            self,
+            monitor,
+            percent,
+            now,
+            is_interactive_commit,
+            config_override,
+        )
+    }
+
+    fn read_hardware_contrast(&self, monitor: &MonitorInfo) -> Result<u8, DisplayError> {
+        WindowsDisplayBackend::read_hardware_contrast(self, monitor)
+    }
+
+    fn set_contrast_with_policy(
+        &self,
+        monitor: &MonitorInfo,
+        percent: u8,
+        now: DateTime<Utc>,
+        is_interactive_commit: bool,
+        config_override: Option<&DdcciConfig>,
+    ) -> Result<HardwareWriteStatus, DisplayError> {
+        WindowsDisplayBackend::set_contrast_with_policy(
             self,
             monitor,
             percent,

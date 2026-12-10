@@ -15,10 +15,12 @@ use lumos_core::config::{
 };
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
-    GetGenericVcpParams, LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PauseMode,
-    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetGenericVcpParams, SetOverrideParams,
-    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
+    GetContrastParams, GetGenericVcpParams, LumosCommand, MonitorBounds, MonitorDiagnostics,
+    MonitorStatus, PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError, SetContrastParams,
+    SetGenericVcpParams, SetOverrideParams, SetPauseParams, SetSchedulePreviewParams,
+    SetTimedProfileParams, UpdateConfigParams,
 };
+use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::state::{
@@ -41,8 +43,8 @@ use tracing::{debug, info, warn};
 
 use crate::DaemonOptions;
 use crate::hardware::{
-    GenericVcpOutcome, HardwareRunner, HwWriteOutcome, PowerOffOutcome, RgbGainWorkerOutcome,
-    WatchdogFinding,
+    ContrastWorkerOutcome, GenericVcpOutcome, HardwareRunner, HwWriteOutcome, PowerOffOutcome,
+    RgbGainWorkerOutcome, WatchdogFinding,
 };
 use crate::patch::apply_config_patch;
 
@@ -146,6 +148,8 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::Rescan => "rescan",
         LumosCommand::GetGenericVcp(_) => "get_generic_vcp",
         LumosCommand::SetGenericVcp(_) => "set_generic_vcp",
+        LumosCommand::GetContrast(_) => "get_contrast",
+        LumosCommand::SetContrast(_) => "set_contrast",
     }
 }
 
@@ -187,6 +191,16 @@ struct PendingGenericVcp {
     deadline: Option<Instant>,
 }
 
+#[derive(Debug, Clone)]
+struct PendingContrast {
+    percent: u8,
+    is_interactive: bool,
+    /// Interactive writes debounce (commit-on-release slider pacing,
+    /// floored at 250 ms); scheduled writes have no deadline and retry on
+    /// the next reconcile tick when the guard defers them.
+    deadline: Option<Instant>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum InteractiveHwMode<'a> {
     None,
@@ -220,6 +234,12 @@ struct MonitorRuntime {
     last_applied_rgb_gain: Option<RgbGainPercent>,
     pending_rgb_gain: Option<PendingRgbGain>,
     in_flight_rgb_gain: Option<(u64, RgbGainPercent)>,
+    /// Live contrast read taken at enumeration (#65), used to seed the
+    /// first-edit slider value and status until a write lands.
+    live_contrast_percent: Option<u8>,
+    last_applied_contrast: Option<u8>,
+    pending_contrast: Option<PendingContrast>,
+    in_flight_contrast: Option<(u64, u8)>,
     in_flight_power_off: Option<u64>,
     pending_generic_vcp: BTreeMap<u8, PendingGenericVcp>,
     in_flight_generic_vcp: BTreeMap<u8, (u64, u8)>,
@@ -227,7 +247,12 @@ struct MonitorRuntime {
 }
 
 impl MonitorRuntime {
-    fn new(info: MonitorInfo, resolved: ResolvedMonitorState, initial_hw: Option<u8>) -> Self {
+    fn new(
+        info: MonitorInfo,
+        resolved: ResolvedMonitorState,
+        initial_hw: Option<u8>,
+        initial_contrast: Option<u8>,
+    ) -> Self {
         let mut transition = DisplayTransitionState::new(resolved.target);
         transition.set_target(resolved.target, chrono::Duration::zero());
         Self {
@@ -249,6 +274,10 @@ impl MonitorRuntime {
             last_applied_rgb_gain: None,
             pending_rgb_gain: None,
             in_flight_rgb_gain: None,
+            live_contrast_percent: initial_contrast,
+            last_applied_contrast: None,
+            pending_contrast: None,
+            in_flight_contrast: None,
             in_flight_power_off: None,
             pending_generic_vcp: BTreeMap::new(),
             in_flight_generic_vcp: BTreeMap::new(),
@@ -266,6 +295,7 @@ pub(crate) struct Coordinator {
     hw_runner: HardwareRunner,
     hw_outcome_rx: mpsc::UnboundedReceiver<HwWriteOutcome>,
     rgb_gain_outcome_rx: mpsc::UnboundedReceiver<RgbGainWorkerOutcome>,
+    contrast_outcome_rx: mpsc::UnboundedReceiver<ContrastWorkerOutcome>,
     power_off_outcome_rx: mpsc::UnboundedReceiver<PowerOffOutcome>,
     generic_vcp_outcome_rx: mpsc::UnboundedReceiver<GenericVcpOutcome>,
     monitor_power_off_signal: Arc<dyn Fn() + Send + Sync>,
@@ -306,12 +336,14 @@ impl Coordinator {
     ) -> Self {
         let (hw_outcome_tx, hw_outcome_rx) = mpsc::unbounded_channel();
         let (rgb_gain_outcome_tx, rgb_gain_outcome_rx) = mpsc::unbounded_channel();
+        let (contrast_outcome_tx, contrast_outcome_rx) = mpsc::unbounded_channel();
         let (power_off_outcome_tx, power_off_outcome_rx) = mpsc::unbounded_channel();
         let (generic_vcp_outcome_tx, generic_vcp_outcome_rx) = mpsc::unbounded_channel();
         let hw_runner = HardwareRunner::spawn(
             backend,
             hw_outcome_tx,
             rgb_gain_outcome_tx,
+            contrast_outcome_tx,
             power_off_outcome_tx,
             generic_vcp_outcome_tx,
         );
@@ -336,11 +368,16 @@ impl Coordinator {
             }
         };
 
+        // Live contrast reads seed first-edit defaults (#65); failures
+        // simply leave the seed at the 50 fallback in the UI/CLI layers.
+        let initial_contrast = hw_runner.read_initial_contrast_for(mon_infos.clone()).await;
+
         let mut monitors = Vec::with_capacity(mon_infos.len());
         for info in mon_infos {
             let (_, resolved) = state_machine.resolve_monitor(&info.id.0, &config, now, utc_offset);
             let hw = initial_hw.get(&info.id).copied();
-            monitors.push(MonitorRuntime::new(info, resolved, hw));
+            let contrast = initial_contrast.get(&info.id).copied();
+            monitors.push(MonitorRuntime::new(info, resolved, hw, contrast));
         }
 
         let mut coord = Self {
@@ -352,6 +389,7 @@ impl Coordinator {
             hw_runner,
             hw_outcome_rx,
             rgb_gain_outcome_rx,
+            contrast_outcome_rx,
             power_off_outcome_rx,
             generic_vcp_outcome_rx,
             monitor_power_off_signal,
@@ -422,6 +460,9 @@ impl Coordinator {
                 Some(outcome) = self.rgb_gain_outcome_rx.recv() => {
                     self.handle_rgb_gain_outcome(outcome);
                 }
+                Some(outcome) = self.contrast_outcome_rx.recv() => {
+                    self.handle_contrast_outcome(outcome);
+                }
                 Some(outcome) = self.power_off_outcome_rx.recv() => {
                     self.handle_power_off_outcome(outcome);
                 }
@@ -474,6 +515,7 @@ impl Coordinator {
             mon.pending_mhc2 = None;
             mon.pending_rgb_gain = None;
             mon.pending_generic_vcp.clear();
+            mon.pending_contrast = None;
         }
     }
 
@@ -534,7 +576,16 @@ impl Coordinator {
             .flat_map(|m| m.pending_generic_vcp.values())
             .filter_map(|p| p.deadline)
             .min();
-        hw.into_iter().chain(gain).chain(generic).min()
+        let contrast = self
+            .monitors
+            .iter()
+            .filter_map(|m| m.pending_contrast.as_ref().and_then(|p| p.deadline))
+            .min();
+        hw.into_iter()
+            .chain(gain)
+            .chain(generic)
+            .chain(contrast)
+            .min()
     }
 
     fn next_mhc2_deadline(&self) -> Option<Instant> {
@@ -639,6 +690,17 @@ impl Coordinator {
         seq
     }
 
+    /// Final output-stage mapping (#68): Calibration Offsets have already
+    /// been applied by core resolution; the per-monitor range/curve map
+    /// converts the input-space percent to the backend percent. Runs only
+    /// on hardware queue paths (never for block-DDC software folds).
+    fn mapped_hw_percent(&self, monitor_id: &str, percent: u8) -> u8 {
+        self.config
+            .monitors
+            .get(monitor_id)
+            .map_or(percent, |c| c.hw_output_mapping().map_percent(percent))
+    }
+
     fn flush_mature_hw_debounces(&mut self) {
         let now_inst = Instant::now();
         let now_utc = utc_now();
@@ -651,7 +713,7 @@ impl Coordinator {
             if now_inst < pending.deadline {
                 continue;
             }
-            let pct = pending.percent;
+            let pct = self.mapped_hw_percent(&self.monitors[idx].info.id.0, pending.percent);
             self.monitors[idx].pending_hw_commit = None;
 
             let interactive_allowed = matches!(
@@ -681,6 +743,7 @@ impl Coordinator {
             }
         }
         self.flush_mature_rgb_gains();
+        self.flush_mature_contrasts();
         self.flush_mature_generics();
     }
 
@@ -775,6 +838,58 @@ impl Coordinator {
         );
     }
 
+    /// Queues a matured pending contrast write for monitor `idx` (#65):
+    /// deadline/in-flight/support/block gates mirror the RGB-gain path.
+    fn try_queue_pending_contrast(&mut self, idx: usize) {
+        let Some(pending) = self.monitors[idx].pending_contrast.take() else {
+            return;
+        };
+        if pending.deadline.is_some_and(|d| Instant::now() < d) {
+            self.monitors[idx].pending_contrast = Some(pending);
+            return;
+        }
+        if self.monitors[idx].in_flight_contrast.is_some() {
+            self.monitors[idx].pending_contrast = Some(pending);
+            return;
+        }
+        if !self.monitors[idx].info.supports_ddcci {
+            return;
+        }
+        // Block-DDC (#49/#65): a contrast queued before the block was enabled is dropped.
+        if self
+            .config
+            .monitor_block_ddcci(&self.monitors[idx].info.id.0)
+        {
+            return;
+        }
+        let seq = self.alloc_hw_seq();
+        let mon = &mut self.monitors[idx];
+        mon.in_flight_contrast = Some((seq, pending.percent));
+        self.hw_runner.queue_contrast(
+            seq,
+            mon.info.clone(),
+            pending.percent,
+            utc_now(),
+            pending.is_interactive,
+            self.config.ddcci.clone(),
+        );
+    }
+
+    fn flush_mature_contrasts(&mut self) {
+        let indices: Vec<usize> = (0..self.monitors.len())
+            .filter(|&idx| {
+                self.monitors[idx]
+                    .pending_contrast
+                    .as_ref()
+                    .and_then(|p| p.deadline)
+                    .is_some_and(|d| Instant::now() >= d)
+            })
+            .collect();
+        for idx in indices {
+            self.try_queue_pending_contrast(idx);
+        }
+    }
+
     fn flush_mature_rgb_gains(&mut self) {
         let indices: Vec<usize> = (0..self.monitors.len())
             .filter(|&idx| {
@@ -832,6 +947,7 @@ impl Coordinator {
             allow_scheduled_hw,
             InteractiveHwMode::None,
             false,
+            false,
         );
     }
 
@@ -841,6 +957,7 @@ impl Coordinator {
         allow_scheduled_hw: bool,
         interactive: InteractiveHwMode<'_>,
         gain_interactive: bool,
+        contrast_interactive: bool,
     ) {
         let now = utc_now();
         let now_inst = Instant::now();
@@ -893,6 +1010,7 @@ impl Coordinator {
                 self.monitors[idx].pending_hw_commit = None;
                 self.monitors[idx].pending_mhc2 = None;
                 self.monitors[idx].pending_rgb_gain = None;
+                self.monitors[idx].pending_contrast = None;
                 continue;
             }
 
@@ -922,6 +1040,7 @@ impl Coordinator {
                 self.monitors[idx].pending_hw_commit = None;
                 self.monitors[idx].pending_mhc2 = None;
                 self.monitors[idx].pending_rgb_gain = None;
+                self.monitors[idx].pending_contrast = None;
                 let backend_override = self
                     .config
                     .monitors
@@ -1124,7 +1243,10 @@ impl Coordinator {
                                     resolved.target.hw_brightness
                                 } else {
                                     pending.map(|p| p.percent)
-                                };
+                                }
+                                .map(|pct| {
+                                    self.mapped_hw_percent(&self.monitors[idx].info.id.0, pct)
+                                });
                                 if let Some(pct) = pct_opt {
                                     let seq = self.alloc_hw_seq();
                                     let mon = &mut self.monitors[idx];
@@ -1155,8 +1277,10 @@ impl Coordinator {
                             OverrideSource::ManualInteractive
                                 | OverrideSource::ManualProfile { .. }
                                 | OverrideSource::TimedProfile { .. }
-                        ) && let Some(pct) = resolved.target.hw_brightness
+                        ) && let Some(raw_pct) = resolved.target.hw_brightness
                         {
+                            let pct =
+                                self.mapped_hw_percent(&self.monitors[idx].info.id.0, raw_pct);
                             self.monitors[idx].pending_hw_commit = None;
                             let seq = self.alloc_hw_seq();
                             let mon = &mut self.monitors[idx];
@@ -1182,7 +1306,10 @@ impl Coordinator {
                 && self.monitors[idx].in_flight_hw.is_none()
                 && !self.monitors[idx].transition.is_animating()
                 && hw_capable
-                && let Some(hw_pct) = resolved.target.hw_brightness
+                && let Some(hw_pct) = resolved
+                    .target
+                    .hw_brightness
+                    .map(|pct| self.mapped_hw_percent(&self.monitors[idx].info.id.0, pct))
             {
                 let should_check = allow_scheduled_hw
                     || prev_source != resolved.source
@@ -1258,6 +1385,73 @@ impl Coordinator {
                             .is_some_and(|p| p.deadline.is_none())
                     {
                         self.try_queue_pending_rgb_gain(idx);
+                    }
+                }
+            }
+            // DDC/CI contrast (#65): capability-gated on the caps-reported
+            // `0x12` range, config-driven like RGB gain. Interactive edits
+            // (Displays slider commit-on-release / CLI set via config
+            // patch) debounce at the floored 250 ms; startup/scheduled
+            // enforcement is scheduled-class behind the contrast guard.
+            if !self.exiting {
+                if block_ddcci {
+                    // Block-DDC (#49/#65): never probe or write panel contrast.
+                    self.monitors[idx].pending_contrast = None;
+                } else if self.monitors[idx].ddc_capabilities.is_none()
+                    && !self.monitors[idx].rgb_gain_caps_in_flight
+                    && self.monitors[idx].info.supports_ddcci
+                {
+                    // The shared capabilities query also lands the parsed
+                    // DDC caps (incl. contrast range) for this Monitor.
+                    self.monitors[idx].rgb_gain_caps_in_flight = true;
+                    self.hw_runner
+                        .queue_rgb_gain_capabilities_query(self.monitors[idx].info.clone());
+                }
+                if !block_ddcci
+                    && resolved.source != OverrideSource::MonitorDisabled
+                    && self.monitors[idx]
+                        .ddc_capabilities
+                        .as_ref()
+                        .is_some_and(|c| c.contrast.is_some())
+                    && let Some(target_contrast) = self
+                        .config
+                        .monitors
+                        .get(&self.monitors[idx].info.id.0)
+                        .and_then(|c| c.hardware_contrast_percent)
+                        .map(|v| v.min(100))
+                {
+                    if self.monitors[idx].last_applied_contrast.is_none()
+                        && self.monitors[idx].live_contrast_percent == Some(target_contrast)
+                    {
+                        self.monitors[idx].last_applied_contrast = Some(target_contrast);
+                    }
+                    let needs_write =
+                        self.monitors[idx].last_applied_contrast != Some(target_contrast);
+                    let pending_matches = self.monitors[idx]
+                        .pending_contrast
+                        .as_ref()
+                        .is_some_and(|p| p.percent == target_contrast);
+                    if needs_write
+                        && !pending_matches
+                        && self.monitors[idx].in_flight_contrast.is_none()
+                    {
+                        let deadline = contrast_interactive.then_some(debounce_deadline);
+                        self.monitors[idx].pending_contrast = Some(PendingContrast {
+                            percent: target_contrast,
+                            is_interactive: contrast_interactive,
+                            deadline,
+                        });
+                        if !contrast_interactive {
+                            self.try_queue_pending_contrast(idx);
+                        }
+                    } else if pending_matches
+                        && self.monitors[idx].in_flight_contrast.is_none()
+                        && self.monitors[idx]
+                            .pending_contrast
+                            .as_ref()
+                            .is_some_and(|p| p.deadline.is_none())
+                    {
+                        self.try_queue_pending_contrast(idx);
                     }
                 }
             }
@@ -1354,8 +1548,9 @@ impl Coordinator {
             .collect();
         let new_initial_hw = self
             .hw_runner
-            .read_initial_brightness_for(new_monitors)
+            .read_initial_brightness_for(new_monitors.clone())
             .await;
+        let new_initial_contrast = self.hw_runner.read_initial_contrast_for(new_monitors).await;
 
         let mut hdr_changes = Vec::new();
         let mut topology_changed = old_by_id.len() != fresh.len();
@@ -1392,6 +1587,10 @@ impl Coordinator {
                 existing.pending_generic_vcp.clear();
                 existing.in_flight_generic_vcp.clear();
                 existing.last_applied_generic_vcp.clear();
+                existing.live_contrast_percent = None;
+                existing.last_applied_contrast = None;
+                existing.pending_contrast = None;
+                existing.in_flight_contrast = None;
                 existing.info = info;
                 updated.push(existing);
             } else {
@@ -1400,7 +1599,8 @@ impl Coordinator {
                     self.state_machine
                         .resolve_monitor(&info.id.0, &self.config, now, utc_offset);
                 let hw = new_initial_hw.get(&info.id).copied();
-                updated.push(MonitorRuntime::new(info, resolved, hw));
+                let contrast = new_initial_contrast.get(&info.id).copied();
+                updated.push(MonitorRuntime::new(info, resolved, hw, contrast));
             }
         }
         if !old_by_id.is_empty() {
@@ -1520,6 +1720,43 @@ impl Coordinator {
                     .collect();
                 for code in generic_codes {
                     self.try_queue_pending_generic(idx, code);
+                }
+                // Contrast enforcement must not wait for the next reconcile
+                // tick once caps land either (#65): apply any saved contrast
+                // now as a scheduled-class write when the panel reports it.
+                let contrast_supported = self.monitors[idx]
+                    .ddc_capabilities
+                    .as_ref()
+                    .is_some_and(|c| c.contrast.is_some());
+                let saved_contrast = self
+                    .config
+                    .monitors
+                    .get(&self.monitors[idx].info.id.0)
+                    .and_then(|c| c.hardware_contrast_percent)
+                    .map(|v| v.min(100));
+                if contrast_supported
+                    && !self
+                        .config
+                        .monitor_block_ddcci(&self.monitors[idx].info.id.0)
+                    && self.monitors[idx].resolved.source != OverrideSource::MonitorDisabled
+                    && let Some(target_contrast) = saved_contrast
+                {
+                    if self.monitors[idx].last_applied_contrast.is_none()
+                        && self.monitors[idx].live_contrast_percent == Some(target_contrast)
+                    {
+                        self.monitors[idx].last_applied_contrast = Some(target_contrast);
+                    }
+                    if self.monitors[idx].last_applied_contrast != Some(target_contrast)
+                        && self.monitors[idx].pending_contrast.is_none()
+                        && self.monitors[idx].in_flight_contrast.is_none()
+                    {
+                        self.monitors[idx].pending_contrast = Some(PendingContrast {
+                            percent: target_contrast,
+                            is_interactive: false,
+                            deadline: None,
+                        });
+                        self.try_queue_pending_contrast(idx);
+                    }
                 }
             }
             RgbGainWorkerOutcome::Write {
@@ -1663,6 +1900,73 @@ impl Coordinator {
                     .is_some_and(|p| p.percent == outcome.requested_percent)
                 {
                     self.monitors[idx].pending_generic_vcp.remove(&outcome.code);
+                }
+            }
+        }
+    }
+
+    fn handle_contrast_outcome(&mut self, outcome: ContrastWorkerOutcome) {
+        let Some(idx) = self
+            .monitors
+            .iter()
+            .position(|m| m.info.id == outcome.monitor_id)
+        else {
+            return;
+        };
+        if self.monitors[idx]
+            .in_flight_contrast
+            .is_some_and(|(s, _)| s == outcome.seq)
+        {
+            self.monitors[idx].in_flight_contrast = None;
+        }
+        match outcome.result {
+            Ok(HardwareWriteStatus::Written { attempts }) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    percent = outcome.requested_percent,
+                    attempts,
+                    "Committed DDC contrast"
+                );
+                self.monitors[idx].last_applied_contrast = Some(outcome.requested_percent);
+                self.monitors[idx].live_contrast_percent = Some(outcome.requested_percent);
+                if self.monitors[idx]
+                    .pending_contrast
+                    .as_ref()
+                    .is_some_and(|p| p.percent == outcome.requested_percent)
+                {
+                    self.monitors[idx].pending_contrast = None;
+                }
+            }
+            Ok(HardwareWriteStatus::SkippedByGuard) => {
+                debug!(
+                    monitor_id = %outcome.monitor_id.0,
+                    percent = outcome.requested_percent,
+                    "DDC contrast write deferred by EEPROM guard"
+                );
+                let interactive = self.monitors[idx]
+                    .pending_contrast
+                    .as_ref()
+                    .is_some_and(|p| p.is_interactive);
+                if interactive {
+                    self.monitors[idx].last_applied_contrast = Some(outcome.requested_percent);
+                    self.monitors[idx].live_contrast_percent = Some(outcome.requested_percent);
+                    self.monitors[idx].pending_contrast = None;
+                }
+                // Scheduled-class pendings retry on the next reconcile tick.
+            }
+            Err(err) => {
+                warn!(
+                    monitor_id = %outcome.monitor_id.0,
+                    percent = outcome.requested_percent,
+                    error = %err,
+                    "DDC contrast write failed"
+                );
+                if self.monitors[idx]
+                    .pending_contrast
+                    .as_ref()
+                    .is_some_and(|p| p.percent == outcome.requested_percent)
+                {
+                    self.monitors[idx].pending_contrast = None;
                 }
             }
         }
@@ -1905,7 +2209,7 @@ impl Coordinator {
         // `muda::CheckMenuItem` toggles its native checkmark immediately upon click;
         // clear cached tray state so `sync_tray_and_events()` always pushes authoritative state.
         self.last_tray_state = None;
-        self.reconcile_monitors_inner(false, true, interactive, gain_interactive);
+        self.reconcile_monitors_inner(false, true, interactive, gain_interactive, false);
         self.sync_tray_and_events();
     }
 
@@ -1925,9 +2229,14 @@ impl Coordinator {
             .kelvin
             .round()
             .clamp(MIN_KELVIN, MAX_KELVIN) as u32;
-        let percent = mon.resolved.target.hw_brightness.unwrap_or_else(|| {
-            (mon.resolved.target.sw_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
-        });
+        let percent = mon
+            .resolved
+            .target
+            .hw_brightness
+            .map(|pct| self.mapped_hw_percent(&mon.info.id.0, pct))
+            .unwrap_or_else(|| {
+                (mon.resolved.target.sw_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
+            });
         (kelvin, percent.min(100))
     }
 
@@ -2077,8 +2386,25 @@ impl Coordinator {
                                         .monitors
                                         .get(&m.info.id.0)
                                         .map_or(0, |c| c.brightness_offset);
+                                    // `last_hw_brightness` is a backend
+                                    // (mapped) percent: inverse-map it to
+                                    // input space so the hotkey step moves
+                                    // in mapped input space (#68). The
+                                    // resolved fallback is already
+                                    // input-space (post-offset, pre-map).
+                                    let mapping = self
+                                        .config
+                                        .monitors
+                                        .get(&m.info.id.0)
+                                        .map_or_else(HwBrightnessMapping::identity, |c| {
+                                            c.hw_output_mapping()
+                                        });
                                     m.last_hw_brightness
-                                        .map(|hw| (i32::from(hw) - offset).clamp(0, 100) as u8)
+                                        .map(|hw| {
+                                            (i32::from(mapping.inverse_percent(hw)) - offset)
+                                                .clamp(0, 100)
+                                                as u8
+                                        })
                                         .or(m.resolved.target.hw_brightness)
                                 })
                         })
@@ -2127,7 +2453,13 @@ impl Coordinator {
             }
         }
 
-        self.reconcile_monitors_inner(false, allow_scheduled_hw, interactive, gain_interactive);
+        self.reconcile_monitors_inner(
+            false,
+            allow_scheduled_hw,
+            interactive,
+            gain_interactive,
+            false,
+        );
         self.sync_tray_and_events();
 
         if self.config.general.show_hotkey_osd {
@@ -2181,6 +2513,8 @@ impl Coordinator {
             LumosCommand::SetSchedulePreview(params) => self.rpc_set_schedule_preview(params),
             LumosCommand::ClearSchedulePreview => self.rpc_clear_schedule_preview(),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
+            LumosCommand::GetContrast(params) => self.rpc_get_contrast(params).await,
+            LumosCommand::SetContrast(params) => self.rpc_set_contrast(params),
             LumosCommand::GetDiagnostics => self.rpc_get_diagnostics().await,
             LumosCommand::GetGenericVcp(params) => self.rpc_get_generic_vcp(params).await,
             LumosCommand::SetGenericVcp(params) => self.rpc_set_generic_vcp(params).await,
@@ -2410,6 +2744,131 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
+    /// Reads one Monitor's live DDC/CI contrast percent (#65) off the
+    /// coordinator loop (worker-threaded DDC read via the runner). Blocked
+    /// or non-DDC monitors report `supported: false` with no hardware read.
+    async fn rpc_get_contrast(&mut self, params: GetContrastParams) -> Result<Value, RpcError> {
+        let Some(idx) = self
+            .monitors
+            .iter()
+            .position(|m| m.info.id.0 == params.monitor_id)
+        else {
+            return Err(invalid_params(format!(
+                "unknown monitor_id '{}'",
+                params.monitor_id
+            )));
+        };
+        let info = self.monitors[idx].info.clone();
+        let block_ddcci = self.config.monitor_block_ddcci(&info.id.0);
+        let saved_percent = self
+            .config
+            .monitors
+            .get(&info.id.0)
+            .and_then(|c| c.hardware_contrast_percent);
+        let range = self.monitors[idx]
+            .ddc_capabilities
+            .as_ref()
+            .and_then(|c| c.contrast);
+        let live_percent = if block_ddcci || !info.supports_ddcci {
+            None
+        } else {
+            match self.hw_runner.read_hardware_contrast(info.clone()).await {
+                Ok(pct) => {
+                    self.monitors[idx].live_contrast_percent = Some(pct.min(100));
+                    Some(pct.min(100))
+                }
+                Err(err) => {
+                    debug!(monitor_id = %info.id.0, error = %err, "Live contrast read unavailable");
+                    self.monitors[idx].live_contrast_percent
+                }
+            }
+        };
+        let supported = range.is_some() || live_percent.is_some();
+        Ok(serde_json::json!({
+            "monitor_id": info.id.0,
+            "percent": live_percent,
+            "saved_percent": saved_percent,
+            "supported": supported && !block_ddcci,
+            "block_ddcci": block_ddcci,
+            "range": range.map(|r| serde_json::json!({ "min": r.min, "max": r.max })),
+        }))
+    }
+
+    /// Sets and saves one Monitor's DDC/CI contrast percent (#65). The
+    /// write is queued interactive-class behind the floored debounce on
+    /// the hardware worker; unsupported/blocked monitors error with zero
+    /// writes. The saved percent is persisted so startup re-applies it.
+    fn rpc_set_contrast(&mut self, params: SetContrastParams) -> Result<Value, RpcError> {
+        self.clear_schedule_preview();
+        if params.percent > 100 {
+            return Err(invalid_params(format!(
+                "percent ({}) must be <= 100",
+                params.percent
+            )));
+        }
+        let Some(idx) = self
+            .monitors
+            .iter()
+            .position(|m| m.info.id.0 == params.monitor_id)
+        else {
+            return Err(invalid_params(format!(
+                "unknown monitor_id '{}'",
+                params.monitor_id
+            )));
+        };
+        if self.config.monitor_block_ddcci(&params.monitor_id) {
+            return Err(invalid_params(format!(
+                "DDC/CI is blocked for monitor '{}'",
+                params.monitor_id
+            )));
+        }
+        if let Some(caps) = &self.monitors[idx].ddc_capabilities
+            && caps.contrast.is_none()
+        {
+            return Err(invalid_params(format!(
+                "monitor '{}' does not report DDC contrast (0x12)",
+                params.monitor_id
+            )));
+        }
+        let friendly_name = self.monitors[idx].info.friendly_name.clone();
+        let patch = lumos_core::config_intent::build_monitor_contrast_patch(
+            &self.config,
+            &params.monitor_id,
+            &friendly_name,
+            Some(params.percent),
+        );
+        let new_cfg = apply_config_patch(&self.config, &patch)?;
+        if let Err(err) = new_cfg.save_atomic(&self.options.config_path) {
+            return Err(RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: format!(
+                    "failed saving config '{}': {err}",
+                    self.options.config_path.display()
+                ),
+                data: None,
+            });
+        }
+        self.config = new_cfg;
+
+        let debounce_ms = self
+            .config
+            .ddcci
+            .slider_debounce_ms
+            .max(EEPROM_SLIDER_DEBOUNCE_MS_FLOOR);
+        self.monitors[idx].pending_contrast = Some(PendingContrast {
+            percent: params.percent.min(100),
+            is_interactive: true,
+            deadline: Some(Instant::now() + Duration::from_millis(debounce_ms)),
+        });
+        Ok(serde_json::json!({
+            "monitor_id": params.monitor_id,
+            "percent": params.percent.min(100),
+            "saved_percent": params.percent.min(100),
+            "status": self.build_status(),
+            "config": self.config,
+        }))
+    }
+
     fn rpc_set_override(&mut self, params: SetOverrideParams) -> Result<Value, RpcError> {
         // Any explicit manual set exits a transient preview first (#59):
         // the manual tier then owns the display, nothing to restore. The
@@ -2461,7 +2920,7 @@ impl Coordinator {
             has_hw_value: params.hw_brightness.is_some(),
             commit_hardware: params.commit_hardware,
         };
-        self.reconcile_monitors_inner(false, false, interactive, false);
+        self.reconcile_monitors_inner(false, false, interactive, false, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -2504,7 +2963,7 @@ impl Coordinator {
         self.clear_schedule_preview();
         let (interactive, gain_interactive) = self.activate_manual_profile(&params.name)?;
 
-        self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
+        self.reconcile_monitors_inner(false, false, interactive, gain_interactive, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -2549,7 +3008,7 @@ impl Coordinator {
                 params.name
             )));
         }
-        self.reconcile_monitors_inner(false, false, interactive, gain_interactive);
+        self.reconcile_monitors_inner(false, false, interactive, gain_interactive, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -2566,7 +3025,13 @@ impl Coordinator {
         for mon in &mut self.monitors {
             mon.pending_hw_commit = None;
         }
-        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, gain_interactive);
+        self.reconcile_monitors_inner(
+            false,
+            true,
+            InteractiveHwMode::None,
+            gain_interactive,
+            false,
+        );
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -2577,7 +3042,7 @@ impl Coordinator {
         for mon in &mut self.monitors {
             mon.pending_hw_commit = None;
         }
-        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, false);
+        self.reconcile_monitors_inner(false, true, InteractiveHwMode::None, false, false);
         self.sync_tray_and_events();
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
@@ -2589,6 +3054,7 @@ impl Coordinator {
         // below still restore the live target in the same handling.
         self.clear_schedule_preview();
         let gain_interactive = patch_touches_rgb_gain(&params.patch);
+        let contrast_interactive = patch_touches_contrast(&params.patch);
         let new_cfg = apply_config_patch(&self.config, &params.patch)?;
         if let Err(err) = new_cfg.save_atomic(&self.options.config_path) {
             return Err(RpcError {
@@ -2657,7 +3123,13 @@ impl Coordinator {
         // Brightness VCP remap (#67): re-push overrides so edited monitors
         // route brightness reads/writes through the new code immediately.
         Self::push_brightness_vcp_overrides(self.hw_runner.backend(), &self.config);
-        self.reconcile_monitors_inner(true, true, InteractiveHwMode::None, gain_interactive);
+        self.reconcile_monitors_inner(
+            true,
+            true,
+            InteractiveHwMode::None,
+            gain_interactive,
+            contrast_interactive,
+        );
         self.sync_tray_and_events();
 
         Ok(serde_json::json!({
@@ -2716,10 +3188,18 @@ impl Coordinator {
                     supports_wmi_brightness: m.info.supports_wmi_brightness,
                     current_kelvin: cur.kelvin.round().clamp(MIN_KELVIN, MAX_KELVIN) as u32,
                     software_brightness: cur.sw_brightness,
-                    hardware_brightness: m.last_hw_brightness.or(m.resolved.target.hw_brightness),
+                    // Status percent is backend (mapped) space (#68); the
+                    // resolved fallback is input-space, so map it here.
+                    hardware_brightness: m.last_hw_brightness.or_else(|| {
+                        m.resolved
+                            .target
+                            .hw_brightness
+                            .map(|pct| self.mapped_hw_percent(&m.info.id.0, pct))
+                    }),
                     override_source: m.resolved.source.clone(),
                     rgb_gain_capabilities: m.rgb_gain_capabilities,
                     ddc_capabilities: m.ddc_capabilities.clone(),
+                    hardware_contrast_percent: m.last_applied_contrast.or(m.live_contrast_percent),
                     active_backend: m.active_backend,
                     hidden: mon_cfg.is_some_and(|c| c.hidden),
                     connection_type: self
@@ -2918,16 +3398,27 @@ fn hotkey_osd_outcome(
     }
 }
 
-/// Whether a JSON Merge Patch mentions `hardware_rgb_gain` anywhere
-/// (Monitor or Preset Profile direct sets classify as interactive).
-fn patch_touches_rgb_gain(value: &Value) -> bool {
+/// Whether a JSON Merge Patch mentions `key` anywhere.
+fn patch_mentions_key(value: &Value, key: &str) -> bool {
     match value {
         Value::Object(map) => map
             .iter()
-            .any(|(key, val)| key == "hardware_rgb_gain" || patch_touches_rgb_gain(val)),
-        Value::Array(items) => items.iter().any(patch_touches_rgb_gain),
+            .any(|(k, val)| k == key || patch_mentions_key(val, key)),
+        Value::Array(items) => items.iter().any(|v| patch_mentions_key(v, key)),
         _ => false,
     }
+}
+
+/// Whether a JSON Merge Patch mentions `hardware_rgb_gain` anywhere
+/// (Monitor or Preset Profile direct sets classify as interactive).
+fn patch_touches_rgb_gain(value: &Value) -> bool {
+    patch_mentions_key(value, "hardware_rgb_gain")
+}
+
+/// Whether a JSON Merge Patch mentions `hardware_contrast_percent`
+/// anywhere (a direct Displays/CLI contrast set classifies as interactive).
+fn patch_touches_contrast(value: &Value) -> bool {
+    patch_mentions_key(value, "hardware_contrast_percent")
 }
 
 fn clear_changed_hotkey_errors(
@@ -3185,6 +3676,212 @@ mod tests {
         .unwrap();
         let status = call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
         assert_eq!(status["timed_profile_name"], serde_json::Value::Null);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_contrast_startup_application_set_get_and_block_guards() {
+        use lumos_display::{DdcCapabilities, VcpRange};
+
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                hardware_contrast_percent: Some(70),
+                ..MonitorConfig::default()
+            },
+        );
+        let cfg_for_patch = cfg.clone();
+
+        let mon = test_mon(false, true);
+        let mut mon_no_contrast = test_mon(false, true);
+        mon_no_contrast.id = MonitorId("TEST_MON_2".to_string());
+        mon_no_contrast.device_name = r"\\.\DISPLAY2".to_string();
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            mon.clone(),
+            mon_no_contrast.clone(),
+        ]));
+        backend.set_ddc_capabilities(
+            &mon.id,
+            DdcCapabilities {
+                contrast: Some(VcpRange::new(0, 100)),
+                ..DdcCapabilities::default()
+            },
+        );
+        backend.set_contrast(&mon.id, 20);
+
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_contrast_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // Startup application: saved 70 is enforced on the mock panel once
+        // caps land (live read seeded 20, so exactly one write fires).
+        for _ in 0..60 {
+            if backend.contrast(&mon.id) == Some(70) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(backend.contrast(&mon.id), Some(70));
+        assert_eq!(backend.set_contrast_call_count(), 1);
+
+        // Wait for TEST_MON_2 caps to land (probed, no contrast reported).
+        for _ in 0..60 {
+            let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+            let m2 = status["monitors"]
+                .as_array()
+                .and_then(|ms| ms.iter().find(|m| m["id"] == "TEST_MON_2"))
+                .cloned();
+            if m2.is_some_and(|m| !m["ddc_capabilities"].is_null()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // GetContrast round-trips the live value.
+        let got = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetContrast(GetContrastParams {
+                monitor_id: "TEST_MON_1".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got["percent"], 70);
+        assert_eq!(got["saved_percent"], 70);
+        assert_eq!(got["supported"], true);
+
+        // Unsupported monitor: get reports unsupported, set errors, zero writes.
+        let got2 = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetContrast(GetContrastParams {
+                monitor_id: "TEST_MON_2".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got2["supported"], false);
+        assert_eq!(got2["percent"], serde_json::Value::Null);
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetContrast(SetContrastParams {
+                monitor_id: "TEST_MON_2".to_owned(),
+                percent: 50,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+        assert_eq!(backend.set_contrast_call_count(), 1);
+
+        // SetContrast persists and writes interactively after the debounce.
+        let set = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetContrast(SetContrastParams {
+                monitor_id: "TEST_MON_1".to_owned(),
+                percent: 65,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(set["saved_percent"], 65);
+        for _ in 0..60 {
+            if backend.contrast(&mon.id) == Some(65) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(backend.contrast(&mon.id), Some(65));
+        assert_eq!(backend.set_contrast_call_count(), 2);
+
+        // Validation: out-of-range percent and unknown monitor error.
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetContrast(SetContrastParams {
+                monitor_id: "TEST_MON_1".to_owned(),
+                percent: 101,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetContrast(GetContrastParams {
+                monitor_id: "NO_SUCH_MON".to_owned(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+
+        // Block-DDC: set errors and get reports unsupported, zero new writes.
+        let block_patch = lumos_core::config_intent::build_monitor_block_ddcci_patch(
+            &cfg_for_patch,
+            "TEST_MON_1",
+            "Test Display",
+            true,
+        );
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams { patch: block_patch }),
+        )
+        .await
+        .unwrap();
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetContrast(SetContrastParams {
+                monitor_id: "TEST_MON_1".to_owned(),
+                percent: 40,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+        let got_blocked = call_rpc(
+            &rpc_tx,
+            LumosCommand::GetContrast(GetContrastParams {
+                monitor_id: "TEST_MON_1".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_blocked["supported"], false);
+        assert_eq!(got_blocked["block_ddcci"], true);
+        assert_eq!(backend.set_contrast_call_count(), 2);
+        assert_eq!(backend.contrast(&mon.id), Some(65));
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
@@ -5511,6 +6208,67 @@ mod tests {
         cfg.general.gamma_watchdog_interval_secs = 0;
         cfg.automation.transition_on_pause_ms = 0;
         cfg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_hw_range_mapping_reaches_backend_and_hotkey_steps_in_input_space() {
+        // Range 20..80 with a +10 brightness offset (#68): the mapped
+        // percent (not the raw input percent) must reach the backend, and
+        // hotkey steps must move in mapped input space.
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                brightness_offset: 10,
+                hardware_brightness_range_low: 20,
+                hardware_brightness_range_high: 80,
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Explicit per-monitor hardware set at input 100%: the range maps
+        // it to 80% at the backend (offset is bypassed on explicit sets).
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: Some(4000),
+                sw_brightness: None,
+                hw_brightness: Some(100),
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            backend.read_hardware_brightness(&mon).unwrap(),
+            80,
+            "range-mapped percent must reach the backend write path"
+        );
+
+        // BrightnessDown: last_hw 80 inverse-maps to input 100, un-offset
+        // (-10) -> 90, step -5 -> master input 85; master resolution
+        // re-applies the offset (95) and the range maps 95 -> 77.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::BrightnessDown))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            backend.read_hardware_brightness(&mon).unwrap(),
+            77,
+            "hotkey step must move in mapped input space (offsets before mapping)"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
