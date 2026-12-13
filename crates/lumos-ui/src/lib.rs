@@ -45,7 +45,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{info, warn};
 
 use crate::app_state::{
-    UacReactivateTarget, UiSharedState, handle_wake_target, open_or_focus_dashboard,
+    UacReactivateTarget, UiSharedState, apply_pending_dashboard_restore, handle_wake_target,
+    open_or_focus_dashboard,
 };
 use crate::ipc_client::{ConnectionState, IpcBridge, UiCommand};
 use crate::logic::{
@@ -72,19 +73,40 @@ pub const FLYOUT_LOGICAL_HEIGHT: f32 = 440.0;
 /// Grace duration after all UI windows are closed or hidden before full GPUI/DirectX teardown.
 pub const IDLE_EXIT_GRACE: Duration = Duration::from_secs(15);
 
+thread_local! {
+    /// Per-slider trackpad pixel remainders (#79), keyed by the
+    /// `SliderState` entity id: slider entities outlive any single
+    /// render (the draft-state pattern used across the views), so the
+    /// accumulator persists across renders and scroll events instead of
+    /// resetting with each rebuilt element tree. GPUI runs on one UI
+    /// thread, so a thread-local is race-free; dead entities' entries
+    /// are inert (slotmap ids are never reused with the same version).
+    static SLIDER_WHEEL_PIXEL_ACCUMULATORS: std::cell::RefCell<
+        std::collections::HashMap<
+            gpui_kit::gpui::EntityId,
+            crate::logic::WheelPixelAccumulator,
+        >,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Wraps a slider element so mouse-wheel scrolling over it steps the
 /// slider (#79): vertical/horizontal notches move the thumb by the same
 /// increment as an arrow key (`SliderState::step_thumb`), which emits
-/// the existing `Change` + `Release` events â€” so every draft/commit
+/// the existing `Change` + `Release` events — so every draft/commit
 /// subscription (including hardware release-commit) behaves exactly as
 /// for a drag or key press. Consuming the scroll stops the enclosing
 /// page from scrolling too; disabled sliders neither step nor consume.
+/// Precise trackpad pixels accumulate at ~120px per notch
+/// (`WheelPixelAccumulator`) instead of stepping per event; sub-notch
+/// pixel travel over the slider is consumed so the page does not scroll
+/// while a notch accumulates.
 pub(crate) fn slider_with_wheel(
     slider: &Entity<SliderState>,
     disabled: bool,
     element: Slider,
 ) -> gpui_kit::gpui::Div {
     let slider = slider.clone();
+    let slider_id = slider.entity_id();
     div()
         .on_scroll(move |event, window, cx| {
             if disabled {
@@ -94,15 +116,22 @@ pub(crate) fn slider_with_wheel(
                 gpui_kit::gpui::ScrollDelta::Lines(point) => {
                     crate::logic::wheel_notches(point.y, point.x)
                 }
-                // Precise (trackpad) pixels carry no notch unit; treat
-                // each event on the dominant axis as one step.
+                // Precise (trackpad) pixels carry no notch unit:
+                // accumulate ~120px per step per slider entity.
                 gpui_kit::gpui::ScrollDelta::Pixels(point) => {
                     let y = f32::from(point.y);
                     let x = f32::from(point.x);
-                    crate::logic::wheel_notches(
-                        if y != 0.0 { y.signum() } else { 0.0 },
-                        if x != 0.0 { x.signum() } else { 0.0 },
-                    )
+                    let earned = SLIDER_WHEEL_PIXEL_ACCUMULATORS.with(|accumulators| {
+                        accumulators
+                            .borrow_mut()
+                            .entry(slider_id)
+                            .or_insert_with(crate::logic::WheelPixelAccumulator::new)
+                            .push(y, x)
+                    });
+                    if earned == 0 {
+                        cx.stop_propagation();
+                    }
+                    earned
                 }
             };
             if notches == 0 {
@@ -218,6 +247,10 @@ pub fn run_ui_with_options(
                 while let Some(ev) = ipc_rx.next().await {
                     cx.update(|cx| {
                         shared_ipc.update(cx, |state, cx| state.handle_ipc_event(ev, cx));
+                        // Cold-open pending restore (#80): applies the
+                        // restored Dashboard bounds on the first
+                        // bounds-bearing config arrival, event-driven.
+                        apply_pending_dashboard_restore(&shared_ipc, cx);
                     });
                 }
             })

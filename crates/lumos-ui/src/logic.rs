@@ -153,6 +153,63 @@ pub fn dashboard_bounds_for_restore(
     })
 }
 
+/// Pixel tolerance for "the user actually moved the Dashboard window"
+/// (#80): GPUI/DPI rounding can jitter reported bounds by a pixel, so a
+/// capture only counts as a genuine move when some component differs
+/// from the baseline by MORE than this threshold.
+pub const DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX: i32 = 1;
+
+/// Whether `captured` differs from `baseline` beyond
+/// [`DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX`] on any component (#80).
+#[must_use]
+pub fn dashboard_bounds_moved_beyond(
+    baseline: DashboardWindowBounds,
+    captured: DashboardWindowBounds,
+) -> bool {
+    let threshold = i64::from(DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX);
+    (i64::from(captured.x) - i64::from(baseline.x)).abs() > threshold
+        || (i64::from(captured.y) - i64::from(baseline.y)).abs() > threshold
+        || captured.width.abs_diff(baseline.width) as i64 > threshold
+        || captured.height.abs_diff(baseline.height) as i64 > threshold
+}
+
+/// Cold-open pending-restore decision (#80): when the Dashboard opened
+/// before the first config broadcast made the saved bounds known, the
+/// restored bounds apply on that first bounds-bearing config arrival —
+/// but only when the user has not manually moved the centred stand-in
+/// window in the meantime (a manual move always wins over a late
+/// restore). Returns the bounds to restore, if any.
+#[must_use]
+pub fn dashboard_pending_restore_bounds(
+    pending_restore: bool,
+    user_moved: bool,
+    saved: Option<DashboardWindowBounds>,
+) -> Option<DashboardWindowBounds> {
+    if pending_restore && !user_moved {
+        saved
+    } else {
+        None
+    }
+}
+
+/// Reset-suppression release decision (#80): the suppression baseline
+/// armed by "Reset position" is cleared ONLY by a genuine user move —
+/// bounds differing from the baseline beyond
+/// [`DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX`] — and only once the config is
+/// known (a pre-config capture can be the auto-centred stand-in, never
+/// proof of intent). Any unequal-but-within-threshold event (initial
+/// placement jitter, a resize rounding pass) keeps suppression armed.
+#[must_use]
+pub fn dashboard_capture_clears_suppression(
+    suppression_baseline: Option<DashboardWindowBounds>,
+    captured: DashboardWindowBounds,
+    config_known: bool,
+) -> bool {
+    config_known
+        && suppression_baseline
+            .is_some_and(|baseline| dashboard_bounds_moved_beyond(baseline, captured))
+}
+
 /// Selected target in the monitor pill bar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TargetSelection {
@@ -328,6 +385,58 @@ pub fn wheel_step_delta(notches: i32, step: f32, min: f32, max: f32) -> f32 {
         return 0.0;
     };
     notches.clamp(-100, 100) as f32 * per_notch
+}
+
+/// Trackpad pixel distance that accumulates to one wheel notch (#79):
+/// precise `ScrollDelta::Pixels` events carry no notch unit, so the
+/// slider wrapper accumulates them at ~120px per step instead of
+/// stepping on every event.
+pub const WHEEL_PIXELS_PER_NOTCH: f32 = 120.0;
+
+/// Stateful accumulator converting precise trackpad pixel deltas into
+/// whole wheel notches (#79). Sub-notch deltas carry over between
+/// events; a direction flip discards the opposite-sign remainder
+/// instead of letting stale travel cancel the new gesture. Vertical
+/// (`delta_y`) wins over horizontal (`delta_x`), mirroring
+/// [`wheel_notches`]; non-finite components never step and never poison
+/// the remainder.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WheelPixelAccumulator {
+    remainder_px: f32,
+}
+
+impl WheelPixelAccumulator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signed sub-notch pixel remainder carried into the next event.
+    #[must_use]
+    pub fn remainder_px(&self) -> f32 {
+        self.remainder_px
+    }
+
+    /// Folds one precise-scroll event into the accumulator and returns
+    /// the whole notches earned by it (truncation toward zero).
+    pub fn push(&mut self, delta_y_px: f32, delta_x_px: f32) -> i32 {
+        let primary = if delta_y_px != 0.0 {
+            delta_y_px
+        } else {
+            delta_x_px
+        };
+        if !primary.is_finite() || primary == 0.0 {
+            return 0;
+        }
+        if self.remainder_px != 0.0 && primary.signum() != self.remainder_px.signum() {
+            self.remainder_px = primary;
+        } else {
+            self.remainder_px += primary;
+        }
+        let notches = (self.remainder_px / WHEEL_PIXELS_PER_NOTCH).trunc() as i32;
+        self.remainder_px -= notches as f32 * WHEEL_PIXELS_PER_NOTCH;
+        notches
+    }
 }
 
 fn sw_fraction_to_percent(frac: f32) -> u8 {
@@ -1925,6 +2034,103 @@ mod tests {
         // mirroring the upstream accessibility step.
         assert_eq!(wheel_step_delta(2, 0.0, 0.0, 1.0), 0.02);
         assert_eq!(wheel_step_delta(0, 50.0, 1000.0, 10000.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_pixel_accumulator_steps_once_per_120px_not_per_event() {
+        let mut acc = super::WheelPixelAccumulator::new();
+        // Sub-notch trackpad deltas accumulate without stepping.
+        assert_eq!(acc.push(60.0, 0.0), 0);
+        assert_eq!(acc.push(59.0, 0.0), 0);
+        // Reaching 120px total emits exactly one notch.
+        assert_eq!(acc.push(1.0, 0.0), 1);
+        assert!(acc.remainder_px().abs() < 1e-6);
+        // Larger flings emit multiple notches and keep the remainder.
+        assert_eq!(acc.push(250.0, 0.0), 2);
+        assert!((acc.remainder_px() - 10.0).abs() < 1e-6);
+        // Negative direction accumulates symmetrically (direction flip
+        // discards the opposite-sign remainder instead of cancelling).
+        assert_eq!(acc.push(-60.0, 0.0), 0);
+        assert_eq!(acc.push(-60.0, 0.0), -1);
+        assert!(acc.remainder_px().abs() < 1e-6);
+        // Horizontal fallback when vertical is zero (tilt trackpad axis).
+        assert_eq!(acc.push(0.0, 120.0), 1);
+        // Vertical wins over horizontal when both report.
+        assert_eq!(acc.push(120.0, -480.0), 1);
+        // Non-finite / zero deltas never step and never poison the remainder.
+        assert_eq!(acc.push(f32::NAN, 0.0), 0);
+        assert_eq!(acc.push(0.0, f32::INFINITY), 0);
+        assert_eq!(acc.push(0.0, 0.0), 0);
+        assert!(acc.remainder_px().is_finite());
+    }
+
+    #[test]
+    fn dashboard_pending_restore_applies_only_when_cold_open_unmoved_with_saved_bounds() {
+        let saved_bounds = saved(100, 80, 880, 580);
+        // Cold open (pending), user never moved, saved bounds arrived:
+        // restore applies.
+        assert_eq!(
+            dashboard_pending_restore_bounds(true, false, Some(saved_bounds)),
+            Some(saved_bounds)
+        );
+        // User manually moved the centred window before config arrived:
+        // never yank it back.
+        assert_eq!(
+            dashboard_pending_restore_bounds(true, true, Some(saved_bounds)),
+            None
+        );
+        // Bounds were known at open (not pending): nothing to restore.
+        assert_eq!(
+            dashboard_pending_restore_bounds(false, false, Some(saved_bounds)),
+            None
+        );
+        // First config carried no saved bounds: centred stays.
+        assert_eq!(dashboard_pending_restore_bounds(true, false, None), None);
+    }
+
+    #[test]
+    fn dashboard_suppression_clears_only_on_genuine_move_once_config_known() {
+        let baseline = saved(100, 80, 880, 580);
+        // Identical capture: still suppressed.
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            baseline,
+            true
+        ));
+        // 1px jitter is within threshold: still suppressed.
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(101, 80, 880, 580),
+            true
+        ));
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(100, 80, 881, 580),
+            true
+        ));
+        // Beyond threshold with config known: genuine move clears.
+        assert!(dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(102, 80, 880, 580),
+            true
+        ));
+        assert!(dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(100, 80, 880, 582),
+            true
+        ));
+        // Before config is known nothing clears, however large the move.
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(900, 900, 1200, 900),
+            false
+        ));
+        // No baseline armed: captures never "clear" anything.
+        assert!(!dashboard_capture_clears_suppression(
+            None,
+            saved(900, 900, 1200, 900),
+            true
+        ));
     }
 
     #[test]

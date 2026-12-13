@@ -152,11 +152,14 @@ impl IpcBridge {
         )
     }
 
-    pub fn send(&self, cmd: UiCommand) {
+    /// Queues `cmd` for the IPC worker; returns `false` when the worker
+    /// channel is closed so callers gating retryable state (e.g. the
+    /// Dashboard bounds close-flush) can keep their dirty flag set.
+    pub fn send(&self, cmd: UiCommand) -> bool {
         if matches!(cmd, UiCommand::Shutdown) {
             let _ = self.shutdown_tx.send(true);
         }
-        let _ = self.cmd_tx.send(cmd);
+        self.cmd_tx.send(cmd).is_ok()
     }
 
     pub fn reconnect_now(&self) {

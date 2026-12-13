@@ -19,6 +19,10 @@ pub enum HotkeyOsdOutcome {
     ResetOffset,
     /// Grayscale mode toggled (#73).
     Grayscale { enabled: bool },
+    /// Grayscale was requested on, but no GDI/SDR monitor is in scope to
+    /// desaturate (#73): the toggle state flipped yet the picture cannot
+    /// honour it, so the toast must not claim "on".
+    GrayscaleUnavailable,
 }
 
 /// Formats the OSD Toast text for a hotkey outcome.
@@ -37,6 +41,7 @@ pub fn format_hotkey_osd_text(outcome: HotkeyOsdOutcome) -> String {
                 "Grayscale off".to_string()
             }
         }
+        HotkeyOsdOutcome::GrayscaleUnavailable => "Grayscale unavailable".to_string(),
     }
 }
 
@@ -74,6 +79,10 @@ mod tests {
         assert_eq!(
             format_hotkey_osd_text(HotkeyOsdOutcome::Grayscale { enabled: false }),
             "Grayscale off"
+        );
+        assert_eq!(
+            format_hotkey_osd_text(HotkeyOsdOutcome::GrayscaleUnavailable),
+            "Grayscale unavailable"
         );
     }
 }
