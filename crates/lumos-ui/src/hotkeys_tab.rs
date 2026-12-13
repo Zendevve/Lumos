@@ -520,6 +520,9 @@ pub(crate) struct HotkeysTabProps<'a> {
     pub gamma_notice: Option<&'a str>,
     pub rpc_feedback: Option<&'a (String, bool)>,
     pub diagnostics: Option<&'a DiagnosticsReport>,
+    /// Whether a Dashboard window position is currently remembered (#80);
+    /// gates the Reset-position button.
+    pub dashboard_position_saved: bool,
 }
 
 pub(crate) struct HotkeysTabCallbacks<V: 'static> {
@@ -529,6 +532,7 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_set_activate_profile_name: fn(&mut V, String, &mut Window, &mut Context<V>),
     pub on_reset_hotkeys: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_toggle_autostart: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_reset_dashboard_position: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_toggle_hotkey_osd: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_fullscreen: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_restore_gamma: fn(&mut V, bool, &mut Window, &mut Context<V>),
@@ -571,6 +575,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     };
 
     let autostart = config.is_some_and(|c| c.general.autostart);
+    let dashboard_position_saved = props.dashboard_position_saved;
     let show_hotkey_osd = config.is_some_and(|c| c.general.show_hotkey_osd);
     let pause_fullscreen = config.is_some_and(|c| c.automation.pause_on_fullscreen);
     let restore_gamma = config.is_some_and(|c| c.general.restore_gamma_on_exit);
@@ -863,6 +868,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
 
     let on_reset_hotkeys = cb.on_reset_hotkeys;
     let on_toggle_autostart = cb.on_toggle_autostart;
+    let on_reset_dashboard_position = cb.on_reset_dashboard_position;
     let on_toggle_hotkey_osd = cb.on_toggle_hotkey_osd;
     let on_toggle_fullscreen = cb.on_toggle_fullscreen;
     let on_toggle_restore_gamma = cb.on_toggle_restore_gamma;
@@ -1299,6 +1305,47 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_autostart(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Dashboard window position (#80)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Dashboard Position"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Reopens where you left the Dashboard window; reset to centre it again"),
+                                ),
+                        )
+                        .child(
+                            Button::new("dash-sys-reset-position")
+                                .compact()
+                                .small()
+                                .custom(reset_style)
+                                .border_1()
+                                .border_color(reset_border)
+                                .label("Reset position")
+                                .disabled(config.is_none() || !dashboard_position_saved)
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    on_reset_dashboard_position(this, window, cx);
                                 })),
                         ),
                 )

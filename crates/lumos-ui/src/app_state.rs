@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FocusHandle,
+    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FocusHandle, Pixels,
     TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
-use lumos_core::config::LumosConfig;
-use lumos_core::ipc::{ApplyProfileParams, DaemonStatus, DiagnosticsReport};
+use lumos_core::config::{DashboardWindowBounds, LumosConfig};
+use lumos_core::config_intent::build_dashboard_bounds_patch;
+use lumos_core::ipc::{
+    ApplyProfileParams, DaemonStatus, DiagnosticsReport, MonitorBounds, UpdateConfigParams,
+};
 use lumos_display::mhc2::{
     CustomMhc2InstallOutcome, CustomMhc2Key, HdrSetupOutcome, install_custom_mhc2_key,
     is_mhc2_profile_installed, setup_hdr_profiles,
@@ -81,6 +84,19 @@ pub(crate) struct UiSharedState {
     pub dashboard_window: Option<AnyWindowHandle>,
     pub dashboard_view: Option<Entity<LumosDashboardView>>,
     pub last_dashboard_tab: DashboardTab,
+    /// In-process mirror of the Dashboard position to restore next open
+    /// (#80), updated on every observed move/resize so a same-process
+    /// close→reopen cannot race a stale config snapshot. `None` means no
+    /// remembered position (first run, or after Reset).
+    pub dashboard_saved_bounds: Option<DashboardWindowBounds>,
+    /// True when the observed position moved since the last flush/reset;
+    /// the flush-on-close patch is sent only while this is set.
+    pub dashboard_bounds_dirty: bool,
+    /// Window position at the moment Reset was clicked (#80). While the
+    /// window still sits there, captures are suppressed so closing the
+    /// Dashboard straight after a Reset cannot re-save the position the
+    /// user just cleared; the first real move clears the baseline.
+    pub dashboard_bounds_suppressed: Option<DashboardWindowBounds>,
 }
 
 impl UiSharedState {
@@ -119,6 +135,9 @@ impl UiSharedState {
             dashboard_window: None,
             dashboard_view: None,
             last_dashboard_tab: DashboardTab::Schedule,
+            dashboard_saved_bounds: None,
+            dashboard_bounds_dirty: false,
+            dashboard_bounds_suppressed: None,
         }
     }
 
@@ -157,7 +176,9 @@ impl UiSharedState {
                 cx.notify();
             }
             UiBridgeEvent::Config(config) => {
+                let saved_bounds = config.general.dashboard_bounds;
                 self.config = Some(*config);
+                self.sync_dashboard_bounds_mirror(saved_bounds);
                 self.last_config_revision = self.last_config_revision.wrapping_add(1);
                 cx.notify();
             }
@@ -165,7 +186,9 @@ impl UiSharedState {
                 if status.hdr_profiles_installed && !self.uac_in_progress {
                     self.hdr_setup_notice = None;
                 }
+                let saved_bounds = config.general.dashboard_bounds;
                 self.config = Some(*config);
+                self.sync_dashboard_bounds_mirror(saved_bounds);
                 self.status = Some(*status);
                 self.last_config_revision = self.last_config_revision.wrapping_add(1);
                 self.last_saved_revision = self.last_saved_revision.wrapping_add(1);
@@ -296,6 +319,82 @@ impl UiSharedState {
             }
         })
         .detach();
+    }
+
+    /// Syncs the in-process Dashboard-bounds mirror from a config broadcast
+    /// (#80). Skipped while a move is awaiting its close-flush (the mirror
+    /// already holds the newer position) and while a Reset baseline is
+    /// armed (a stale broadcast must not resurrect the cleared position).
+    fn sync_dashboard_bounds_mirror(&mut self, saved: Option<DashboardWindowBounds>) {
+        if !self.dashboard_bounds_dirty && self.dashboard_bounds_suppressed.is_none() {
+            self.dashboard_saved_bounds = saved;
+        }
+    }
+
+    /// The Dashboard position the next open should restore, if any (#80):
+    /// the in-process mirror first, then the loaded config.
+    #[must_use]
+    pub fn saved_dashboard_bounds(&self) -> Option<DashboardWindowBounds> {
+        self.dashboard_saved_bounds.or_else(|| {
+            self.config
+                .as_ref()
+                .and_then(|config| config.general.dashboard_bounds)
+        })
+    }
+
+    /// Records an observed Dashboard move/resize (#80). Captures only
+    /// update in-process state — no IPC — so dragging never thrashes the
+    /// daemon's config save; the single flush happens on close.
+    pub fn record_dashboard_bounds(&mut self, captured: DashboardWindowBounds) {
+        if self.dashboard_bounds_suppressed == Some(captured) {
+            return;
+        }
+        self.dashboard_bounds_suppressed = None;
+        if self.dashboard_saved_bounds != Some(captured) {
+            self.dashboard_saved_bounds = Some(captured);
+            self.dashboard_bounds_dirty = true;
+        }
+    }
+
+    /// Flushes the remembered Dashboard position at close (#80): records
+    /// the final bounds, then sends one config patch iff the position
+    /// actually moved since the last flush/reset. Optimistically mirrors
+    /// into the loaded config so an immediate reopen restores the new
+    /// position even before the daemon's broadcast lands.
+    pub fn flush_dashboard_bounds_on_close(&mut self, final_bounds: Option<DashboardWindowBounds>) {
+        if let Some(final_bounds) = final_bounds {
+            self.record_dashboard_bounds(final_bounds);
+        }
+        if !self.dashboard_bounds_dirty {
+            return;
+        }
+        self.dashboard_bounds_dirty = false;
+        let Some(saved) = self.dashboard_saved_bounds else {
+            return;
+        };
+        if let Some(config) = self.config.as_mut() {
+            config.general.dashboard_bounds = Some(saved);
+        }
+        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
+            patch: build_dashboard_bounds_patch(Some(saved)),
+        }));
+    }
+
+    /// Clears the remembered Dashboard position (#80, Reset control):
+    /// drops the mirror, suppresses re-save while the window still sits
+    /// at `current`, and returns the clear patch for the caller to send
+    /// through the usual config-patch path.
+    pub fn reset_dashboard_bounds(
+        &mut self,
+        current: Option<DashboardWindowBounds>,
+    ) -> serde_json::Value {
+        self.dashboard_bounds_suppressed = current;
+        self.dashboard_saved_bounds = None;
+        self.dashboard_bounds_dirty = false;
+        if let Some(config) = self.config.as_mut() {
+            config.general.dashboard_bounds = None;
+        }
+        build_dashboard_bounds_patch(None)
     }
 
     pub fn on_dashboard_closed(&mut self, cx: &mut Context<Self>) {
@@ -688,6 +787,40 @@ pub(crate) fn open_or_focus_flyout(shared: &Entity<UiSharedState>, cx: &mut App)
     }
 }
 
+/// Initial Dashboard window bounds (#80): the remembered position clamped
+/// into a currently connected display's visible area, or centred placement
+/// when nothing is remembered or the remembered bounds no longer intersect
+/// any display (off-screen fallback via `logic::dashboard_bounds_for_restore`).
+fn dashboard_initial_bounds(shared: &Entity<UiSharedState>, cx: &mut App) -> Bounds<Pixels> {
+    let saved = shared.read(cx).saved_dashboard_bounds();
+    let displays: Vec<MonitorBounds> = cx
+        .displays()
+        .iter()
+        .map(|display| {
+            let visible = display.visible_bounds();
+            let left = visible.origin.x.to_i32();
+            let top = visible.origin.y.to_i32();
+            MonitorBounds {
+                left,
+                top,
+                right: left.saturating_add(visible.size.width.to_i32()),
+                bottom: top.saturating_add(visible.size.height.to_i32()),
+            }
+        })
+        .collect();
+    match crate::logic::dashboard_bounds_for_restore(saved, &displays) {
+        Some(bounds) => Bounds::new(
+            point(px(bounds.x as f32), px(bounds.y as f32)),
+            size(px(bounds.width as f32), px(bounds.height as f32)),
+        ),
+        None => Bounds::centered(
+            None,
+            size(px(DASHBOARD_LOGICAL_WIDTH), px(DASHBOARD_LOGICAL_HEIGHT)),
+            cx,
+        ),
+    }
+}
+
 pub(crate) fn open_or_focus_dashboard(shared: &Entity<UiSharedState>, cx: &mut App) {
     let (tearing_down, existing, initial_tab) = {
         let s = shared.read(cx);
@@ -717,11 +850,7 @@ pub(crate) fn open_or_focus_dashboard(shared: &Entity<UiSharedState>, cx: &mut A
         });
     }
 
-    let bounds = Bounds::centered(
-        None,
-        size(px(DASHBOARD_LOGICAL_WIDTH), px(DASHBOARD_LOGICAL_HEIGHT)),
-        cx,
-    );
+    let bounds = dashboard_initial_bounds(shared, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -734,7 +863,10 @@ pub(crate) fn open_or_focus_dashboard(shared: &Entity<UiSharedState>, cx: &mut A
         is_movable: true,
         is_resizable: true,
         is_minimizable: true,
-        window_min_size: Some(size(px(720.0), px(480.0))),
+        window_min_size: Some(size(
+            px(lumos_core::config::MIN_DASHBOARD_WINDOW_WIDTH as f32),
+            px(lumos_core::config::MIN_DASHBOARD_WINDOW_HEIGHT as f32),
+        )),
         ..TitleBar::window_options()
     };
 
