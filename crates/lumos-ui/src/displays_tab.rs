@@ -36,10 +36,10 @@ pub use lumos_core::config_intent::{
     build_monitor_backend_override_patch, build_monitor_block_ddcci_patch,
     build_monitor_brightness_offset_patch, build_monitor_brightness_vcp_patch,
     build_monitor_custom_tint_patch, build_monitor_display_name_patch, build_monitor_entry_patch,
-    build_monitor_generic_vcp_features_patch, build_monitor_hidden_patch,
-    build_monitor_hw_curve_patch, build_monitor_hw_range_patch, build_monitor_kelvin_offset_patch,
-    build_monitor_skip_auto_apply_patch, monitor_config_base, sanitize_brightness_vcp,
-    sanitize_custom_tint, sanitize_generic_vcp_features,
+    build_monitor_excluded_patch, build_monitor_generic_vcp_features_patch,
+    build_monitor_hidden_patch, build_monitor_hw_curve_patch, build_monitor_hw_range_patch,
+    build_monitor_kelvin_offset_patch, build_monitor_skip_auto_apply_patch, monitor_config_base,
+    sanitize_brightness_vcp, sanitize_custom_tint, sanitize_generic_vcp_features,
 };
 
 use crate::app_state::UiSharedState;
@@ -47,9 +47,9 @@ use crate::dashboard::LumosDashboardView;
 use crate::ipc_client::UiCommand;
 use crate::logic::{
     SliderSyncGuard, build_monitor_sync_patch, hidden_monitors, monitor_display_name_for,
-    visible_monitors,
+    monitor_pause_label, visible_monitors,
 };
-use crate::{cap_badge, color_mode_accent, pill_button_variant, theme};
+use crate::{cap_badge, color_mode_accent, pill_button_variant, slider_with_wheel, theme};
 
 fn snap_percent(raw: f32) -> u8 {
     if !raw.is_finite() {
@@ -2352,6 +2352,22 @@ impl DisplaysTabState {
         Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
     }
 
+    fn on_toggle_excluded(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        excluded: bool,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let patch = build_monitor_excluded_patch(&cfg, monitor_id, &friendly_name, excluded);
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.excluded = excluded;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
     fn on_toggle_block_ddcci(
         view: &mut LumosDashboardView,
         monitor_id: &str,
@@ -2874,6 +2890,7 @@ impl DisplaysTabState {
         let backend_override = mon_cfg.map_or(BackendOverride::Auto, |c| c.backend_override);
         let hidden_flag = mon_cfg.is_some_and(|c| c.hidden);
         let skip_auto_apply_flag = mon_cfg.is_some_and(|c| c.skip_auto_apply);
+        let excluded_flag = mon_cfg.is_some_and(|c| c.excluded);
         let block_ddcci_flag = config.is_some_and(|c| c.monitor_block_ddcci(&mon.id));
         let online = config.is_some();
 
@@ -3162,6 +3179,7 @@ impl DisplaysTabState {
         let mon_id_name_save = mon.id.clone();
         let mon_id_hidden = mon.id.clone();
         let mon_id_skip = mon.id.clone();
+        let mon_id_excluded = mon.id.clone();
         let mon_id_block = mon.id.clone();
         let mon_id_generic_add = mon.id.clone();
         let mon_id_brightness_apply = mon.id.clone();
@@ -3214,12 +3232,14 @@ impl DisplaysTabState {
             );
             if let Some(slider) = entry.generic_sliders.get(&code) {
                 row = row.child(
-                    div().flex_1().min_w_0().child(
+                    div().flex_1().min_w_0().child(slider_with_wheel(
+                        slider,
+                        disabled,
                         Slider::new(slider)
                             .horizontal()
                             .disabled(disabled)
                             .text_color(theme::text_primary()),
-                    ),
+                    )),
                 );
             } else {
                 row = row.child(div().flex_1().min_w_0());
@@ -3428,12 +3448,16 @@ impl DisplaysTabState {
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(format!(
-                                        "Monitor ID: {} • Connection: {} • {}K • {} • {}",
+                                        "Monitor ID: {} • Connection: {} • {}K • {} • {}{}",
                                         mon.id,
                                         connection_label(mon),
                                         mon.current_kelvin,
                                         brightness_readout,
-                                        mon.override_source.label()
+                                        mon.override_source.label(),
+                                        monitor_pause_label(mon).map_or_else(
+                                            String::new,
+                                            |label| format!(" • {label}")
+                                        )
                                     ))),
                             ),
                     )
@@ -3578,6 +3602,16 @@ impl DisplaysTabState {
                 cx,
             ))
             .child(render_identity_toggle_row(
+                SharedString::from(format!("disp-exclude-toggle-{}", mon.id)),
+                "Exclude hold (freeze monitor)",
+                "Freezes this monitor at its current target: ignores schedule, Master, profiles, App Rules, and even Pause. Only a manual set for this monitor updates it. Stronger than Skip auto-apply.",
+                excluded_flag,
+                !online,
+                IdentityFlag::Excluded,
+                mon_id_excluded,
+                cx,
+            ))
+            .child(render_identity_toggle_row(
                 SharedString::from(format!("disp-block-toggle-{}", mon.id)),
                 "Block DDC/CI",
                 "No hardware brightness or RGB gain writes; brightness uses the software path.",
@@ -3705,7 +3739,9 @@ impl DisplaysTabState {
                                             }),
                                     ),
                             )
-                            .child(
+                            .child(slider_with_wheel(
+                                &entry.kelvin_offset_slider,
+                                !online,
                                 Slider::new(&entry.kelvin_offset_slider)
                                     .horizontal()
                                     .disabled(!online)
@@ -3715,7 +3751,7 @@ impl DisplaysTabState {
                                         theme::accent_cool()
                                     })
                                     .text_color(theme::text_primary()),
-                            )
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -3803,13 +3839,15 @@ impl DisplaysTabState {
                                             }),
                                     ),
                             )
-                            .child(
+                            .child(slider_with_wheel(
+                                &entry.brightness_offset_slider,
+                                !online,
                                 Slider::new(&entry.brightness_offset_slider)
                                     .horizontal()
                                     .disabled(!online)
                                     .bg(theme::text_primary())
                                     .text_color(theme::text_primary()),
-                            )
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -4348,6 +4386,7 @@ pub fn connection_label(monitor: &MonitorStatus) -> String {
 enum IdentityFlag {
     Hidden,
     SkipAutoApply,
+    Excluded,
     BlockDdcci,
 }
 
@@ -4399,6 +4438,9 @@ fn render_identity_toggle_row(
                                 *checked,
                                 cx,
                             );
+                        }
+                        IdentityFlag::Excluded => {
+                            DisplaysTabState::on_toggle_excluded(view, &monitor_id, *checked, cx);
                         }
                         IdentityFlag::BlockDdcci => {
                             DisplaysTabState::on_toggle_block_ddcci(
@@ -4456,13 +4498,15 @@ fn render_tint_channel_row(
                 .child(label),
         )
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w_0().child(slider_with_wheel(
+                slider,
+                disabled,
                 Slider::new(slider)
                     .horizontal()
                     .disabled(disabled)
                     .bg(color)
                     .text_color(theme::text_primary()),
-            ),
+            )),
         )
         .child(
             div()
@@ -4562,13 +4606,15 @@ fn render_rgb_gain_row(
                 .child(label),
         )
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w_0().child(slider_with_wheel(
+                slider,
+                disabled,
                 Slider::new(slider)
                     .horizontal()
                     .disabled(disabled)
                     .bg(color)
                     .text_color(theme::text_primary()),
-            ),
+            )),
         )
         .child(
             div()
@@ -4640,6 +4686,7 @@ mod tests {
             generic_vcp_features: Vec::new(),
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
+            pause_remaining_secs: None,
         }
     }
 
@@ -4657,6 +4704,7 @@ mod tests {
             hotkey_errors: BTreeMap::new(),
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors,
         }
     }

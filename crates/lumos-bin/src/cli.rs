@@ -21,8 +21,8 @@ use lumos_core::ipc::{
     GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, GetInputSourceParams,
     IPC_PIPE_NAME, LumosCommand, MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode,
     RPC_INVALID_PARAMS, RpcError, SetColorPresetParams, SetContrastParams, SetDiscreteVcpResponse,
-    SetGenericVcpParams, SetInputSourceParams, SetOverrideParams, SetPauseParams,
-    SetTimedProfileParams, UpdateConfigParams,
+    SetGenericVcpParams, SetInputSourceParams, SetMonitorPauseParams, SetOverrideParams,
+    SetPauseParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -61,6 +61,13 @@ pub(crate) enum CliAction {
     },
     /// Return to scheduled circadian curve.
     Auto {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set Grayscale mode on/off (omit state to toggle; SDR/GDI displays only).
+    Grayscale {
+        #[arg(value_enum)]
+        state: Option<GrayscaleArg>,
         #[arg(long)]
         json: bool,
     },
@@ -312,6 +319,19 @@ pub(crate) enum MonitorAction {
         #[arg(long)]
         json: bool,
     },
+    /// Pause one Monitor independently (#75): `--minutes <n>`,
+    /// `--until-sunrise`, indefinite by default, or `--clear` to resume it.
+    Pause {
+        monitor_id: String,
+        #[arg(long, conflicts_with_all = ["until_sunrise", "clear"], value_parser = clap::value_parser!(u32).range(1..))]
+        minutes: Option<u32>,
+        #[arg(long, conflicts_with = "clear")]
+        until_sunrise: bool,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -330,6 +350,16 @@ pub(crate) enum ContrastAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum GrayscaleArg {
+    #[value(name = "on", alias = "true")]
+    On,
+    #[value(name = "off", alias = "false")]
+    Off,
+    #[value(name = "toggle")]
+    Toggle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -354,6 +384,8 @@ pub(crate) enum HotkeyActionArg {
     ActivateProfile,
     #[value(name = "turn_off_displays", alias = "turn-off-displays")]
     TurnOffDisplays,
+    #[value(name = "toggle_grayscale", alias = "toggle-grayscale")]
+    ToggleGrayscale,
 }
 
 impl From<HotkeyActionArg> for HotkeyAction {
@@ -369,13 +401,14 @@ impl From<HotkeyActionArg> for HotkeyAction {
             HotkeyActionArg::QuickProfileCycle => Self::QuickProfileCycle,
             HotkeyActionArg::ActivateProfile => Self::ActivateProfile,
             HotkeyActionArg::TurnOffDisplays => Self::TurnOffDisplays,
+            HotkeyActionArg::ToggleGrayscale => Self::ToggleGrayscale,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HotkeyActionSub {
-    /// List all 10 Hotkey Binding slots and any active OS conflict/parse errors.
+    /// List all 11 Hotkey Binding slots and any active OS conflict/parse errors.
     List {
         #[arg(long)]
         json: bool,
@@ -499,6 +532,67 @@ fn handle_cli_vcp(monitor: String, code_raw: String, value: Option<u8>, json: bo
     ExitCode::SUCCESS
 }
 
+/// `grayscale [on|off|toggle]`: flips the persisted runtime toggle (#73)
+/// via the same validated config-patch path as the Flyout/hotkey.
+fn handle_cli_grayscale(state: Option<GrayscaleArg>, json: bool) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(session) => session,
+        Err(code) => return code,
+    };
+    let enabled = match state {
+        Some(GrayscaleArg::On) => true,
+        Some(GrayscaleArg::Off) => false,
+        Some(GrayscaleArg::Toggle) | None => match fetch_status(&mut session, &pipe_name, json) {
+            Ok(status) => !status.grayscale_enabled,
+            Err(code) => return code,
+        },
+    };
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        LumosCommand::UpdateConfig(UpdateConfigParams {
+            patch: lumos_core::config_intent::build_grayscale_patch(enabled),
+        }),
+        json,
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    println!(
+        "Grayscale {} (SDR/GDI displays only; HDR/ACM unchanged).",
+        if enabled { "on" } else { "off" }
+    );
+    ExitCode::SUCCESS
+}
+
+/// Maps `monitor pause <id> [--minutes n|--until-sunrise|--clear]` to its
+/// IPC command (#75): indefinite when no mode flag is given, mirroring the
+/// global `pause` verb.
+fn monitor_pause_command(
+    monitor_id: &str,
+    minutes: Option<u32>,
+    until_sunrise: bool,
+    clear: bool,
+) -> LumosCommand {
+    let mode = if clear {
+        PauseMode::None
+    } else if until_sunrise {
+        PauseMode::UntilSunrise
+    } else if let Some(m) = minutes {
+        PauseMode::Minutes(m)
+    } else {
+        PauseMode::Indefinite
+    };
+    LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+        monitor_id: monitor_id.to_owned(),
+        mode,
+    })
+}
+
 fn profile_command(name: &str, minutes: Option<u32>) -> LumosCommand {
     match minutes {
         Some(m) => LumosCommand::SetTimedProfile(SetTimedProfileParams {
@@ -540,6 +634,7 @@ pub(crate) fn handle_cli(action: CliAction) -> ExitCode {
             run_status_cmd(LumosCommand::SetPause(SetPauseParams { mode }), json, false)
         }
         CliAction::Auto { json } => run_status_cmd(LumosCommand::ReturnToAuto, json, false),
+        CliAction::Grayscale { state, json } => handle_cli_grayscale(state, json),
         CliAction::Set {
             monitor,
             kelvin,
@@ -1723,6 +1818,9 @@ struct MergedMonitorView {
     input_source: Option<u8>,
     /// Last-known current colour preset (`0x14`, #66).
     color_preset: Option<u8>,
+    /// Seconds until this Monitor's own Pause expires (#75); `None` when
+    /// not per-monitor paused or paused indefinitely.
+    pause_remaining_secs: Option<u64>,
 }
 
 /// Builds the daemon-backed merged monitor view: live status merged with
@@ -1762,6 +1860,7 @@ fn build_merged_monitor_view(mon: &MonitorStatus, cfg: &LumosConfig) -> MergedMo
         live_contrast_percent: mon.hardware_contrast_percent,
         input_source: mon.input_source,
         color_preset: mon.color_preset,
+        pause_remaining_secs: mon.pause_remaining_secs,
     }
 }
 
@@ -1809,6 +1908,7 @@ fn backend_direct_merged_view(
             .unwrap_or_default(),
         generic_vcp_values: Vec::new(),
         brightness_vcp: cfg.monitors.get(&info.id.0).and_then(|c| c.brightness_vcp),
+        pause_remaining_secs: None,
     };
     build_merged_monitor_view(&synthetic, cfg)
 }
@@ -2180,6 +2280,23 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             set,
             json,
         } => handle_cli_discrete(DiscreteCliKind::Preset, &monitor_id, set, json),
+        MonitorAction::Pause {
+            monitor_id,
+            minutes,
+            until_sunrise,
+            clear,
+            json,
+        } => {
+            let trimmed_id = monitor_id.trim();
+            if trimmed_id.is_empty() {
+                return fail_cli_error("Monitor ID cannot be empty.", json, ExitCode::from(2));
+            }
+            run_status_cmd(
+                monitor_pause_command(trimmed_id, minutes, until_sunrise, clear),
+                json,
+                false,
+            )
+        }
     }
 }
 
@@ -2665,13 +2782,14 @@ fn print_human_status(status: &DaemonStatus) {
         },
     );
     println!(
-        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={} | hdr_profiles={}{}",
+        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={} | hdr_profiles={} | grayscale={}{}",
         status.version,
         status.active_source.label(),
         status.solar_phase,
         next_str,
         status.extended_gamma_unlocked,
         status.hdr_profiles_installed,
+        status.grayscale_enabled,
         pause_str,
     );
     if !status.hotkey_errors.is_empty() {
@@ -2688,8 +2806,11 @@ fn print_human_status(status: &DaemonStatus) {
             let hw = m
                 .hardware_brightness
                 .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
+            let mon_pause = m
+                .pause_remaining_secs
+                .map_or_else(String::new, |s| format!(" | pause_remaining={}s", s));
             println!(
-                "  - {} ({}){} | {} | backend={} | {}K | sw={:.0}% | hw={} | {}",
+                "  - {} ({}){} | {} | backend={} | {}K | sw={:.0}% | hw={} | {}{}",
                 m.id,
                 m.friendly_name,
                 primary,
@@ -2699,6 +2820,7 @@ fn print_human_status(status: &DaemonStatus) {
                 m.software_brightness * 100.0,
                 hw,
                 m.override_source.label(),
+                mon_pause,
             );
         }
     }
@@ -2891,6 +3013,32 @@ mod tests {
     }
 
     #[test]
+    fn monitor_pause_command_maps_all_pause_forms() {
+        let cmd = |mode| {
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "MON_2".to_string(),
+                mode,
+            })
+        };
+        assert_eq!(
+            monitor_pause_command("MON_2", Some(30), false, false),
+            cmd(PauseMode::Minutes(30))
+        );
+        assert_eq!(
+            monitor_pause_command("MON_2", None, true, false),
+            cmd(PauseMode::UntilSunrise)
+        );
+        assert_eq!(
+            monitor_pause_command("MON_2", None, false, false),
+            cmd(PauseMode::Indefinite)
+        );
+        assert_eq!(
+            monitor_pause_command("MON_2", None, false, true),
+            cmd(PauseMode::None)
+        );
+    }
+
+    #[test]
     fn profile_command_maps_minutes_to_timed_and_none_to_apply() {
         assert_eq!(
             profile_command("movie", Some(150)),
@@ -2966,6 +3114,7 @@ mod tests {
             generic_vcp_features: Vec::new(),
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
+            pause_remaining_secs: None,
         }
     }
 
@@ -3060,6 +3209,7 @@ mod tests {
             hotkey_errors: Default::default(),
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors: vec![mon],
         };
         let mut cfg = plan_test_config(CustomTintConfig {

@@ -14,6 +14,7 @@ pub mod motion;
 pub mod osd;
 pub mod pipe;
 pub mod power_events;
+pub mod presence;
 pub mod tray;
 pub mod ui_instance;
 pub mod window_watch;

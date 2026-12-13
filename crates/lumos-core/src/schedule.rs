@@ -667,6 +667,7 @@ mod tests {
             day_brightness: 80,
             night_brightness: 30,
             schedule_hardware_brightness: true,
+            couple_warmth_to_backlight: false,
         }
     }
 

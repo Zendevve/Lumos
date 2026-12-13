@@ -18,11 +18,15 @@ use gpui_kit::gpui::{
     Context, Corners, DispatchPhase, Edges, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
-    Styled, Subscription, WeakEntity, Window, canvas, div, ease_out_quint, fill, point, px, quad,
-    size,
+    Styled, Subscription, WeakEntity, Window, WindowBounds, canvas, div, ease_out_quint, fill,
+    point, px, quad, size,
 };
-use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
-use lumos_core::config_intent::{SchedulePreset, build_schedule_preset_patch};
+use lumos_core::config::{
+    DashboardWindowBounds, HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode,
+};
+use lumos_core::config_intent::{
+    SchedulePreset, build_couple_warmth_to_backlight_patch, build_schedule_preset_patch,
+};
 use lumos_core::coordinates::build_map_search_url;
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
@@ -58,7 +62,7 @@ use crate::schedule_curve::{
     parse_transition_minutes, resolve_curve_drag_target, sample_schedule_curve_24h,
     synthetic_time_from_minute,
 };
-use crate::{icon_surface_variant, pill_button_variant, theme};
+use crate::{icon_surface_variant, pill_button_variant, slider_with_wheel, theme};
 use lumos_core::ipc::SetSchedulePreviewParams;
 
 /// Dashboard logical default dimensions (`880x580`).
@@ -66,6 +70,22 @@ pub const DASHBOARD_LOGICAL_WIDTH: f32 = 880.0;
 pub const DASHBOARD_LOGICAL_HEIGHT: f32 = 580.0;
 
 const LIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Reads the Dashboard window's current position for position memory
+/// (#80). Only `Windowed` bounds are remembered; a maximized/fullscreen
+/// window keeps the last windowed position instead of overwriting the
+/// memory with the full-display rect.
+pub(crate) fn dashboard_bounds_from_window(window: &Window) -> Option<DashboardWindowBounds> {
+    match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => Some(DashboardWindowBounds {
+            x: bounds.origin.x.to_i32(),
+            y: bounds.origin.y.to_i32(),
+            width: bounds.size.width.to_i32().max(0) as u32,
+            height: bounds.size.height.to_i32().max(0) as u32,
+        }),
+        WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_) => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DashboardTab {
@@ -350,6 +370,15 @@ impl LumosDashboardView {
             }
         }));
 
+        // Position memory (#80): track every move/resize into shared state
+        // only (no IPC per drag tick); one config patch flushes on close.
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            if let Some(captured) = dashboard_bounds_from_window(window) {
+                this.shared
+                    .update(cx, |s, _| s.record_dashboard_bounds(captured));
+            }
+        }));
+
         let shared_close = shared.clone();
         let view_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -359,7 +388,11 @@ impl LumosDashboardView {
             let _ = view_close.update(cx, |view, cx| {
                 view.exit_curve_preview(cx);
             });
+            // Position memory (#80): capture the final bounds before the
+            // window goes away, then flush one patch iff they moved.
+            let final_bounds = dashboard_bounds_from_window(window);
             shared_close.update(cx, |state, cx| {
+                state.flush_dashboard_bounds_on_close(final_bounds);
                 state.on_dashboard_closed(cx);
             });
             window.remove_window();
@@ -926,6 +959,15 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_schedule_hardware_brightness_patch(checked), cx);
+    }
+
+    fn on_toggle_couple_warmth(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.couple_warmth_to_backlight = checked;
+            }
+        });
+        self.send_config_patch(build_couple_warmth_to_backlight_patch(checked), cx);
     }
 
     /// Sends the tracker decision to the daemon: apply the synthetic-time
@@ -2276,13 +2318,15 @@ impl LumosDashboardView {
                             .child(
                                 div()
                                     .w(px(220.0))
-                                    .child(
+                                    .child(slider_with_wheel(
+                                        &self.transition_offset_slider,
+                                        config.is_none(),
                                         Slider::new(&self.transition_offset_slider)
                                             .horizontal()
                                             .disabled(config.is_none())
                                             .bg(theme::accent_cool())
                                             .text_color(theme::text_primary()),
-                                    ),
+                                    )),
                             ),
                     )
                     .child(
@@ -2353,6 +2397,43 @@ impl LumosDashboardView {
                                     .color(theme::accent_cool())
                                     .on_change(cx.listener(|this, checked: &bool, _window, cx| {
                                         this.on_toggle_schedule_hardware_brightness(*checked, cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Couple Warmth to Backlight"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Dimming the backlight warms the colour lamp-style; no effect where hardware brightness is unmanaged."),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("dash-couple-warmth")
+                                    .checked(base_schedule.couple_warmth_to_backlight)
+                                    .disabled(config.is_none())
+                                    .with_size(Size::Small)
+                                    .color(theme::accent_cool())
+                                    .on_change(cx.listener(|this, checked: &bool, _window, cx| {
+                                        this.on_toggle_couple_warmth(*checked, cx);
                                     })),
                             ),
                     ),
@@ -2574,6 +2655,17 @@ impl LumosDashboardView {
         self.send_config_patch(build_autostart_patch(checked), cx);
     }
 
+    fn on_reset_dashboard_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        let current = dashboard_bounds_from_window(window);
+        let patch = self
+            .shared
+            .update(cx, |s, _| s.reset_dashboard_bounds(current));
+        self.hotkeys_tab
+            .set_notice("Dashboard position forgotten; next open will centre", false);
+        self.send_config_patch(patch, cx);
+    }
+
     fn on_toggle_hotkey_osd(
         &mut self,
         checked: bool,
@@ -2592,6 +2684,16 @@ impl LumosDashboardView {
         );
     }
 
+    fn on_set_osd_style(&mut self, style: OsdStyle, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.osd_style = style;
+            }
+        });
+        self.send_config_patch(lumos_core::config_intent::build_osd_style_patch(style), cx);
+    }
+
     fn on_toggle_fullscreen(
         &mut self,
         checked: bool,
@@ -2605,6 +2707,55 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_pause_on_fullscreen_patch(checked), cx);
+    }
+
+    fn on_toggle_idle_dim(&mut self, checked: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.automation.idle_dim_enabled = checked;
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_idle_dim_enabled_patch(checked),
+            cx,
+        );
+    }
+
+    fn on_toggle_disable_in_rdp(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.disable_in_rdp = checked;
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_disable_in_rdp_patch(checked),
+            cx,
+        );
+    }
+
+    fn on_toggle_dim_on_pause(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.dim_on_pause = checked;
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_dim_on_pause_patch(checked),
+            cx,
+        );
     }
 
     fn on_toggle_restore_gamma(
@@ -2722,6 +2873,7 @@ impl LumosDashboardView {
             gamma_notice,
             rpc_feedback,
             diagnostics,
+            dashboard_position_saved,
         ) = {
             let s = self.shared.read(cx);
             (
@@ -2732,6 +2884,7 @@ impl LumosDashboardView {
                 s.gamma_notice.clone(),
                 s.settings_feedback.clone(),
                 s.diagnostics.clone(),
+                s.saved_dashboard_bounds().is_some(),
             )
         };
         render_hotkeys_and_system_tab(
@@ -2744,6 +2897,7 @@ impl LumosDashboardView {
                 gamma_notice: gamma_notice.as_deref(),
                 rpc_feedback: rpc_feedback.as_ref(),
                 diagnostics: diagnostics.as_ref(),
+                dashboard_position_saved,
             },
             window,
             cx,
@@ -2754,8 +2908,13 @@ impl LumosDashboardView {
                 on_set_activate_profile_name: Self::on_set_activate_profile_name,
                 on_reset_hotkeys: Self::on_reset_hotkeys_defaults,
                 on_toggle_autostart: Self::on_toggle_autostart,
+                on_reset_dashboard_position: Self::on_reset_dashboard_position,
                 on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
+                on_set_osd_style: Self::on_set_osd_style,
                 on_toggle_fullscreen: Self::on_toggle_fullscreen,
+                on_toggle_idle_dim: Self::on_toggle_idle_dim,
+                on_toggle_disable_in_rdp: Self::on_toggle_disable_in_rdp,
+                on_toggle_dim_on_pause: Self::on_toggle_dim_on_pause,
                 on_toggle_restore_gamma: Self::on_toggle_restore_gamma,
                 on_set_watchdog_interval: Self::on_set_watchdog_interval,
                 on_toggle_ddcci_enabled: Self::on_toggle_ddcci_enabled,

@@ -126,6 +126,51 @@ impl Default for LumosConfig {
     }
 }
 
+/// Minimum persisted Dashboard window width (mirrors the Dashboard
+/// `window_min_size` in the UI).
+pub const MIN_DASHBOARD_WINDOW_WIDTH: u32 = 720;
+/// Minimum persisted Dashboard window height (mirrors the Dashboard
+/// `window_min_size` in the UI).
+pub const MIN_DASHBOARD_WINDOW_HEIGHT: u32 = 480;
+/// Maximum persisted Dashboard window dimension, either axis.
+pub const MAX_DASHBOARD_WINDOW_DIMENSION: u32 = 16_384;
+/// Maximum absolute persisted Dashboard window origin coordinate, either
+/// axis (virtual-desktop origins may be negative on multi-monitor setups).
+pub const MAX_DASHBOARD_WINDOW_COORD: i32 = 32_768;
+
+/// Persisted Dashboard window bounds (#80): virtual-desktop origin plus
+/// size in pixels. `None` in [`GeneralConfig::dashboard_bounds`] means no
+/// remembered position — the Dashboard opens centred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DashboardWindowBounds {
+    /// Clamps the bounds into the range config validation accepts, so an
+    /// intent builder can never emit a patch the daemon would reject.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            x: self
+                .x
+                .clamp(-MAX_DASHBOARD_WINDOW_COORD, MAX_DASHBOARD_WINDOW_COORD),
+            y: self
+                .y
+                .clamp(-MAX_DASHBOARD_WINDOW_COORD, MAX_DASHBOARD_WINDOW_COORD),
+            width: self
+                .width
+                .clamp(MIN_DASHBOARD_WINDOW_WIDTH, MAX_DASHBOARD_WINDOW_DIMENSION),
+            height: self
+                .height
+                .clamp(MIN_DASHBOARD_WINDOW_HEIGHT, MAX_DASHBOARD_WINDOW_DIMENSION),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -136,10 +181,47 @@ pub struct GeneralConfig {
     pub extended_gamma_acknowledged: bool,
     /// Show the transient OSD Toast after hotkey-driven state changes.
     pub show_hotkey_osd: bool,
+    /// Invert the tray-icon mouse-wheel brightness direction (#79).
+    /// Default `false`: wheel forward (away) brightens.
+    pub tray_wheel_invert: bool,
+    /// Grayscale reading mode (#73): desaturates the GDI/SDR picture to a
+    /// luminance-weighted grey. Persisted runtime toggle (default off);
+    /// HDR/ACM monitors keep their colour target unchanged.
+    #[serde(default)]
+    pub grayscale_enabled: bool,
+    /// Dim-on-disable (#74): when on, entering Pause dips the software
+    /// brightness target to 30% for 1500 ms (injected-time state in core
+    /// resolution), then releases to the Pause neutral target through the
+    /// existing transition engine. Hardware brightness and RGB gain are
+    /// untouched. Default `false`.
+    pub dim_on_pause: bool,
     /// Power signal used by Turn Off Displays (tray item / hotkey): the
     /// software monitor-power broadcast, DDC/CI power (`0xE1`), or both.
     /// Default software-only; the DDC path is capability-gated per monitor.
     pub turn_off_displays_signal: TurnOffDisplaysSignal,
+    /// Hotkey OSD presentation for brightness actions (#78): text toast
+    /// (default) or slider overlay. Temperature/Pause/profile actions keep
+    /// text toasts in both styles; `show_hotkey_osd` gates both.
+    pub osd_style: OsdStyle,
+    /// Last Dashboard window position (#80). `None` (absent in TOML) means
+    /// no remembered position: the Dashboard opens centred. Cleared by the
+    /// Dashboard "Reset position" control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_bounds: Option<DashboardWindowBounds>,
+    /// Hold neutral in an active Remote Desktop session (#77); default on.
+    pub disable_in_rdp: bool,
+}
+
+/// Hotkey OSD presentation style (#78).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdStyle {
+    /// Text OSD Toast for every hotkey outcome (legacy behaviour).
+    #[default]
+    Toast,
+    /// Slider overlay (bar + percent) for brightness hotkey actions;
+    /// text toasts for everything else.
+    Slider,
 }
 
 /// Which power signal(s) Turn Off Displays sends (#69).
@@ -235,7 +317,13 @@ impl Default for GeneralConfig {
             gamma_watchdog_interval_secs: 5,
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
+            tray_wheel_invert: false,
+            grayscale_enabled: false,
+            dim_on_pause: false,
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
+            osd_style: OsdStyle::default(),
+            dashboard_bounds: None,
+            disable_in_rdp: true,
         }
     }
 }
@@ -288,6 +376,13 @@ pub struct ScheduleConfig {
     pub day_brightness: u8,
     pub night_brightness: u8,
     pub schedule_hardware_brightness: bool,
+    /// Warmth coupling (#74): when on, per-monitor resolution derives the
+    /// scheduled Kelvin from an effective night factor of
+    /// `max(schedule night factor, 1 - hw_target/100)`, so dimming the
+    /// backlight warms the colour. Default `false` (byte-identical
+    /// evaluation); no effect where hardware brightness is unmanaged or
+    /// during Bedtime.
+    pub couple_warmth_to_backlight: bool,
 }
 
 impl Default for ScheduleConfig {
@@ -310,6 +405,7 @@ impl Default for ScheduleConfig {
             day_brightness: 80,
             night_brightness: 35,
             schedule_hardware_brightness: true,
+            couple_warmth_to_backlight: false,
         }
     }
 }
@@ -453,6 +549,13 @@ pub struct AutomationConfig {
     pub pause_on_fullscreen: bool,
     pub fullscreen_ignore_list: Vec<String>,
     pub transition_on_pause_ms: u64,
+    /// Opt-in idle dimming (#77): dim to a software-brightness tier after
+    /// the configured inactivity timeout. Default off.
+    pub idle_dim_enabled: bool,
+    /// Inactivity timeout for idle dimming, in minutes. Default `5`.
+    pub idle_dim_timeout_minutes: u32,
+    /// Software-brightness percent applied by the idle-dim tier. Default `30`.
+    pub idle_dim_software_percent: u8,
 }
 
 impl Default for AutomationConfig {
@@ -461,6 +564,9 @@ impl Default for AutomationConfig {
             pause_on_fullscreen: true,
             fullscreen_ignore_list: vec!["explorer.exe".into(), "SearchHost.exe".into()],
             transition_on_pause_ms: 1200,
+            idle_dim_enabled: false,
+            idle_dim_timeout_minutes: 5,
+            idle_dim_software_percent: 30,
         }
     }
 }
@@ -532,6 +638,14 @@ pub struct MonitorConfig {
     /// Skip automatic targets (schedule/preset profile/App Rule/startup);
     /// explicit manual sets still apply.
     pub skip_auto_apply: bool,
+    /// Exclude hold (#76): freeze this Monitor at a runtime snapshot of
+    /// its then-resolved target, immune to schedule/Master/App Rules/
+    /// profiles/timed activation and even global Pause. Stronger than
+    /// `skip_auto_apply`; only an explicit per-monitor manual set updates
+    /// the snapshot. The snapshot itself is runtime-only state (never
+    /// persisted); after a restart with this set, the first resolved
+    /// target becomes the snapshot.
+    pub excluded: bool,
     /// Block DDC/CI for this Monitor: no hardware brightness or RGB gain
     /// writes; brightness falls back to the software path.
     pub block_ddcci: bool,
@@ -623,6 +737,7 @@ impl Default for MonitorConfig {
             display_name: String::new(),
             hidden: false,
             skip_auto_apply: false,
+            excluded: false,
             block_ddcci: false,
             generic_vcp_features: Vec::new(),
             brightness_vcp: None,
@@ -778,6 +893,8 @@ pub struct HotkeysConfig {
     pub activate_profile_name: String,
     /// Momentary all-displays power-off binding (`""` = unbound, #69).
     pub turn_off_displays: String,
+    /// Grayscale mode toggle binding (`""` = unbound, #73).
+    pub toggle_grayscale: String,
 }
 
 impl Default for HotkeysConfig {
@@ -794,6 +911,7 @@ impl Default for HotkeysConfig {
             activate_profile: String::new(),
             activate_profile_name: String::new(),
             turn_off_displays: String::new(),
+            toggle_grayscale: String::new(),
         }
     }
 }
@@ -990,6 +1108,24 @@ impl LumosConfig {
         validate_kelvin("schedule.day_kelvin", self.schedule.day_kelvin)?;
         validate_kelvin("schedule.night_kelvin", self.schedule.night_kelvin)?;
 
+        if let Some(bounds) = self.general.dashboard_bounds {
+            let coord_ok = (-MAX_DASHBOARD_WINDOW_COORD..=MAX_DASHBOARD_WINDOW_COORD)
+                .contains(&bounds.x)
+                && (-MAX_DASHBOARD_WINDOW_COORD..=MAX_DASHBOARD_WINDOW_COORD).contains(&bounds.y);
+            let width_ok = (MIN_DASHBOARD_WINDOW_WIDTH..=MAX_DASHBOARD_WINDOW_DIMENSION)
+                .contains(&bounds.width);
+            let height_ok = (MIN_DASHBOARD_WINDOW_HEIGHT..=MAX_DASHBOARD_WINDOW_DIMENSION)
+                .contains(&bounds.height);
+            if !coord_ok || !width_ok || !height_ok {
+                return Err(ConfigError::Validation(format!(
+                    "general.dashboard_bounds ({bounds:?}) must have width within \
+                     {MIN_DASHBOARD_WINDOW_WIDTH}..={MAX_DASHBOARD_WINDOW_DIMENSION}, \
+                     height within {MIN_DASHBOARD_WINDOW_HEIGHT}..={MAX_DASHBOARD_WINDOW_DIMENSION}, \
+                     and origin within ±{MAX_DASHBOARD_WINDOW_COORD}"
+                )));
+            }
+        }
+
         if self.schedule.day_brightness > 100 || self.schedule.night_brightness > 100 {
             return Err(ConfigError::Validation(
                 "schedule brightness values must be between 0 and 100".to_string(),
@@ -1061,6 +1197,12 @@ impl LumosConfig {
 
         if let Some(bedtime_kelvin) = self.schedule.bedtime_kelvin {
             validate_kelvin("schedule.bedtime_kelvin", bedtime_kelvin)?;
+        }
+
+        if self.automation.idle_dim_software_percent > 100 {
+            return Err(ConfigError::Validation(
+                "automation.idle_dim_software_percent must be <= 100".to_string(),
+            ));
         }
 
         if self.ddcci.eeprom_min_delta_percent > 100 {
@@ -1352,6 +1494,34 @@ brightness_down = "Ctrl+Alt+Left"
         assert_eq!(cfg.app_rules.len(), 2);
         assert_eq!(cfg.monitors["DEL_41A2_SN12345"].kelvin_offset, 200);
         assert_eq!(cfg.profiles["darkroom"].kelvin, 1900);
+        // Additive #77 fields default on legacy TOML: idle dim off
+        // (5 min / 30%), RDP auto-disable on.
+        assert!(cfg.general.disable_in_rdp);
+        assert!(!cfg.automation.idle_dim_enabled);
+        assert_eq!(cfg.automation.idle_dim_timeout_minutes, 5);
+        assert_eq!(cfg.automation.idle_dim_software_percent, 30);
+    }
+
+    #[test]
+    fn osd_style_defaults_to_toast_for_default_and_legacy_toml() {
+        assert_eq!(LumosConfig::default().general.osd_style, OsdStyle::Toast);
+        let legacy =
+            LumosConfig::from_toml_str("schema_version = 1\n[general]\nautostart = true\n")
+                .expect("legacy toml parses");
+        assert_eq!(legacy.general.osd_style, OsdStyle::Toast);
+        assert!(legacy.validate().is_ok());
+    }
+
+    #[test]
+    fn osd_style_parses_each_variant_and_rejects_unknown_values() {
+        for (raw, expected) in [("toast", OsdStyle::Toast), ("slider", OsdStyle::Slider)] {
+            let toml = format!("schema_version = 1\n[general]\nosd_style = \"{raw}\"\n");
+            let cfg = LumosConfig::from_toml_str(&toml).expect("variant toml parses");
+            assert_eq!(cfg.general.osd_style, expected);
+            assert!(cfg.validate().is_ok());
+        }
+        let bad = "schema_version = 1\n[general]\nosd_style = \"bogus\"\n";
+        assert!(LumosConfig::from_toml_str(bad).is_err());
     }
 
     #[test]
@@ -1367,6 +1537,28 @@ brightness_down = "Ctrl+Alt+Left"
             legacy.general.turn_off_displays_signal,
             TurnOffDisplaysSignal::Software
         );
+    }
+
+    #[test]
+    fn coupling_and_dim_on_pause_default_off_for_default_and_legacy_toml() {
+        let default = LumosConfig::default();
+        assert!(!default.schedule.couple_warmth_to_backlight);
+        assert!(!default.general.dim_on_pause);
+
+        // Legacy TOML without the #74 fields parses (and validates) with
+        // both behaviours off.
+        let legacy = LumosConfig::from_toml_str("schema_version = 1\n")
+            .expect("legacy toml parses and validates");
+        assert!(!legacy.schedule.couple_warmth_to_backlight);
+        assert!(!legacy.general.dim_on_pause);
+    }
+
+    #[test]
+    fn coupling_and_dim_on_pause_parse_when_set_in_toml() {
+        let toml = "schema_version = 1\n[general]\ndim_on_pause = true\n[schedule]\ncouple_warmth_to_backlight = true\n";
+        let cfg = LumosConfig::from_toml_str(toml).expect("toml parses and validates");
+        assert!(cfg.schedule.couple_warmth_to_backlight);
+        assert!(cfg.general.dim_on_pause);
     }
 
     #[test]
@@ -1569,6 +1761,7 @@ friendly_name = "Desk"
         assert_eq!(mon.display_name, "");
         assert!(!mon.hidden);
         assert!(!mon.skip_auto_apply);
+        assert!(!mon.excluded);
         assert!(!mon.block_ddcci);
     }
 
@@ -2419,5 +2612,105 @@ brightness_down = "Ctrl+Alt+Left"
         cfg.hotkeys.activate_profile = "Ctrl+Alt+1".to_string();
         cfg.hotkeys.activate_profile_name = "no_such_profile".to_string();
         cfg.validate().expect("unknown activate name must validate");
+    }
+
+    #[test]
+    fn dashboard_bounds_default_absent_and_round_trips_when_set() {
+        // Additive field (#80): absent in legacy TOML and in defaults, so
+        // older configs load centred and fresh configs stay clean.
+        let legacy = LumosConfig::from_toml_str("schema_version = 1\n")
+            .expect("legacy TOML without dashboard_bounds loads");
+        assert_eq!(legacy.general.dashboard_bounds, None);
+        let default_text = LumosConfig::default()
+            .to_toml_string()
+            .expect("default config serializes");
+        assert!(
+            !default_text.contains("dashboard_bounds"),
+            "unset dashboard_bounds must not serialize:\n{default_text}"
+        );
+
+        let saved = DashboardWindowBounds {
+            x: -1920,
+            y: 40,
+            width: 1100,
+            height: 700,
+        };
+        let mut cfg = LumosConfig::default();
+        cfg.general.dashboard_bounds = Some(saved);
+        cfg.validate().expect("saved dashboard bounds validate");
+        let text = cfg.to_toml_string().expect("serialize with bounds");
+        let back = LumosConfig::from_toml_str(&text).expect("bounds TOML round-trips");
+        assert_eq!(back.general.dashboard_bounds, Some(saved));
+    }
+
+    #[test]
+    fn dashboard_bounds_validation_rejects_absurd_values() {
+        let cases = [
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 719,
+                height: 480,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 720,
+                height: 479,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 16_385,
+                height: 480,
+            },
+            DashboardWindowBounds {
+                x: 32_769,
+                y: 0,
+                width: 880,
+                height: 580,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: -32_769,
+                width: 880,
+                height: 580,
+            },
+        ];
+        for bounds in cases {
+            let mut cfg = LumosConfig::default();
+            cfg.general.dashboard_bounds = Some(bounds);
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "bounds {bounds:?} must fail validation"
+            );
+        }
+
+        let edges = [
+            DashboardWindowBounds {
+                x: -32_768,
+                y: -32_768,
+                width: 720,
+                height: 480,
+            },
+            DashboardWindowBounds {
+                x: 32_768,
+                y: 32_768,
+                width: 16_384,
+                height: 16_384,
+            },
+        ];
+        for bounds in edges {
+            let mut cfg = LumosConfig::default();
+            cfg.general.dashboard_bounds = Some(bounds);
+            cfg.validate()
+                .unwrap_or_else(|err| panic!("bounds {bounds:?} are valid edges: {err}"));
+        }
     }
 }

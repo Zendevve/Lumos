@@ -15,8 +15,8 @@ use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
     ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, GetColorPresetParams,
     GetInputSourceParams, IPC_PIPE_NAME, LumosCommand, MonitorStatus, SetColorPresetParams,
-    SetGenericVcpParams, SetInputSourceParams, SetOverrideParams, SetPauseParams,
-    SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
+    SetGenericVcpParams, SetInputSourceParams, SetMonitorPauseParams, SetOverrideParams,
+    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -41,6 +41,8 @@ pub enum UiCommand {
     RefreshAll,
     SetOverride(SetOverrideParams),
     SetPause(SetPauseParams),
+    /// Per-monitor Pause (#75) from the Flyout per-monitor tab.
+    SetMonitorPause(SetMonitorPauseParams),
     ApplyProfile(ApplyProfileParams),
     SetTimedProfile(SetTimedProfileParams),
     ReturnToAuto,
@@ -150,11 +152,14 @@ impl IpcBridge {
         )
     }
 
-    pub fn send(&self, cmd: UiCommand) {
+    /// Queues `cmd` for the IPC worker; returns `false` when the worker
+    /// channel is closed so callers gating retryable state (e.g. the
+    /// Dashboard bounds close-flush) can keep their dirty flag set.
+    pub fn send(&self, cmd: UiCommand) -> bool {
         if matches!(cmd, UiCommand::Shutdown) {
             let _ = self.shutdown_tx.send(true);
         }
-        let _ = self.cmd_tx.send(cmd);
+        self.cmd_tx.send(cmd).is_ok()
     }
 
     pub fn reconnect_now(&self) {
@@ -411,6 +416,9 @@ async fn dispatch_command(
         }
         UiCommand::SetPause(params) => {
             call_status_rpc(rpc_client, LumosCommand::SetPause(params), event_tx).await
+        }
+        UiCommand::SetMonitorPause(params) => {
+            call_status_rpc(rpc_client, LumosCommand::SetMonitorPause(params), event_tx).await
         }
         UiCommand::ApplyProfile(params) => {
             call_status_rpc(rpc_client, LumosCommand::ApplyProfile(params), event_tx).await
@@ -698,6 +706,7 @@ mod tests {
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
+                                grayscale_enabled: false,
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
                                     friendly_name: "Test Display".to_owned(),
@@ -722,6 +731,7 @@ mod tests {
                                     generic_vcp_features: Vec::new(),
                                     generic_vcp_values: Vec::new(),
                                     brightness_vcp: None,
+                                    pause_remaining_secs: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -862,6 +872,7 @@ mod tests {
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
+                                grayscale_enabled: false,
                                 monitors: vec![],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -889,6 +900,7 @@ mod tests {
                                 hotkey_errors: Default::default(),
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
+                                grayscale_enabled: false,
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),
                                     friendly_name: "Disp".to_owned(),
@@ -913,6 +925,7 @@ mod tests {
                                     generic_vcp_features: Vec::new(),
                                     generic_vcp_values: Vec::new(),
                                     brightness_vcp: None,
+                                    pause_remaining_secs: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())

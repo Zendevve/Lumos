@@ -177,6 +177,16 @@ pub fn build_bedtime_patch(
     })
 }
 
+/// Builds a JSON Merge Patch updating `schedule.couple_warmth_to_backlight` (#74).
+#[must_use]
+pub fn build_couple_warmth_to_backlight_patch(enabled: bool) -> Value {
+    json!({
+        "schedule": {
+            "couple_warmth_to_backlight": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `schedule.schedule_hardware_brightness`.
 #[must_use]
 pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
@@ -317,12 +327,85 @@ pub fn build_pause_on_fullscreen_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `automation.idle_dim_enabled` (#77).
+#[must_use]
+pub fn build_idle_dim_enabled_patch(enabled: bool) -> Value {
+    json!({
+        "automation": {
+            "idle_dim_enabled": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.disable_in_rdp` (#77).
+#[must_use]
+pub fn build_disable_in_rdp_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "disable_in_rdp": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.show_hotkey_osd`.
 #[must_use]
 pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
     json!({
         "general": {
             "show_hotkey_osd": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch setting `general.dashboard_bounds` (#80):
+/// `Some` remembers a Dashboard window position (sanitized so the result
+/// always passes validation); `None` is the Reset-position clear — the
+/// merge-patch `null` removes the key, so the next open centres.
+#[must_use]
+pub fn build_dashboard_bounds_patch(bounds: Option<crate::config::DashboardWindowBounds>) -> Value {
+    json!({
+        "general": {
+            "dashboard_bounds": bounds.map(crate::config::DashboardWindowBounds::sanitized)
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.tray_wheel_invert`.
+#[must_use]
+pub fn build_tray_wheel_invert_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "tray_wheel_invert": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.grayscale_enabled` (#73).
+#[must_use]
+pub fn build_grayscale_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "grayscale_enabled": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.osd_style` (#78).
+#[must_use]
+pub fn build_osd_style_patch(style: crate::config::OsdStyle) -> Value {
+    json!({
+        "general": {
+            "osd_style": style
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.dim_on_pause` (#74).
+#[must_use]
+pub fn build_dim_on_pause_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "dim_on_pause": enabled
         }
     })
 }
@@ -722,6 +805,20 @@ pub fn build_monitor_skip_auto_apply_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Builds a patch toggling a Monitor's exclude-hold flag (#76): distinct
+/// from skip-auto-apply — the frozen snapshot also ignores global Pause.
+#[must_use]
+pub fn build_monitor_excluded_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    excluded: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.excluded = excluded;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 /// Builds a patch toggling a Monitor's block-DDC/CI flag.
 #[must_use]
 pub fn build_monitor_block_ddcci_patch(
@@ -1048,6 +1145,108 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_bounds_patch_sets_sanitizes_and_clears() {
+        use crate::config::DashboardWindowBounds;
+
+        let saved = DashboardWindowBounds {
+            x: 120,
+            y: -30,
+            width: 1100,
+            height: 700,
+        };
+        let patch = build_dashboard_bounds_patch(Some(saved));
+        assert_eq!(
+            patch["general"]["dashboard_bounds"],
+            json!({"x": 120, "y": -30, "width": 1100, "height": 700})
+        );
+
+        // The builder never emits a config the daemon validation would
+        // reject: dimensions floor at the Dashboard minimum size and the
+        // origin clamps to the supported coordinate range.
+        let clamped = build_dashboard_bounds_patch(Some(DashboardWindowBounds {
+            x: 999_999,
+            y: 0,
+            width: 10,
+            height: 0,
+        }));
+        assert_eq!(
+            clamped["general"]["dashboard_bounds"],
+            json!({"x": 32_768, "y": 0, "width": 720, "height": 480})
+        );
+
+        // Reset (#80): `None` clears the saved position via merge-patch null,
+        // so the next Dashboard open centres.
+        assert_eq!(
+            build_dashboard_bounds_patch(None)["general"]["dashboard_bounds"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn tray_wheel_invert_patch_sets_general_field() {
+        assert_eq!(
+            build_tray_wheel_invert_patch(true)["general"]["tray_wheel_invert"],
+            true
+        );
+        assert_eq!(
+            build_tray_wheel_invert_patch(false)["general"]["tray_wheel_invert"],
+            false
+        );
+    }
+
+    #[test]
+    fn grayscale_patch_sets_general_field_and_config_defaults_off() {
+        assert_eq!(
+            build_grayscale_patch(true)["general"]["grayscale_enabled"],
+            true
+        );
+        assert_eq!(
+            build_grayscale_patch(false)["general"]["grayscale_enabled"],
+            false
+        );
+        // Additive field: defaults off, and payloads predating the field
+        // deserialize with grayscale off (schema stays 1).
+        assert!(!LumosConfig::default().general.grayscale_enabled);
+        let legacy: LumosConfig =
+            serde_json::from_value(serde_json::json!({ "general": {} })).expect("legacy payload");
+        assert!(!legacy.general.grayscale_enabled);
+        assert_eq!(legacy.schema_version, crate::config::CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn osd_style_patch_sets_general_field() {
+        use crate::config::OsdStyle;
+        assert_eq!(
+            build_osd_style_patch(OsdStyle::Slider)["general"]["osd_style"],
+            "slider"
+        );
+        assert_eq!(
+            build_osd_style_patch(OsdStyle::Toast)["general"]["osd_style"],
+            "toast"
+        );
+    }
+
+    #[test]
+    fn idle_dim_and_disable_in_rdp_patches_set_fields() {
+        assert_eq!(
+            build_idle_dim_enabled_patch(true)["automation"]["idle_dim_enabled"],
+            true
+        );
+        assert_eq!(
+            build_idle_dim_enabled_patch(false)["automation"]["idle_dim_enabled"],
+            false
+        );
+        assert_eq!(
+            build_disable_in_rdp_patch(false)["general"]["disable_in_rdp"],
+            false
+        );
+        assert_eq!(
+            build_disable_in_rdp_patch(true)["general"]["disable_in_rdp"],
+            true
+        );
+    }
+
+    #[test]
     fn turn_off_displays_signal_patch_sets_general_field() {
         use crate::config::TurnOffDisplaysSignal;
         assert_eq!(
@@ -1057,6 +1256,26 @@ mod tests {
         assert_eq!(
             build_turn_off_displays_signal_patch(TurnOffDisplaysSignal::Software)["general"]["turn_off_displays_signal"],
             "software"
+        );
+    }
+
+    #[test]
+    fn coupling_and_dim_on_pause_patches_set_schedule_and_general_fields() {
+        assert_eq!(
+            build_couple_warmth_to_backlight_patch(true),
+            json!({ "schedule": { "couple_warmth_to_backlight": true } })
+        );
+        assert_eq!(
+            build_couple_warmth_to_backlight_patch(false),
+            json!({ "schedule": { "couple_warmth_to_backlight": false } })
+        );
+        assert_eq!(
+            build_dim_on_pause_patch(true),
+            json!({ "general": { "dim_on_pause": true } })
+        );
+        assert_eq!(
+            build_dim_on_pause_patch(false),
+            json!({ "general": { "dim_on_pause": false } })
         );
     }
 
@@ -1193,6 +1412,12 @@ mod tests {
 
         let skip = build_monitor_skip_auto_apply_patch(&cfg, "M1", "Primary", true);
         assert_eq!(skip["monitors"]["M1"]["skip_auto_apply"], true);
+        assert_eq!(skip["monitors"]["M1"]["excluded"], false);
+
+        let excluded = build_monitor_excluded_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(excluded["monitors"]["M1"]["excluded"], true);
+        assert_eq!(excluded["monitors"]["M1"]["skip_auto_apply"], false);
+        assert_eq!(excluded["monitors"]["M1"]["sync_with_master"], false);
 
         let block = build_monitor_block_ddcci_patch(&cfg, "M1", "Primary", true);
         assert_eq!(block["monitors"]["M1"]["block_ddcci"], true);

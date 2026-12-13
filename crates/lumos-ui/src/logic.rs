@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
 use lumos_core::config::{
-    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, LumosConfig, MonitorConfig,
-    ScheduleMode, canonical_builtin_profile_name,
+    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, DashboardWindowBounds, LumosConfig,
+    MonitorConfig, ScheduleMode, canonical_builtin_profile_name,
 };
 use lumos_core::ipc::{
-    ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, SetOverrideParams,
+    ColorBackendKind, DaemonStatus, MonitorBounds, MonitorColorMode, MonitorStatus,
+    SetOverrideParams,
 };
 use lumos_core::schedule::{NextSolarEvent, SolarEventKind, SolarPhase};
 use lumos_core::state::OverrideSource;
@@ -94,6 +95,119 @@ pub fn dashboard_tab_crossfade_duration(reduced_motion: bool) -> Duration {
 #[must_use]
 pub fn dashboard_window_fade_in_duration(reduced_motion: bool) -> Duration {
     effective_motion_duration(reduced_motion, Duration::from_millis(150))
+}
+
+/// Resolves saved Dashboard bounds (#80) against the currently connected
+/// display rects (virtual-desktop coordinates; degenerate rects are
+/// skipped). Returns `None` — the caller falls back to centred placement —
+/// when nothing is saved or the bounds intersect no display at all (e.g.
+/// the monitor they were saved on is gone). Fully-visible bounds restore
+/// as-is; partially-visible bounds clamp into the display they overlap
+/// most (origin pulled inside, size preserved where possible, floored at
+/// the Dashboard minimum size and capped at that display's size).
+#[must_use]
+pub fn dashboard_bounds_for_restore(
+    saved: Option<DashboardWindowBounds>,
+    displays: &[MonitorBounds],
+) -> Option<DashboardWindowBounds> {
+    let saved = saved?;
+    let saved_left = i64::from(saved.x);
+    let saved_top = i64::from(saved.y);
+    let saved_right = saved_left + i64::from(saved.width);
+    let saved_bottom = saved_top + i64::from(saved.height);
+
+    let mut best: Option<(MonitorBounds, i64)> = None;
+    for display in displays {
+        if display.right <= display.left || display.bottom <= display.top {
+            continue;
+        }
+        let overlap_w = (saved_right.min(i64::from(display.right))
+            - saved_left.max(i64::from(display.left)))
+        .max(0);
+        let overlap_h = (saved_bottom.min(i64::from(display.bottom))
+            - saved_top.max(i64::from(display.top)))
+        .max(0);
+        let area = overlap_w * overlap_h;
+        if area > 0 && best.is_none_or(|(_, best_area)| area > best_area) {
+            best = Some((*display, area));
+        }
+    }
+
+    let (display, _) = best?;
+    let display_w = i64::from(display.right) - i64::from(display.left);
+    let display_h = i64::from(display.bottom) - i64::from(display.top);
+    let width = i64::from(saved.width)
+        .max(i64::from(lumos_core::config::MIN_DASHBOARD_WINDOW_WIDTH))
+        .min(display_w);
+    let height = i64::from(saved.height)
+        .max(i64::from(lumos_core::config::MIN_DASHBOARD_WINDOW_HEIGHT))
+        .min(display_h);
+    let x = saved_left.clamp(i64::from(display.left), i64::from(display.right) - width);
+    let y = saved_top.clamp(i64::from(display.top), i64::from(display.bottom) - height);
+
+    Some(DashboardWindowBounds {
+        x: i32::try_from(x).unwrap_or(if x < 0 { i32::MIN } else { i32::MAX }),
+        y: i32::try_from(y).unwrap_or(if y < 0 { i32::MIN } else { i32::MAX }),
+        width: u32::try_from(width).unwrap_or(u32::MAX),
+        height: u32::try_from(height).unwrap_or(u32::MAX),
+    })
+}
+
+/// Pixel tolerance for "the user actually moved the Dashboard window"
+/// (#80): GPUI/DPI rounding can jitter reported bounds by a pixel, so a
+/// capture only counts as a genuine move when some component differs
+/// from the baseline by MORE than this threshold.
+pub const DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX: i32 = 1;
+
+/// Whether `captured` differs from `baseline` beyond
+/// [`DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX`] on any component (#80).
+#[must_use]
+pub fn dashboard_bounds_moved_beyond(
+    baseline: DashboardWindowBounds,
+    captured: DashboardWindowBounds,
+) -> bool {
+    let threshold = i64::from(DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX);
+    (i64::from(captured.x) - i64::from(baseline.x)).abs() > threshold
+        || (i64::from(captured.y) - i64::from(baseline.y)).abs() > threshold
+        || captured.width.abs_diff(baseline.width) as i64 > threshold
+        || captured.height.abs_diff(baseline.height) as i64 > threshold
+}
+
+/// Cold-open pending-restore decision (#80): when the Dashboard opened
+/// before the first config broadcast made the saved bounds known, the
+/// restored bounds apply on that first bounds-bearing config arrival —
+/// but only when the user has not manually moved the centred stand-in
+/// window in the meantime (a manual move always wins over a late
+/// restore). Returns the bounds to restore, if any.
+#[must_use]
+pub fn dashboard_pending_restore_bounds(
+    pending_restore: bool,
+    user_moved: bool,
+    saved: Option<DashboardWindowBounds>,
+) -> Option<DashboardWindowBounds> {
+    if pending_restore && !user_moved {
+        saved
+    } else {
+        None
+    }
+}
+
+/// Reset-suppression release decision (#80): the suppression baseline
+/// armed by "Reset position" is cleared ONLY by a genuine user move —
+/// bounds differing from the baseline beyond
+/// [`DASHBOARD_BOUNDS_MOVE_THRESHOLD_PX`] — and only once the config is
+/// known (a pre-config capture can be the auto-centred stand-in, never
+/// proof of intent). Any unequal-but-within-threshold event (initial
+/// placement jitter, a resize rounding pass) keeps suppression armed.
+#[must_use]
+pub fn dashboard_capture_clears_suppression(
+    suppression_baseline: Option<DashboardWindowBounds>,
+    captured: DashboardWindowBounds,
+    config_known: bool,
+) -> bool {
+    config_known
+        && suppression_baseline
+            .is_some_and(|baseline| dashboard_bounds_moved_beyond(baseline, captured))
 }
 
 /// Selected target in the monitor pill bar.
@@ -240,6 +354,89 @@ fn input_space_percent(config: Option<&LumosConfig>, monitor_id: &str, output: u
     config
         .and_then(|c| c.monitors.get(monitor_id))
         .map_or(output, |c| c.hw_output_mapping().inverse_percent(output))
+}
+
+/// Whole wheel notches for a line-based scroll delta (#79): vertical
+/// (`delta_y`) wins, horizontal (`delta_x`) is the fallback for tilt
+/// wheels, and fractional deltas round to the nearest notch. Non-finite
+/// components never step.
+#[must_use]
+pub fn wheel_notches(delta_y: f32, delta_x: f32) -> i32 {
+    let primary = if delta_y != 0.0 { delta_y } else { delta_x };
+    if !primary.is_finite() {
+        return 0;
+    }
+    primary.round() as i32
+}
+
+/// Slider-value delta for `notches` wheel notches over a slider with the
+/// given step grid (#79). Stepped sliders move one `step` per notch — the
+/// same increment an arrow key produces, so a 0..=100 brightness slider
+/// (step 1) moves exactly 1% per notch. Continuous sliders (no positive
+/// finite step) move range/100 per notch, mirroring the upstream
+/// accessibility step.
+#[must_use]
+pub fn wheel_step_delta(notches: i32, step: f32, min: f32, max: f32) -> f32 {
+    let per_notch = if step > 0.0 && step.is_finite() {
+        step
+    } else if max > min && (max - min).is_finite() {
+        (max - min) / 100.0
+    } else {
+        return 0.0;
+    };
+    notches.clamp(-100, 100) as f32 * per_notch
+}
+
+/// Trackpad pixel distance that accumulates to one wheel notch (#79):
+/// precise `ScrollDelta::Pixels` events carry no notch unit, so the
+/// slider wrapper accumulates them at ~120px per step instead of
+/// stepping on every event.
+pub const WHEEL_PIXELS_PER_NOTCH: f32 = 120.0;
+
+/// Stateful accumulator converting precise trackpad pixel deltas into
+/// whole wheel notches (#79). Sub-notch deltas carry over between
+/// events; a direction flip discards the opposite-sign remainder
+/// instead of letting stale travel cancel the new gesture. Vertical
+/// (`delta_y`) wins over horizontal (`delta_x`), mirroring
+/// [`wheel_notches`]; non-finite components never step and never poison
+/// the remainder.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WheelPixelAccumulator {
+    remainder_px: f32,
+}
+
+impl WheelPixelAccumulator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signed sub-notch pixel remainder carried into the next event.
+    #[must_use]
+    pub fn remainder_px(&self) -> f32 {
+        self.remainder_px
+    }
+
+    /// Folds one precise-scroll event into the accumulator and returns
+    /// the whole notches earned by it (truncation toward zero).
+    pub fn push(&mut self, delta_y_px: f32, delta_x_px: f32) -> i32 {
+        let primary = if delta_y_px != 0.0 {
+            delta_y_px
+        } else {
+            delta_x_px
+        };
+        if !primary.is_finite() || primary == 0.0 {
+            return 0;
+        }
+        if self.remainder_px != 0.0 && primary.signum() != self.remainder_px.signum() {
+            self.remainder_px = primary;
+        } else {
+            self.remainder_px += primary;
+        }
+        let notches = (self.remainder_px / WHEEL_PIXELS_PER_NOTCH).trunc() as i32;
+        self.remainder_px -= notches as f32 * WHEEL_PIXELS_PER_NOTCH;
+        notches
+    }
 }
 
 fn sw_fraction_to_percent(frac: f32) -> u8 {
@@ -484,6 +681,83 @@ pub fn resolve_color_temp_control(
     }
 }
 
+/// Explanation shown when Grayscale cannot apply to the selected
+/// display(s) (#73): the desaturation only exists on the GDI/SDR route.
+pub const GRAYSCALE_UNAVAILABLE_HINT: &str =
+    "Grayscale unavailable: SDR/GDI displays only (HDR/ACM keeps colour).";
+
+/// Flyout Grayscale toggle state (#73): live checked flag plus route-based
+/// availability for the current target selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrayscaleControlState {
+    pub checked: bool,
+    pub enabled: bool,
+    pub hint: Option<&'static str>,
+}
+
+/// Resolves the Flyout Grayscale toggle: `checked` mirrors the daemon's
+/// live `grayscale_enabled`; `enabled` requires at least one GDI-routed
+/// display in scope (the selected monitor, or any synced monitor for
+/// `All`), otherwise the explained unavailable hint is surfaced.
+#[must_use]
+pub fn resolve_grayscale_control(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    target: &TargetSelection,
+) -> GrayscaleControlState {
+    let checked = status.grayscale_enabled;
+    let unavailable = |hint| GrayscaleControlState {
+        checked,
+        enabled: false,
+        hint: Some(hint),
+    };
+    match target {
+        TargetSelection::Monitor(id) => match status.monitors.iter().find(|m| &m.id == id) {
+            Some(monitor)
+                if monitor_color_backend(status, config, monitor) == ColorBackendKind::Gdi =>
+            {
+                GrayscaleControlState {
+                    checked,
+                    enabled: true,
+                    hint: None,
+                }
+            }
+            Some(_) => unavailable(GRAYSCALE_UNAVAILABLE_HINT),
+            None => unavailable("Monitor disconnected."),
+        },
+        TargetSelection::All => {
+            let candidates: Vec<&MonitorStatus> = status
+                .monitors
+                .iter()
+                .filter(|m| monitor_syncs_with_master(config, &m.id))
+                .collect();
+            let pool: Vec<&MonitorStatus> = if candidates.is_empty() {
+                status.monitors.iter().collect()
+            } else {
+                candidates
+            };
+            if pool
+                .iter()
+                .any(|m| monitor_color_backend(status, config, m) == ColorBackendKind::Gdi)
+            {
+                GrayscaleControlState {
+                    checked,
+                    enabled: true,
+                    hint: None,
+                }
+            } else if pool.is_empty() {
+                GrayscaleControlState {
+                    checked,
+                    enabled: false,
+                    hint: None,
+                }
+            } else {
+                unavailable(GRAYSCALE_UNAVAILABLE_HINT)
+            }
+        }
+    }
+}
+
 /// Resolves the brightness channel (`DDC/CI`, `WMI`, or `Software`) and percentage (`0..=100`).
 #[must_use]
 pub fn resolve_brightness_for_target(
@@ -696,6 +970,8 @@ fn parse_pause_like_source(
 ) -> Option<(&'static str, Option<String>)> {
     match active_source {
         OverrideSource::ManualPause => Some(("manual", None)),
+        OverrideSource::MonitorPause => Some(("monitor", None)),
+        OverrideSource::RemoteSessionPause => Some(("remote", None)),
         OverrideSource::FullscreenPause { process_name } => {
             Some(("fullscreen", Some(process_name.clone())))
         }
@@ -791,6 +1067,28 @@ pub fn is_status_paused(status: &DaemonStatus) -> bool {
         || parse_pause_like_source(&status.active_source).is_some()
 }
 
+/// Returns `true` when this Monitor carries its own Pause (#75): a stored
+/// timed entry (even masked by a higher tier) or a resolved
+/// `MonitorPause` source (the indefinite form carries no remaining).
+#[must_use]
+pub fn is_monitor_paused(monitor: &MonitorStatus) -> bool {
+    monitor.pause_remaining_secs.is_some()
+        || monitor.override_source == OverrideSource::MonitorPause
+}
+
+/// Per-monitor Pause label for Flyout/Dashboard display (#75), mirroring
+/// the global pill wording next to the global remaining.
+#[must_use]
+pub fn monitor_pause_label(monitor: &MonitorStatus) -> Option<String> {
+    if let Some(secs) = monitor.pause_remaining_secs {
+        return Some(format!("Paused • {} left", format_short_duration(secs)));
+    }
+    if monitor.override_source == OverrideSource::MonitorPause {
+        return Some("Paused • Indefinite".to_owned());
+    }
+    None
+}
+
 /// Returns `true` when a manual temperature/brightness offset is stored
 /// in the daemon state machine (`StateMachine::has_manual_offset`, mirrored
 /// into [`DaemonStatus::has_manual_offset`]), which gates the Flyout
@@ -806,6 +1104,7 @@ pub fn manual_offset_active(status: &DaemonStatus) -> bool {
 pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
     if let Some((kind, detail)) = parse_pause_like_source(&status.active_source) {
         let label = match kind {
+            "remote" => "Paused • Remote Desktop".to_owned(),
             "fullscreen" => match detail.filter(|s| !s.is_empty()) {
                 Some(proc_name) => {
                     format!("Paused • Fullscreen ({})", shorten_label(&proc_name, 14))
@@ -816,6 +1115,19 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
                 Some(proc_name) => format!("App Rule • {}", shorten_label(&proc_name, 16)),
                 None => "Paused • App Rule".to_owned(),
             },
+            "monitor" => {
+                // The paused Monitor's own remaining, not the global field.
+                let remaining = status
+                    .monitors
+                    .iter()
+                    .find(|m| m.override_source == OverrideSource::MonitorPause)
+                    .and_then(|m| m.pause_remaining_secs)
+                    .or(status.pause_remaining_secs);
+                match remaining {
+                    Some(secs) => format!("Paused • {} left", format_short_duration(secs)),
+                    None => "Paused • Indefinite".to_owned(),
+                }
+            }
             _ => match status.pause_remaining_secs {
                 Some(secs) => format!("Paused • {} left", format_short_duration(secs)),
                 None => "Paused • Indefinite".to_owned(),
@@ -856,6 +1168,14 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
         OverrideSource::ManualInteractive | OverrideSource::MonitorIndependent
     ) {
         return ("Manual Override".to_owned(), StatusTone::Override);
+    }
+
+    if status.active_source == OverrideSource::Excluded {
+        return ("Excluded • Frozen".to_owned(), StatusTone::Override);
+    }
+
+    if status.active_source == OverrideSource::IdleDim {
+        return ("Idle Dim".to_owned(), StatusTone::Override);
     }
 
     match status.solar_phase {
@@ -1456,6 +1776,7 @@ mod tests {
             generic_vcp_features: Vec::new(),
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
+            pause_remaining_secs: None,
         }
     }
 
@@ -1477,8 +1798,43 @@ mod tests {
             hotkey_errors: Default::default(),
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors,
         }
+    }
+
+    #[test]
+    fn grayscale_control_gates_hdr_and_acm_with_explanation() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let sdr = sample_monitor("sdr", true, true, false, false);
+        let mut hdr = sample_monitor("hdr", false, true, false, true);
+        hdr.acm_active = false;
+        let mut acm = sample_monitor("acm", false, true, false, false);
+        acm.acm_active = true;
+        let mut status = sample_status(vec![sdr, hdr, acm], now);
+        status.grayscale_enabled = true;
+
+        let sdr_state =
+            resolve_grayscale_control(&status, None, &TargetSelection::Monitor("sdr".to_owned()));
+        assert!(sdr_state.checked && sdr_state.enabled && sdr_state.hint.is_none());
+
+        for id in ["hdr", "acm"] {
+            let state =
+                resolve_grayscale_control(&status, None, &TargetSelection::Monitor(id.to_owned()));
+            assert!(!state.enabled, "{id} must be unavailable");
+            assert_eq!(state.hint, Some(GRAYSCALE_UNAVAILABLE_HINT));
+            assert!(state.checked, "checked mirrors the live daemon flag");
+        }
+
+        // All: any GDI-routed display in scope keeps the toggle usable.
+        let all_state = resolve_grayscale_control(&status, None, &TargetSelection::All);
+        assert!(all_state.enabled && all_state.hint.is_none());
+
+        // All-HDR pool: unavailable with the explanation.
+        status.monitors.retain(|m| m.id == "hdr");
+        let hdr_only = resolve_grayscale_control(&status, None, &TargetSelection::All);
+        assert!(!hdr_only.enabled);
+        assert_eq!(hdr_only.hint, Some(GRAYSCALE_UNAVAILABLE_HINT));
     }
 
     #[test]
@@ -1646,6 +2002,183 @@ mod tests {
     }
 
     #[test]
+    fn wheel_notches_prefers_vertical_then_horizontal_lines() {
+        // One wheel notch arrives as ±1.0 lines on the dominant axis.
+        assert_eq!(wheel_notches(1.0, 0.0), 1);
+        assert_eq!(wheel_notches(-1.0, 0.0), -1);
+        assert_eq!(wheel_notches(3.0, 0.0), 3);
+        // Horizontal wheels (tilt wheel / shift-wheel) step when there is
+        // no vertical component.
+        assert_eq!(wheel_notches(0.0, 1.0), 1);
+        assert_eq!(wheel_notches(0.0, -2.0), -2);
+        // Vertical wins when both axes report.
+        assert_eq!(wheel_notches(-1.0, 1.0), -1);
+        assert_eq!(wheel_notches(0.0, 0.0), 0);
+        // Fractional high-resolution deltas round to the nearest notch;
+        // non-finite input never steps.
+        assert_eq!(wheel_notches(0.6, 0.0), 1);
+        assert_eq!(wheel_notches(0.4, 0.0), 0);
+        assert_eq!(wheel_notches(f32::NAN, 0.0), 0);
+        assert_eq!(wheel_notches(0.0, f32::INFINITY), 0);
+    }
+
+    #[test]
+    fn wheel_step_delta_matches_arrow_step_and_percent_grids() {
+        // Brightness sliders step 1 over 0..=100: one notch = 1%.
+        assert_eq!(wheel_step_delta(1, 1.0, 0.0, 100.0), 1.0);
+        assert_eq!(wheel_step_delta(-3, 1.0, 0.0, 100.0), -3.0);
+        // Kelvin sliders step 50: one notch equals one arrow-key step.
+        assert_eq!(wheel_step_delta(1, 50.0, 1000.0, 10000.0), 50.0);
+        assert_eq!(wheel_step_delta(-1, 50.0, 1000.0, 10000.0), -50.0);
+        // A continuous slider (no positive step) moves range/100 per notch,
+        // mirroring the upstream accessibility step.
+        assert_eq!(wheel_step_delta(2, 0.0, 0.0, 1.0), 0.02);
+        assert_eq!(wheel_step_delta(0, 50.0, 1000.0, 10000.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_pixel_accumulator_steps_once_per_120px_not_per_event() {
+        let mut acc = super::WheelPixelAccumulator::new();
+        // Sub-notch trackpad deltas accumulate without stepping.
+        assert_eq!(acc.push(60.0, 0.0), 0);
+        assert_eq!(acc.push(59.0, 0.0), 0);
+        // Reaching 120px total emits exactly one notch.
+        assert_eq!(acc.push(1.0, 0.0), 1);
+        assert!(acc.remainder_px().abs() < 1e-6);
+        // Larger flings emit multiple notches and keep the remainder.
+        assert_eq!(acc.push(250.0, 0.0), 2);
+        assert!((acc.remainder_px() - 10.0).abs() < 1e-6);
+        // Negative direction accumulates symmetrically (direction flip
+        // discards the opposite-sign remainder instead of cancelling).
+        assert_eq!(acc.push(-60.0, 0.0), 0);
+        assert_eq!(acc.push(-60.0, 0.0), -1);
+        assert!(acc.remainder_px().abs() < 1e-6);
+        // Horizontal fallback when vertical is zero (tilt trackpad axis).
+        assert_eq!(acc.push(0.0, 120.0), 1);
+        // Vertical wins over horizontal when both report.
+        assert_eq!(acc.push(120.0, -480.0), 1);
+        // Non-finite / zero deltas never step and never poison the remainder.
+        assert_eq!(acc.push(f32::NAN, 0.0), 0);
+        assert_eq!(acc.push(0.0, f32::INFINITY), 0);
+        assert_eq!(acc.push(0.0, 0.0), 0);
+        assert!(acc.remainder_px().is_finite());
+    }
+
+    #[test]
+    fn dashboard_pending_restore_applies_only_when_cold_open_unmoved_with_saved_bounds() {
+        let saved_bounds = saved(100, 80, 880, 580);
+        // Cold open (pending), user never moved, saved bounds arrived:
+        // restore applies.
+        assert_eq!(
+            dashboard_pending_restore_bounds(true, false, Some(saved_bounds)),
+            Some(saved_bounds)
+        );
+        // User manually moved the centred window before config arrived:
+        // never yank it back.
+        assert_eq!(
+            dashboard_pending_restore_bounds(true, true, Some(saved_bounds)),
+            None
+        );
+        // Bounds were known at open (not pending): nothing to restore.
+        assert_eq!(
+            dashboard_pending_restore_bounds(false, false, Some(saved_bounds)),
+            None
+        );
+        // First config carried no saved bounds: centred stays.
+        assert_eq!(dashboard_pending_restore_bounds(true, false, None), None);
+    }
+
+    #[test]
+    fn dashboard_suppression_clears_only_on_genuine_move_once_config_known() {
+        let baseline = saved(100, 80, 880, 580);
+        // Identical capture: still suppressed.
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            baseline,
+            true
+        ));
+        // 1px jitter is within threshold: still suppressed.
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(101, 80, 880, 580),
+            true
+        ));
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(100, 80, 881, 580),
+            true
+        ));
+        // Beyond threshold with config known: genuine move clears.
+        assert!(dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(102, 80, 880, 580),
+            true
+        ));
+        assert!(dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(100, 80, 880, 582),
+            true
+        ));
+        // Before config is known nothing clears, however large the move.
+        assert!(!dashboard_capture_clears_suppression(
+            Some(baseline),
+            saved(900, 900, 1200, 900),
+            false
+        ));
+        // No baseline armed: captures never "clear" anything.
+        assert!(!dashboard_capture_clears_suppression(
+            None,
+            saved(900, 900, 1200, 900),
+            true
+        ));
+    }
+
+    #[test]
+    fn wheel_over_mapped_hw_slider_steps_the_displayed_input_value() {
+        use lumos_core::mapping::CurvePoint;
+
+        // Range-mapped monitor: backend 80 displays as input 100 (#68);
+        // one wheel notch down must land on input 99, the value the
+        // existing slider draft machinery would then send (daemon maps
+        // 99 back to backend 79).
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut mon = sample_monitor("m1", true, true, false, false);
+        mon.hardware_brightness = Some(80);
+        let status = sample_status(vec![mon], now);
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                hardware_brightness_range_low: 20,
+                hardware_brightness_range_high: 80,
+                ..MonitorConfig::default()
+            },
+        );
+        let displayed = resolve_brightness_for_target(
+            &status,
+            Some(&cfg),
+            &TargetSelection::Monitor("m1".to_owned()),
+        );
+        assert_eq!(displayed.value, 100);
+        let mapping = cfg.monitors["m1"].hw_output_mapping();
+        assert_eq!(mapping.input_after_step(80, -1, 0), 99);
+        assert_eq!(mapping.input_after_step(80, 1, 0), 100);
+
+        // Curve-mapped monitor: backend 80 is input 50 under this curve;
+        // wheeling up one notch lands on input 51.
+        cfg.monitors
+            .get_mut("m1")
+            .unwrap()
+            .hardware_brightness_curve = vec![
+            CurvePoint::new(0, 0),
+            CurvePoint::new(50, 80),
+            CurvePoint::new(100, 100),
+        ];
+        let mapping = cfg.monitors["m1"].hw_output_mapping();
+        assert_eq!(mapping.input_after_step(80, 1, 0), 51);
+    }
+
+    #[test]
     fn brightness_channel_selects_ddc_wmi_or_software_cleanly() {
         let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
         let ddc_mon = sample_monitor("m1", true, true, false, false);
@@ -1787,6 +2320,23 @@ mod tests {
             ("Manual • Darkroom".to_owned(), StatusTone::Override)
         );
         assert_eq!(active_preset_key(&status), Some("darkroom"));
+
+        // Remote-session hold reads as paused (#77); idle dim is an
+        // override-toned state of its own, not a pause.
+        status.pause_remaining_secs = None;
+        status.active_source = OverrideSource::RemoteSessionPause;
+        assert!(is_status_paused(&status));
+        assert_eq!(
+            format_status_pill(&status),
+            ("Paused • Remote Desktop".to_owned(), StatusTone::Paused)
+        );
+
+        status.active_source = OverrideSource::IdleDim;
+        assert!(!is_status_paused(&status));
+        assert_eq!(
+            format_status_pill(&status),
+            ("Idle Dim".to_owned(), StatusTone::Override)
+        );
     }
 
     #[test]
@@ -1865,6 +2415,60 @@ mod tests {
         );
         status.timed_profile_remaining_secs = None;
         assert_eq!(timed_profile_label(&status), None);
+    }
+
+    #[test]
+    fn monitor_pause_label_and_pill_reflect_per_monitor_remaining() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut mon = sample_monitor("MON_2", false, false, false, false);
+        let mut status = sample_status(vec![mon.clone()], now);
+
+        // Not paused.
+        assert!(!is_monitor_paused(&mon));
+        assert_eq!(monitor_pause_label(&mon), None);
+        assert!(!is_status_paused(&status));
+
+        // Timed per-monitor pause: remaining drives the label.
+        mon.override_source = OverrideSource::MonitorPause;
+        mon.pause_remaining_secs = Some(900);
+        assert!(is_monitor_paused(&mon));
+        assert_eq!(
+            monitor_pause_label(&mon),
+            Some("Paused • 15m left".to_owned())
+        );
+
+        // Primary-monitor per-monitor pause surfaces in the global pill
+        // using the monitor's remaining, not the (null) global field.
+        status.monitors[0] = mon.clone();
+        status.active_source = OverrideSource::MonitorPause;
+        assert!(is_status_paused(&status));
+        assert_eq!(
+            format_status_pill(&status),
+            ("Paused • 15m left".to_owned(), StatusTone::Paused)
+        );
+
+        // Indefinite: no remaining, source alone carries the state.
+        mon.pause_remaining_secs = None;
+        assert!(is_monitor_paused(&mon));
+        assert_eq!(
+            monitor_pause_label(&mon),
+            Some("Paused • Indefinite".to_owned())
+        );
+        status.monitors[0].pause_remaining_secs = None;
+        assert_eq!(
+            format_status_pill(&status),
+            ("Paused • Indefinite".to_owned(), StatusTone::Paused)
+        );
+
+        // Stored timed entry masked by a higher tier still reports its
+        // remaining per-monitor (mirrors the timed-profile precedent).
+        mon.override_source = OverrideSource::ManualPause;
+        mon.pause_remaining_secs = Some(300);
+        assert!(is_monitor_paused(&mon));
+        assert_eq!(
+            monitor_pause_label(&mon),
+            Some("Paused • 5m left".to_owned())
+        );
     }
 
     #[test]
@@ -2390,5 +2994,127 @@ mod tests {
             Duration::from_millis(150)
         );
         assert_eq!(dashboard_window_fade_in_duration(true), Duration::ZERO);
+    }
+
+    fn display(left: i32, top: i32, right: i32, bottom: i32) -> MonitorBounds {
+        MonitorBounds {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn saved(x: i32, y: i32, width: u32, height: u32) -> DashboardWindowBounds {
+        DashboardWindowBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn dashboard_restore_without_saved_bounds_or_displays_centres() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // No remembered position (first run / after Reset) -> caller centres.
+        assert_eq!(dashboard_bounds_for_restore(None, &displays), None);
+        // No usable display rects -> caller centres.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(10, 10, 880, 580)), &[]),
+            None
+        );
+        assert_eq!(
+            dashboard_bounds_for_restore(
+                Some(saved(10, 10, 880, 580)),
+                &[MonitorBounds::default()],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_valid_bounds_are_restored_as_is() {
+        let displays = [display(0, 0, 1920, 1080), display(1920, 0, 3840, 1080)];
+        let on_primary = saved(100, 80, 1100, 700);
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(on_primary), &displays),
+            Some(on_primary)
+        );
+        // Fully on the second (negative-origin-free) display, touching its
+        // top-left corner exactly, is still fully visible.
+        let on_second = saved(1920, 0, 880, 580);
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(on_second), &displays),
+            Some(on_second)
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_fully_off_screen_bounds_are_discarded() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // Where a now-disconnected monitor used to be.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(3000, 100, 880, 580)), &displays),
+            None
+        );
+        // Entirely above/left of the virtual desktop.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(-3000, -2000, 880, 580)), &displays),
+            None
+        );
+        // Edge-touching only (zero-area intersection) counts as off-screen.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(1920, 0, 880, 580)), &displays),
+            None
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_partially_visible_bounds_clamp_into_display() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // Spilling past the right edge: pulled back so the right edge lands
+        // exactly on the display edge, size preserved.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(1500, 100, 880, 580)), &displays),
+            Some(saved(1040, 100, 880, 580))
+        );
+        // Spilling past the left/top (negative origin side): origin clamps
+        // to the display origin.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(-200, -100, 880, 580)), &displays),
+            Some(saved(0, 0, 880, 580))
+        );
+        // Spilling past the bottom edge.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(100, 900, 880, 580)), &displays),
+            Some(saved(100, 500, 880, 580))
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_straddling_bounds_clamp_to_largest_overlap_display() {
+        let displays = [display(0, 0, 1920, 1080), display(1920, 0, 3840, 1080)];
+        // 220px on the primary, 660px on the second: the window is pulled
+        // fully onto the second display.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(1700, 100, 880, 580)), &displays),
+            Some(saved(1920, 100, 880, 580))
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_resizes_to_display_and_minimum_size() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // Larger than the display: shrunk to fit, origin at display origin.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(50, 50, 4000, 2000)), &displays),
+            Some(saved(0, 0, 1920, 1080))
+        );
+        // Below the Dashboard minimum size: grown to the minimum.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(100, 100, 100, 100)), &displays),
+            Some(saved(100, 100, 720, 480))
+        );
     }
 }

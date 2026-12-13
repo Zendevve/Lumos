@@ -49,6 +49,7 @@ impl DaemonHarness {
             install_panic_hook: false,
             utc_offset_fn: Arc::new(|| 0),
             monitor_power_off_signal: None,
+            ..DaemonOptions::default()
         };
         let backend = Arc::new(MockDisplayBackend::with_monitors(monitors));
         let backend_thread = Arc::clone(&backend);
@@ -936,6 +937,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
         hotkey_errors: hk_errors,
         has_manual_offset: false,
         schedule_preview_active: false,
+        grayscale_enabled: false,
         monitors: vec![],
     };
     let mock_cfg = LumosConfig::default();
@@ -972,7 +974,8 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
     assert!(list_json_out.status.success());
     let list_val: serde_json::Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
     let slots = list_val["hotkeys"].as_array().unwrap();
-    assert_eq!(slots.len(), 10);
+    assert_eq!(slots.len(), 11);
+    assert_eq!(slots[10]["action"], "toggle_grayscale");
     assert_eq!(slots[0]["action"], "toggle_pause");
     assert!(
         slots[0]["error"]
@@ -1071,6 +1074,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         generic_vcp_features: Vec::new(),
         generic_vcp_values: Vec::new(),
         brightness_vcp: None,
+        pause_remaining_secs: None,
     };
     let sample_status = DaemonStatus {
         version: "0.2.0".to_string(),
@@ -1085,6 +1089,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         hotkey_errors: BTreeMap::new(),
         has_manual_offset: false,
         schedule_preview_active: false,
+        grayscale_enabled: false,
         monitors: vec![sample_mon.clone()],
     };
 

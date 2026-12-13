@@ -149,6 +149,14 @@ pub struct SetPauseParams {
     pub mode: PauseMode,
 }
 
+/// Per-monitor Pause (#75): `mode` mirrors the global Pause wire forms
+/// (`"none"` clears this Monitor's entry only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMonitorPauseParams {
+    pub monitor_id: String,
+    pub mode: PauseMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyProfileParams {
     pub name: String,
@@ -277,6 +285,8 @@ pub enum LumosCommand {
     GetConfig,
     SetOverride(SetOverrideParams),
     SetPause(SetPauseParams),
+    /// Per-monitor Pause (#75), independent of the global Pause.
+    SetMonitorPause(SetMonitorPauseParams),
     ApplyProfile(ApplyProfileParams),
     SetTimedProfile(SetTimedProfileParams),
     ReturnToAuto,
@@ -320,6 +330,7 @@ impl LumosCommand {
             Self::GetConfig => ("get_config", serde_json::json!({})),
             Self::SetOverride(p) => ("set_override", serde_json::to_value(p)?),
             Self::SetPause(p) => ("set_pause", serde_json::to_value(p)?),
+            Self::SetMonitorPause(p) => ("set_monitor_pause", serde_json::to_value(p)?),
             Self::ApplyProfile(p) => ("apply_profile", serde_json::to_value(p)?),
             Self::SetTimedProfile(p) => ("set_timed_profile", serde_json::to_value(p)?),
             Self::ReturnToAuto => ("return_to_auto", serde_json::json!({})),
@@ -373,6 +384,9 @@ impl LumosCommand {
                 .map_err(|e| invalid_params(e.to_string())),
             "set_pause" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::SetPause)
+                .map_err(|e| invalid_params(e.to_string())),
+            "set_monitor_pause" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::SetMonitorPause)
                 .map_err(|e| invalid_params(e.to_string())),
             "apply_profile" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::ApplyProfile)
@@ -603,6 +617,11 @@ pub struct MonitorStatus {
     /// means luminance `0x10` drives brightness as before.
     #[serde(default)]
     pub brightness_vcp: Option<u16>,
+    /// Seconds until this Monitor's own Pause (#75) expires; `None` when
+    /// not per-monitor paused or the Pause is indefinite (pair with
+    /// `override_source == MonitorPause`, mirroring the global field).
+    #[serde(default)]
+    pub pause_remaining_secs: Option<u64>,
 }
 
 impl MonitorStatus {
@@ -639,6 +658,11 @@ pub struct DaemonStatus {
     /// (#59); the UI badges its curve header from this flag.
     #[serde(default)]
     pub schedule_preview_active: bool,
+    /// Live grayscale mode toggle (#73), mirrored from persisted
+    /// `general.grayscale_enabled` so hotkey/CLI flips broadcast via
+    /// `StateChanged` without a config round-trip.
+    #[serde(default)]
+    pub grayscale_enabled: bool,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -859,6 +883,7 @@ mod tests {
         let status: DaemonStatus = serde_json::from_value(v1_json).expect("decode v1 status");
         assert_eq!(status.timed_profile_name, None);
         assert_eq!(status.timed_profile_remaining_secs, None);
+        assert!(!status.grayscale_enabled);
     }
 
     #[test]
@@ -1141,6 +1166,61 @@ mod tests {
         let roundtrip: DaemonStatus =
             serde_json::from_value(serde_json::to_value(&with_errors).unwrap()).unwrap();
         assert_eq!(roundtrip.hotkey_errors, errors);
+    }
+
+    #[test]
+    fn set_monitor_pause_round_trips_over_json_rpc_with_global_pause_modes() {
+        for mode in [
+            PauseMode::None,
+            PauseMode::Indefinite,
+            PauseMode::UntilSunrise,
+            PauseMode::Minutes(45),
+        ] {
+            let cmd = LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "MON_2".to_string(),
+                mode,
+            });
+            let req = cmd.clone().into_request(Some(RpcId::Number(5))).unwrap();
+            assert_eq!(req.method, "set_monitor_pause");
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+        // Wire form mirrors global set_pause: {"monitor_id":…, "mode":{…}}.
+        let req = LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+            monitor_id: "MON_2".to_string(),
+            mode: PauseMode::Minutes(45),
+        })
+        .into_request(None)
+        .unwrap();
+        assert_eq!(req.params["monitor_id"], "MON_2");
+        assert_eq!(req.params["mode"], serde_json::json!({ "minutes": 45 }));
+    }
+
+    #[test]
+    fn monitor_status_pause_remaining_defaults_from_old_json_and_round_trips() {
+        let v1_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": false,
+            "supports_ddcci": false,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "monitor_pause"
+        });
+        let decoded: MonitorStatus = serde_json::from_value(v1_json).expect("decode v1 monitor");
+        assert_eq!(decoded.pause_remaining_secs, None);
+        assert_eq!(decoded.override_source.label(), "monitor_pause");
+
+        let mut paused = decoded.clone();
+        paused.pause_remaining_secs = Some(900);
+        let val = serde_json::to_value(&paused).unwrap();
+        assert_eq!(val["pause_remaining_secs"], 900);
+        let roundtrip: MonitorStatus = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip.pause_remaining_secs, Some(900));
     }
 
     #[test]

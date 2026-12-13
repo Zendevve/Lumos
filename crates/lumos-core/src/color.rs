@@ -210,6 +210,48 @@ pub fn build_gamma_ramp(
     }
 }
 
+/// Rec.709 luma weights for grayscale desaturation of resolved RGB
+/// multipliers (#73).
+pub const GRAYSCALE_LUMA_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Desaturates a resolved RGB multiplier triple into an equal-channel grey
+/// multiplier: every channel becomes the Rec.709 luminance-weighted sum of
+/// the (sanitized) inputs, so feeding the result to [`build_gamma_ramp`]
+/// yields identical per-channel LUTs. Software brightness is intentionally
+/// NOT folded in here — the builder already multiplies by it.
+#[must_use]
+pub fn grayscale_rgb_multiplier(rgb_multiplier: [f32; 3]) -> [f32; 3] {
+    let mut luminance = 0.0_f32;
+    for (channel, weight) in rgb_multiplier
+        .into_iter()
+        .zip(GRAYSCALE_LUMA_WEIGHTS.iter())
+    {
+        luminance += sanitize_unit(channel, 1.0) * weight;
+    }
+    let grey = luminance.clamp(0.0, 1.0);
+    [grey, grey, grey]
+}
+
+/// Effective per-channel scale a greyscale target lands on in
+/// [`build_gamma_ramp`]: luminance of `rgb_multiplier` times sanitized
+/// software brightness, clamped exactly like the builder (including the
+/// [`GDI_MIN_CHANNEL_SCALE`] readability floor unless
+/// `extended_gamma_unlocked`).
+#[must_use]
+pub fn grayscale_effective_scale(
+    rgb_multiplier: [f32; 3],
+    software_brightness: f32,
+    extended_gamma_unlocked: bool,
+) -> f32 {
+    let brightness = sanitize_unit(software_brightness, 1.0).clamp(0.1, 1.0);
+    let desired = (grayscale_rgb_multiplier(rgb_multiplier)[0] * brightness).clamp(0.0, 1.0);
+    if !extended_gamma_unlocked && desired < GDI_MIN_CHANNEL_SCALE {
+        GDI_MIN_CHANNEL_SCALE
+    } else {
+        desired
+    }
+}
+
 fn build_channel_lut(scale: f32) -> [u16; 256] {
     let mut lut = [0u16; 256];
     let scale = f64::from(scale.clamp(0.0, 1.0));
@@ -418,6 +460,86 @@ mod tests {
             "blue": vec![0u16; 256],
         });
         assert!(serde_json::from_value::<GammaRamp>(long_json).is_err());
+    }
+
+    #[test]
+    fn grayscale_multiplier_endpoints_and_primaries() {
+        // Black and white endpoints.
+        assert_rgb_exact(grayscale_rgb_multiplier([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+        let white = grayscale_rgb_multiplier([1.0, 1.0, 1.0]);
+        assert!(
+            white.iter().all(|c| (c - 1.0).abs() < 1e-6),
+            "white must stay white, got {white:?}"
+        );
+        // Rec.709 primaries: the equal grey channel is that primary's weight.
+        for (rgb, expected) in [
+            ([1.0, 0.0, 0.0], 0.2126_f32),
+            ([0.0, 1.0, 0.0], 0.7152),
+            ([0.0, 0.0, 1.0], 0.0722),
+        ] {
+            let grey = grayscale_rgb_multiplier(rgb);
+            assert!(
+                grey.iter().all(|c| (c - expected).abs() < 1e-6),
+                "primary {rgb:?} expected grey {expected}, got {grey:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn grayscale_multiplier_is_equal_channels_and_sanitizes() {
+        let warm = kelvin_to_rgb(3400.0);
+        let grey = grayscale_rgb_multiplier(warm);
+        assert_eq!(grey[0].to_bits(), grey[1].to_bits());
+        assert_eq!(grey[1].to_bits(), grey[2].to_bits());
+        // Warmth desaturates to a mid grey between the blue and red channels.
+        assert!(grey[0] > warm[2] && grey[0] < warm[0], "grey was {grey:?}");
+        // Channels sanitize like the ramp builder: finite clamp to 0..=1,
+        // non-finite settles on 1.0 ([1, 0, 1] -> 0.2126 + 0.0722).
+        let messy = grayscale_rgb_multiplier([2.0, -1.0, f32::NAN]);
+        assert!(
+            messy.iter().all(|c| (c - 0.2848).abs() < 1e-6),
+            "got {messy:?}"
+        );
+    }
+
+    #[test]
+    fn grayscale_effective_scale_matches_builder_with_gdi_floor_parity() {
+        // (rgb, software brightness, extended unlocked, expected scale, clamped)
+        let cases: [([f32; 3], f32, bool, f32, bool); 5] = [
+            ([1.0, 1.0, 1.0], 1.0, false, 1.0, false),
+            ([0.0, 0.0, 0.0], 1.0, false, GDI_MIN_CHANNEL_SCALE, true),
+            ([0.0, 0.0, 1.0], 0.5, false, GDI_MIN_CHANNEL_SCALE, true),
+            ([0.0, 0.0, 1.0], 0.5, true, 0.0361, false),
+            (kelvin_to_rgb(3400.0), 0.9, false, -1.0, false),
+        ];
+        for (rgb, sw, unlocked, expected, clamped) in cases {
+            let grey = grayscale_rgb_multiplier(rgb);
+            let scale = grayscale_effective_scale(rgb, sw, unlocked);
+            if expected >= 0.0 {
+                assert!(
+                    (scale - expected).abs() < 1e-6,
+                    "rgb={rgb:?} sw={sw} unlocked={unlocked}: scale {scale} != {expected}"
+                );
+            }
+            let out = build_gamma_ramp(grey, sw, unlocked);
+            assert_eq!(out.clamped_by_gdi_limit, clamped, "rgb={rgb:?} sw={sw}");
+            assert_eq!(out.ramp.red, out.ramp.green, "channels must be equal");
+            assert_eq!(out.ramp.green, out.ramp.blue, "channels must be equal");
+            let endpoint = (scale * 65535.0).round() as u16;
+            assert!(
+                (i32::from(out.ramp.red[255]) - i32::from(endpoint)).abs() <= 1,
+                "endpoint {} != scale-derived {endpoint}",
+                out.ramp.red[255]
+            );
+            if unlocked {
+                assert!(!out.ramp.passes_standard_gdi_bounds() || scale >= 0.5);
+            } else {
+                assert!(
+                    out.ramp.passes_standard_gdi_bounds(),
+                    "locked grey ramp must pass GDI bounds: rgb={rgb:?} sw={sw}"
+                );
+            }
+        }
     }
 
     #[test]

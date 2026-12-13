@@ -33,7 +33,7 @@ use gpui_kit::gpui::{
 use lumos_core::config::{AppRuleAction, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
-    SetOverrideParams, SetPauseParams, UpdateConfigParams,
+    SetMonitorPauseParams, SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::schedule::SolarPhase;
 use lumos_win32::flyout::{
@@ -45,20 +45,22 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{info, warn};
 
 use crate::app_state::{
-    UacReactivateTarget, UiSharedState, handle_wake_target, open_or_focus_dashboard,
+    UacReactivateTarget, UiSharedState, apply_pending_dashboard_restore, handle_wake_target,
+    open_or_focus_dashboard,
 };
 use crate::ipc_client::{ConnectionState, IpcBridge, UiCommand};
 use crate::logic::{
-    BrightnessControlState, BrightnessMethod, HardwareDebounceTracker, MAX_KELVIN, MIN_KELVIN,
-    SliderSyncGuard, StatusTone, TargetSelection, active_preset_key, apply_optimistic_monitor_sync,
-    build_app_rules_patch, build_autostart_patch, build_brightness_override,
-    build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
-    build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
-    format_solar_phase_label, format_status_pill, is_status_paused, manual_offset_active,
-    monitor_display_name_for, normalize_hhmm, parse_coordinates, remove_app_rule,
-    resolve_brightness_for_target, resolve_color_temp_control,
-    resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
-    timed_profile_label, upsert_app_rule, visible_monitors,
+    BrightnessControlState, BrightnessMethod, GrayscaleControlState, HardwareDebounceTracker,
+    MAX_KELVIN, MIN_KELVIN, SliderSyncGuard, StatusTone, TargetSelection, active_preset_key,
+    apply_optimistic_monitor_sync, build_app_rules_patch, build_autostart_patch,
+    build_brightness_override, build_coordinates_patch, build_manual_times_patch,
+    build_monitor_sync_patch, build_pause_on_fullscreen_patch, build_schedule_mode_patch,
+    format_solar_countdown_at, format_solar_phase_label, format_status_pill, is_monitor_paused,
+    is_status_paused, manual_offset_active, monitor_display_name_for, monitor_pause_label,
+    normalize_hhmm, parse_coordinates, remove_app_rule, resolve_brightness_for_target,
+    resolve_color_temp_control, resolve_grayscale_control, resolve_kelvin_for_target_with_config,
+    resolve_override_dispatch, should_show_hdr_setup_banner, timed_profile_label, upsert_app_rule,
+    visible_monitors,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -70,6 +72,90 @@ pub const FLYOUT_LOGICAL_HEIGHT: f32 = 440.0;
 
 /// Grace duration after all UI windows are closed or hidden before full GPUI/DirectX teardown.
 pub const IDLE_EXIT_GRACE: Duration = Duration::from_secs(15);
+
+thread_local! {
+    /// Per-slider trackpad pixel remainders (#79), keyed by the
+    /// `SliderState` entity id: slider entities outlive any single
+    /// render (the draft-state pattern used across the views), so the
+    /// accumulator persists across renders and scroll events instead of
+    /// resetting with each rebuilt element tree. GPUI runs on one UI
+    /// thread, so a thread-local is race-free; dead entities' entries
+    /// are inert (slotmap ids are never reused with the same version).
+    static SLIDER_WHEEL_PIXEL_ACCUMULATORS: std::cell::RefCell<
+        std::collections::HashMap<
+            gpui_kit::gpui::EntityId,
+            crate::logic::WheelPixelAccumulator,
+        >,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Wraps a slider element so mouse-wheel scrolling over it steps the
+/// slider (#79): vertical/horizontal notches move the thumb by the same
+/// increment as an arrow key (`SliderState::step_thumb`), which emits
+/// the existing `Change` + `Release` events — so every draft/commit
+/// subscription (including hardware release-commit) behaves exactly as
+/// for a drag or key press. Consuming the scroll stops the enclosing
+/// page from scrolling too; disabled sliders neither step nor consume.
+/// Precise trackpad pixels accumulate at ~120px per notch
+/// (`WheelPixelAccumulator`) instead of stepping per event; sub-notch
+/// pixel travel over the slider is consumed so the page does not scroll
+/// while a notch accumulates.
+pub(crate) fn slider_with_wheel(
+    slider: &Entity<SliderState>,
+    disabled: bool,
+    element: Slider,
+) -> gpui_kit::gpui::Div {
+    let slider = slider.clone();
+    let slider_id = slider.entity_id();
+    div()
+        .on_scroll(move |event, window, cx| {
+            if disabled {
+                return;
+            }
+            let notches = match event.delta {
+                gpui_kit::gpui::ScrollDelta::Lines(point) => {
+                    crate::logic::wheel_notches(point.y, point.x)
+                }
+                // Precise (trackpad) pixels carry no notch unit:
+                // accumulate ~120px per step per slider entity.
+                gpui_kit::gpui::ScrollDelta::Pixels(point) => {
+                    let y = f32::from(point.y);
+                    let x = f32::from(point.x);
+                    let earned = SLIDER_WHEEL_PIXEL_ACCUMULATORS.with(|accumulators| {
+                        accumulators
+                            .borrow_mut()
+                            .entry(slider_id)
+                            .or_insert_with(crate::logic::WheelPixelAccumulator::new)
+                            .push(y, x)
+                    });
+                    if earned == 0 {
+                        cx.stop_propagation();
+                    }
+                    earned
+                }
+            };
+            if notches == 0 {
+                return;
+            }
+            let delta = {
+                let state = slider.read(cx);
+                crate::logic::wheel_step_delta(
+                    notches,
+                    state.step_value(),
+                    state.min_value(),
+                    state.max_value(),
+                )
+            };
+            if delta == 0.0 {
+                return;
+            }
+            slider.update(cx, |state, state_cx| {
+                state.step_thumb(false, delta, window, state_cx);
+            });
+            cx.stop_propagation();
+        })
+        .child(element)
+}
 
 /// Launches the on-demand GPUI flyout UI (`lumos.exe --ui`).
 pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
@@ -161,6 +247,10 @@ pub fn run_ui_with_options(
                 while let Some(ev) = ipc_rx.next().await {
                     cx.update(|cx| {
                         shared_ipc.update(cx, |state, cx| state.handle_ipc_event(ev, cx));
+                        // Cold-open pending restore (#80): applies the
+                        // restored Dashboard bounds on the first
+                        // bounds-bearing config arrival, event-driven.
+                        apply_pending_dashboard_restore(&shared_ipc, cx);
                     });
                 }
             })
@@ -776,11 +866,42 @@ impl LumosFlyoutView {
         cx.notify();
     }
 
+    fn on_toggle_grayscale(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.grayscale_enabled = checked;
+            }
+        });
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: lumos_core::config_intent::build_grayscale_patch(checked),
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
     fn quick_pause(&mut self, mode: PauseMode, cx: &mut Context<Self>) {
         self.hw_debounce.reset();
         self.sw_sync_guard.reset();
         self.kelvin_sync_guard.reset();
         self.send_ipc(UiCommand::SetPause(SetPauseParams { mode }), cx);
+        cx.notify();
+    }
+
+    /// Per-monitor Pause (#75) from the Flyout per-monitor tab; mirrors
+    /// [`Self::quick_pause`] for the selected Monitor only.
+    fn quick_pause_monitor(&mut self, monitor_id: &str, mode: PauseMode, cx: &mut Context<Self>) {
+        self.hw_debounce.reset();
+        self.sw_sync_guard.reset();
+        self.kelvin_sync_guard.reset();
+        self.send_ipc(
+            UiCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: monitor_id.to_owned(),
+                mode,
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1466,7 +1587,21 @@ impl LumosFlyoutView {
                 let sync = config
                     .and_then(|c| c.monitors.get(&mon.id))
                     .is_none_or(|m| m.sync_with_master);
-                this.child(
+                // Per-monitor Pause (#75): static row mirroring the global
+                // footer quick-pause chips, scoped to the selected Monitor.
+                let mon_paused = is_monitor_paused(&mon);
+                let pause_label =
+                    monitor_pause_label(&mon).unwrap_or_else(|| "Pause this monitor".to_owned());
+                let pause_online = status.is_some();
+                let pause_row = {
+                    let resume_id = mon_id.clone();
+                    let id_15m = mon_id.clone();
+                    let id_1h = mon_id.clone();
+                    let id_sunrise = mon_id.clone();
+                    let (r_style, r_border) = pill_button_variant(false, None, cx);
+                    let (m15_style, m15_border) = pill_button_variant(false, None, cx);
+                    let (h1_style, h1_border) = pill_button_variant(false, None, cx);
+                    let (sun_style, sun_border) = pill_button_variant(false, None, cx);
                     div()
                         .px(px(8.0))
                         .py(px(4.0))
@@ -1477,47 +1612,151 @@ impl LumosFlyoutView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_secondary())
-                                .child("Sync this monitor with All"),
+                                .truncate()
+                                .child(SharedString::from(pause_label)),
                         )
-                        .child(
-                            Switch::new("mon-sync-toggle")
-                                .checked(sync)
-                                .disabled(config.is_none())
-                                .with_size(Size::Small)
-                                .color(theme::accent_cool())
-                                .on_change(cx.listener(
-                                    move |this, checked: &bool, _window, cx| {
-                                        let patch = {
-                                            let s = this.shared.read(cx);
-                                            s.config.as_ref().map(|cfg| {
-                                                build_monitor_sync_patch(
-                                                    cfg, &mon_id, &friendly, *checked,
-                                                )
-                                            })
-                                        };
-                                        let Some(patch) = patch else {
-                                            return;
-                                        };
-                                        this.shared.update(cx, |s, _| {
-                                            apply_optimistic_monitor_sync(
-                                                &mut s.config,
-                                                &mon_id,
-                                                &friendly,
-                                                *checked,
+                        .when(mon_paused, |row| {
+                            row.child(
+                                Button::new("mon-pause-resume")
+                                    .compact()
+                                    .xsmall()
+                                    .custom(r_style)
+                                    .border_1()
+                                    .border_color(r_border)
+                                    .label("Resume")
+                                    .disabled(!pause_online)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.quick_pause_monitor(&resume_id, PauseMode::None, cx);
+                                    })),
+                            )
+                        })
+                        .when(!mon_paused, |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        Button::new("mon-pause-15m")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(m15_style)
+                                            .border_1()
+                                            .border_color(m15_border)
+                                            .label("15m")
+                                            .disabled(!pause_online)
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    this.quick_pause_monitor(
+                                                        &id_15m,
+                                                        PauseMode::Minutes(15),
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("mon-pause-1h")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(h1_style)
+                                            .border_1()
+                                            .border_color(h1_border)
+                                            .label("1h")
+                                            .disabled(!pause_online)
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    this.quick_pause_monitor(
+                                                        &id_1h,
+                                                        PauseMode::Minutes(60),
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("mon-pause-sunrise")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(sun_style)
+                                            .border_1()
+                                            .border_color(sun_border)
+                                            .label("Sunrise")
+                                            .disabled(!pause_online)
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    this.quick_pause_monitor(
+                                                        &id_sunrise,
+                                                        PauseMode::UntilSunrise,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    ),
+                            )
+                        })
+                };
+                this.child(
+                    div().flex().flex_col().gap(px(6.0)).child(pause_row).child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Sync this monitor with All"),
+                            )
+                            .child(
+                                Switch::new("mon-sync-toggle")
+                                    .checked(sync)
+                                    .disabled(config.is_none())
+                                    .with_size(Size::Small)
+                                    .color(theme::accent_cool())
+                                    .on_change(cx.listener(
+                                        move |this, checked: &bool, _window, cx| {
+                                            let patch = {
+                                                let s = this.shared.read(cx);
+                                                s.config.as_ref().map(|cfg| {
+                                                    build_monitor_sync_patch(
+                                                        cfg, &mon_id, &friendly, *checked,
+                                                    )
+                                                })
+                                            };
+                                            let Some(patch) = patch else {
+                                                return;
+                                            };
+                                            this.shared.update(cx, |s, _| {
+                                                apply_optimistic_monitor_sync(
+                                                    &mut s.config,
+                                                    &mon_id,
+                                                    &friendly,
+                                                    *checked,
+                                                );
+                                            });
+                                            this.send_ipc(
+                                                UiCommand::UpdateConfig(UpdateConfigParams {
+                                                    patch,
+                                                }),
+                                                cx,
                                             );
-                                        });
-                                        this.send_ipc(
-                                            UiCommand::UpdateConfig(UpdateConfigParams { patch }),
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    },
-                                )),
-                        ),
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                    ),
                 )
             })
     }
@@ -1608,6 +1847,14 @@ impl LumosFlyoutView {
 
         let brightness_method_label = self.brightness_control.method.label();
         let brightness_enabled = online && self.brightness_control.enabled;
+        let grayscale_ctrl = status.map_or_else(
+            || GrayscaleControlState {
+                checked: false,
+                enabled: false,
+                hint: None,
+            },
+            |s| resolve_grayscale_control(s, config, &self.target),
+        );
 
         div()
             .flex()
@@ -1671,13 +1918,15 @@ impl LumosFlyoutView {
                                     .child(format!("{}K", self.preview_kelvin)),
                             ),
                     )
-                    .child(
+                    .child(slider_with_wheel(
+                        &self.kelvin_slider,
+                        !online || !color_temp_ctrl.enabled,
                         Slider::new(&self.kelvin_slider)
                             .horizontal()
                             .disabled(!online || !color_temp_ctrl.enabled)
                             .bg(kelvin_color)
                             .text_color(theme::text_primary()),
-                    )
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1777,14 +2026,57 @@ impl LumosFlyoutView {
                                     .child(format!("{}%", self.preview_brightness)),
                             ),
                     )
-                    .child(
+                    .child(slider_with_wheel(
+                        &self.brightness_slider,
+                        !brightness_enabled,
                         Slider::new(&self.brightness_slider)
                             .horizontal()
                             .disabled(!brightness_enabled)
                             .bg(theme::text_primary())
                             .text_color(theme::text_primary()),
-                    )
+                    ))
                     .when_some(self.brightness_control.hint, |this, hint| {
+                        this.child(div().text_xs().text_color(theme::text_muted()).child(hint))
+                    }),
+            )
+            // Grayscale card (#73): SDR/GDI only; HDR/ACM targets show the
+            // explained unavailable state and stay in colour.
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme::text_primary())
+                                    .child("Grayscale"),
+                            )
+                            .child(
+                                Switch::new("flyout-grayscale-toggle")
+                                    .checked(grayscale_ctrl.checked)
+                                    .disabled(!grayscale_ctrl.enabled)
+                                    .with_size(Size::Small)
+                                    .color(theme::accent_cool())
+                                    .on_change(cx.listener(
+                                        move |this, checked: &bool, _window, cx| {
+                                            this.on_toggle_grayscale(*checked, cx);
+                                        },
+                                    )),
+                            ),
+                    )
+                    .when_some(grayscale_ctrl.hint, |this, hint| {
                         this.child(div().text_xs().text_color(theme::text_muted()).child(hint))
                     }),
             )

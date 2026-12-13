@@ -18,6 +18,8 @@ impl OsdToast {
 
     pub fn show(&mut self, _text: &str) {}
 
+    pub fn show_slider(&mut self, _percent: u8) {}
+
     pub fn reduced_motion(&self) -> bool {
         false
     }
@@ -27,6 +29,37 @@ impl OsdToast {
 /// Unchanged by the #22 retiming (muscle-memory timing).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const TOAST_HOLD_MS: u32 = 1600;
+
+/// How long the slider overlay stays at full alpha once fade-in
+/// completes (#78): briefer than the toast hold, mirroring the
+/// Windows brightness-flyout-style transient feedback.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SLIDER_HOLD_MS: u32 = 1200;
+
+/// Slider overlay window size (#78): fixed, wider/shorter than the
+/// text-sized toast so the track has room to read as a bar.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SLIDER_WINDOW_WIDTH: i32 = 280;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SLIDER_WINDOW_HEIGHT: i32 = 56;
+
+/// Filled-track width in pixels for `percent` over `track_width`:
+/// percent clamps to `100`, a non-positive track fills nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub(crate) fn slider_fill_width(track_width: i32, percent: u8) -> i32 {
+    if track_width <= 0 {
+        return 0;
+    }
+    track_width * i32::from(percent.min(100)) / 100
+}
+
+/// Percent label drawn beside the slider track (clamped to `100`).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub(crate) fn slider_percent_text(percent: u8) -> String {
+    format!("{}%", percent.min(100))
+}
 
 /// Fade-in pacing: three 40 ms intervals take the stepped alpha
 /// 64 -> 128 -> 192 -> 255, reaching full alpha ~120 ms after show.
@@ -71,23 +104,45 @@ enum ToastPhase {
 /// immediately after the hold — no fade-out steps — collapsing every
 /// Phase-4 duration to instant (spec #18 / ADR-0008).
 #[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ToastSequencer {
     phase: ToastPhase,
     index: usize,
     reduced_motion: bool,
+    hold_ms: u32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Default for ToastSequencer {
+    fn default() -> Self {
+        Self {
+            phase: ToastPhase::Done,
+            index: 0,
+            reduced_motion: false,
+            hold_ms: TOAST_HOLD_MS,
+        }
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl ToastSequencer {
     pub(crate) fn start(&mut self, reduced_motion: bool) -> ToastTimerStep {
+        self.start_with_hold(reduced_motion, TOAST_HOLD_MS)
+    }
+
+    /// Like [`Self::start`] but with an explicit hold duration (the
+    /// slider overlay holds [`SLIDER_HOLD_MS`]; a later [`Self::start`]
+    /// restores the toast hold, so a slider -> toast retrigger never
+    /// sticks on the shorter hold).
+    pub(crate) fn start_with_hold(&mut self, reduced_motion: bool, hold_ms: u32) -> ToastTimerStep {
         self.index = 0;
         self.reduced_motion = reduced_motion;
+        self.hold_ms = hold_ms;
         if reduced_motion {
             self.phase = ToastPhase::Holding;
             ToastTimerStep {
                 alpha: 255,
-                next_delay_ms: Some(TOAST_HOLD_MS),
+                next_delay_ms: Some(hold_ms),
                 hide: false,
             }
         } else {
@@ -110,7 +165,7 @@ impl ToastSequencer {
                     self.index = 0;
                     ToastTimerStep {
                         alpha,
-                        next_delay_ms: Some(TOAST_HOLD_MS),
+                        next_delay_ms: Some(self.hold_ms),
                         hide: false,
                     }
                 } else {
@@ -203,6 +258,8 @@ mod win {
     // PRD palette: canvas #0B0B0D, accent amber #F5A623 (COLORREF 0x00BBGGRR).
     const COLOR_BG: u32 = 0x000D0B0B;
     const COLOR_ACCENT: u32 = 0x0023A6F5;
+    /// Unfilled slider track (#78): neutral grey (COLORREF 0x00BBGGRR).
+    const COLOR_TRACK: u32 = 0x00444444;
 
     static CLASS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
     static FONT_FACE: OnceLock<Vec<u16>> = OnceLock::new();
@@ -211,9 +268,21 @@ mod win {
         static STATE: RefCell<OsdState> = RefCell::new(OsdState::default());
     }
 
+    /// What `paint` draws: the text toast, or the slider overlay (#78)
+    /// carrying a clamped brightness percent.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    enum OsdMode {
+        #[default]
+        Toast,
+        Slider {
+            percent: u8,
+        },
+    }
+
     #[derive(Default)]
     struct OsdState {
         text: String,
+        mode: OsdMode,
         sequencer: super::ToastSequencer,
     }
 
@@ -273,13 +342,16 @@ mod win {
         }
 
         pub fn show(&mut self, text: &str) {
-            // `start` resets the sequencer from any phase, so a retrigger
-            // during fade-in, hold, or fade-out restarts cleanly: the old
-            // timer is killed below before the new one is set, and the
-            // alpha restarts at the fade-in first step (or full alpha
-            // under Reduced Motion) instead of sticking at a stale step.
+            // `start` resets the sequencer from any phase (and restores
+            // the 1600 ms toast hold after a slider show), so a
+            // retrigger during fade-in, hold, or fade-out restarts
+            // cleanly: the old timer is killed in `present` before the
+            // new one is set, and the alpha restarts at the fade-in
+            // first step (or full alpha under Reduced Motion) instead
+            // of sticking at a stale step.
             let step = STATE.with(|s| {
                 let mut st = s.borrow_mut();
+                st.mode = OsdMode::Toast;
                 st.text = text.to_string();
                 st.sequencer.start(self.reduced_motion)
             });
@@ -288,6 +360,34 @@ mod win {
             let text_w = measure_text_width(&wide[..text_len]);
             let width = (text_w + 56).max(120);
             let height: i32 = 38;
+            self.present(step, width, height);
+        }
+
+        /// Shows the slider-overlay HUD (#78): bar + percent in the same
+        /// layered, pointer-transparent window, held for the shorter
+        /// [`super::SLIDER_HOLD_MS`] before the shared fade-out. The
+        /// sequencer `start_with_hold` reset makes a retrigger at any
+        /// phase (including slider -> toast) restart cleanly.
+        pub fn show_slider(&mut self, percent: u8) {
+            let percent = percent.min(100);
+            let step = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.mode = OsdMode::Slider { percent };
+                st.text.clear();
+                st.sequencer
+                    .start_with_hold(self.reduced_motion, super::SLIDER_HOLD_MS)
+            });
+            self.present(
+                step,
+                super::SLIDER_WINDOW_WIDTH,
+                super::SLIDER_WINDOW_HEIGHT,
+            );
+        }
+
+        /// Positions/shows the layered window at the sequencer's first
+        /// step and (re)arms its timer: the previous timer is killed
+        /// before the new one is set so a retrigger never orphans one.
+        fn present(&self, step: super::ToastTimerStep, width: i32, height: i32) {
             let (x, y) = toast_position(width, height);
             // SAFETY: `self.hwnd` is a live window owned by this thread.
             unsafe {
@@ -485,6 +585,93 @@ mod win {
         }
     }
 
+    /// Draws the slider overlay (#78) into the double-buffered DC:
+    /// a pill track across the window with the accent fill sized by
+    /// `percent`, and the percent label right of the track. All GDI
+    /// objects created here are released before returning.
+    ///
+    /// # Safety
+    /// `mem` must be a live DC (the paint double-buffer) owned by the
+    /// caller for the duration of the call.
+    unsafe fn paint_slider(mem: HDC, w: i32, h: i32, percent: u8) {
+        // SAFETY: every call below operates on the caller-owned `mem`
+        // DC; brushes/pens/fonts are deleted before return.
+        unsafe {
+            let track_left = 20;
+            let track_right = (w - 64).max(track_left);
+            let track_top = ((h - 12) / 2).max(0);
+            let track_bottom = track_top + 12;
+            let track_width = track_right - track_left;
+
+            // Unfilled track (pill).
+            let track_brush = CreateSolidBrush(COLORREF(COLOR_TRACK));
+            let track_pen = CreatePen(PS_SOLID, 1, COLORREF(COLOR_TRACK));
+            let prev_brush = SelectObject(mem, gdiobj(track_brush.0));
+            let prev_pen = SelectObject(mem, gdiobj(track_pen.0));
+            let _ = RoundRect(
+                mem,
+                track_left,
+                track_top,
+                track_right,
+                track_bottom,
+                12,
+                12,
+            );
+            if !prev_brush.is_invalid() {
+                let _ = SelectObject(mem, prev_brush);
+            }
+            if !prev_pen.is_invalid() {
+                let _ = SelectObject(mem, prev_pen);
+            }
+            let _ = DeleteObject(gdiobj(track_brush.0));
+            let _ = DeleteObject(gdiobj(track_pen.0));
+
+            // Accent fill, sized by percent (skipped at 0%).
+            let fill_width = super::slider_fill_width(track_width, percent);
+            if fill_width > 0 {
+                let fill_brush = CreateSolidBrush(COLORREF(COLOR_ACCENT));
+                let fill_pen = CreatePen(PS_SOLID, 1, COLORREF(COLOR_ACCENT));
+                let prev_brush = SelectObject(mem, gdiobj(fill_brush.0));
+                let prev_pen = SelectObject(mem, gdiobj(fill_pen.0));
+                let _ = RoundRect(
+                    mem,
+                    track_left,
+                    track_top,
+                    track_left + fill_width,
+                    track_bottom,
+                    12,
+                    12,
+                );
+                if !prev_brush.is_invalid() {
+                    let _ = SelectObject(mem, prev_brush);
+                }
+                if !prev_pen.is_invalid() {
+                    let _ = SelectObject(mem, prev_pen);
+                }
+                let _ = DeleteObject(gdiobj(fill_brush.0));
+                let _ = DeleteObject(gdiobj(fill_pen.0));
+            }
+
+            // Percent label, right of the track.
+            let label = super::slider_percent_text(percent);
+            let wide = to_wide_null(&label);
+            let visible = &wide[..wide.len().saturating_sub(1)];
+            let font = toast_font();
+            let prev_font = SelectObject(mem, gdiobj(font.0));
+            let _ = SetBkMode(mem, TRANSPARENT);
+            let _ = SetTextColor(mem, COLORREF(COLOR_ACCENT));
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(mem, visible, &mut size as *mut _);
+            let tx = (w - 16 - size.cx).max(track_right + 8);
+            let ty = ((h - 15) / 2).max(0);
+            let _ = TextOutW(mem, tx, ty, visible);
+            if !prev_font.is_invalid() {
+                let _ = SelectObject(mem, prev_font);
+            }
+            let _ = DeleteObject(gdiobj(font.0));
+        }
+    }
+
     fn paint(hwnd: HWND) {
         // SAFETY: `hwnd` is a live window; all GDI objects are released below.
         unsafe {
@@ -514,8 +701,16 @@ mod win {
             let _ = DeleteObject(gdiobj(brush.0));
             let _ = DeleteObject(gdiobj(pen.0));
 
-            let text = STATE.with(|s| s.borrow().text.clone());
-            if !text.is_empty() {
+            let (mode, text) = STATE.with(|s| {
+                let st = s.borrow();
+                (st.mode, st.text.clone())
+            });
+            if let OsdMode::Slider { percent } = mode {
+                // SAFETY: `mem` is the live double-buffer DC selected
+                // above; `paint_slider` releases every GDI object it
+                // creates before returning.
+                paint_slider(mem, w, h, percent);
+            } else if !text.is_empty() {
                 let wide = to_wide_null(&text);
                 let visible = &wide[..wide.len().saturating_sub(1)];
                 let font = toast_font();
@@ -660,6 +855,60 @@ mod tests {
                 step(255, Some(1600)),
             ]
         );
+    }
+
+    #[test]
+    fn slider_sequencer_holds_1200ms_then_fades_out() {
+        use super::SLIDER_HOLD_MS;
+        assert_eq!(SLIDER_HOLD_MS, 1200);
+        let mut seq = ToastSequencer::default();
+        assert_eq!(
+            seq.start_with_hold(false, SLIDER_HOLD_MS),
+            step(64, Some(40))
+        );
+        assert_eq!(seq.on_timer(), step(128, Some(40)));
+        assert_eq!(seq.on_timer(), step(192, Some(40)));
+        assert_eq!(seq.on_timer(), step(255, Some(1200)));
+        assert_eq!(seq.on_timer(), step(180, Some(50)));
+    }
+
+    #[test]
+    fn slider_sequencer_reduced_motion_holds_1200ms_then_hides() {
+        let mut seq = ToastSequencer::default();
+        assert_eq!(seq.start_with_hold(true, 1200), step(255, Some(1200)));
+        assert_eq!(seq.on_timer(), step(0, None));
+    }
+
+    #[test]
+    fn slider_fill_width_clamps_percent_and_track() {
+        use super::slider_fill_width;
+        assert_eq!(slider_fill_width(200, 0), 0);
+        assert_eq!(slider_fill_width(200, 50), 100);
+        assert_eq!(slider_fill_width(200, 100), 200);
+        assert_eq!(slider_fill_width(200, 250), 200);
+        assert_eq!(slider_fill_width(0, 50), 0);
+        assert_eq!(slider_fill_width(-10, 50), 0);
+    }
+
+    #[test]
+    fn slider_percent_text_clamps_to_100() {
+        use super::slider_percent_text;
+        assert_eq!(slider_percent_text(0), "0%");
+        assert_eq!(slider_percent_text(85), "85%");
+        assert_eq!(slider_percent_text(250), "100%");
+    }
+
+    #[test]
+    fn toast_start_restores_1600ms_hold_after_a_slider_show() {
+        // Retriggering from slider mode back to a text toast must restore
+        // the toast hold (1600 ms), not stick on the slider hold.
+        let mut seq = ToastSequencer::default();
+        assert_eq!(seq.start_with_hold(false, 1200), step(64, Some(40)));
+        assert_eq!(seq.on_timer(), step(128, Some(40)));
+        assert_eq!(seq.start(false), step(64, Some(40)));
+        assert_eq!(seq.on_timer(), step(128, Some(40)));
+        assert_eq!(seq.on_timer(), step(192, Some(40)));
+        assert_eq!(seq.on_timer(), step(255, Some(1600)));
     }
 
     #[test]

@@ -241,6 +241,37 @@ impl HwBrightnessMapping {
         }
         output
     }
+
+    /// Input-space percent after stepping a backend (mapped) percent by
+    /// `delta_percent` in input space, the hotkey-step derivation (#68/#79):
+    /// inverse-map the backend percent, subtract the monitor brightness
+    /// calibration `offset_percent`, clamp to `0..=100`, then add the delta
+    /// and clamp again. A cursor at the mapped endpoints therefore moves
+    /// one input percent per step exactly like an unmapped slider.
+    #[must_use]
+    pub fn input_after_step(
+        &self,
+        current_output: u8,
+        delta_percent: i32,
+        offset_percent: i32,
+    ) -> u8 {
+        let base = (i32::from(self.inverse_percent(current_output)) - offset_percent).clamp(0, 100);
+        (base + delta_percent).clamp(0, 100) as u8
+    }
+}
+
+/// Signed Master hardware-brightness delta (percent) for a tray-wheel
+/// event of `notches` wheel notches (#79): one percent per notch, sign
+/// flipped when `invert` (`general.tray_wheel_invert`) is set. Saturates
+/// to the percent range so absurd notch counts cannot overflow.
+#[must_use]
+pub fn tray_wheel_percent_delta(notches: i32, invert: bool) -> i32 {
+    let stepped = if invert {
+        notches.saturating_neg()
+    } else {
+        notches
+    };
+    stepped.clamp(-100, 100)
 }
 
 fn map_curve_points(points: &[CurvePoint], value: u8, inverse: bool) -> u8 {
@@ -393,6 +424,50 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn input_after_step_steps_in_input_space_for_range_mapping() {
+        // Range 20..=80: backend 50 is input 50; one notch up moves the
+        // input-space draft to 51 (which maps back to backend ~51), not 52.
+        let mapping = HwBrightnessMapping::new(20, 80, Vec::new());
+        assert_eq!(mapping.input_after_step(50, 1, 0), 51);
+        assert_eq!(mapping.input_after_step(50, -3, 0), 47);
+        // Clamps at the input endpoints.
+        assert_eq!(mapping.input_after_step(80, 5, 0), 100);
+        assert_eq!(mapping.input_after_step(20, -5, 0), 0);
+    }
+
+    #[test]
+    fn input_after_step_steps_in_input_space_for_curve_mapping() {
+        // Curve input 50 -> output 80, so backend 80 is input 50.
+        let mapping = HwBrightnessMapping::new(0, 100, curve(&[(0, 0), (50, 80), (100, 100)]));
+        assert_eq!(mapping.input_after_step(80, 1, 0), 51);
+        assert_eq!(mapping.input_after_step(80, -1, 0), 49);
+    }
+
+    #[test]
+    fn input_after_step_applies_brightness_offset_before_stepping() {
+        // Backend 60 under identity mapping with a +10 offset is input 50;
+        // stepping down one notch lands on input 49.
+        let mapping = HwBrightnessMapping::identity();
+        assert_eq!(mapping.input_after_step(60, -1, 10), 49);
+        assert_eq!(mapping.input_after_step(60, 1, -10), 71);
+        // Offset base itself clamps to 0..=100 before the step is applied.
+        assert_eq!(mapping.input_after_step(5, 1, 10), 1);
+    }
+
+    #[test]
+    fn tray_wheel_delta_is_one_percent_per_notch_and_invertible() {
+        assert_eq!(tray_wheel_percent_delta(1, false), 1);
+        assert_eq!(tray_wheel_percent_delta(-1, false), -1);
+        assert_eq!(tray_wheel_percent_delta(3, false), 3);
+        assert_eq!(tray_wheel_percent_delta(1, true), -1);
+        assert_eq!(tray_wheel_percent_delta(-2, true), 2);
+        assert_eq!(tray_wheel_percent_delta(0, true), 0);
+        // Absurd notch counts saturate inside the percent range.
+        assert_eq!(tray_wheel_percent_delta(i32::MAX, false), 100);
+        assert_eq!(tray_wheel_percent_delta(i32::MIN, true), 100);
     }
 
     #[test]

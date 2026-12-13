@@ -17,6 +17,12 @@ pub enum HotkeyOsdOutcome {
     Brightness { percent: u8 },
     /// Manual temperature/brightness offset was reset.
     ResetOffset,
+    /// Grayscale mode toggled (#73).
+    Grayscale { enabled: bool },
+    /// Grayscale was requested on, but no GDI/SDR monitor is in scope to
+    /// desaturate (#73): the toggle state flipped yet the picture cannot
+    /// honour it, so the toast must not claim "on".
+    GrayscaleUnavailable,
 }
 
 /// Formats the OSD Toast text for a hotkey outcome.
@@ -28,6 +34,14 @@ pub fn format_hotkey_osd_text(outcome: HotkeyOsdOutcome) -> String {
         HotkeyOsdOutcome::Temperature { kelvin } => format!("{kelvin}K"),
         HotkeyOsdOutcome::Brightness { percent } => format!("{}%", percent.min(100)),
         HotkeyOsdOutcome::ResetOffset => "Manual offset reset".to_string(),
+        HotkeyOsdOutcome::Grayscale { enabled } => {
+            if enabled {
+                "Grayscale on".to_string()
+            } else {
+                "Grayscale off".to_string()
+            }
+        }
+        HotkeyOsdOutcome::GrayscaleUnavailable => "Grayscale unavailable".to_string(),
     }
 }
 
@@ -57,6 +71,18 @@ mod tests {
         assert_eq!(
             format_hotkey_osd_text(HotkeyOsdOutcome::ResetOffset),
             "Manual offset reset"
+        );
+        assert_eq!(
+            format_hotkey_osd_text(HotkeyOsdOutcome::Grayscale { enabled: true }),
+            "Grayscale on"
+        );
+        assert_eq!(
+            format_hotkey_osd_text(HotkeyOsdOutcome::Grayscale { enabled: false }),
+            "Grayscale off"
+        );
+        assert_eq!(
+            format_hotkey_osd_text(HotkeyOsdOutcome::GrayscaleUnavailable),
+            "Grayscale unavailable"
         );
     }
 }

@@ -4,28 +4,32 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, kelvin_to_rgb};
+use lumos_core::color::{
+    MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, grayscale_rgb_multiplier, kelvin_to_rgb,
+};
 use lumos_core::color_backend::{
     ColorBackendFacts, DdcCapabilities, RgbGainCapabilities, RgbGainPercent, select_color_backend,
     skipped_color_backend,
 };
 use lumos_core::config::{
-    BackendOverride, LumosConfig, MonitorConfig, ProfileConfig, TurnOffMonitorFacts,
+    BackendOverride, LumosConfig, MonitorConfig, OsdStyle, ProfileConfig, TurnOffMonitorFacts,
     build_turn_off_intent,
 };
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, LumosCommand, MonitorBounds,
     MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError,
-    SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams, SetOverrideParams,
-    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
+    SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams, SetMonitorPauseParams,
+    SetOverrideParams, SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams,
+    UpdateConfigParams,
 };
 use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::state::{
-    DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, ResolvedMonitorState,
-    StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES, TargetDisplayState,
+    DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, PresenceFacts,
+    ResolvedMonitorState, StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES,
+    TargetDisplayState,
 };
 use lumos_display::guard::{HardwareWriteStatus, utc_now};
 use lumos_display::mhc2::{CustomMhc2Key, QuantizedMhc2Key};
@@ -91,6 +95,30 @@ fn preview_target_from_eval(
     target
 }
 
+/// Single grayscale apply point (#73): desaturates the resolved target
+/// to its luminance-weighted grey when grayscale is enabled AND the
+/// monitor routes through GDI. Used by BOTH the live reconcile branch
+/// and the synthetic-time preview branch, so the grey picture (and the
+/// transition/watchdog state derived from it) can never diverge between
+/// them. Non-GDI routes (MHC2 / skipped HDR/ACM) keep the colour target
+/// verbatim. The Excluded branch is exempt by design: it freezes the
+/// snapshot verbatim with all writes suppressed (and the watchdog
+/// skips Excluded monitors), so desaturating there would only corrupt
+/// the frozen bookkeeping without ever reaching the panel.
+fn apply_grayscale_if_enabled(
+    target: TargetDisplayState,
+    enabled: bool,
+    on_gdi_route: bool,
+) -> TargetDisplayState {
+    if enabled && on_gdi_route {
+        let mut greyed = target;
+        greyed.rgb_multiplier = grayscale_rgb_multiplier(greyed.rgb_multiplier);
+        greyed
+    } else {
+        target
+    }
+}
+
 /// Queues a WCS restore for `mon` when an MHC2 profile is active and clears its
 /// active/target bookkeeping. Single home for the queue+clear triple used at every
 /// restore site (backend switch, pause/exit source, missing target, topology change).
@@ -135,6 +163,7 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::GetConfig => "get_config",
         LumosCommand::SetOverride(_) => "set_override",
         LumosCommand::SetPause(_) => "set_pause",
+        LumosCommand::SetMonitorPause(_) => "set_monitor_pause",
         LumosCommand::ApplyProfile(_) => "apply_profile",
         LumosCommand::SetTimedProfile(_) => "set_timed_profile",
         LumosCommand::ReturnToAuto => "return_to_auto",
@@ -457,6 +486,7 @@ impl Coordinator {
             let any_animating = self.monitors.iter().any(|m| m.transition.is_animating());
             let next_hw_deadline = self.next_hw_debounce_deadline();
             let next_mhc2_deadline = self.next_mhc2_deadline();
+            let next_dim_pause_deadline = self.next_dim_pause_deadline();
             let watchdog_enabled = self.config.general.gamma_watchdog_interval_secs > 0;
 
             tokio::select! {
@@ -468,6 +498,9 @@ impl Coordinator {
                 }
                 _ = sleep_until_opt(next_mhc2_deadline), if next_mhc2_deadline.is_some() => {
                     self.flush_mature_mhc2_updates();
+                }
+                _ = sleep_until_opt(next_dim_pause_deadline), if next_dim_pause_deadline.is_some() => {
+                    self.reconcile_monitors(false, false);
                 }
                 _ = schedule_interval.tick() => {
                     self.reconcile_monitors(false, false);
@@ -613,6 +646,20 @@ impl Coordinator {
             .min()
     }
 
+    /// Dim-on-pause release wakeup (#74): the wall-clock release instant
+    /// from core resolution converted to a Tokio deadline, so the dip
+    /// releases through a reconcile instead of waiting for the next
+    /// 10 s schedule tick (the animation ticker stops once the dip
+    /// transition completes).
+    fn next_dim_pause_deadline(&self) -> Option<Instant> {
+        let now = utc_now();
+        let release = self
+            .state_machine
+            .dim_on_pause_release_at(&self.config, now)?;
+        let remaining = release.signed_duration_since(now).to_std().ok()?;
+        Some(Instant::now() + remaining)
+    }
+
     fn next_mhc2_deadline(&self) -> Option<Instant> {
         self.monitors
             .iter()
@@ -641,6 +688,7 @@ impl Coordinator {
                 || is_neutral_pause_or_exit(&mon.resolved.source)
                 || mon.resolved.source == OverrideSource::MonitorDisabled
                 || mon.resolved.source == OverrideSource::SkipAutoApply
+                || mon.resolved.source == OverrideSource::Excluded
             {
                 continue;
             }
@@ -680,6 +728,7 @@ impl Coordinator {
             if select_backend(&mon.info, backend_override, false, false) == ColorBackendKind::Gdi
                 && mon.resolved.source != OverrideSource::MonitorDisabled
                 && mon.resolved.source != OverrideSource::SkipAutoApply
+                && mon.resolved.source != OverrideSource::Excluded
             {
                 let cur = mon.transition.current();
                 self.hw_runner.queue_color(
@@ -972,6 +1021,28 @@ impl Coordinator {
         );
     }
 
+    /// Refreshes the injected presence facts (#77) from the host queries
+    /// on the existing reconcile cadence (the 10 s schedule tick plus
+    /// every event-driven reconcile). The win32 syscalls run only when
+    /// the matching feature is enabled — no idle-CPU cost otherwise —
+    /// and a failed last-input query stays `None` (never dims). Media
+    /// playback is not probed in v1 (fullscreen-only blockers; see
+    /// `lumos_win32::presence`), so that fact stays `false` in production.
+    fn refresh_presence_facts(&mut self) {
+        let idle_enabled = self.config.automation.idle_dim_enabled;
+        let idle_duration = if idle_enabled {
+            (self.options.last_input_fn)().and_then(|d| chrono::Duration::from_std(d).ok())
+        } else {
+            None
+        };
+        self.state_machine.presence = PresenceFacts {
+            idle_duration,
+            media_playing: idle_enabled && (self.options.media_playing_fn)(),
+            remote_session: self.config.general.disable_in_rdp
+                && (self.options.remote_session_fn)(),
+        };
+    }
+
     fn reconcile_monitors(&mut self, force_reapply_color: bool, allow_scheduled_hw: bool) {
         self.reconcile_monitors_inner(
             force_reapply_color,
@@ -995,6 +1066,7 @@ impl Coordinator {
         let utc_offset = (self.options.utc_offset_fn)();
         // Always expire timed pauses/overrides even if `self.monitors` is temporarily empty.
         self.state_machine.expire_timers(now);
+        self.refresh_presence_facts();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
 
         let debounce_ms = self
@@ -1086,6 +1158,31 @@ impl Coordinator {
                 continue;
             }
 
+            // Exclude hold (#76): stronger than skip-auto-apply — the core
+            // resolved target is the frozen snapshot, and no automatic path
+            // (schedule/profile/App Rule/Pause/startup force-reapply/
+            // preview) may write this Monitor. Grayscale (#73) is exempt
+            // here by design (see `apply_grayscale_if_enabled`): the
+            // snapshot freezes verbatim, no GDI write ever leaves this
+            // branch, and the watchdog skips Excluded monitors, so
+            // desaturation would only corrupt the frozen bookkeeping.
+            // Freeze the transition at
+            // the snapshot and drop all pending automatic work. An
+            // explicit per-monitor manual set resolves as
+            // MonitorIndependent in the core (updating the snapshot) and
+            // never reaches this branch, so it still writes through the
+            // guarded interactive path below.
+            if resolved.source == OverrideSource::Excluded {
+                self.monitors[idx]
+                    .transition
+                    .set_target(resolved.target, chrono::Duration::zero());
+                self.monitors[idx].pending_hw_commit = None;
+                self.monitors[idx].pending_mhc2 = None;
+                self.monitors[idx].pending_rgb_gain = None;
+                self.monitors[idx].pending_contrast = None;
+                continue;
+            }
+
             // Synthetic-time schedule preview (#59): gamma/software only.
             // The schedule is evaluated at the preview instant, scheduled
             // brightness folds onto the software path, and the hardware
@@ -1099,8 +1196,23 @@ impl Coordinator {
             // status/tray still report the underlying tier, badge aside.
             if let Some(preview_at) = self.schedule_preview_at {
                 let preview_eval = evaluate_schedule(&self.config.schedule, preview_at, utc_offset);
+                let backend_override = self
+                    .config
+                    .monitors
+                    .get(&self.monitors[idx].info.id.0)
+                    .map_or(BackendOverride::Auto, |c| c.backend_override);
+                let preview_gdi =
+                    select_backend(&self.monitors[idx].info, backend_override, false, false)
+                        == ColorBackendKind::Gdi;
                 let preview_target =
                     preview_target_from_eval(&preview_eval, resolved.target.rgb_gain);
+                // Grayscale (#73) applies to the preview picture on the
+                // GDI route exactly like the live target (single helper).
+                let preview_target = apply_grayscale_if_enabled(
+                    preview_target,
+                    self.config.general.grayscale_enabled,
+                    preview_gdi,
+                );
                 let preview_changed = !self.monitors[idx]
                     .transition
                     .target()
@@ -1113,15 +1225,7 @@ impl Coordinator {
                 self.monitors[idx].pending_mhc2 = None;
                 self.monitors[idx].pending_rgb_gain = None;
                 self.monitors[idx].pending_contrast = None;
-                let backend_override = self
-                    .config
-                    .monitors
-                    .get(&self.monitors[idx].info.id.0)
-                    .map_or(BackendOverride::Auto, |c| c.backend_override);
-                if select_backend(&self.monitors[idx].info, backend_override, false, false)
-                    == ColorBackendKind::Gdi
-                    && (preview_changed || force_reapply_color)
-                {
+                if preview_gdi && (preview_changed || force_reapply_color) {
                     let cur = self.monitors[idx].transition.current();
                     self.hw_runner.queue_color(
                         self.monitors[idx].info.clone(),
@@ -1177,11 +1281,25 @@ impl Coordinator {
             }
 
             if use_gdi {
-                if target_changed {
+                // Grayscale (#73): desaturate the transition target BEFORE
+                // `set_target` so animation frames (:660 tick reads
+                // `transition.current()`) and the watchdog expected ramp
+                // inherit the grey picture. `resolved.target` keeps the
+                // colour picture for the HW/RGB-gain/MHC2 paths below, and
+                // toggling off restores it exactly. Change detection runs
+                // against the effective (possibly grey) target so a toggle
+                // flip alone registers as a change.
+                let effective_target = apply_grayscale_if_enabled(
+                    resolved.target,
+                    self.config.general.grayscale_enabled,
+                    use_gdi,
+                );
+                let effective_changed = !prev_target.approx_eq(&effective_target, 0.0005);
+                if effective_changed {
                     let dur = chrono::Duration::milliseconds(resolved.transition_ms as i64);
                     self.monitors[idx]
                         .transition
-                        .set_target(resolved.target, dur);
+                        .set_target(effective_target, dur);
                     if self.monitors[idx].transition.is_animating() {
                         any_started_anim = true;
                     } else {
@@ -1373,7 +1491,11 @@ impl Coordinator {
 
             // Scheduled/App-rule hardware brightness (strictly guarded by EEPROM policy;
             // never runs during interactive debounce, in-flight interactive commit, or animation ticks).
+            // IdleDim (#77) is software-only by construction (its target
+            // carries no hardware brightness); the source check keeps that
+            // guarantee even if the core target shape ever changes.
             if !interactive_handled
+                && resolved.source != OverrideSource::IdleDim
                 && self.monitors[idx].pending_hw_commit.is_none()
                 && self.monitors[idx].in_flight_hw.is_none()
                 && !self.monitors[idx].transition.is_animating()
@@ -1550,6 +1672,7 @@ impl Coordinator {
             if mon.transition.is_animating()
                 || mon.resolved.source == OverrideSource::MonitorDisabled
                 || mon.resolved.source == OverrideSource::SkipAutoApply
+                || mon.resolved.source == OverrideSource::Excluded
             {
                 continue;
             }
@@ -1685,6 +1808,7 @@ impl Coordinator {
                 updated.push(existing);
             } else {
                 topology_changed = true;
+                self.refresh_presence_facts();
                 let (_, resolved) =
                     self.state_machine
                         .resolve_monitor(&info.id.0, &self.config, now, utc_offset);
@@ -1832,7 +1956,7 @@ impl Coordinator {
                         .config
                         .monitors
                         .get(&self.monitors[idx].info.id.0)
-                        .is_some_and(|c| c.skip_auto_apply)
+                        .is_some_and(|c| c.skip_auto_apply || c.excluded)
                     && self.monitors[idx].resolved.source != OverrideSource::MonitorDisabled
                     && let Some(target_contrast) = saved_contrast
                 {
@@ -2402,6 +2526,21 @@ impl Coordinator {
                 self.turn_off_displays(now);
                 return;
             }
+            TrayAction::Wheel(notches) => {
+                // 1% per notch through the same guarded MasterCommit path
+                // as the brightness hotkeys; `tray_wheel_invert` flips the
+                // sign (#79). No OS producer is wired yet — see the
+                // capture note on `TrayAction::Wheel` in lumos-win32.
+                let delta = lumos_core::mapping::tray_wheel_percent_delta(
+                    notches,
+                    self.config.general.tray_wheel_invert,
+                );
+                if delta != 0 {
+                    let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
+                    interactive = self
+                        .step_master_brightness(i16::try_from(delta).unwrap_or(0), next_transition);
+                }
+            }
             TrayAction::Exit => {
                 info!("Tray Exit activated");
                 self.begin_shutdown();
@@ -2441,6 +2580,136 @@ impl Coordinator {
                 (mon.resolved.target.sw_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
             });
         (kelvin, percent.min(100))
+    }
+
+    /// Whether grayscale can honour an "on" toggle for at least one
+    /// Monitor in the hotkey's scope (#73): mirrors the Flyout
+    /// `resolve_grayscale_control` "All" availability logic at the
+    /// daemon seam — synced monitors are the scope pool (falling back
+    /// to every monitor when none sync), and availability requires a
+    /// GDI-routed backend decision among them. Computed from the same
+    /// facts the coordinator routes on, so the hotkey OSD never claims
+    /// "Grayscale on" for an HDR/ACM-only scope.
+    fn grayscale_available(&self) -> bool {
+        let kinds: Vec<(String, ColorBackendKind)> = self
+            .monitors
+            .iter()
+            .map(|mon| {
+                let backend_override = self
+                    .config
+                    .monitors
+                    .get(&mon.info.id.0)
+                    .map_or(BackendOverride::Auto, |c| c.backend_override);
+                let kind = select_backend(
+                    &mon.info,
+                    backend_override,
+                    self.last_hdr_profiles_installed,
+                    mon.resolved.source == OverrideSource::MonitorDisabled,
+                );
+                (mon.info.id.0.clone(), kind)
+            })
+            .collect();
+        grayscale_available_in_scope(&kinds, Some(&self.config))
+    }
+
+    /// Steps Master brightness by `delta_percent` through the guarded
+    /// interactive path shared by brightness hotkeys and the tray wheel
+    /// (#79): exits any schedule preview, inverse-maps the current
+    /// backend percent into input space for range/curve-mapped monitors
+    /// (#68), and returns `MasterCommit` so reconcile writes hardware
+    /// immediately (EEPROM guard still applies in the worker). Without a
+    /// hardware route it steps software brightness proportionally.
+    fn step_master_brightness(
+        &mut self,
+        delta_percent: i16,
+        next_transition: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> InteractiveHwMode<'static> {
+        self.clear_schedule_preview();
+        let any_hw = self.monitors.iter().any(|m| self.hw_route_capable(&m.info));
+        if any_hw {
+            let cur_hw = self
+                .state_machine
+                .master_override
+                .as_ref()
+                .and_then(|ov| ov.hw_brightness)
+                .or_else(|| {
+                    self.state_machine
+                        .active_profile
+                        .as_deref()
+                        .and_then(|name| self.config.resolve_profile(name))
+                        .and_then(|p| p.hardware_brightness)
+                })
+                .or_else(|| {
+                    self.monitors
+                        .iter()
+                        .find(|m| {
+                            self.hw_route_capable(&m.info)
+                                && self
+                                    .config
+                                    .monitors
+                                    .get(&m.info.id.0)
+                                    .is_none_or(|c| c.sync_with_master)
+                        })
+                        .or_else(|| {
+                            self.monitors
+                                .iter()
+                                .find(|m| self.hw_route_capable(&m.info))
+                        })
+                        .and_then(|m| {
+                            let offset = self
+                                .config
+                                .monitors
+                                .get(&m.info.id.0)
+                                .map_or(0, |c| c.brightness_offset);
+                            // `last_hw_brightness` is a backend (mapped)
+                            // percent: inverse-map it to input space so
+                            // the step moves in mapped input space (#68).
+                            // The resolved fallback is already input-space
+                            // (post-offset, pre-map).
+                            let mapping = self
+                                .config
+                                .monitors
+                                .get(&m.info.id.0)
+                                .map_or_else(HwBrightnessMapping::identity, |c| {
+                                    c.hw_output_mapping()
+                                });
+                            m.last_hw_brightness
+                                .map(|hw| mapping.input_after_step(hw, 0, offset))
+                                .or(m.resolved.target.hw_brightness)
+                        })
+                })
+                .or_else(|| {
+                    if self.config.schedule.schedule_hardware_brightness {
+                        Some(self.last_schedule_eval.brightness.round().clamp(0.0, 100.0) as u8)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(50);
+            let new_hw = (i16::from(cur_hw) + delta_percent).clamp(0, 100) as u8;
+            self.state_machine
+                .set_override(None, None, None, Some(new_hw), next_transition);
+            InteractiveHwMode::MasterCommit
+        } else {
+            let cur_sw = self
+                .state_machine
+                .master_override
+                .as_ref()
+                .and_then(|ov| ov.sw_brightness)
+                .or_else(|| {
+                    self.state_machine
+                        .active_profile
+                        .as_deref()
+                        .and_then(|name| self.config.resolve_profile(name))
+                        .map(|p| (f32::from(p.software_brightness) / 100.0).clamp(0.1, 1.0))
+                })
+                .unwrap_or(1.0);
+            let step = f32::from(delta_percent) / 100.0;
+            let new_sw = (cur_sw + step).clamp(0.1, 1.0);
+            self.state_machine
+                .set_override(None, None, Some(new_sw), None, next_transition);
+            InteractiveHwMode::None
+        }
     }
 
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
@@ -2510,6 +2779,20 @@ impl Coordinator {
                     }
                 }
             }
+            HotkeyAction::ToggleGrayscale => {
+                self.clear_schedule_preview();
+                // Persisted runtime toggle (#73): flip through the same
+                // validated save path as UpdateConfig; the reconcile below
+                // applies (or restores) the grey picture on GDI monitors.
+                let mut new_cfg = self.config.clone();
+                new_cfg.general.grayscale_enabled = !self.config.general.grayscale_enabled;
+                match new_cfg.save_atomic(&self.options.config_path) {
+                    Ok(()) => self.config = new_cfg,
+                    Err(err) => {
+                        warn!(error = %err, "Failed persisting grayscale toggle; keeping prior state")
+                    }
+                }
+            }
             HotkeyAction::TogglePause => {
                 self.clear_schedule_preview();
                 let next_mode = if self.state_machine.pause.is_some() {
@@ -2547,112 +2830,12 @@ impl Coordinator {
                     .set_override(None, Some(new_k), None, None, next_transition);
             }
             HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
-                self.clear_schedule_preview();
                 let delta = if action == HotkeyAction::BrightnessUp {
                     HOTKEY_BRIGHTNESS_STEP
                 } else {
                     -HOTKEY_BRIGHTNESS_STEP
                 };
-                let any_hw = self.monitors.iter().any(|m| self.hw_route_capable(&m.info));
-                if any_hw {
-                    let cur_hw = self
-                        .state_machine
-                        .master_override
-                        .as_ref()
-                        .and_then(|ov| ov.hw_brightness)
-                        .or_else(|| {
-                            self.state_machine
-                                .active_profile
-                                .as_deref()
-                                .and_then(|name| self.config.resolve_profile(name))
-                                .and_then(|p| p.hardware_brightness)
-                        })
-                        .or_else(|| {
-                            self.monitors
-                                .iter()
-                                .find(|m| {
-                                    self.hw_route_capable(&m.info)
-                                        && self
-                                            .config
-                                            .monitors
-                                            .get(&m.info.id.0)
-                                            .is_none_or(|c| c.sync_with_master)
-                                })
-                                .or_else(|| {
-                                    self.monitors
-                                        .iter()
-                                        .find(|m| self.hw_route_capable(&m.info))
-                                })
-                                .and_then(|m| {
-                                    let offset = self
-                                        .config
-                                        .monitors
-                                        .get(&m.info.id.0)
-                                        .map_or(0, |c| c.brightness_offset);
-                                    // `last_hw_brightness` is a backend
-                                    // (mapped) percent: inverse-map it to
-                                    // input space so the hotkey step moves
-                                    // in mapped input space (#68). The
-                                    // resolved fallback is already
-                                    // input-space (post-offset, pre-map).
-                                    let mapping = self
-                                        .config
-                                        .monitors
-                                        .get(&m.info.id.0)
-                                        .map_or_else(HwBrightnessMapping::identity, |c| {
-                                            c.hw_output_mapping()
-                                        });
-                                    m.last_hw_brightness
-                                        .map(|hw| {
-                                            (i32::from(mapping.inverse_percent(hw)) - offset)
-                                                .clamp(0, 100)
-                                                as u8
-                                        })
-                                        .or(m.resolved.target.hw_brightness)
-                                })
-                        })
-                        .or_else(|| {
-                            if self.config.schedule.schedule_hardware_brightness {
-                                Some(self.last_schedule_eval.brightness.round().clamp(0.0, 100.0)
-                                    as u8)
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or(50);
-                    let new_hw = (i16::from(cur_hw) + delta).clamp(0, 100) as u8;
-                    self.state_machine.set_override(
-                        None,
-                        None,
-                        None,
-                        Some(new_hw),
-                        next_transition,
-                    );
-                    interactive = InteractiveHwMode::MasterCommit;
-                } else {
-                    let cur_sw = self
-                        .state_machine
-                        .master_override
-                        .as_ref()
-                        .and_then(|ov| ov.sw_brightness)
-                        .or_else(|| {
-                            self.state_machine
-                                .active_profile
-                                .as_deref()
-                                .and_then(|name| self.config.resolve_profile(name))
-                                .map(|p| (f32::from(p.software_brightness) / 100.0).clamp(0.1, 1.0))
-                        })
-                        .unwrap_or(1.0);
-                    let step = if delta > 0 { 0.05_f32 } else { -0.05_f32 };
-                    let new_sw = (cur_sw + step).clamp(0.1, 1.0);
-                    self.state_machine.set_override(
-                        None,
-                        None,
-                        Some(new_sw),
-                        None,
-                        next_transition,
-                    );
-                }
+                interactive = self.step_master_brightness(delta, next_transition);
             }
         }
 
@@ -2672,13 +2855,23 @@ impl Coordinator {
                 osd_before,
                 after,
                 self.state_machine.pause.is_some(),
+                self.config.general.grayscale_enabled,
+                self.grayscale_available(),
             );
-            if let Some(outcome) = outcome
+            if let Some(presentation) =
+                hotkey_osd_presentation(action, self.config.general.osd_style, outcome)
                 && let Some(host) = &self.win32_host
             {
-                let text = format_hotkey_osd_text(outcome);
-                debug!(%text, "Showing OSD toast for hotkey action");
-                host.send_control(Win32Control::ShowToast(text));
+                match presentation {
+                    HotkeyOsdPresentation::Toast(text) => {
+                        debug!(%text, "Showing OSD toast for hotkey action");
+                        host.send_control(Win32Control::ShowToast(text));
+                    }
+                    HotkeyOsdPresentation::Slider { percent } => {
+                        debug!(percent, "Showing slider overlay for hotkey action");
+                        host.send_control(Win32Control::ShowSlider { percent });
+                    }
+                }
             }
         }
     }
@@ -2708,6 +2901,7 @@ impl Coordinator {
             LumosCommand::GetConfig => serde_json::to_value(&self.config).map_err(internal_err),
             LumosCommand::SetOverride(params) => self.rpc_set_override(params),
             LumosCommand::SetPause(params) => self.rpc_set_pause(params),
+            LumosCommand::SetMonitorPause(params) => self.rpc_set_monitor_pause(params),
             LumosCommand::ApplyProfile(params) => self.rpc_apply_profile(params),
             LumosCommand::SetTimedProfile(params) => self.rpc_set_timed_profile(params),
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
@@ -3342,6 +3536,36 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
+    /// Per-monitor Pause (#75): unknown monitors error like `set_override`
+    /// (`invalid_params`, no mutation); `PauseMode::None` clears only that
+    /// Monitor's entry. Runtime-only — never persisted to config.
+    fn rpc_set_monitor_pause(&mut self, params: SetMonitorPauseParams) -> Result<Value, RpcError> {
+        self.clear_schedule_preview();
+        if !self
+            .monitors
+            .iter()
+            .any(|m| m.info.id.0 == params.monitor_id)
+        {
+            return Err(invalid_params(format!(
+                "unknown monitor_id '{}'",
+                params.monitor_id
+            )));
+        }
+        let now = utc_now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+        self.state_machine.set_monitor_pause(
+            &params.monitor_id,
+            params.mode,
+            now,
+            &self.last_schedule_eval,
+        );
+
+        self.reconcile_monitors(false, false);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
     /// Applies a manual-tier Preset Profile activation, shared by the
     /// `apply_profile` RPC and tray Profiles submenu clicks. Unknown names
     /// error without mutating state. Returns the interactive hardware mode
@@ -3554,6 +3778,7 @@ impl Coordinator {
                 if select_backend(&m.info, backend_override, true, false) != ColorBackendKind::Mhc2
                     || m.resolved.source == OverrideSource::MonitorDisabled
                     || m.resolved.source == OverrideSource::SkipAutoApply
+                    || m.resolved.source == OverrideSource::Excluded
                     || is_neutral_pause_or_exit(&m.resolved.source)
                 {
                     return None;
@@ -3569,6 +3794,7 @@ impl Coordinator {
     }
 
     fn build_monitor_statuses(&self) -> Vec<MonitorStatus> {
+        let now = utc_now();
         self.monitors
             .iter()
             .map(|m| {
@@ -3631,6 +3857,9 @@ impl Coordinator {
                         })
                         .collect(),
                     brightness_vcp: mon_cfg.and_then(|c| c.brightness_vcp),
+                    pause_remaining_secs: self
+                        .state_machine
+                        .monitor_pause_remaining_secs(&m.info.id.0, now),
                 }
             })
             .collect()
@@ -3689,6 +3918,7 @@ impl Coordinator {
             hotkey_errors: self.hotkey_errors.clone(),
             has_manual_offset: self.state_machine.has_manual_offset(),
             schedule_preview_active: self.schedule_preview_at.is_some(),
+            grayscale_enabled: self.config.general.grayscale_enabled,
             monitors,
         }
     }
@@ -3769,13 +3999,44 @@ fn profile_activation_interactive(prof: &ProfileConfig) -> (InteractiveHwMode<'s
     (interactive, prof.hardware_rgb_gain.is_some())
 }
 
+/// Grayscale availability for the hotkey scope (#73), mirroring the
+/// Flyout `resolve_grayscale_control` "All" pool logic: monitors that
+/// sync with master form the pool (all monitors when none sync), and
+/// grayscale is available iff at least one pool monitor routes to GDI.
+/// Pure over (Monitor ID, backend decision) pairs so the HDR-only case
+/// is unit-testable at this seam.
+fn grayscale_available_in_scope(
+    monitors: &[(String, ColorBackendKind)],
+    config: Option<&LumosConfig>,
+) -> bool {
+    let synced: Vec<&(String, ColorBackendKind)> = monitors
+        .iter()
+        .filter(|(id, _)| {
+            config
+                .and_then(|c| c.monitors.get(id))
+                .is_none_or(|m| m.sync_with_master)
+        })
+        .collect();
+    let pool: Vec<&(String, ColorBackendKind)> = if synced.is_empty() {
+        monitors.iter().collect()
+    } else {
+        synced
+    };
+    pool.iter().any(|(_, kind)| *kind == ColorBackendKind::Gdi)
+}
+
 /// Pure OSD Toast decision: which outcome (if any) a hotkey action produced,
 /// by comparing primary-monitor snapshots from before/after the action.
+/// `grayscale_available` gates the ToggleGrayscale "on" claim (#73): with
+/// no GDI monitor in scope the outcome is `GrayscaleUnavailable`, never a
+/// false "on" (toggling off still honestly reports "off").
 fn hotkey_osd_outcome(
     action: HotkeyAction,
     before: (u32, u8),
     after: (u32, u8),
     paused_after: bool,
+    grayscale_after: bool,
+    grayscale_available: bool,
 ) -> Option<HotkeyOsdOutcome> {
     match action {
         HotkeyAction::TogglePause => Some(if paused_after {
@@ -3801,7 +4062,49 @@ fn hotkey_osd_outcome(
         }
         HotkeyAction::ToggleWindow => None,
         HotkeyAction::TurnOffDisplays => None,
+        HotkeyAction::ToggleGrayscale => Some(if grayscale_after && !grayscale_available {
+            HotkeyOsdOutcome::GrayscaleUnavailable
+        } else {
+            HotkeyOsdOutcome::Grayscale {
+                enabled: grayscale_after,
+            }
+        }),
     }
+}
+
+/// Chosen hotkey OSD presentation (#78): a text toast, or the slider
+/// overlay carrying a clamped brightness percent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HotkeyOsdPresentation {
+    Toast(String),
+    Slider { percent: u8 },
+}
+
+/// Pure presentation choice for a hotkey OSD outcome: brightness hotkey
+/// actions (`BrightnessUp`/`BrightnessDown`) present the slider overlay
+/// when `general.osd_style` is `Slider`; every other action — including
+/// profile actions whose outcome happens to be a brightness change —
+/// keeps the text toast. `None` outcomes present nothing.
+fn hotkey_osd_presentation(
+    action: HotkeyAction,
+    style: OsdStyle,
+    outcome: Option<HotkeyOsdOutcome>,
+) -> Option<HotkeyOsdPresentation> {
+    let outcome = outcome?;
+    if style == OsdStyle::Slider
+        && matches!(
+            action,
+            HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown
+        )
+        && let HotkeyOsdOutcome::Brightness { percent } = outcome
+    {
+        return Some(HotkeyOsdPresentation::Slider {
+            percent: percent.min(100),
+        });
+    }
+    Some(HotkeyOsdPresentation::Toast(format_hotkey_osd_text(
+        outcome,
+    )))
 }
 
 /// Whether a JSON Merge Patch mentions `key` anywhere.
@@ -3861,6 +4164,8 @@ fn is_neutral_pause_or_exit(source: &OverrideSource) -> bool {
         source,
         OverrideSource::SystemExit
             | OverrideSource::ManualPause
+            | OverrideSource::MonitorPause
+            | OverrideSource::RemoteSessionPause
             | OverrideSource::FullscreenPause { .. }
             | OverrideSource::AppRule {
                 profile_name: None,
@@ -4085,6 +4390,309 @@ mod tests {
         .unwrap();
         let status = call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
         assert_eq!(status["timed_profile_name"], serde_json::Value::Null);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_set_monitor_pause_validates_isolates_and_clears_per_monitor() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mon1 = test_mon(false, true);
+        let mut mon2 = test_mon(false, true);
+        mon2.id = MonitorId("TEST_MON_2".to_string());
+        mon2.device_name = r"\\.\DISPLAY2".to_string();
+        mon2.is_primary = false;
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            mon1.clone(),
+            mon2.clone(),
+        ]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_monpause_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        let mon_status = |status: &Value, id: &str| {
+            status["monitors"]
+                .as_array()
+                .expect("monitors array")
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("monitor {id} in status"))
+                .clone()
+        };
+
+        // Unknown monitor errors like set_override, mutating nothing.
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "NOPE".to_string(),
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+
+        // Timed per-monitor pause: only TEST_MON_2 pauses, with remaining
+        // seconds; the global remaining stays null.
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "TEST_MON_2".to_string(),
+                mode: PauseMode::Minutes(30),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["pause_remaining_secs"], serde_json::Value::Null);
+        let m2 = mon_status(&status, "TEST_MON_2");
+        assert_eq!(m2["override_source"], "monitor_pause");
+        let remaining = m2["pause_remaining_secs"].as_u64().unwrap();
+        assert!((1..=1800).contains(&remaining), "remaining={remaining}");
+        let m1 = mon_status(&status, "TEST_MON_1");
+        assert_ne!(m1["override_source"], "monitor_pause");
+        assert_eq!(m1["pause_remaining_secs"], serde_json::Value::Null);
+
+        // Clearing TEST_MON_2 leaves an indefinite TEST_MON_1 pause intact.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "TEST_MON_1".to_string(),
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "TEST_MON_2".to_string(),
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+        let m1 = mon_status(&status, "TEST_MON_1");
+        assert_eq!(m1["override_source"], "monitor_pause");
+        assert_eq!(m1["pause_remaining_secs"], serde_json::Value::Null);
+        let m2 = mon_status(&status, "TEST_MON_2");
+        assert_ne!(m2["override_source"], "monitor_pause");
+
+        // Global Pause dominates per-monitor entries.
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mon_status(&status, "TEST_MON_1")["override_source"],
+            "manual_pause"
+        );
+        assert_eq!(
+            mon_status(&status, "TEST_MON_2")["override_source"],
+            "manual_pause"
+        );
+
+        // ReturnToAuto clears global and per-monitor pauses alike.
+        let status = call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        assert_ne!(
+            mon_status(&status, "TEST_MON_1")["override_source"],
+            "monitor_pause"
+        );
+        assert_ne!(
+            mon_status(&status, "TEST_MON_1")["override_source"],
+            "manual_pause"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_dim_and_rdp_presence_facts_drive_coordinator_resolution() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "18:00".to_string();
+        cfg.schedule.day_kelvin = 4000;
+        cfg.schedule.night_kelvin = 4000;
+        cfg.schedule.day_brightness = 60;
+        cfg.schedule.night_brightness = 60;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        // Isolate the idle fullscreen blocker from the fullscreen-pause tier.
+        cfg.automation.pause_on_fullscreen = false;
+        cfg.automation.idle_dim_enabled = true;
+
+        let idle_secs = Arc::new(AtomicU64::new(0));
+        let media_playing = Arc::new(AtomicBool::new(false));
+        let remote_session = Arc::new(AtomicBool::new(false));
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_presence_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mut opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        {
+            let idle_secs = Arc::clone(&idle_secs);
+            opts.last_input_fn = Arc::new(move || {
+                Some(std::time::Duration::from_secs(
+                    idle_secs.load(Ordering::SeqCst),
+                ))
+            });
+            let media_playing = Arc::clone(&media_playing);
+            opts.media_playing_fn = Arc::new(move || media_playing.load(Ordering::SeqCst));
+            let remote_session = Arc::clone(&remote_session);
+            opts.remote_session_fn = Arc::new(move || remote_session.load(Ordering::SeqCst));
+        }
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // A foreground change is the reconcile trigger for each phase
+        // (the 10 s schedule tick would be too slow); unique process names
+        // make every trigger an actual change.
+        async fn trigger(win32_tx: &mpsc::UnboundedSender<Win32Event>, proc: &str, fs: bool) {
+            win32_tx
+                .send(Win32Event::ForegroundChanged(ForegroundContext {
+                    process_name: Some(proc.to_string()),
+                    is_fullscreen: fs,
+                }))
+                .unwrap();
+        }
+        async fn wait_for_source(rpc_tx: &mpsc::Sender<IncomingRpc>, expected: &str) -> Value {
+            for _ in 0..100 {
+                let status = call_rpc(rpc_tx, LumosCommand::GetStatus).await.unwrap();
+                if status["active_source"] == serde_json::json!(expected) {
+                    return status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("source never became {expected}");
+        }
+
+        // Settle on the scheduled tier; the scheduled 60% hardware write
+        // lands exactly once (the mock panel seeds at 80%).
+        wait_for_source(&rpc_tx, "scheduled").await;
+        for _ in 0..100 {
+            if backend.set_hardware_call_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let hw_writes_before_idle = backend.set_hardware_call_count();
+        assert!(hw_writes_before_idle >= 1, "scheduled HW write settled");
+
+        // Idle past the timeout: software-only dim, zero hardware writes.
+        idle_secs.store(600, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigIdle.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "idle_dim").await;
+        let sw = status["monitors"][0]["software_brightness"]
+            .as_f64()
+            .expect("monitor sw");
+        assert!((sw - 0.30).abs() < 1e-6, "idle sw={sw}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            backend.set_hardware_call_count(),
+            hw_writes_before_idle,
+            "idle dim must not write hardware brightness"
+        );
+
+        // Fullscreen foreground blocks idle dim (no fullscreen-pause here).
+        trigger(&win32_tx, "Game.exe", true).await;
+        wait_for_source(&rpc_tx, "scheduled").await;
+
+        // Leaving fullscreen resumes idle dim.
+        trigger(&win32_tx, "TrigIdle2.exe", false).await;
+        wait_for_source(&rpc_tx, "idle_dim").await;
+
+        // Media playback blocks idle dim.
+        media_playing.store(true, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigMedia.exe", false).await;
+        wait_for_source(&rpc_tx, "scheduled").await;
+
+        // Activity restores the scheduled target via normal resolution.
+        media_playing.store(false, Ordering::SeqCst);
+        idle_secs.store(0, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigActive.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "scheduled").await;
+        let sw = status["monitors"][0]["software_brightness"]
+            .as_f64()
+            .expect("monitor sw");
+        assert!((sw - 1.0).abs() < 1e-6, "restored sw={sw}");
+
+        // Remote session holds neutral (6500K, not the 4000K schedule).
+        remote_session.store(true, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigRdp.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "remote_session_pause").await;
+        assert_eq!(status["monitors"][0]["current_kelvin"], 6500);
+
+        // Local return releases the hold.
+        remote_session.store(false, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigLocal.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "scheduled").await;
+        assert_eq!(status["monitors"][0]["current_kelvin"], 4000);
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
@@ -6756,6 +7364,129 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn grayscale_desaturates_gdi_only_and_hotkey_toggle_restores_exact_colour() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.schedule.day_kelvin = 3400;
+        cfg.schedule.night_kelvin = 3400;
+        cfg.schedule.day_brightness = 100;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mut sdr = test_mon(false, true);
+        sdr.id = MonitorId("SDR_1".to_string());
+        let mut hdr = test_mon(true, true);
+        hdr.id = MonitorId("HDR_1".to_string());
+        hdr.is_primary = false;
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            sdr.clone(),
+            hdr.clone(),
+        ]));
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        async fn wait_for_ramp(
+            backend: &MockDisplayBackend,
+            mon: &MonitorInfo,
+            expected: &GammaRamp,
+        ) {
+            for _ in 0..40 {
+                if backend.read_gamma_ramp(mon).unwrap() == *expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(backend.read_gamma_ramp(mon).unwrap(), *expected);
+        }
+
+        let colour_ramp = build_gamma_ramp(kelvin_to_rgb(3400.0), 1.0, false).ramp;
+        wait_for_ramp(&backend, &sdr, &colour_ramp).await;
+        // The HDR monitor never takes a GDI ramp (mock readback stays
+        // Unsupported) and its status target stays on the colour route.
+        assert!(matches!(
+            backend.read_gamma_ramp(&hdr),
+            Err(lumos_display::DisplayError::Unsupported(_))
+        ));
+        let hdr_status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        let hdr_mon = hdr_status
+            .monitors
+            .iter()
+            .find(|m| m.id == "HDR_1")
+            .expect("hdr monitor in status");
+        assert_ne!(hdr_mon.active_backend, ColorBackendKind::Gdi);
+        assert_eq!(hdr_mon.current_kelvin, 3400);
+        let gain_before = backend.set_rgb_gain_call_count();
+        let hw_before = backend.set_hardware_call_count();
+
+        // Enable via config patch: SDR ramp goes equal-channel grey, the
+        // HDR monitor's picture is unchanged, no HW/RGB-gain writes fire.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({ "general": { "grayscale_enabled": true } }),
+            }),
+        )
+        .await
+        .unwrap();
+        let grey_ramp =
+            build_gamma_ramp(grayscale_rgb_multiplier(kelvin_to_rgb(3400.0)), 1.0, false).ramp;
+        assert_eq!(grey_ramp.red, grey_ramp.green);
+        assert_eq!(grey_ramp.green, grey_ramp.blue);
+        wait_for_ramp(&backend, &sdr, &grey_ramp).await;
+        assert!(matches!(
+            backend.read_gamma_ramp(&hdr),
+            Err(lumos_display::DisplayError::Unsupported(_))
+        ));
+        let hdr_status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        let hdr_mon = hdr_status
+            .monitors
+            .iter()
+            .find(|m| m.id == "HDR_1")
+            .expect("hdr monitor in status");
+        assert_ne!(hdr_mon.active_backend, ColorBackendKind::Gdi);
+        assert_eq!(hdr_mon.current_kelvin, 3400);
+        assert_eq!(backend.set_rgb_gain_call_count(), gain_before);
+        assert_eq!(backend.set_hardware_call_count(), hw_before);
+
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(status.grayscale_enabled);
+
+        // Drift restore re-queues the grey picture (transition.current is
+        // desaturated pre-set_target, so watchdog/force paths agree).
+        backend.corrupt_gamma_ramp(&sdr.id, GammaRamp::neutral());
+        win32_tx.send(Win32Event::SessionUnlocked).unwrap();
+        wait_for_ramp(&backend, &sdr, &grey_ramp).await;
+
+        // Hotkey toggle off: exact prior colour ramp restored, toggle
+        // persisted to the config file.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ToggleGrayscale))
+            .unwrap();
+        wait_for_ramp(&backend, &sdr, &colour_ramp).await;
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(!status.grayscale_enabled);
+        let persisted = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            persisted.contains("grayscale_enabled = false"),
+            "hotkey toggle must persist: {persisted}"
+        );
+        assert_eq!(backend.set_rgb_gain_call_count(), gain_before);
+        assert_eq!(backend.set_hardware_call_count(), hw_before);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn discrete_rpc_on_block_ddcci_monitor_performs_zero_writes() {
         let mut cfg = identity_test_config();
         cfg.monitors.insert(
@@ -6958,6 +7689,148 @@ mod tests {
         let cmd = backend.last_command(&mon.id).expect("manual color applied");
         assert!((cmd.software_brightness - 0.8).abs() < 1e-6);
         assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_excluded_monitor_gets_no_automatic_writes_but_manual_set_writes_once() {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                excluded: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        // Boot with the flag set: the first resolved target becomes the
+        // snapshot, but no automatic write applies it.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].override_source, OverrideSource::Excluded);
+
+        // Profile activation, return-to-auto, and global Pause are all
+        // automatic w.r.t. the excluded monitor: zero writes.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "reading".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].override_source, OverrideSource::Excluded);
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Explicit per-monitor manual set updates the snapshot and writes
+        // hardware exactly once through the guarded interactive path.
+        let hw_before = backend.set_hardware_call_count();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: Some(4000),
+                sw_brightness: Some(0.8),
+                hw_brightness: Some(55),
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        // MonitorIndependent transition runs 250 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            backend.apply_color_call_count() > 0,
+            "manual set must apply color"
+        );
+        assert_eq!(
+            backend.set_hardware_call_count() - hw_before,
+            1,
+            "manual hardware set must write exactly once"
+        );
+        let cmd = backend.last_command(&mon.id).expect("manual color applied");
+        assert!((cmd.software_brightness - 0.8).abs() < 1e-6);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        // After the manual set, automatic events again produce zero writes
+        // (the updated snapshot survives clearing the override).
+        let color_before = backend.apply_color_call_count();
+        let hw_before = backend.set_hardware_call_count();
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "darkroom".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(backend.apply_color_call_count(), color_before);
+        assert_eq!(backend.set_hardware_call_count(), hw_before);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].override_source, OverrideSource::Excluded);
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
@@ -7587,35 +8460,91 @@ mod tests {
     #[test]
     fn hotkey_osd_outcome_only_reports_visible_changes() {
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TempWarmer, (6500, 80), (6300, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TempWarmer,
+                (6500, 80),
+                (6300, 80),
+                false,
+                false,
+                true
+            ),
             Some(HotkeyOsdOutcome::Temperature { kelvin: 6300 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TempWarmer, (1000, 80), (1000, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TempWarmer,
+                (1000, 80),
+                (1000, 80),
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::BrightnessUp, (6500, 80), (6500, 85), false),
+            hotkey_osd_outcome(
+                HotkeyAction::BrightnessUp,
+                (6500, 80),
+                (6500, 85),
+                false,
+                false,
+                true
+            ),
             Some(HotkeyOsdOutcome::Brightness { percent: 85 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::BrightnessDown, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::BrightnessDown,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (6500, 80), true),
+            hotkey_osd_outcome(
+                HotkeyAction::TogglePause,
+                (6500, 80),
+                (6500, 80),
+                true,
+                false,
+                true
+            ),
             Some(HotkeyOsdOutcome::Paused)
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (3400, 35), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TogglePause,
+                (6500, 80),
+                (3400, 35),
+                false,
+                false,
+                true
+            ),
             Some(HotkeyOsdOutcome::Resumed { kelvin: 3400 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ResetOffset, (3400, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ResetOffset,
+                (3400, 80),
+                (6500, 80),
+                false,
+                false,
+                true
+            ),
             Some(HotkeyOsdOutcome::ResetOffset)
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ResetOffset, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ResetOffset,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
@@ -7623,20 +8552,222 @@ mod tests {
                 HotkeyAction::QuickProfileCycle,
                 (6500, 80),
                 (3200, 80),
-                false
+                false,
+                false,
+                true
             ),
             Some(HotkeyOsdOutcome::Temperature { kelvin: 3200 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ActivateProfile, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ActivateProfile,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ToggleWindow, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleWindow,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TurnOffDisplays, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TurnOffDisplays,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
+                true,
+                true
+            ),
+            Some(HotkeyOsdOutcome::Grayscale { enabled: true })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false,
+                true
+            ),
+            Some(HotkeyOsdOutcome::Grayscale { enabled: false })
+        );
+    }
+
+    #[test]
+    fn grayscale_apply_helper_desaturates_only_on_gdi_route_when_enabled() {
+        let colour = TargetDisplayState::from_kelvin(3400.0, 0.9, Some(80));
+        // Enabled + GDI route: equal-channel grey, everything else kept.
+        let grey = apply_grayscale_if_enabled(colour, true, true);
+        assert_eq!(grey.rgb_multiplier[0], grey.rgb_multiplier[1]);
+        assert_eq!(grey.rgb_multiplier[1], grey.rgb_multiplier[2]);
+        assert_eq!(
+            grey.rgb_multiplier[0],
+            grayscale_rgb_multiplier(colour.rgb_multiplier)[0]
+        );
+        assert_eq!(grey.sw_brightness, colour.sw_brightness);
+        assert_eq!(grey.hw_brightness, colour.hw_brightness);
+        assert_eq!(grey.kelvin, colour.kelvin);
+        // Disabled, or non-GDI route: target untouched verbatim.
+        assert_eq!(apply_grayscale_if_enabled(colour, false, true), colour);
+        assert_eq!(apply_grayscale_if_enabled(colour, true, false), colour);
+        assert_eq!(apply_grayscale_if_enabled(colour, false, false), colour);
+    }
+
+    #[test]
+    fn grayscale_hotkey_availability_mirrors_flyout_all_scope_logic() {
+        let cfg = LumosConfig::default();
+        // HDR-only scope: no GDI monitor in scope -> unavailable.
+        let hdr_only = vec![("HDR_1".to_string(), ColorBackendKind::SkippedHdr)];
+        assert!(!grayscale_available_in_scope(&hdr_only, Some(&cfg)));
+        // ACM-only and MHC2-only scopes are likewise unavailable.
+        assert!(!grayscale_available_in_scope(
+            &[("ACM_1".to_string(), ColorBackendKind::SkippedAcm)],
+            Some(&cfg)
+        ));
+        assert!(!grayscale_available_in_scope(
+            &[("HDR_1".to_string(), ColorBackendKind::Mhc2)],
+            Some(&cfg)
+        ));
+        // Any GDI monitor in scope makes grayscale available.
+        assert!(grayscale_available_in_scope(
+            &[
+                ("HDR_1".to_string(), ColorBackendKind::SkippedHdr),
+                ("SDR_1".to_string(), ColorBackendKind::Gdi),
+            ],
+            Some(&cfg)
+        ));
+        // No monitors at all: unavailable (never claim "on").
+        assert!(!grayscale_available_in_scope(&[], Some(&cfg)));
+        assert!(!grayscale_available_in_scope(&[], None));
+
+        // The hotkey outcome must not claim "on" with no GDI monitor in
+        // scope, even though the persisted toggle flipped on.
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
+                true,
+                false
+            ),
+            Some(HotkeyOsdOutcome::GrayscaleUnavailable)
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::ToggleGrayscale,
+                lumos_core::config::OsdStyle::Toast,
+                Some(HotkeyOsdOutcome::GrayscaleUnavailable)
+            ),
+            Some(HotkeyOsdPresentation::Toast(
+                "Grayscale unavailable".to_string()
+            ))
+        );
+        // Toggling OFF with no GDI monitor in scope still honestly
+        // reports "off" (the picture was colour either way).
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false,
+                false
+            ),
+            Some(HotkeyOsdOutcome::Grayscale { enabled: false })
+        );
+    }
+
+    #[test]
+    fn hotkey_osd_presentation_slider_only_for_brightness_hotkeys_when_configured() {
+        use lumos_core::config::OsdStyle;
+
+        // Brightness hotkey actions in slider style -> slider overlay.
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::BrightnessUp,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Brightness { percent: 85 })
+            ),
+            Some(HotkeyOsdPresentation::Slider { percent: 85 })
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::BrightnessDown,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Brightness { percent: 250 })
+            ),
+            Some(HotkeyOsdPresentation::Slider { percent: 100 })
+        );
+        // Style toggle off (toast) restores text-for-all.
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::BrightnessUp,
+                OsdStyle::Toast,
+                Some(HotkeyOsdOutcome::Brightness { percent: 85 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("85%".to_string()))
+        );
+        // Temperature / pause keep text toasts even in slider style.
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::TempWarmer,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Temperature { kelvin: 6300 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("6300K".to_string()))
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::TogglePause,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Paused)
+            ),
+            Some(HotkeyOsdPresentation::Toast("Paused".to_string()))
+        );
+        // Profile actions keep text toasts even when the outcome is a
+        // brightness change (slider HUD is brightness-hotkey-only, #78).
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::QuickProfileCycle,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Brightness { percent: 85 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("85%".to_string()))
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::ActivateProfile,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Temperature { kelvin: 3200 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("3200K".to_string()))
+        );
+        // No outcome -> no presentation in either style.
+        assert_eq!(
+            hotkey_osd_presentation(HotkeyAction::BrightnessUp, OsdStyle::Slider, None),
             None
         );
     }
@@ -7675,6 +8806,68 @@ mod tests {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }),
         )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tray_wheel_steps_master_brightness_one_percent_per_notch() {
+        let mut cfg = identity_test_config();
+        // Keep the scheduled hardware path out of the way: the wheel step
+        // must derive from the seeded panel percent (80), not a startup
+        // scheduled write.
+        cfg.schedule.schedule_hardware_brightness = false;
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        // Mock panel starts at 80% hardware brightness.
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 80);
+        let (win32_tx, _rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 80);
+        let hw0 = backend.set_hardware_call_count();
+
+        // One notch forward: 80 -> 81 through the MasterCommit path.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(81))).await;
+        assert!(backend.set_hardware_call_count() > hw0);
+
+        // A second notch steps from the override (81 -> 82), and one
+        // backward notch returns to 81.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(82))).await;
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(-1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(81))).await;
+
+        call_rpc(&_rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tray_wheel_invert_flips_the_step_direction() {
+        let mut cfg = identity_test_config();
+        cfg.schedule.schedule_hardware_brightness = false;
+        cfg.general.tray_wheel_invert = true;
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Forward notch with invert on dims: 80 -> 79.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(79))).await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     async fn wait_until(mut condition: impl FnMut() -> bool) {
