@@ -18,10 +18,12 @@ use gpui_kit::gpui::{
     Context, Corners, DispatchPhase, Edges, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
-    Styled, Subscription, WeakEntity, Window, canvas, div, ease_out_quint, fill, point, px, quad,
-    size,
+    Styled, Subscription, WeakEntity, Window, WindowBounds, canvas, div, ease_out_quint, fill,
+    point, px, quad, size,
 };
-use lumos_core::config::{HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode};
+use lumos_core::config::{
+    DashboardWindowBounds, HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode,
+};
 use lumos_core::config_intent::{
     SchedulePreset, build_couple_warmth_to_backlight_patch, build_schedule_preset_patch,
 };
@@ -68,6 +70,22 @@ pub const DASHBOARD_LOGICAL_WIDTH: f32 = 880.0;
 pub const DASHBOARD_LOGICAL_HEIGHT: f32 = 580.0;
 
 const LIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Reads the Dashboard window's current position for position memory
+/// (#80). Only `Windowed` bounds are remembered; a maximized/fullscreen
+/// window keeps the last windowed position instead of overwriting the
+/// memory with the full-display rect.
+fn dashboard_bounds_from_window(window: &Window) -> Option<DashboardWindowBounds> {
+    match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => Some(DashboardWindowBounds {
+            x: bounds.origin.x.to_i32(),
+            y: bounds.origin.y.to_i32(),
+            width: bounds.size.width.to_i32().max(0) as u32,
+            height: bounds.size.height.to_i32().max(0) as u32,
+        }),
+        WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_) => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DashboardTab {
@@ -352,6 +370,15 @@ impl LumosDashboardView {
             }
         }));
 
+        // Position memory (#80): track every move/resize into shared state
+        // only (no IPC per drag tick); one config patch flushes on close.
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            if let Some(captured) = dashboard_bounds_from_window(window) {
+                this.shared
+                    .update(cx, |s, _| s.record_dashboard_bounds(captured));
+            }
+        }));
+
         let shared_close = shared.clone();
         let view_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -361,7 +388,11 @@ impl LumosDashboardView {
             let _ = view_close.update(cx, |view, cx| {
                 view.exit_curve_preview(cx);
             });
+            // Position memory (#80): capture the final bounds before the
+            // window goes away, then flush one patch iff they moved.
+            let final_bounds = dashboard_bounds_from_window(window);
             shared_close.update(cx, |state, cx| {
+                state.flush_dashboard_bounds_on_close(final_bounds);
                 state.on_dashboard_closed(cx);
             });
             window.remove_window();
@@ -2622,6 +2653,17 @@ impl LumosDashboardView {
         self.send_config_patch(build_autostart_patch(checked), cx);
     }
 
+    fn on_reset_dashboard_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        let current = dashboard_bounds_from_window(window);
+        let patch = self
+            .shared
+            .update(cx, |s, _| s.reset_dashboard_bounds(current));
+        self.hotkeys_tab
+            .set_notice("Dashboard position forgotten; next open will centre", false);
+        self.send_config_patch(patch, cx);
+    }
+
     fn on_toggle_hotkey_osd(
         &mut self,
         checked: bool,
@@ -2798,6 +2840,7 @@ impl LumosDashboardView {
             gamma_notice,
             rpc_feedback,
             diagnostics,
+            dashboard_position_saved,
         ) = {
             let s = self.shared.read(cx);
             (
@@ -2808,6 +2851,7 @@ impl LumosDashboardView {
                 s.gamma_notice.clone(),
                 s.settings_feedback.clone(),
                 s.diagnostics.clone(),
+                s.saved_dashboard_bounds().is_some(),
             )
         };
         render_hotkeys_and_system_tab(
@@ -2820,6 +2864,7 @@ impl LumosDashboardView {
                 gamma_notice: gamma_notice.as_deref(),
                 rpc_feedback: rpc_feedback.as_ref(),
                 diagnostics: diagnostics.as_ref(),
+                dashboard_position_saved,
             },
             window,
             cx,
@@ -2830,6 +2875,7 @@ impl LumosDashboardView {
                 on_set_activate_profile_name: Self::on_set_activate_profile_name,
                 on_reset_hotkeys: Self::on_reset_hotkeys_defaults,
                 on_toggle_autostart: Self::on_toggle_autostart,
+                on_reset_dashboard_position: Self::on_reset_dashboard_position,
                 on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
                 on_set_osd_style: Self::on_set_osd_style,
                 on_toggle_fullscreen: Self::on_toggle_fullscreen,

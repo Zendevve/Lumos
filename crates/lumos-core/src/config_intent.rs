@@ -337,6 +337,19 @@ pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch setting `general.dashboard_bounds` (#80):
+/// `Some` remembers a Dashboard window position (sanitized so the result
+/// always passes validation); `None` is the Reset-position clear — the
+/// merge-patch `null` removes the key, so the next open centres.
+#[must_use]
+pub fn build_dashboard_bounds_patch(bounds: Option<crate::config::DashboardWindowBounds>) -> Value {
+    json!({
+        "general": {
+            "dashboard_bounds": bounds.map(crate::config::DashboardWindowBounds::sanitized)
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.grayscale_enabled` (#73).
 #[must_use]
 pub fn build_grayscale_patch(enabled: bool) -> Value {
@@ -1099,6 +1112,44 @@ mod tests {
             hardware_rgb_gain: None,
             pinned_to_tray: false,
         }
+    }
+
+    #[test]
+    fn dashboard_bounds_patch_sets_sanitizes_and_clears() {
+        use crate::config::DashboardWindowBounds;
+
+        let saved = DashboardWindowBounds {
+            x: 120,
+            y: -30,
+            width: 1100,
+            height: 700,
+        };
+        let patch = build_dashboard_bounds_patch(Some(saved));
+        assert_eq!(
+            patch["general"]["dashboard_bounds"],
+            json!({"x": 120, "y": -30, "width": 1100, "height": 700})
+        );
+
+        // The builder never emits a config the daemon validation would
+        // reject: dimensions floor at the Dashboard minimum size and the
+        // origin clamps to the supported coordinate range.
+        let clamped = build_dashboard_bounds_patch(Some(DashboardWindowBounds {
+            x: 999_999,
+            y: 0,
+            width: 10,
+            height: 0,
+        }));
+        assert_eq!(
+            clamped["general"]["dashboard_bounds"],
+            json!({"x": 32_768, "y": 0, "width": 720, "height": 480})
+        );
+
+        // Reset (#80): `None` clears the saved position via merge-patch null,
+        // so the next Dashboard open centres.
+        assert_eq!(
+            build_dashboard_bounds_patch(None)["general"]["dashboard_bounds"],
+            Value::Null
+        );
     }
 
     #[test]

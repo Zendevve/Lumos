@@ -126,6 +126,51 @@ impl Default for LumosConfig {
     }
 }
 
+/// Minimum persisted Dashboard window width (mirrors the Dashboard
+/// `window_min_size` in the UI).
+pub const MIN_DASHBOARD_WINDOW_WIDTH: u32 = 720;
+/// Minimum persisted Dashboard window height (mirrors the Dashboard
+/// `window_min_size` in the UI).
+pub const MIN_DASHBOARD_WINDOW_HEIGHT: u32 = 480;
+/// Maximum persisted Dashboard window dimension, either axis.
+pub const MAX_DASHBOARD_WINDOW_DIMENSION: u32 = 16_384;
+/// Maximum absolute persisted Dashboard window origin coordinate, either
+/// axis (virtual-desktop origins may be negative on multi-monitor setups).
+pub const MAX_DASHBOARD_WINDOW_COORD: i32 = 32_768;
+
+/// Persisted Dashboard window bounds (#80): virtual-desktop origin plus
+/// size in pixels. `None` in [`GeneralConfig::dashboard_bounds`] means no
+/// remembered position — the Dashboard opens centred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DashboardWindowBounds {
+    /// Clamps the bounds into the range config validation accepts, so an
+    /// intent builder can never emit a patch the daemon would reject.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            x: self
+                .x
+                .clamp(-MAX_DASHBOARD_WINDOW_COORD, MAX_DASHBOARD_WINDOW_COORD),
+            y: self
+                .y
+                .clamp(-MAX_DASHBOARD_WINDOW_COORD, MAX_DASHBOARD_WINDOW_COORD),
+            width: self
+                .width
+                .clamp(MIN_DASHBOARD_WINDOW_WIDTH, MAX_DASHBOARD_WINDOW_DIMENSION),
+            height: self
+                .height
+                .clamp(MIN_DASHBOARD_WINDOW_HEIGHT, MAX_DASHBOARD_WINDOW_DIMENSION),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -155,6 +200,11 @@ pub struct GeneralConfig {
     /// (default) or slider overlay. Temperature/Pause/profile actions keep
     /// text toasts in both styles; `show_hotkey_osd` gates both.
     pub osd_style: OsdStyle,
+    /// Last Dashboard window position (#80). `None` (absent in TOML) means
+    /// no remembered position: the Dashboard opens centred. Cleared by the
+    /// Dashboard "Reset position" control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_bounds: Option<DashboardWindowBounds>,
 }
 
 /// Hotkey OSD presentation style (#78).
@@ -266,6 +316,7 @@ impl Default for GeneralConfig {
             dim_on_pause: false,
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
             osd_style: OsdStyle::default(),
+            dashboard_bounds: None,
         }
     }
 }
@@ -1039,6 +1090,24 @@ impl LumosConfig {
 
         validate_kelvin("schedule.day_kelvin", self.schedule.day_kelvin)?;
         validate_kelvin("schedule.night_kelvin", self.schedule.night_kelvin)?;
+
+        if let Some(bounds) = self.general.dashboard_bounds {
+            let coord_ok = (-MAX_DASHBOARD_WINDOW_COORD..=MAX_DASHBOARD_WINDOW_COORD)
+                .contains(&bounds.x)
+                && (-MAX_DASHBOARD_WINDOW_COORD..=MAX_DASHBOARD_WINDOW_COORD).contains(&bounds.y);
+            let width_ok = (MIN_DASHBOARD_WINDOW_WIDTH..=MAX_DASHBOARD_WINDOW_DIMENSION)
+                .contains(&bounds.width);
+            let height_ok = (MIN_DASHBOARD_WINDOW_HEIGHT..=MAX_DASHBOARD_WINDOW_DIMENSION)
+                .contains(&bounds.height);
+            if !coord_ok || !width_ok || !height_ok {
+                return Err(ConfigError::Validation(format!(
+                    "general.dashboard_bounds ({bounds:?}) must have width within \
+                     {MIN_DASHBOARD_WINDOW_WIDTH}..={MAX_DASHBOARD_WINDOW_DIMENSION}, \
+                     height within {MIN_DASHBOARD_WINDOW_HEIGHT}..={MAX_DASHBOARD_WINDOW_DIMENSION}, \
+                     and origin within ±{MAX_DASHBOARD_WINDOW_COORD}"
+                )));
+            }
+        }
 
         if self.schedule.day_brightness > 100 || self.schedule.night_brightness > 100 {
             return Err(ConfigError::Validation(
@@ -2514,5 +2583,105 @@ brightness_down = "Ctrl+Alt+Left"
         cfg.hotkeys.activate_profile = "Ctrl+Alt+1".to_string();
         cfg.hotkeys.activate_profile_name = "no_such_profile".to_string();
         cfg.validate().expect("unknown activate name must validate");
+    }
+
+    #[test]
+    fn dashboard_bounds_default_absent_and_round_trips_when_set() {
+        // Additive field (#80): absent in legacy TOML and in defaults, so
+        // older configs load centred and fresh configs stay clean.
+        let legacy = LumosConfig::from_toml_str("schema_version = 1\n")
+            .expect("legacy TOML without dashboard_bounds loads");
+        assert_eq!(legacy.general.dashboard_bounds, None);
+        let default_text = LumosConfig::default()
+            .to_toml_string()
+            .expect("default config serializes");
+        assert!(
+            !default_text.contains("dashboard_bounds"),
+            "unset dashboard_bounds must not serialize:\n{default_text}"
+        );
+
+        let saved = DashboardWindowBounds {
+            x: -1920,
+            y: 40,
+            width: 1100,
+            height: 700,
+        };
+        let mut cfg = LumosConfig::default();
+        cfg.general.dashboard_bounds = Some(saved);
+        cfg.validate().expect("saved dashboard bounds validate");
+        let text = cfg.to_toml_string().expect("serialize with bounds");
+        let back = LumosConfig::from_toml_str(&text).expect("bounds TOML round-trips");
+        assert_eq!(back.general.dashboard_bounds, Some(saved));
+    }
+
+    #[test]
+    fn dashboard_bounds_validation_rejects_absurd_values() {
+        let cases = [
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 719,
+                height: 480,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 720,
+                height: 479,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: 0,
+                width: 16_385,
+                height: 480,
+            },
+            DashboardWindowBounds {
+                x: 32_769,
+                y: 0,
+                width: 880,
+                height: 580,
+            },
+            DashboardWindowBounds {
+                x: 0,
+                y: -32_769,
+                width: 880,
+                height: 580,
+            },
+        ];
+        for bounds in cases {
+            let mut cfg = LumosConfig::default();
+            cfg.general.dashboard_bounds = Some(bounds);
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "bounds {bounds:?} must fail validation"
+            );
+        }
+
+        let edges = [
+            DashboardWindowBounds {
+                x: -32_768,
+                y: -32_768,
+                width: 720,
+                height: 480,
+            },
+            DashboardWindowBounds {
+                x: 32_768,
+                y: 32_768,
+                width: 16_384,
+                height: 16_384,
+            },
+        ];
+        for bounds in edges {
+            let mut cfg = LumosConfig::default();
+            cfg.general.dashboard_bounds = Some(bounds);
+            cfg.validate()
+                .unwrap_or_else(|err| panic!("bounds {bounds:?} are valid edges: {err}"));
+        }
     }
 }

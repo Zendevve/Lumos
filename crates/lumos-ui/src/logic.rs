@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
 use lumos_core::config::{
-    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, LumosConfig, MonitorConfig,
-    ScheduleMode, canonical_builtin_profile_name,
+    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, DashboardWindowBounds, LumosConfig,
+    MonitorConfig, ScheduleMode, canonical_builtin_profile_name,
 };
 use lumos_core::ipc::{
-    ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, SetOverrideParams,
+    ColorBackendKind, DaemonStatus, MonitorBounds, MonitorColorMode, MonitorStatus,
+    SetOverrideParams,
 };
 use lumos_core::schedule::{NextSolarEvent, SolarEventKind, SolarPhase};
 use lumos_core::state::OverrideSource;
@@ -94,6 +95,62 @@ pub fn dashboard_tab_crossfade_duration(reduced_motion: bool) -> Duration {
 #[must_use]
 pub fn dashboard_window_fade_in_duration(reduced_motion: bool) -> Duration {
     effective_motion_duration(reduced_motion, Duration::from_millis(150))
+}
+
+/// Resolves saved Dashboard bounds (#80) against the currently connected
+/// display rects (virtual-desktop coordinates; degenerate rects are
+/// skipped). Returns `None` — the caller falls back to centred placement —
+/// when nothing is saved or the bounds intersect no display at all (e.g.
+/// the monitor they were saved on is gone). Fully-visible bounds restore
+/// as-is; partially-visible bounds clamp into the display they overlap
+/// most (origin pulled inside, size preserved where possible, floored at
+/// the Dashboard minimum size and capped at that display's size).
+#[must_use]
+pub fn dashboard_bounds_for_restore(
+    saved: Option<DashboardWindowBounds>,
+    displays: &[MonitorBounds],
+) -> Option<DashboardWindowBounds> {
+    let saved = saved?;
+    let saved_left = i64::from(saved.x);
+    let saved_top = i64::from(saved.y);
+    let saved_right = saved_left + i64::from(saved.width);
+    let saved_bottom = saved_top + i64::from(saved.height);
+
+    let mut best: Option<(MonitorBounds, i64)> = None;
+    for display in displays {
+        if display.right <= display.left || display.bottom <= display.top {
+            continue;
+        }
+        let overlap_w = (saved_right.min(i64::from(display.right))
+            - saved_left.max(i64::from(display.left)))
+        .max(0);
+        let overlap_h = (saved_bottom.min(i64::from(display.bottom))
+            - saved_top.max(i64::from(display.top)))
+        .max(0);
+        let area = overlap_w * overlap_h;
+        if area > 0 && best.is_none_or(|(_, best_area)| area > best_area) {
+            best = Some((*display, area));
+        }
+    }
+
+    let (display, _) = best?;
+    let display_w = i64::from(display.right) - i64::from(display.left);
+    let display_h = i64::from(display.bottom) - i64::from(display.top);
+    let width = i64::from(saved.width)
+        .max(i64::from(lumos_core::config::MIN_DASHBOARD_WINDOW_WIDTH))
+        .min(display_w);
+    let height = i64::from(saved.height)
+        .max(i64::from(lumos_core::config::MIN_DASHBOARD_WINDOW_HEIGHT))
+        .min(display_h);
+    let x = saved_left.clamp(i64::from(display.left), i64::from(display.right) - width);
+    let y = saved_top.clamp(i64::from(display.top), i64::from(display.bottom) - height);
+
+    Some(DashboardWindowBounds {
+        x: i32::try_from(x).unwrap_or(if x < 0 { i32::MIN } else { i32::MAX }),
+        y: i32::try_from(y).unwrap_or(if y < 0 { i32::MIN } else { i32::MAX }),
+        width: u32::try_from(width).unwrap_or(u32::MAX),
+        height: u32::try_from(height).unwrap_or(u32::MAX),
+    })
 }
 
 /// Selected target in the monitor pill bar.
@@ -2597,5 +2654,127 @@ mod tests {
             Duration::from_millis(150)
         );
         assert_eq!(dashboard_window_fade_in_duration(true), Duration::ZERO);
+    }
+
+    fn display(left: i32, top: i32, right: i32, bottom: i32) -> MonitorBounds {
+        MonitorBounds {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn saved(x: i32, y: i32, width: u32, height: u32) -> DashboardWindowBounds {
+        DashboardWindowBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn dashboard_restore_without_saved_bounds_or_displays_centres() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // No remembered position (first run / after Reset) -> caller centres.
+        assert_eq!(dashboard_bounds_for_restore(None, &displays), None);
+        // No usable display rects -> caller centres.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(10, 10, 880, 580)), &[]),
+            None
+        );
+        assert_eq!(
+            dashboard_bounds_for_restore(
+                Some(saved(10, 10, 880, 580)),
+                &[MonitorBounds::default()],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_valid_bounds_are_restored_as_is() {
+        let displays = [display(0, 0, 1920, 1080), display(1920, 0, 3840, 1080)];
+        let on_primary = saved(100, 80, 1100, 700);
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(on_primary), &displays),
+            Some(on_primary)
+        );
+        // Fully on the second (negative-origin-free) display, touching its
+        // top-left corner exactly, is still fully visible.
+        let on_second = saved(1920, 0, 880, 580);
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(on_second), &displays),
+            Some(on_second)
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_fully_off_screen_bounds_are_discarded() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // Where a now-disconnected monitor used to be.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(3000, 100, 880, 580)), &displays),
+            None
+        );
+        // Entirely above/left of the virtual desktop.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(-3000, -2000, 880, 580)), &displays),
+            None
+        );
+        // Edge-touching only (zero-area intersection) counts as off-screen.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(1920, 0, 880, 580)), &displays),
+            None
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_partially_visible_bounds_clamp_into_display() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // Spilling past the right edge: pulled back so the right edge lands
+        // exactly on the display edge, size preserved.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(1500, 100, 880, 580)), &displays),
+            Some(saved(1040, 100, 880, 580))
+        );
+        // Spilling past the left/top (negative origin side): origin clamps
+        // to the display origin.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(-200, -100, 880, 580)), &displays),
+            Some(saved(0, 0, 880, 580))
+        );
+        // Spilling past the bottom edge.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(100, 900, 880, 580)), &displays),
+            Some(saved(100, 500, 880, 580))
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_straddling_bounds_clamp_to_largest_overlap_display() {
+        let displays = [display(0, 0, 1920, 1080), display(1920, 0, 3840, 1080)];
+        // 220px on the primary, 660px on the second: the window is pulled
+        // fully onto the second display.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(1700, 100, 880, 580)), &displays),
+            Some(saved(1920, 100, 880, 580))
+        );
+    }
+
+    #[test]
+    fn dashboard_restore_resizes_to_display_and_minimum_size() {
+        let displays = [display(0, 0, 1920, 1080)];
+        // Larger than the display: shrunk to fit, origin at display origin.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(50, 50, 4000, 2000)), &displays),
+            Some(saved(0, 0, 1920, 1080))
+        );
+        // Below the Dashboard minimum size: grown to the minimum.
+        assert_eq!(
+            dashboard_bounds_for_restore(Some(saved(100, 100, 100, 100)), &displays),
+            Some(saved(100, 100, 720, 480))
+        );
     }
 }
