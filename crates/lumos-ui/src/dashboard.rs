@@ -75,7 +75,7 @@ const LIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 /// (#80). Only `Windowed` bounds are remembered; a maximized/fullscreen
 /// window keeps the last windowed position instead of overwriting the
 /// memory with the full-display rect.
-fn dashboard_bounds_from_window(window: &Window) -> Option<DashboardWindowBounds> {
+pub(crate) fn dashboard_bounds_from_window(window: &Window) -> Option<DashboardWindowBounds> {
     match window.window_bounds() {
         WindowBounds::Windowed(bounds) => Some(DashboardWindowBounds {
             x: bounds.origin.x.to_i32(),

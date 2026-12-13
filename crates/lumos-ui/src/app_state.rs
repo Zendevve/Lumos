@@ -97,6 +97,28 @@ pub(crate) struct UiSharedState {
     /// Dashboard straight after a Reset cannot re-save the position the
     /// user just cleared; the first real move clears the baseline.
     pub dashboard_bounds_suppressed: Option<DashboardWindowBounds>,
+    /// Whether any config broadcast has arrived yet (#80). Bounds
+    /// captures are gated on this flag: before the first config, the
+    /// saved bounds are unknown and the auto-centred stand-in window's
+    /// captures must never dirty (or flush over) the saved position.
+    pub dashboard_config_known: bool,
+    /// The Dashboard opened before the saved bounds were known (#80):
+    /// a pending restore applies the restored bounds when the first
+    /// bounds-bearing config arrives, unless the user manually moved
+    /// the stand-in window (`dashboard_bounds_user_moved`) meanwhile.
+    pub dashboard_pending_restore: bool,
+    /// First bounds captured after a cold open (#80): the auto-centred
+    /// stand-in's placement. A later capture beyond the move threshold
+    /// from this baseline is a genuine manual move.
+    pub dashboard_cold_open_baseline: Option<DashboardWindowBounds>,
+    /// The user manually moved the Dashboard while a cold-open pending
+    /// restore was armed (#80); suppresses the pending restore.
+    pub dashboard_bounds_user_moved: bool,
+    /// One-shot request (set by the first config arrival, consumed by
+    /// `apply_pending_dashboard_restore` in the IPC event loop) to
+    /// reopen the Dashboard through the existing open path so it lands
+    /// at the restored bounds (#80).
+    pub dashboard_pending_restore_reopen: bool,
 }
 
 impl UiSharedState {
@@ -138,13 +160,18 @@ impl UiSharedState {
             dashboard_saved_bounds: None,
             dashboard_bounds_dirty: false,
             dashboard_bounds_suppressed: None,
+            dashboard_config_known: false,
+            dashboard_pending_restore: false,
+            dashboard_cold_open_baseline: None,
+            dashboard_bounds_user_moved: false,
+            dashboard_pending_restore_reopen: false,
         }
     }
 
-    pub fn send_ipc(&self, cmd: UiCommand) {
-        if let Some(bridge) = &self.ipc {
-            bridge.send(cmd);
-        }
+    /// Queues `cmd` on the IPC bridge; `false` when no bridge exists or
+    /// its worker channel is closed (retryable callers keep state dirty).
+    pub fn send_ipc(&self, cmd: UiCommand) -> bool {
+        self.ipc.as_ref().is_some_and(|bridge| bridge.send(cmd))
     }
 
     pub fn reconnect_now(&self) {
@@ -178,7 +205,7 @@ impl UiSharedState {
             UiBridgeEvent::Config(config) => {
                 let saved_bounds = config.general.dashboard_bounds;
                 self.config = Some(*config);
-                self.sync_dashboard_bounds_mirror(saved_bounds);
+                self.note_config_received(saved_bounds);
                 self.last_config_revision = self.last_config_revision.wrapping_add(1);
                 cx.notify();
             }
@@ -188,7 +215,7 @@ impl UiSharedState {
                 }
                 let saved_bounds = config.general.dashboard_bounds;
                 self.config = Some(*config);
-                self.sync_dashboard_bounds_mirror(saved_bounds);
+                self.note_config_received(saved_bounds);
                 self.status = Some(*status);
                 self.last_config_revision = self.last_config_revision.wrapping_add(1);
                 self.last_saved_revision = self.last_saved_revision.wrapping_add(1);
@@ -245,6 +272,16 @@ impl UiSharedState {
     }
 
     pub fn on_dashboard_opened(&mut self, cx: &mut Context<Self>) {
+        // Cold-open tracking (#80): a fresh open before the first config
+        // broadcast arms the pending restore; the auto-centred stand-in's
+        // captures then only establish the manual-move baseline. A focus
+        // wake of the already-open window keeps the tracking intact.
+        if !self.lifecycle.dashboard_open() {
+            self.dashboard_bounds_user_moved = false;
+            self.dashboard_cold_open_baseline = None;
+            self.dashboard_pending_restore = !self.dashboard_config_known;
+            self.dashboard_pending_restore_reopen = false;
+        }
         self.lifecycle.on_dashboard_opened();
         self.gamma_status = read_gdi_icm_gamma_range_status();
         self.running_apps = enumerate_running_apps();
@@ -331,6 +368,32 @@ impl UiSharedState {
         }
     }
 
+    /// Marks the config known on each broadcast (#80) and resolves a
+    /// cold-open pending restore exactly once, on the FIRST broadcast:
+    /// when the Dashboard opened before the bounds were known and the
+    /// user has not manually moved the centred stand-in, the restored
+    /// bounds are requested for application through the existing window
+    /// open path (`dashboard_pending_restore_reopen`, consumed by
+    /// `apply_pending_dashboard_restore` right after event handling —
+    /// event-driven, no polling).
+    fn note_config_received(&mut self, saved_bounds: Option<DashboardWindowBounds>) {
+        let first_known = !self.dashboard_config_known;
+        self.dashboard_config_known = true;
+        self.sync_dashboard_bounds_mirror(saved_bounds);
+        if first_known && self.dashboard_pending_restore {
+            let restore = crate::logic::dashboard_pending_restore_bounds(
+                true,
+                self.dashboard_bounds_user_moved,
+                self.saved_dashboard_bounds(),
+            );
+            self.dashboard_pending_restore = false;
+            self.dashboard_cold_open_baseline = None;
+            if restore.is_some() {
+                self.dashboard_pending_restore_reopen = true;
+            }
+        }
+    }
+
     /// The Dashboard position the next open should restore, if any (#80):
     /// the in-process mirror first, then the loaded config.
     #[must_use]
@@ -345,11 +408,42 @@ impl UiSharedState {
     /// Records an observed Dashboard move/resize (#80). Captures only
     /// update in-process state — no IPC — so dragging never thrashes the
     /// daemon's config save; the single flush happens on close.
+    ///
+    /// Cold-open gate (#80): while a pending restore is armed and the
+    /// config is still unknown, captures are never recorded — the first
+    /// one only establishes the auto-centred stand-in baseline, and a
+    /// later capture beyond the move threshold marks a genuine manual
+    /// move (suppressing the pending restore). More generally no capture
+    /// dirties the mirror before the config is known. Reset suppression
+    /// likewise clears only on a genuine beyond-threshold move once the
+    /// config is known, never on any merely-unequal event.
     pub fn record_dashboard_bounds(&mut self, captured: DashboardWindowBounds) {
-        if self.dashboard_bounds_suppressed == Some(captured) {
+        if self.dashboard_pending_restore && !self.dashboard_config_known {
+            match self.dashboard_cold_open_baseline {
+                None => self.dashboard_cold_open_baseline = Some(captured),
+                Some(baseline)
+                    if crate::logic::dashboard_bounds_moved_beyond(baseline, captured) =>
+                {
+                    self.dashboard_bounds_user_moved = true;
+                }
+                Some(_) => {}
+            }
             return;
         }
-        self.dashboard_bounds_suppressed = None;
+        if !self.dashboard_config_known {
+            return;
+        }
+        if self.dashboard_bounds_suppressed.is_some() {
+            if crate::logic::dashboard_capture_clears_suppression(
+                self.dashboard_bounds_suppressed,
+                captured,
+                self.dashboard_config_known,
+            ) {
+                self.dashboard_bounds_suppressed = None;
+            } else {
+                return;
+            }
+        }
         if self.dashboard_saved_bounds != Some(captured) {
             self.dashboard_saved_bounds = Some(captured);
             self.dashboard_bounds_dirty = true;
@@ -358,26 +452,30 @@ impl UiSharedState {
 
     /// Flushes the remembered Dashboard position at close (#80): records
     /// the final bounds, then sends one config patch iff the position
-    /// actually moved since the last flush/reset. Optimistically mirrors
-    /// into the loaded config so an immediate reopen restores the new
-    /// position even before the daemon's broadcast lands.
+    /// actually moved since the last flush/reset AND the config is known
+    /// (a pre-config close must never persist the centred stand-in). The
+    /// dirty flag (and the optimistic config mirror) settle ONLY after
+    /// the IPC send actually queues; on failure dirty stays set so the
+    /// next close/reopen retries the flush instead of losing the move.
     pub fn flush_dashboard_bounds_on_close(&mut self, final_bounds: Option<DashboardWindowBounds>) {
         if let Some(final_bounds) = final_bounds {
             self.record_dashboard_bounds(final_bounds);
         }
-        if !self.dashboard_bounds_dirty {
+        if !self.dashboard_bounds_dirty || !self.dashboard_config_known {
             return;
         }
-        self.dashboard_bounds_dirty = false;
         let Some(saved) = self.dashboard_saved_bounds else {
             return;
         };
-        if let Some(config) = self.config.as_mut() {
-            config.general.dashboard_bounds = Some(saved);
-        }
-        self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
+        let sent = self.send_ipc(UiCommand::UpdateConfig(UpdateConfigParams {
             patch: build_dashboard_bounds_patch(Some(saved)),
         }));
+        if sent {
+            self.dashboard_bounds_dirty = false;
+            if let Some(config) = self.config.as_mut() {
+                config.general.dashboard_bounds = Some(saved);
+            }
+        }
     }
 
     /// Clears the remembered Dashboard position (#80, Reset control):
@@ -785,6 +883,51 @@ pub(crate) fn open_or_focus_flyout(shared: &Entity<UiSharedState>, cx: &mut App)
             }
         }
     }
+}
+
+/// Applies a cold-open pending restore (#80) requested by the first
+/// config broadcast: reopens the Dashboard through the existing window
+/// open path (`open_or_focus_dashboard`, which lands on
+/// `dashboard_initial_bounds` from the now-known saved bounds) instead
+/// of polling or synthesizing a move. GPUI exposes no window-move API,
+/// so the centred stand-in is replaced. The stand-in's current bounds
+/// become the Reset-suppression baseline BEFORE removal, so any
+/// close-flush the removal triggers cannot persist the centred
+/// position over the saved one. No-op unless the request is armed, the
+/// Dashboard is still open, and no post-config user move (dirty) raced
+/// ahead of the reopen.
+pub(crate) fn apply_pending_dashboard_restore(shared: &Entity<UiSharedState>, cx: &mut App) {
+    let should_reopen = {
+        let state = shared.read(cx);
+        state.dashboard_pending_restore_reopen
+            && state.dashboard_window.is_some()
+            && !state.dashboard_bounds_dirty
+            && !state.dashboard_bounds_user_moved
+    };
+    shared.update(cx, |state, _| {
+        state.dashboard_pending_restore_reopen = false;
+    });
+    if !should_reopen {
+        return;
+    }
+    let Some(old_handle) = shared.read(cx).dashboard_window else {
+        return;
+    };
+    let current_bounds = old_handle
+        .update(cx, |_, window, _| {
+            crate::dashboard::dashboard_bounds_from_window(window)
+        })
+        .ok()
+        .flatten();
+    shared.update(cx, |state, _| {
+        if let Some(bounds) = current_bounds {
+            state.dashboard_bounds_suppressed = Some(bounds);
+        }
+        state.dashboard_window = None;
+        state.dashboard_view = None;
+    });
+    let _ = old_handle.update(cx, |_, window, _| window.remove_window());
+    open_or_focus_dashboard(shared, cx);
 }
 
 /// Initial Dashboard window bounds (#80): the remembered position clamped

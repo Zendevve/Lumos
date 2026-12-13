@@ -95,6 +95,30 @@ fn preview_target_from_eval(
     target
 }
 
+/// Single grayscale apply point (#73): desaturates the resolved target
+/// to its luminance-weighted grey when grayscale is enabled AND the
+/// monitor routes through GDI. Used by BOTH the live reconcile branch
+/// and the synthetic-time preview branch, so the grey picture (and the
+/// transition/watchdog state derived from it) can never diverge between
+/// them. Non-GDI routes (MHC2 / skipped HDR/ACM) keep the colour target
+/// verbatim. The Excluded branch is exempt by design: it freezes the
+/// snapshot verbatim with all writes suppressed (and the watchdog
+/// skips Excluded monitors), so desaturating there would only corrupt
+/// the frozen bookkeeping without ever reaching the panel.
+fn apply_grayscale_if_enabled(
+    target: TargetDisplayState,
+    enabled: bool,
+    on_gdi_route: bool,
+) -> TargetDisplayState {
+    if enabled && on_gdi_route {
+        let mut greyed = target;
+        greyed.rgb_multiplier = grayscale_rgb_multiplier(greyed.rgb_multiplier);
+        greyed
+    } else {
+        target
+    }
+}
+
 /// Queues a WCS restore for `mon` when an MHC2 profile is active and clears its
 /// active/target bookkeeping. Single home for the queue+clear triple used at every
 /// restore site (backend switch, pause/exit source, missing target, topology change).
@@ -1137,7 +1161,12 @@ impl Coordinator {
             // Exclude hold (#76): stronger than skip-auto-apply — the core
             // resolved target is the frozen snapshot, and no automatic path
             // (schedule/profile/App Rule/Pause/startup force-reapply/
-            // preview) may write this Monitor. Freeze the transition at
+            // preview) may write this Monitor. Grayscale (#73) is exempt
+            // here by design (see `apply_grayscale_if_enabled`): the
+            // snapshot freezes verbatim, no GDI write ever leaves this
+            // branch, and the watchdog skips Excluded monitors, so
+            // desaturation would only corrupt the frozen bookkeeping.
+            // Freeze the transition at
             // the snapshot and drop all pending automatic work. An
             // explicit per-monitor manual set resolves as
             // MonitorIndependent in the core (updating the snapshot) and
@@ -1175,14 +1204,15 @@ impl Coordinator {
                 let preview_gdi =
                     select_backend(&self.monitors[idx].info, backend_override, false, false)
                         == ColorBackendKind::Gdi;
-                let mut preview_target =
+                let preview_target =
                     preview_target_from_eval(&preview_eval, resolved.target.rgb_gain);
                 // Grayscale (#73) applies to the preview picture on the
-                // GDI route exactly like the live target.
-                if preview_gdi && self.config.general.grayscale_enabled {
-                    preview_target.rgb_multiplier =
-                        grayscale_rgb_multiplier(preview_target.rgb_multiplier);
-                }
+                // GDI route exactly like the live target (single helper).
+                let preview_target = apply_grayscale_if_enabled(
+                    preview_target,
+                    self.config.general.grayscale_enabled,
+                    preview_gdi,
+                );
                 let preview_changed = !self.monitors[idx]
                     .transition
                     .target()
@@ -1259,13 +1289,11 @@ impl Coordinator {
                 // toggling off restores it exactly. Change detection runs
                 // against the effective (possibly grey) target so a toggle
                 // flip alone registers as a change.
-                let effective_target = if self.config.general.grayscale_enabled {
-                    let mut target = resolved.target;
-                    target.rgb_multiplier = grayscale_rgb_multiplier(target.rgb_multiplier);
-                    target
-                } else {
-                    resolved.target
-                };
+                let effective_target = apply_grayscale_if_enabled(
+                    resolved.target,
+                    self.config.general.grayscale_enabled,
+                    use_gdi,
+                );
                 let effective_changed = !prev_target.approx_eq(&effective_target, 0.0005);
                 if effective_changed {
                     let dur = chrono::Duration::milliseconds(resolved.transition_ms as i64);
@@ -2554,6 +2582,36 @@ impl Coordinator {
         (kelvin, percent.min(100))
     }
 
+    /// Whether grayscale can honour an "on" toggle for at least one
+    /// Monitor in the hotkey's scope (#73): mirrors the Flyout
+    /// `resolve_grayscale_control` "All" availability logic at the
+    /// daemon seam — synced monitors are the scope pool (falling back
+    /// to every monitor when none sync), and availability requires a
+    /// GDI-routed backend decision among them. Computed from the same
+    /// facts the coordinator routes on, so the hotkey OSD never claims
+    /// "Grayscale on" for an HDR/ACM-only scope.
+    fn grayscale_available(&self) -> bool {
+        let kinds: Vec<(String, ColorBackendKind)> = self
+            .monitors
+            .iter()
+            .map(|mon| {
+                let backend_override = self
+                    .config
+                    .monitors
+                    .get(&mon.info.id.0)
+                    .map_or(BackendOverride::Auto, |c| c.backend_override);
+                let kind = select_backend(
+                    &mon.info,
+                    backend_override,
+                    self.last_hdr_profiles_installed,
+                    mon.resolved.source == OverrideSource::MonitorDisabled,
+                );
+                (mon.info.id.0.clone(), kind)
+            })
+            .collect();
+        grayscale_available_in_scope(&kinds, Some(&self.config))
+    }
+
     /// Steps Master brightness by `delta_percent` through the guarded
     /// interactive path shared by brightness hotkeys and the tray wheel
     /// (#79): exits any schedule preview, inverse-maps the current
@@ -2798,6 +2856,7 @@ impl Coordinator {
                 after,
                 self.state_machine.pause.is_some(),
                 self.config.general.grayscale_enabled,
+                self.grayscale_available(),
             );
             if let Some(presentation) =
                 hotkey_osd_presentation(action, self.config.general.osd_style, outcome)
@@ -3940,14 +3999,44 @@ fn profile_activation_interactive(prof: &ProfileConfig) -> (InteractiveHwMode<'s
     (interactive, prof.hardware_rgb_gain.is_some())
 }
 
+/// Grayscale availability for the hotkey scope (#73), mirroring the
+/// Flyout `resolve_grayscale_control` "All" pool logic: monitors that
+/// sync with master form the pool (all monitors when none sync), and
+/// grayscale is available iff at least one pool monitor routes to GDI.
+/// Pure over (Monitor ID, backend decision) pairs so the HDR-only case
+/// is unit-testable at this seam.
+fn grayscale_available_in_scope(
+    monitors: &[(String, ColorBackendKind)],
+    config: Option<&LumosConfig>,
+) -> bool {
+    let synced: Vec<&(String, ColorBackendKind)> = monitors
+        .iter()
+        .filter(|(id, _)| {
+            config
+                .and_then(|c| c.monitors.get(id))
+                .is_none_or(|m| m.sync_with_master)
+        })
+        .collect();
+    let pool: Vec<&(String, ColorBackendKind)> = if synced.is_empty() {
+        monitors.iter().collect()
+    } else {
+        synced
+    };
+    pool.iter().any(|(_, kind)| *kind == ColorBackendKind::Gdi)
+}
+
 /// Pure OSD Toast decision: which outcome (if any) a hotkey action produced,
 /// by comparing primary-monitor snapshots from before/after the action.
+/// `grayscale_available` gates the ToggleGrayscale "on" claim (#73): with
+/// no GDI monitor in scope the outcome is `GrayscaleUnavailable`, never a
+/// false "on" (toggling off still honestly reports "off").
 fn hotkey_osd_outcome(
     action: HotkeyAction,
     before: (u32, u8),
     after: (u32, u8),
     paused_after: bool,
     grayscale_after: bool,
+    grayscale_available: bool,
 ) -> Option<HotkeyOsdOutcome> {
     match action {
         HotkeyAction::TogglePause => Some(if paused_after {
@@ -3973,8 +4062,12 @@ fn hotkey_osd_outcome(
         }
         HotkeyAction::ToggleWindow => None,
         HotkeyAction::TurnOffDisplays => None,
-        HotkeyAction::ToggleGrayscale => Some(HotkeyOsdOutcome::Grayscale {
-            enabled: grayscale_after,
+        HotkeyAction::ToggleGrayscale => Some(if grayscale_after && !grayscale_available {
+            HotkeyOsdOutcome::GrayscaleUnavailable
+        } else {
+            HotkeyOsdOutcome::Grayscale {
+                enabled: grayscale_after,
+            }
         }),
     }
 }
@@ -8372,7 +8465,8 @@ mod tests {
                 (6500, 80),
                 (6300, 80),
                 false,
-                false
+                false,
+                true
             ),
             Some(HotkeyOsdOutcome::Temperature { kelvin: 6300 })
         );
@@ -8382,7 +8476,8 @@ mod tests {
                 (1000, 80),
                 (1000, 80),
                 false,
-                false
+                false,
+                true
             ),
             None
         );
@@ -8392,7 +8487,8 @@ mod tests {
                 (6500, 80),
                 (6500, 85),
                 false,
-                false
+                false,
+                true
             ),
             Some(HotkeyOsdOutcome::Brightness { percent: 85 })
         );
@@ -8402,7 +8498,8 @@ mod tests {
                 (6500, 80),
                 (6500, 80),
                 false,
-                false
+                false,
+                true
             ),
             None
         );
@@ -8412,7 +8509,8 @@ mod tests {
                 (6500, 80),
                 (6500, 80),
                 true,
-                false
+                false,
+                true
             ),
             Some(HotkeyOsdOutcome::Paused)
         );
@@ -8422,7 +8520,8 @@ mod tests {
                 (6500, 80),
                 (3400, 35),
                 false,
-                false
+                false,
+                true
             ),
             Some(HotkeyOsdOutcome::Resumed { kelvin: 3400 })
         );
@@ -8432,7 +8531,8 @@ mod tests {
                 (3400, 80),
                 (6500, 80),
                 false,
-                false
+                false,
+                true
             ),
             Some(HotkeyOsdOutcome::ResetOffset)
         );
@@ -8442,7 +8542,8 @@ mod tests {
                 (6500, 80),
                 (6500, 80),
                 false,
-                false
+                false,
+                true
             ),
             None
         );
@@ -8452,7 +8553,8 @@ mod tests {
                 (6500, 80),
                 (3200, 80),
                 false,
-                false
+                false,
+                true
             ),
             Some(HotkeyOsdOutcome::Temperature { kelvin: 3200 })
         );
@@ -8462,7 +8564,8 @@ mod tests {
                 (6500, 80),
                 (6500, 80),
                 false,
-                false
+                false,
+                true
             ),
             None
         );
@@ -8472,7 +8575,8 @@ mod tests {
                 (6500, 80),
                 (6500, 80),
                 false,
-                false
+                false,
+                true
             ),
             None
         );
@@ -8482,7 +8586,8 @@ mod tests {
                 (6500, 80),
                 (6500, 80),
                 false,
-                false
+                false,
+                true
             ),
             None
         );
@@ -8492,6 +8597,7 @@ mod tests {
                 (6500, 80),
                 (6500, 80),
                 false,
+                true,
                 true
             ),
             Some(HotkeyOsdOutcome::Grayscale { enabled: true })
@@ -8501,6 +8607,92 @@ mod tests {
                 HotkeyAction::ToggleGrayscale,
                 (6500, 80),
                 (6500, 80),
+                false,
+                false,
+                true
+            ),
+            Some(HotkeyOsdOutcome::Grayscale { enabled: false })
+        );
+    }
+
+    #[test]
+    fn grayscale_apply_helper_desaturates_only_on_gdi_route_when_enabled() {
+        let colour = TargetDisplayState::from_kelvin(3400.0, 0.9, Some(80));
+        // Enabled + GDI route: equal-channel grey, everything else kept.
+        let grey = apply_grayscale_if_enabled(colour, true, true);
+        assert_eq!(grey.rgb_multiplier[0], grey.rgb_multiplier[1]);
+        assert_eq!(grey.rgb_multiplier[1], grey.rgb_multiplier[2]);
+        assert_eq!(
+            grey.rgb_multiplier[0],
+            grayscale_rgb_multiplier(colour.rgb_multiplier)[0]
+        );
+        assert_eq!(grey.sw_brightness, colour.sw_brightness);
+        assert_eq!(grey.hw_brightness, colour.hw_brightness);
+        assert_eq!(grey.kelvin, colour.kelvin);
+        // Disabled, or non-GDI route: target untouched verbatim.
+        assert_eq!(apply_grayscale_if_enabled(colour, false, true), colour);
+        assert_eq!(apply_grayscale_if_enabled(colour, true, false), colour);
+        assert_eq!(apply_grayscale_if_enabled(colour, false, false), colour);
+    }
+
+    #[test]
+    fn grayscale_hotkey_availability_mirrors_flyout_all_scope_logic() {
+        let cfg = LumosConfig::default();
+        // HDR-only scope: no GDI monitor in scope -> unavailable.
+        let hdr_only = vec![("HDR_1".to_string(), ColorBackendKind::SkippedHdr)];
+        assert!(!grayscale_available_in_scope(&hdr_only, Some(&cfg)));
+        // ACM-only and MHC2-only scopes are likewise unavailable.
+        assert!(!grayscale_available_in_scope(
+            &[("ACM_1".to_string(), ColorBackendKind::SkippedAcm)],
+            Some(&cfg)
+        ));
+        assert!(!grayscale_available_in_scope(
+            &[("HDR_1".to_string(), ColorBackendKind::Mhc2)],
+            Some(&cfg)
+        ));
+        // Any GDI monitor in scope makes grayscale available.
+        assert!(grayscale_available_in_scope(
+            &[
+                ("HDR_1".to_string(), ColorBackendKind::SkippedHdr),
+                ("SDR_1".to_string(), ColorBackendKind::Gdi),
+            ],
+            Some(&cfg)
+        ));
+        // No monitors at all: unavailable (never claim "on").
+        assert!(!grayscale_available_in_scope(&[], Some(&cfg)));
+        assert!(!grayscale_available_in_scope(&[], None));
+
+        // The hotkey outcome must not claim "on" with no GDI monitor in
+        // scope, even though the persisted toggle flipped on.
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
+                true,
+                false
+            ),
+            Some(HotkeyOsdOutcome::GrayscaleUnavailable)
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::ToggleGrayscale,
+                lumos_core::config::OsdStyle::Toast,
+                Some(HotkeyOsdOutcome::GrayscaleUnavailable)
+            ),
+            Some(HotkeyOsdPresentation::Toast(
+                "Grayscale unavailable".to_string()
+            ))
+        );
+        // Toggling OFF with no GDI monitor in scope still honestly
+        // reports "off" (the picture was colour either way).
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
                 false,
                 false
             ),
