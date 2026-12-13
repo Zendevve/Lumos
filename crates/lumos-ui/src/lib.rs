@@ -71,6 +71,62 @@ pub const FLYOUT_LOGICAL_HEIGHT: f32 = 440.0;
 /// Grace duration after all UI windows are closed or hidden before full GPUI/DirectX teardown.
 pub const IDLE_EXIT_GRACE: Duration = Duration::from_secs(15);
 
+/// Wraps a slider element so mouse-wheel scrolling over it steps the
+/// slider (#79): vertical/horizontal notches move the thumb by the same
+/// increment as an arrow key (`SliderState::step_thumb`), which emits
+/// the existing `Change` + `Release` events â€” so every draft/commit
+/// subscription (including hardware release-commit) behaves exactly as
+/// for a drag or key press. Consuming the scroll stops the enclosing
+/// page from scrolling too; disabled sliders neither step nor consume.
+pub(crate) fn slider_with_wheel(
+    slider: &Entity<SliderState>,
+    disabled: bool,
+    element: Slider,
+) -> gpui_kit::gpui::Div {
+    let slider = slider.clone();
+    div()
+        .on_scroll(move |event, window, cx| {
+            if disabled {
+                return;
+            }
+            let notches = match event.delta {
+                gpui_kit::gpui::ScrollDelta::Lines(point) => {
+                    crate::logic::wheel_notches(point.y, point.x)
+                }
+                // Precise (trackpad) pixels carry no notch unit; treat
+                // each event on the dominant axis as one step.
+                gpui_kit::gpui::ScrollDelta::Pixels(point) => {
+                    let y = f32::from(point.y);
+                    let x = f32::from(point.x);
+                    crate::logic::wheel_notches(
+                        if y != 0.0 { y.signum() } else { 0.0 },
+                        if x != 0.0 { x.signum() } else { 0.0 },
+                    )
+                }
+            };
+            if notches == 0 {
+                return;
+            }
+            let delta = {
+                let state = slider.read(cx);
+                crate::logic::wheel_step_delta(
+                    notches,
+                    state.step_value(),
+                    state.min_value(),
+                    state.max_value(),
+                )
+            };
+            if delta == 0.0 {
+                return;
+            }
+            slider.update(cx, |state, state_cx| {
+                state.step_thumb(false, delta, window, state_cx);
+            });
+            cx.stop_propagation();
+        })
+        .child(element)
+}
+
 /// Launches the on-demand GPUI flyout UI (`lumos.exe --ui`).
 pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
     run_ui_with_target(UiLaunchTarget::Flyout)
@@ -1671,13 +1727,15 @@ impl LumosFlyoutView {
                                     .child(format!("{}K", self.preview_kelvin)),
                             ),
                     )
-                    .child(
+                    .child(slider_with_wheel(
+                        &self.kelvin_slider,
+                        !online || !color_temp_ctrl.enabled,
                         Slider::new(&self.kelvin_slider)
                             .horizontal()
                             .disabled(!online || !color_temp_ctrl.enabled)
                             .bg(kelvin_color)
                             .text_color(theme::text_primary()),
-                    )
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1777,13 +1835,15 @@ impl LumosFlyoutView {
                                     .child(format!("{}%", self.preview_brightness)),
                             ),
                     )
-                    .child(
+                    .child(slider_with_wheel(
+                        &self.brightness_slider,
+                        !brightness_enabled,
                         Slider::new(&self.brightness_slider)
                             .horizontal()
                             .disabled(!brightness_enabled)
                             .bg(theme::text_primary())
                             .text_color(theme::text_primary()),
-                    )
+                    ))
                     .when_some(self.brightness_control.hint, |this, hint| {
                         this.child(div().text_xs().text_color(theme::text_muted()).child(hint))
                     }),

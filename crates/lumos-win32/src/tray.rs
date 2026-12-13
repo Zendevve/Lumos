@@ -182,7 +182,29 @@ pub enum TrayAction {
     ReturnToAuto,
     ActivateProfile(String),
     TurnOffDisplays,
+    /// Mouse-wheel step over the tray icon (#79): signed wheel notches
+    /// (`+1` = one notch forward/away). The daemon steps Master hardware
+    /// brightness by 1% per notch through the guarded hotkey-step path,
+    /// honouring `general.tray_wheel_invert`.
+    ///
+    /// Capture is currently documented-blocked, not faked: Explorer never
+    /// forwards `WM_MOUSEWHEEL` to a notification icon's callback window
+    /// under any `NOTIFYICON_VERSION` (the callback encoding carries only
+    /// the mouse-message id in `lParam`, no wheel delta), and direct wheel
+    /// messages go to the focus window, which the hidden tray window is
+    /// not — so subclassing the `tray-icon` window would never fire. A
+    /// future producer needs a transient `WH_MOUSE_LL` hook armed while
+    /// the pointer hovers the icon (the PowerToys PowerDisplay approach);
+    /// [`tray_wheel_notches`] is the pure delta conversion it feeds.
+    Wheel(i32),
     Exit,
+}
+
+/// Converts a raw Win32 wheel delta (multiples of `WHEEL_DELTA = 120`) to
+/// whole tray-wheel notches, truncating partial notches toward zero (#79).
+#[must_use]
+pub fn tray_wheel_notches(wheel_delta: i16) -> i32 {
+    i32::from(wheel_delta) / 120
 }
 
 /// Visual state synced from the daemon coordinator to the tray icon and menu.
@@ -1190,5 +1212,15 @@ mod tests {
         tray.record_open_dashboard(&mut actions);
         tray.record_open_dashboard(&mut actions);
         assert_eq!(actions, vec![TrayAction::OpenUi, TrayAction::OpenDashboard]);
+    }
+
+    #[test]
+    fn tray_wheel_notches_truncate_partial_deltas_toward_zero() {
+        assert_eq!(tray_wheel_notches(120), 1);
+        assert_eq!(tray_wheel_notches(-120), -1);
+        assert_eq!(tray_wheel_notches(240), 2);
+        assert_eq!(tray_wheel_notches(60), 0);
+        assert_eq!(tray_wheel_notches(-60), 0);
+        assert_eq!(tray_wheel_notches(0), 0);
     }
 }

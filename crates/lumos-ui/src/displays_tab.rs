@@ -49,7 +49,7 @@ use crate::logic::{
     SliderSyncGuard, build_monitor_sync_patch, hidden_monitors, monitor_display_name_for,
     visible_monitors,
 };
-use crate::{cap_badge, color_mode_accent, pill_button_variant, theme};
+use crate::{cap_badge, color_mode_accent, pill_button_variant, slider_with_wheel, theme};
 
 fn snap_percent(raw: f32) -> u8 {
     if !raw.is_finite() {
@@ -3214,12 +3214,14 @@ impl DisplaysTabState {
             );
             if let Some(slider) = entry.generic_sliders.get(&code) {
                 row = row.child(
-                    div().flex_1().min_w_0().child(
+                    div().flex_1().min_w_0().child(slider_with_wheel(
+                        slider,
+                        disabled,
                         Slider::new(slider)
                             .horizontal()
                             .disabled(disabled)
                             .text_color(theme::text_primary()),
-                    ),
+                    )),
                 );
             } else {
                 row = row.child(div().flex_1().min_w_0());
@@ -3705,7 +3707,9 @@ impl DisplaysTabState {
                                             }),
                                     ),
                             )
-                            .child(
+                            .child(slider_with_wheel(
+                                &entry.kelvin_offset_slider,
+                                !online,
                                 Slider::new(&entry.kelvin_offset_slider)
                                     .horizontal()
                                     .disabled(!online)
@@ -3715,7 +3719,7 @@ impl DisplaysTabState {
                                         theme::accent_cool()
                                     })
                                     .text_color(theme::text_primary()),
-                            )
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -3803,13 +3807,15 @@ impl DisplaysTabState {
                                             }),
                                     ),
                             )
-                            .child(
+                            .child(slider_with_wheel(
+                                &entry.brightness_offset_slider,
+                                !online,
                                 Slider::new(&entry.brightness_offset_slider)
                                     .horizontal()
                                     .disabled(!online)
                                     .bg(theme::text_primary())
                                     .text_color(theme::text_primary()),
-                            )
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -4456,13 +4462,15 @@ fn render_tint_channel_row(
                 .child(label),
         )
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w_0().child(slider_with_wheel(
+                slider,
+                disabled,
                 Slider::new(slider)
                     .horizontal()
                     .disabled(disabled)
                     .bg(color)
                     .text_color(theme::text_primary()),
-            ),
+            )),
         )
         .child(
             div()
@@ -4562,13 +4570,15 @@ fn render_rgb_gain_row(
                 .child(label),
         )
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w_0().child(slider_with_wheel(
+                slider,
+                disabled,
                 Slider::new(slider)
                     .horizontal()
                     .disabled(disabled)
                     .bg(color)
                     .text_color(theme::text_primary()),
-            ),
+            )),
         )
         .child(
             div()

@@ -2402,6 +2402,21 @@ impl Coordinator {
                 self.turn_off_displays(now);
                 return;
             }
+            TrayAction::Wheel(notches) => {
+                // 1% per notch through the same guarded MasterCommit path
+                // as the brightness hotkeys; `tray_wheel_invert` flips the
+                // sign (#79). No OS producer is wired yet — see the
+                // capture note on `TrayAction::Wheel` in lumos-win32.
+                let delta = lumos_core::mapping::tray_wheel_percent_delta(
+                    notches,
+                    self.config.general.tray_wheel_invert,
+                );
+                if delta != 0 {
+                    let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
+                    interactive = self
+                        .step_master_brightness(i16::try_from(delta).unwrap_or(0), next_transition);
+                }
+            }
             TrayAction::Exit => {
                 info!("Tray Exit activated");
                 self.begin_shutdown();
@@ -2441,6 +2456,106 @@ impl Coordinator {
                 (mon.resolved.target.sw_brightness.clamp(0.0, 1.0) * 100.0).round() as u8
             });
         (kelvin, percent.min(100))
+    }
+
+    /// Steps Master brightness by `delta_percent` through the guarded
+    /// interactive path shared by brightness hotkeys and the tray wheel
+    /// (#79): exits any schedule preview, inverse-maps the current
+    /// backend percent into input space for range/curve-mapped monitors
+    /// (#68), and returns `MasterCommit` so reconcile writes hardware
+    /// immediately (EEPROM guard still applies in the worker). Without a
+    /// hardware route it steps software brightness proportionally.
+    fn step_master_brightness(
+        &mut self,
+        delta_percent: i16,
+        next_transition: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> InteractiveHwMode<'static> {
+        self.clear_schedule_preview();
+        let any_hw = self.monitors.iter().any(|m| self.hw_route_capable(&m.info));
+        if any_hw {
+            let cur_hw = self
+                .state_machine
+                .master_override
+                .as_ref()
+                .and_then(|ov| ov.hw_brightness)
+                .or_else(|| {
+                    self.state_machine
+                        .active_profile
+                        .as_deref()
+                        .and_then(|name| self.config.resolve_profile(name))
+                        .and_then(|p| p.hardware_brightness)
+                })
+                .or_else(|| {
+                    self.monitors
+                        .iter()
+                        .find(|m| {
+                            self.hw_route_capable(&m.info)
+                                && self
+                                    .config
+                                    .monitors
+                                    .get(&m.info.id.0)
+                                    .is_none_or(|c| c.sync_with_master)
+                        })
+                        .or_else(|| {
+                            self.monitors
+                                .iter()
+                                .find(|m| self.hw_route_capable(&m.info))
+                        })
+                        .and_then(|m| {
+                            let offset = self
+                                .config
+                                .monitors
+                                .get(&m.info.id.0)
+                                .map_or(0, |c| c.brightness_offset);
+                            // `last_hw_brightness` is a backend (mapped)
+                            // percent: inverse-map it to input space so
+                            // the step moves in mapped input space (#68).
+                            // The resolved fallback is already input-space
+                            // (post-offset, pre-map).
+                            let mapping = self
+                                .config
+                                .monitors
+                                .get(&m.info.id.0)
+                                .map_or_else(HwBrightnessMapping::identity, |c| {
+                                    c.hw_output_mapping()
+                                });
+                            m.last_hw_brightness
+                                .map(|hw| mapping.input_after_step(hw, 0, offset))
+                                .or(m.resolved.target.hw_brightness)
+                        })
+                })
+                .or_else(|| {
+                    if self.config.schedule.schedule_hardware_brightness {
+                        Some(self.last_schedule_eval.brightness.round().clamp(0.0, 100.0) as u8)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(50);
+            let new_hw = (i16::from(cur_hw) + delta_percent).clamp(0, 100) as u8;
+            self.state_machine
+                .set_override(None, None, None, Some(new_hw), next_transition);
+            InteractiveHwMode::MasterCommit
+        } else {
+            let cur_sw = self
+                .state_machine
+                .master_override
+                .as_ref()
+                .and_then(|ov| ov.sw_brightness)
+                .or_else(|| {
+                    self.state_machine
+                        .active_profile
+                        .as_deref()
+                        .and_then(|name| self.config.resolve_profile(name))
+                        .map(|p| (f32::from(p.software_brightness) / 100.0).clamp(0.1, 1.0))
+                })
+                .unwrap_or(1.0);
+            let step = f32::from(delta_percent) / 100.0;
+            let new_sw = (cur_sw + step).clamp(0.1, 1.0);
+            self.state_machine
+                .set_override(None, None, Some(new_sw), None, next_transition);
+            InteractiveHwMode::None
+        }
     }
 
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
@@ -2547,112 +2662,12 @@ impl Coordinator {
                     .set_override(None, Some(new_k), None, None, next_transition);
             }
             HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown => {
-                self.clear_schedule_preview();
                 let delta = if action == HotkeyAction::BrightnessUp {
                     HOTKEY_BRIGHTNESS_STEP
                 } else {
                     -HOTKEY_BRIGHTNESS_STEP
                 };
-                let any_hw = self.monitors.iter().any(|m| self.hw_route_capable(&m.info));
-                if any_hw {
-                    let cur_hw = self
-                        .state_machine
-                        .master_override
-                        .as_ref()
-                        .and_then(|ov| ov.hw_brightness)
-                        .or_else(|| {
-                            self.state_machine
-                                .active_profile
-                                .as_deref()
-                                .and_then(|name| self.config.resolve_profile(name))
-                                .and_then(|p| p.hardware_brightness)
-                        })
-                        .or_else(|| {
-                            self.monitors
-                                .iter()
-                                .find(|m| {
-                                    self.hw_route_capable(&m.info)
-                                        && self
-                                            .config
-                                            .monitors
-                                            .get(&m.info.id.0)
-                                            .is_none_or(|c| c.sync_with_master)
-                                })
-                                .or_else(|| {
-                                    self.monitors
-                                        .iter()
-                                        .find(|m| self.hw_route_capable(&m.info))
-                                })
-                                .and_then(|m| {
-                                    let offset = self
-                                        .config
-                                        .monitors
-                                        .get(&m.info.id.0)
-                                        .map_or(0, |c| c.brightness_offset);
-                                    // `last_hw_brightness` is a backend
-                                    // (mapped) percent: inverse-map it to
-                                    // input space so the hotkey step moves
-                                    // in mapped input space (#68). The
-                                    // resolved fallback is already
-                                    // input-space (post-offset, pre-map).
-                                    let mapping = self
-                                        .config
-                                        .monitors
-                                        .get(&m.info.id.0)
-                                        .map_or_else(HwBrightnessMapping::identity, |c| {
-                                            c.hw_output_mapping()
-                                        });
-                                    m.last_hw_brightness
-                                        .map(|hw| {
-                                            (i32::from(mapping.inverse_percent(hw)) - offset)
-                                                .clamp(0, 100)
-                                                as u8
-                                        })
-                                        .or(m.resolved.target.hw_brightness)
-                                })
-                        })
-                        .or_else(|| {
-                            if self.config.schedule.schedule_hardware_brightness {
-                                Some(self.last_schedule_eval.brightness.round().clamp(0.0, 100.0)
-                                    as u8)
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or(50);
-                    let new_hw = (i16::from(cur_hw) + delta).clamp(0, 100) as u8;
-                    self.state_machine.set_override(
-                        None,
-                        None,
-                        None,
-                        Some(new_hw),
-                        next_transition,
-                    );
-                    interactive = InteractiveHwMode::MasterCommit;
-                } else {
-                    let cur_sw = self
-                        .state_machine
-                        .master_override
-                        .as_ref()
-                        .and_then(|ov| ov.sw_brightness)
-                        .or_else(|| {
-                            self.state_machine
-                                .active_profile
-                                .as_deref()
-                                .and_then(|name| self.config.resolve_profile(name))
-                                .map(|p| (f32::from(p.software_brightness) / 100.0).clamp(0.1, 1.0))
-                        })
-                        .unwrap_or(1.0);
-                    let step = if delta > 0 { 0.05_f32 } else { -0.05_f32 };
-                    let new_sw = (cur_sw + step).clamp(0.1, 1.0);
-                    self.state_machine.set_override(
-                        None,
-                        None,
-                        Some(new_sw),
-                        None,
-                        next_transition,
-                    );
-                }
+                interactive = self.step_master_brightness(delta, next_transition);
             }
         }
 
@@ -7675,6 +7690,68 @@ mod tests {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }),
         )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tray_wheel_steps_master_brightness_one_percent_per_notch() {
+        let mut cfg = identity_test_config();
+        // Keep the scheduled hardware path out of the way: the wheel step
+        // must derive from the seeded panel percent (80), not a startup
+        // scheduled write.
+        cfg.schedule.schedule_hardware_brightness = false;
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        // Mock panel starts at 80% hardware brightness.
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 80);
+        let (win32_tx, _rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 80);
+        let hw0 = backend.set_hardware_call_count();
+
+        // One notch forward: 80 -> 81 through the MasterCommit path.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(81))).await;
+        assert!(backend.set_hardware_call_count() > hw0);
+
+        // A second notch steps from the override (81 -> 82), and one
+        // backward notch returns to 81.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(82))).await;
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(-1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(81))).await;
+
+        call_rpc(&_rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tray_wheel_invert_flips_the_step_direction() {
+        let mut cfg = identity_test_config();
+        cfg.schedule.schedule_hardware_brightness = false;
+        cfg.general.tray_wheel_invert = true;
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Forward notch with invert on dims: 80 -> 79.
+        win32_tx
+            .send(Win32Event::TrayAction(TrayAction::Wheel(1)))
+            .unwrap();
+        wait_until(|| matches!(backend.read_hardware_brightness(&mon), Ok(79))).await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     async fn wait_until(mut condition: impl FnMut() -> bool) {

@@ -58,7 +58,7 @@ use crate::schedule_curve::{
     parse_transition_minutes, resolve_curve_drag_target, sample_schedule_curve_24h,
     synthetic_time_from_minute,
 };
-use crate::{icon_surface_variant, pill_button_variant, theme};
+use crate::{icon_surface_variant, pill_button_variant, slider_with_wheel, theme};
 use lumos_core::ipc::SetSchedulePreviewParams;
 
 /// Dashboard logical default dimensions (`880x580`).
@@ -2276,13 +2276,15 @@ impl LumosDashboardView {
                             .child(
                                 div()
                                     .w(px(220.0))
-                                    .child(
+                                    .child(slider_with_wheel(
+                                        &self.transition_offset_slider,
+                                        config.is_none(),
                                         Slider::new(&self.transition_offset_slider)
                                             .horizontal()
                                             .disabled(config.is_none())
                                             .bg(theme::accent_cool())
                                             .text_color(theme::text_primary()),
-                                    ),
+                                    )),
                             ),
                     )
                     .child(

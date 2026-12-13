@@ -136,6 +136,9 @@ pub struct GeneralConfig {
     pub extended_gamma_acknowledged: bool,
     /// Show the transient OSD Toast after hotkey-driven state changes.
     pub show_hotkey_osd: bool,
+    /// Invert the tray-icon mouse-wheel brightness direction (#79).
+    /// Default `false`: wheel forward (away) brightens.
+    pub tray_wheel_invert: bool,
     /// Power signal used by Turn Off Displays (tray item / hotkey): the
     /// software monitor-power broadcast, DDC/CI power (`0xE1`), or both.
     /// Default software-only; the DDC path is capability-gated per monitor.
@@ -235,6 +238,7 @@ impl Default for GeneralConfig {
             gamma_watchdog_interval_secs: 5,
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
+            tray_wheel_invert: false,
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
         }
     }

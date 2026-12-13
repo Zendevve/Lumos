@@ -38,7 +38,7 @@ use crate::logic::{
     format_profile_display_name, format_short_duration, normalize_app_exe, parse_timed_minutes,
     remove_app_rule,
 };
-use crate::{icon_surface_variant, pill_button_variant, theme};
+use crate::{icon_surface_variant, pill_button_variant, slider_with_wheel, theme};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileListItem {
@@ -1882,12 +1882,14 @@ impl ProfilesTabState {
                             ),
                     )
                     .when(draft.hw_enabled, |this| {
-                        this.child(
+                        this.child(slider_with_wheel(
+                            &self.hw_brightness_slider,
+                            false,
                             Slider::new(&self.hw_brightness_slider)
                                 .horizontal()
                                 .bg(theme::accent_cool())
                                 .text_color(theme::text_primary()),
-                        )
+                        ))
                     }),
             )
             // Optional Custom Tint RGB
@@ -2573,12 +2575,14 @@ fn slider_row(
                         .child(SharedString::from(readout)),
                 ),
         )
-        .child(
+        .child(slider_with_wheel(
+            state,
+            false,
             Slider::new(state)
                 .horizontal()
                 .bg(accent)
                 .text_color(theme::text_primary()),
-        )
+        ))
         .when_some(hint, |this, h| {
             this.child(div().text_xs().text_color(theme::text_muted()).child(h))
         })
@@ -2602,12 +2606,14 @@ fn tint_channel_row(
                 .child(label),
         )
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w_0().child(slider_with_wheel(
+                state,
+                false,
                 Slider::new(state)
                     .horizontal()
                     .bg(accent)
                     .text_color(theme::text_primary()),
-            ),
+            )),
         )
         .child(
             div()

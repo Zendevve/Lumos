@@ -327,6 +327,16 @@ pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.tray_wheel_invert`.
+#[must_use]
+pub fn build_tray_wheel_invert_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "tray_wheel_invert": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.restore_gamma_on_exit`.
 #[must_use]
 pub fn build_restore_gamma_on_exit_patch(enabled: bool) -> Value {
@@ -1045,6 +1055,18 @@ mod tests {
             hardware_rgb_gain: None,
             pinned_to_tray: false,
         }
+    }
+
+    #[test]
+    fn tray_wheel_invert_patch_sets_general_field() {
+        assert_eq!(
+            build_tray_wheel_invert_patch(true)["general"]["tray_wheel_invert"],
+            true
+        );
+        assert_eq!(
+            build_tray_wheel_invert_patch(false)["general"]["tray_wheel_invert"],
+            false
+        );
     }
 
     #[test]
