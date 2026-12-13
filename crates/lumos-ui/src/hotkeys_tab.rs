@@ -533,6 +533,7 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_toggle_fullscreen: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_idle_dim: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_disable_in_rdp: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_toggle_dim_on_pause: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_restore_gamma: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_set_watchdog_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
     pub on_toggle_ddcci_enabled: fn(&mut V, bool, &mut Window, &mut Context<V>),
@@ -577,6 +578,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let pause_fullscreen = config.is_some_and(|c| c.automation.pause_on_fullscreen);
     let idle_dim_enabled = config.is_some_and(|c| c.automation.idle_dim_enabled);
     let disable_in_rdp = config.is_some_and(|c| c.general.disable_in_rdp);
+    let dim_on_pause = config.is_some_and(|c| c.general.dim_on_pause);
     let restore_gamma = config.is_some_and(|c| c.general.restore_gamma_on_exit);
     let watchdog_secs = config.map_or(5, |c| c.general.gamma_watchdog_interval_secs);
     let ddcci_enabled = config.is_some_and(|c| c.ddcci.enabled);
@@ -871,6 +873,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let on_toggle_fullscreen = cb.on_toggle_fullscreen;
     let on_toggle_idle_dim = cb.on_toggle_idle_dim;
     let on_toggle_disable_in_rdp = cb.on_toggle_disable_in_rdp;
+    let on_toggle_dim_on_pause = cb.on_toggle_dim_on_pause;
     let on_toggle_restore_gamma = cb.on_toggle_restore_gamma;
     let on_set_watchdog_interval = cb.on_set_watchdog_interval;
     let on_toggle_ddcci_enabled = cb.on_toggle_ddcci_enabled;
@@ -1381,6 +1384,44 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_fullscreen(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Dim on Pause (#74)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Dim on Pause"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Dip software brightness to 30% for 1.5s when Pause engages, then release to neutral"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("dash-sys-dim-on-pause")
+                                .checked(dim_on_pause)
+                                .disabled(config.is_none())
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle_dim_on_pause(this, *checked, window, cx);
                                 })),
                         ),
                 )

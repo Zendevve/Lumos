@@ -14,7 +14,8 @@ use crate::config::{
 };
 use crate::ipc::PauseMode;
 use crate::schedule::{
-    ScheduleEvalContext, ScheduleEvaluation, evaluate_schedule_with_context, smooth_cosine,
+    ScheduleEvalContext, ScheduleEvaluation, SolarPhase, evaluate_schedule_with_context,
+    smooth_cosine,
 };
 
 const CONVERGENCE_EPSILON: f32 = 0.001;
@@ -137,10 +138,20 @@ impl OverrideSource {
     }
 }
 
+/// Dim-on-disable dip duration (#74): how long the software-brightness
+/// target stays dipped after a Pause entry before releasing to the Pause
+/// neutral target.
+pub const DIM_ON_PAUSE_DURATION_MS: i64 = 1500;
+/// Dim-on-disable dip level (#74): the software-brightness target during
+/// the dip window.
+pub const DIM_ON_PAUSE_SW_BRIGHTNESS: f32 = 0.30;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PauseState {
     pub mode: PauseMode,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Injected-time instant this Pause was entered (#74 dim-on-pause).
+    pub entered_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -211,6 +222,11 @@ pub struct StateMachine {
     /// Previous distinct-timestamp schedule evaluation, threaded into the
     /// next evaluation for DST-offset smoothing (#56).
     pub schedule_eval_context: Option<ScheduleEvalContext>,
+    /// First-observed entry of the current foreground Pause tier (App Rule
+    /// Pause or fullscreen pause) for dim-on-pause (#74). Re-stamped when
+    /// the observed pause source changes and cleared when a resolution
+    /// observes a non-pause foreground.
+    foreground_pause_since: Option<(OverrideSource, DateTime<Utc>)>,
     /// Last computed schedule evaluation keyed by (timestamp, offset,
     /// schedule config). `resolve_monitor` runs once per monitor per tick
     /// at the same timestamp; without this cache the first monitor would
@@ -241,6 +257,7 @@ impl StateMachine {
             monitor_overrides: BTreeMap::new(),
             foreground: ForegroundContext::default(),
             presence: PresenceFacts::default(),
+            foreground_pause_since: None,
             schedule_eval_context: None,
             last_schedule_tick: None,
         }
@@ -261,16 +278,89 @@ impl StateMachine {
             PauseMode::Indefinite => Some(PauseState {
                 mode,
                 expires_at: None,
+                entered_at: now,
             }),
             PauseMode::Minutes(mins) => Some(PauseState {
                 mode,
                 expires_at: Some(now + Duration::minutes(i64::from(mins))),
+                entered_at: now,
             }),
             PauseMode::UntilSunrise => Some(PauseState {
                 mode,
                 expires_at: schedule_eval.next_sunrise,
+                entered_at: now,
             }),
         };
+    }
+
+    /// The foreground Pause source (App Rule Pause or fullscreen pause)
+    /// the current foreground would resolve to, mirroring Tier 3 —
+    /// including its Profile-rule fall-through to the fullscreen check.
+    fn foreground_pause_source(&self, config: &LumosConfig) -> Option<OverrideSource> {
+        let proc_raw = self.foreground.process_name.as_ref()?;
+        let proc_exe = extract_exe_name(proc_raw);
+        if let Some(rule) = config
+            .app_rules
+            .iter()
+            .find(|r| extract_exe_name(&r.process_name).eq_ignore_ascii_case(proc_exe))
+            && rule.action == AppRuleAction::Pause
+        {
+            return Some(OverrideSource::AppRule {
+                process_name: proc_exe.to_string(),
+                profile_name: None,
+            });
+        }
+        let ignore_list = &config.automation.fullscreen_ignore_list;
+        if self.foreground.is_fullscreen
+            && config.automation.pause_on_fullscreen
+            && !ignore_list
+                .iter()
+                .any(|ign| extract_exe_name(ign).eq_ignore_ascii_case(proc_exe))
+        {
+            return Some(OverrideSource::FullscreenPause {
+                process_name: proc_exe.to_string(),
+            });
+        }
+        None
+    }
+
+    /// Entry instant recorded for `source`'s current foreground Pause
+    /// episode, if one is being tracked.
+    fn foreground_pause_entered_at(&self, source: &OverrideSource) -> Option<DateTime<Utc>> {
+        self.foreground_pause_since
+            .as_ref()
+            .filter(|(tracked, _)| tracked == source)
+            .map(|(_, entered_at)| *entered_at)
+    }
+
+    /// Next dim-on-pause release instant (#74) strictly after `now`, or
+    /// `None` when dim-on-pause is off or no dip window is currently open.
+    /// The coordinator sleeps until this instant and re-resolves so the
+    /// dipped target releases to the Pause neutral through the transition
+    /// engine instead of waiting for the next schedule tick.
+    #[must_use]
+    pub fn dim_on_pause_release_at(
+        &self,
+        config: &LumosConfig,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        if !config.general.dim_on_pause {
+            return None;
+        }
+        let mut best: Option<DateTime<Utc>> = None;
+        let mut consider = |entered_at: DateTime<Utc>| {
+            let release = entered_at + Duration::milliseconds(DIM_ON_PAUSE_DURATION_MS);
+            if release > now && best.is_none_or(|current| release < current) {
+                best = Some(release);
+            }
+        };
+        if let Some(pause) = &self.pause {
+            consider(pause.entered_at);
+        }
+        if let Some((_, entered_at)) = &self.foreground_pause_since {
+            consider(*entered_at);
+        }
+        best
     }
 
     pub fn apply_profile(&mut self, profile_name: impl Into<String>) {
@@ -469,6 +559,23 @@ impl StateMachine {
         let mon_cfg = config.monitors.get(monitor_id);
         let skip_auto_apply = mon_cfg.is_some_and(|m| m.skip_auto_apply);
 
+        // Track the current foreground Pause episode for dim-on-pause
+        // (#74): stamp on first observation (or source change), clear
+        // once a resolution observes a non-pause foreground. Repeated
+        // per-monitor resolutions at the same tick are idempotent.
+        match self.foreground_pause_source(config) {
+            Some(source) => {
+                let stale = self
+                    .foreground_pause_since
+                    .as_ref()
+                    .is_none_or(|(tracked, _)| *tracked != source);
+                if stale {
+                    self.foreground_pause_since = Some((source, now));
+                }
+            }
+            None => self.foreground_pause_since = None,
+        }
+
         if let Some(cfg) = mon_cfg
             && cfg.backend_override == BackendOverride::Disabled
         {
@@ -495,12 +602,19 @@ impl StateMachine {
         }
 
         // Tier 2: Manual Pause
-        if self.pause.is_some() {
+        if let Some(pause) = &self.pause {
+            let entered_at = pause.entered_at;
             return (
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::ManualPause,
-                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                    target: pause_target_with_dip(
+                        config,
+                        monitor_id,
+                        mon_cfg,
+                        Some(entered_at),
+                        now,
+                    ),
                     transition_ms: config.automation.transition_on_pause_ms,
                 },
             );
@@ -532,14 +646,18 @@ impl StateMachine {
             {
                 match rule.action {
                     AppRuleAction::Pause => {
+                        let source = OverrideSource::AppRule {
+                            process_name: proc_exe.to_string(),
+                            profile_name: None,
+                        };
+                        let entered_at = self.foreground_pause_entered_at(&source);
                         return (
                             schedule_eval,
                             ResolvedMonitorState {
-                                source: OverrideSource::AppRule {
-                                    process_name: proc_exe.to_string(),
-                                    profile_name: None,
-                                },
-                                target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                                source,
+                                target: pause_target_with_dip(
+                                    config, monitor_id, mon_cfg, entered_at, now,
+                                ),
                                 transition_ms: config.automation.transition_on_pause_ms,
                             },
                         );
@@ -585,13 +703,15 @@ impl StateMachine {
                     .iter()
                     .any(|ign| extract_exe_name(ign).eq_ignore_ascii_case(proc_exe))
             {
+                let source = OverrideSource::FullscreenPause {
+                    process_name: proc_exe.to_string(),
+                };
+                let entered_at = self.foreground_pause_entered_at(&source);
                 return (
                     schedule_eval,
                     ResolvedMonitorState {
-                        source: OverrideSource::FullscreenPause {
-                            process_name: proc_exe.to_string(),
-                        },
-                        target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                        source,
+                        target: pause_target_with_dip(config, monitor_id, mon_cfg, entered_at, now),
                         transition_ms: config.automation.transition_on_pause_ms,
                     },
                 );
@@ -614,20 +734,8 @@ impl StateMachine {
                     && self.active_profile.is_none()
                     && self.timed_profile.is_none()))
         {
-            let kelvin = match mon_ov.kelvin {
-                Some(k) => f64::from(k),
-                None => {
-                    let offset =
-                        f64::from(mon_cfg.map_or(0, |m| clamp_kelvin_offset(m.kelvin_offset)));
-                    (schedule_eval.kelvin + offset).clamp(MIN_KELVIN, MAX_KELVIN)
-                }
-            };
-            // Explicit per-monitor sw wins (mirroring explicit kelvin above); otherwise the
-            // brightness Calibration Offset shifts Software Brightness in percentage points.
-            let sw = match mon_ov.sw_brightness {
-                Some(v) => v,
-                None => offset_software_brightness(1.0, mon_cfg.map_or(0, |m| m.brightness_offset)),
-            };
+            // Hardware target first: warmth coupling (#74) derives the
+            // schedule-fallback Kelvin from this monitor's final hw target.
             let hw = match mon_ov.hw_brightness {
                 Some(h) => Some(h.min(100)),
                 None => baseline_hw.map(|b| {
@@ -635,6 +743,21 @@ impl StateMachine {
                         mon_cfg.map_or(0, |m| clamp_brightness_offset(m.brightness_offset));
                     apply_brightness_offset(b, offset)
                 }),
+            };
+            let kelvin = match mon_ov.kelvin {
+                Some(k) => f64::from(k),
+                None => {
+                    let offset =
+                        f64::from(mon_cfg.map_or(0, |m| clamp_kelvin_offset(m.kelvin_offset)));
+                    (effective_schedule_kelvin(config, &schedule_eval, hw) + offset)
+                        .clamp(MIN_KELVIN, MAX_KELVIN)
+                }
+            };
+            // Explicit per-monitor sw wins (mirroring explicit kelvin above); otherwise the
+            // brightness Calibration Offset shifts Software Brightness in percentage points.
+            let sw = match mon_ov.sw_brightness {
+                Some(v) => v,
+                None => offset_software_brightness(1.0, mon_cfg.map_or(0, |m| m.brightness_offset)),
             };
             let base = TargetDisplayState::from_kelvin(kelvin, sw, hw);
             let target = apply_monitor_tint(
@@ -705,9 +828,21 @@ impl StateMachine {
         if let Some(master_ov) = &self.master_override
             && sync_with_master
         {
-            let base_k = master_ov.kelvin.map_or(schedule_eval.kelvin, f64::from);
             let base_sw = master_ov.sw_brightness.unwrap_or(1.0);
             let base_hw = master_ov.hw_brightness.or(baseline_hw);
+            // Final hw after the brightness Calibration Offset (mirrors
+            // `apply_calibration_offsets`): warmth coupling (#74) reads it
+            // when the Kelvin itself is schedule-derived.
+            let final_hw = base_hw.map(|b| {
+                apply_brightness_offset(
+                    b,
+                    mon_cfg.map_or(0, |m| clamp_brightness_offset(m.brightness_offset)),
+                )
+            });
+            let base_k = master_ov.kelvin.map_or_else(
+                || effective_schedule_kelvin(config, &schedule_eval, final_hw),
+                f64::from,
+            );
             let target = apply_monitor_offsets(base_k, base_sw, base_hw, mon_cfg);
             return (
                 schedule_eval,
@@ -733,6 +868,12 @@ impl StateMachine {
             );
         }
 
+        // Scheduled Kelvin for this monitor: warmth coupling (#74)
+        // re-derives it from the hardware target; the master evaluation
+        // is untouched. IdleDim below shares it so entering/leaving the
+        // tier changes only software brightness, never colour.
+        let scheduled_kelvin = effective_schedule_kelvin(config, &schedule_eval, baseline_hw);
+
         // Idle-dim tier (#77): below every explicit manual tier above,
         // above Scheduled. Software-only by construction — the scheduled
         // target with the idle software percent substituted and NO
@@ -751,7 +892,7 @@ impl StateMachine {
         {
             let idle_sw =
                 f32::from(config.automation.idle_dim_software_percent.clamp(10, 100)) / 100.0;
-            let target = apply_monitor_offsets(schedule_eval.kelvin, idle_sw, None, mon_cfg);
+            let target = apply_monitor_offsets(scheduled_kelvin, idle_sw, None, mon_cfg);
             return (
                 schedule_eval,
                 ResolvedMonitorState {
@@ -763,7 +904,7 @@ impl StateMachine {
         }
 
         // Tier 5: Scheduled baseline + per-monitor calibration offsets
-        let target = apply_monitor_offsets(schedule_eval.kelvin, 1.0, baseline_hw, mon_cfg);
+        let target = apply_monitor_offsets(scheduled_kelvin, 1.0, baseline_hw, mon_cfg);
         (
             schedule_eval,
             ResolvedMonitorState {
@@ -880,6 +1021,63 @@ fn apply_monitor_offsets(
     apply_monitor_tint(with_rgb_gain(state, cfg.hardware_rgb_gain), Some(cfg))
 }
 
+/// Effective night factor under warmth coupling (#74): the later of the
+/// schedule and the backlight-derived factor `1 - hw_target/100`, clamped
+/// to `0.0..=1.0` (non-finite schedule factors settle on `0.0`). Without a
+/// hardware target the clamped schedule factor is returned unchanged.
+#[must_use]
+pub fn coupled_night_factor(schedule_night_factor: f64, hw_target: Option<u8>) -> f64 {
+    let scheduled = if schedule_night_factor.is_finite() {
+        schedule_night_factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    match hw_target {
+        Some(hw) => scheduled.max(1.0 - f64::from(hw.min(100)) / 100.0),
+        None => scheduled,
+    }
+}
+
+/// Day/night Kelvin lerp at the coupled night factor (see
+/// [`coupled_night_factor`]), clamped to `MIN_KELVIN..=MAX_KELVIN`.
+#[must_use]
+pub fn coupled_kelvin(
+    day_kelvin: u32,
+    night_kelvin: u32,
+    schedule_night_factor: f64,
+    hw_target: Option<u8>,
+) -> f64 {
+    let day = f64::from(day_kelvin);
+    let night = f64::from(night_kelvin);
+    (day + (night - day) * coupled_night_factor(schedule_night_factor, hw_target))
+        .clamp(MIN_KELVIN, MAX_KELVIN)
+}
+
+/// Schedule-derived Kelvin for one monitor under warmth coupling (#74).
+/// Returns the evaluation Kelvin untouched when coupling is off, when no
+/// hardware brightness is managed for the monitor, or during Bedtime
+/// (whose Kelvin is a separate wake-anchored blend, not the day/night
+/// lerp); otherwise re-derives it via [`coupled_kelvin`] without mutating
+/// the shared master evaluation.
+fn effective_schedule_kelvin(
+    config: &LumosConfig,
+    evaluation: &ScheduleEvaluation,
+    hw_target: Option<u8>,
+) -> f64 {
+    if !config.schedule.couple_warmth_to_backlight
+        || evaluation.phase == SolarPhase::Bedtime
+        || hw_target.is_none()
+    {
+        return evaluation.kelvin;
+    }
+    coupled_kelvin(
+        config.schedule.day_kelvin,
+        config.schedule.night_kelvin,
+        evaluation.night_factor,
+        hw_target,
+    )
+}
+
 /// Effective Hardware RGB Gain: an explicit Preset Profile gain wins,
 /// otherwise the Monitor's saved gain (neutral when unsaved).
 fn effective_rgb_gain(
@@ -899,6 +1097,30 @@ fn effective_rgb_gain(
 fn with_rgb_gain(mut state: TargetDisplayState, gain: RgbGainPercent) -> TargetDisplayState {
     state.rgb_gain = gain;
     state
+}
+
+/// Pause-tier target with the dim-on-disable dip (#74): inside the
+/// [`DIM_ON_PAUSE_DURATION_MS`] window after `entered_at` (and only when
+/// `general.dim_on_pause` is on) the software brightness dips to
+/// [`DIM_ON_PAUSE_SW_BRIGHTNESS`]; outside it the plain neutral target is
+/// returned. Hardware brightness stays unmanaged and the saved RGB gain
+/// is preserved either way.
+fn pause_target_with_dip(
+    config: &LumosConfig,
+    monitor_id: &str,
+    mon_cfg: Option<&MonitorConfig>,
+    entered_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> TargetDisplayState {
+    let mut target = neutral_target_with_gain(config, monitor_id, mon_cfg);
+    if config.general.dim_on_pause
+        && entered_at.is_some_and(|entered| {
+            now >= entered && now < entered + Duration::milliseconds(DIM_ON_PAUSE_DURATION_MS)
+        })
+    {
+        target.sw_brightness = DIM_ON_PAUSE_SW_BRIGHTNESS;
+    }
+    target
 }
 
 /// Neutral software target carrying the Monitor's saved Hardware RGB Gain,
@@ -1488,6 +1710,276 @@ mod tests {
             },
         );
         cfg
+    }
+
+    #[test]
+    fn coupled_night_factor_table_bounds_and_unmanaged_identity() {
+        // (schedule night factor, hardware target %, expected effective factor)
+        let cases: [(f64, Option<u8>, f64); 10] = [
+            (0.0, Some(100), 0.0),
+            (0.0, Some(0), 1.0),
+            (0.0, Some(50), 0.5),
+            (0.2, Some(80), 0.2),
+            (0.2, Some(30), 0.7),
+            (1.0, Some(100), 1.0),
+            (0.4, None, 0.4),
+            (0.4, Some(150), 0.4),
+            (-0.5, Some(50), 0.5),
+            (1.5, None, 1.0),
+        ];
+        for (nf, hw, expected) in cases {
+            let got = coupled_night_factor(nf, hw);
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "nf={nf} hw={hw:?}: got {got}, expected {expected}"
+            );
+        }
+        assert_eq!(coupled_night_factor(f64::NAN, None), 0.0);
+        assert!((coupled_night_factor(f64::NAN, Some(50)) - 0.5).abs() < 1e-9);
+        // Kelvin lerp endpoints for the coupled factor.
+        assert!((coupled_kelvin(6500, 3200, 0.0, Some(50)) - 4850.0).abs() < 1e-9);
+        assert!((coupled_kelvin(6500, 3200, 0.0, None) - 6500.0).abs() < 1e-9);
+        assert!((coupled_kelvin(6500, 3200, 1.0, Some(100)) - 3200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn coupling_warms_schedule_derived_kelvin_and_off_is_identical() {
+        let noon = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+
+        // Off (default): byte-identical scheduled target.
+        let cfg_off = test_config();
+        let mut sm_off = StateMachine::new();
+        let (eval_off, r_off) = sm_off.resolve_monitor("MON_1", &cfg_off, noon, 0);
+        assert_eq!(r_off.source, OverrideSource::Scheduled);
+        assert_eq!(
+            r_off.target,
+            TargetDisplayState::from_kelvin(6500.0, 1.0, Some(80))
+        );
+
+        // On: noon backlight 80% -> effective night factor 0.2 -> 5840K,
+        // while the shared master schedule evaluation stays unchanged.
+        let mut cfg_on = test_config();
+        cfg_on.schedule.couple_warmth_to_backlight = true;
+        let mut sm_on = StateMachine::new();
+        let (eval_on, r_on) = sm_on.resolve_monitor("MON_1", &cfg_on, noon, 0);
+        assert_eq!(eval_on, eval_off);
+        assert!((r_on.target.kelvin - 5840.0).abs() < 1e-6);
+        assert_eq!(r_on.target.hw_brightness, Some(80));
+
+        // Full night already saturates the factor: unchanged.
+        let (_, r_night) = sm_on.resolve_monitor("MON_1", &cfg_on, night, 0);
+        assert!((r_night.target.kelvin - 3200.0).abs() < 1e-6);
+
+        // Hardware brightness not scheduled: no effect.
+        let mut cfg_unmanaged = test_config();
+        cfg_unmanaged.schedule.couple_warmth_to_backlight = true;
+        cfg_unmanaged.schedule.schedule_hardware_brightness = false;
+        let mut sm_un = StateMachine::new();
+        let (_, r_un) = sm_un.resolve_monitor("MON_1", &cfg_unmanaged, noon, 0);
+        assert_eq!(r_un.target.hw_brightness, None);
+        assert!((r_un.target.kelvin - 6500.0).abs() < 1e-6);
+
+        // Schedule-derived fallback kelvin in the manual tiers couples from
+        // that tier's hardware target; an explicit kelvin always wins.
+        let mut sm_fb = StateMachine::new();
+        sm_fb.set_override(None, None, None, Some(20), None);
+        let (_, r_master) = sm_fb.resolve_monitor("MON_1", &cfg_on, noon, 0);
+        assert_eq!(r_master.source, OverrideSource::ManualInteractive);
+        assert!((r_master.target.kelvin - 3860.0).abs() < 1e-6);
+
+        let mut sm_explicit = StateMachine::new();
+        sm_explicit.set_override(None, Some(5000), None, Some(20), None);
+        let (_, r_explicit) = sm_explicit.resolve_monitor("MON_1", &cfg_on, noon, 0);
+        assert!((r_explicit.target.kelvin - 5000.0).abs() < 1e-6);
+
+        let mut sm_ind = StateMachine::new();
+        sm_ind.set_override(Some("MON_1"), None, None, Some(20), None);
+        let (_, r_ind) = sm_ind.resolve_monitor("MON_1", &cfg_on, noon, 0);
+        assert_eq!(r_ind.source, OverrideSource::MonitorIndependent);
+        assert!((r_ind.target.kelvin - 3860.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn coupling_never_overrides_bedtime_kelvin() {
+        let mut cfg = test_config();
+        cfg.schedule.couple_warmth_to_backlight = true;
+        cfg.schedule.wake_time = Some("07:00".to_string());
+        cfg.schedule.bedtime_kelvin = Some(2400);
+        let hold = Utc.with_ymd_and_hms(2026, 6, 15, 2, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, r) = sm.resolve_monitor("MON_1", &cfg, hold, 0);
+        assert_eq!(eval.phase, crate::schedule::SolarPhase::Bedtime);
+        assert!((r.target.kelvin - 2400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dim_on_pause_dips_software_only_inside_entry_window() {
+        let mut cfg = test_config();
+        cfg.general.dim_on_pause = true;
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2")
+            .hardware_rgb_gain = RgbGainPercent::new([80, 90, 100]);
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, t0, 0);
+        sm.set_pause(PauseMode::Indefinite, t0, &eval);
+
+        // Entry instant and midpoint: software dips to 30%; kelvin stays
+        // neutral, hardware brightness stays unmanaged, gain untouched.
+        for at in [
+            t0,
+            t0 + Duration::milliseconds(750),
+            t0 + Duration::milliseconds(1499),
+        ] {
+            let (_, r) = sm.resolve_monitor("MON_2", &cfg, at, 0);
+            assert_eq!(r.source, OverrideSource::ManualPause);
+            assert!((r.target.sw_brightness - 0.30).abs() < 1e-6, "at {at}");
+            assert!((r.target.kelvin - NEUTRAL_KELVIN).abs() < 1e-6);
+            assert_eq!(r.target.hw_brightness, None);
+            assert_eq!(r.target.rgb_gain, RgbGainPercent::new([80, 90, 100]));
+        }
+
+        // Release boundary and beyond: back to the Pause neutral target.
+        for at in [
+            t0 + Duration::milliseconds(1500),
+            t0 + Duration::milliseconds(1501),
+            t0 + Duration::minutes(5),
+        ] {
+            let (_, r) = sm.resolve_monitor("MON_2", &cfg, at, 0);
+            assert_eq!(r.source, OverrideSource::ManualPause);
+            assert!((r.target.sw_brightness - 1.0).abs() < 1e-6, "at {at}");
+        }
+    }
+
+    #[test]
+    fn dim_on_pause_off_is_neutral_and_reentry_restamps_the_dip() {
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let mut cfg = test_config();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, t0, 0);
+        sm.set_pause(PauseMode::Indefinite, t0, &eval);
+        let (_, r_off) = sm.resolve_monitor("MON_1", &cfg, t0, 0);
+        assert_eq!(r_off.source, OverrideSource::ManualPause);
+        assert!((r_off.target.sw_brightness - 1.0).abs() < 1e-6);
+
+        cfg.general.dim_on_pause = true;
+        let t1 = t0 + Duration::seconds(2);
+        let (eval1, _) = sm.resolve_monitor("MON_1", &cfg, t1, 0);
+        let (_, r_late) = sm.resolve_monitor("MON_1", &cfg, t1, 0);
+        assert!(
+            (r_late.target.sw_brightness - 1.0).abs() < 1e-6,
+            "no dip long after the original entry"
+        );
+        // A fresh Pause entry re-stamps the dip window.
+        sm.set_pause(PauseMode::Minutes(30), t1, &eval1);
+        let (_, r_reentry) = sm.resolve_monitor("MON_1", &cfg, t1, 0);
+        assert!((r_reentry.target.sw_brightness - 0.30).abs() < 1e-6);
+        let (_, r_released) =
+            sm.resolve_monitor("MON_1", &cfg, t1 + Duration::milliseconds(1500), 0);
+        assert!((r_released.target.sw_brightness - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dim_on_pause_does_not_change_pause_expiry() {
+        let mut cfg = test_config();
+        cfg.general.dim_on_pause = true;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, t0, 0);
+        sm.set_pause(PauseMode::Minutes(1), t0, &eval);
+
+        let (_, r_before) = sm.resolve_monitor("MON_1", &cfg, t0 + Duration::seconds(59), 0);
+        assert_eq!(r_before.source, OverrideSource::ManualPause);
+        assert!((r_before.target.sw_brightness - 1.0).abs() < 1e-6);
+
+        let (_, r_after) = sm.resolve_monitor("MON_1", &cfg, t0 + Duration::seconds(60), 0);
+        assert_eq!(r_after.source, OverrideSource::Scheduled);
+    }
+
+    #[test]
+    fn dim_on_pause_applies_to_app_rule_and_fullscreen_pause_entries() {
+        let mut cfg = test_config();
+        cfg.general.dim_on_pause = true;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+
+        // App Rule (Pause) entry observed via foreground resolution.
+        let mut sm = StateMachine::new();
+        sm.foreground = ForegroundContext {
+            process_name: Some("Photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r_entry) = sm.resolve_monitor("MON_1", &cfg, t0, 0);
+        assert_eq!(
+            r_entry.source,
+            OverrideSource::AppRule {
+                process_name: "Photoshop.exe".to_string(),
+                profile_name: None,
+            }
+        );
+        assert!((r_entry.target.sw_brightness - 0.30).abs() < 1e-6);
+        let (_, r_mid) = sm.resolve_monitor("MON_1", &cfg, t0 + Duration::milliseconds(1000), 0);
+        assert!((r_mid.target.sw_brightness - 0.30).abs() < 1e-6);
+        let (_, r_released) =
+            sm.resolve_monitor("MON_1", &cfg, t0 + Duration::milliseconds(1500), 0);
+        assert!((r_released.target.sw_brightness - 1.0).abs() < 1e-6);
+
+        // Leaving the pause foreground clears the entry; returning re-dips.
+        sm.foreground = ForegroundContext::default();
+        let t1 = t0 + Duration::seconds(2);
+        let (_, r_cleared) = sm.resolve_monitor("MON_1", &cfg, t1, 0);
+        assert_eq!(r_cleared.source, OverrideSource::Scheduled);
+        sm.foreground = ForegroundContext {
+            process_name: Some("Photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r_reentry) = sm.resolve_monitor("MON_1", &cfg, t1, 0);
+        assert!((r_reentry.target.sw_brightness - 0.30).abs() < 1e-6);
+
+        // Fullscreen pause entry dips the same way.
+        let mut sm_fs = StateMachine::new();
+        sm_fs.foreground = ForegroundContext {
+            process_name: Some("game.exe".to_string()),
+            is_fullscreen: true,
+        };
+        let (_, r_fs) = sm_fs.resolve_monitor("MON_1", &cfg, t0, 0);
+        assert_eq!(
+            r_fs.source,
+            OverrideSource::FullscreenPause {
+                process_name: "game.exe".to_string(),
+            }
+        );
+        assert!((r_fs.target.sw_brightness - 0.30).abs() < 1e-6);
+        let (_, r_fs_released) =
+            sm_fs.resolve_monitor("MON_1", &cfg, t0 + Duration::milliseconds(1500), 0);
+        assert!((r_fs_released.target.sw_brightness - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dim_on_pause_release_at_tracks_the_entry_window() {
+        let mut cfg = test_config();
+        cfg.general.dim_on_pause = true;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        assert_eq!(sm.dim_on_pause_release_at(&cfg, t0), None);
+
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, t0, 0);
+        sm.set_pause(PauseMode::Indefinite, t0, &eval);
+        let release = t0 + Duration::milliseconds(1500);
+        assert_eq!(sm.dim_on_pause_release_at(&cfg, t0), Some(release));
+        assert_eq!(
+            sm.dim_on_pause_release_at(&cfg, t0 + Duration::milliseconds(1499)),
+            Some(release)
+        );
+        assert_eq!(
+            sm.dim_on_pause_release_at(&cfg, release),
+            None,
+            "window closed at the release instant"
+        );
+
+        cfg.general.dim_on_pause = false;
+        assert_eq!(sm.dim_on_pause_release_at(&cfg, t0), None);
     }
 
     #[test]
