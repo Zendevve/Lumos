@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lumos_core::color::{MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, kelvin_to_rgb};
+use lumos_core::color::{
+    MAX_KELVIN, MIN_KELVIN, build_gamma_ramp, grayscale_rgb_multiplier, kelvin_to_rgb,
+};
 use lumos_core::color_backend::{
     ColorBackendFacts, DdcCapabilities, RgbGainCapabilities, RgbGainPercent, select_color_backend,
     skipped_color_backend,
@@ -1117,8 +1119,22 @@ impl Coordinator {
             // status/tray still report the underlying tier, badge aside.
             if let Some(preview_at) = self.schedule_preview_at {
                 let preview_eval = evaluate_schedule(&self.config.schedule, preview_at, utc_offset);
-                let preview_target =
+                let backend_override = self
+                    .config
+                    .monitors
+                    .get(&self.monitors[idx].info.id.0)
+                    .map_or(BackendOverride::Auto, |c| c.backend_override);
+                let preview_gdi =
+                    select_backend(&self.monitors[idx].info, backend_override, false, false)
+                        == ColorBackendKind::Gdi;
+                let mut preview_target =
                     preview_target_from_eval(&preview_eval, resolved.target.rgb_gain);
+                // Grayscale (#73) applies to the preview picture on the
+                // GDI route exactly like the live target.
+                if preview_gdi && self.config.general.grayscale_enabled {
+                    preview_target.rgb_multiplier =
+                        grayscale_rgb_multiplier(preview_target.rgb_multiplier);
+                }
                 let preview_changed = !self.monitors[idx]
                     .transition
                     .target()
@@ -1131,15 +1147,7 @@ impl Coordinator {
                 self.monitors[idx].pending_mhc2 = None;
                 self.monitors[idx].pending_rgb_gain = None;
                 self.monitors[idx].pending_contrast = None;
-                let backend_override = self
-                    .config
-                    .monitors
-                    .get(&self.monitors[idx].info.id.0)
-                    .map_or(BackendOverride::Auto, |c| c.backend_override);
-                if select_backend(&self.monitors[idx].info, backend_override, false, false)
-                    == ColorBackendKind::Gdi
-                    && (preview_changed || force_reapply_color)
-                {
+                if preview_gdi && (preview_changed || force_reapply_color) {
                     let cur = self.monitors[idx].transition.current();
                     self.hw_runner.queue_color(
                         self.monitors[idx].info.clone(),
@@ -1195,11 +1203,27 @@ impl Coordinator {
             }
 
             if use_gdi {
-                if target_changed {
+                // Grayscale (#73): desaturate the transition target BEFORE
+                // `set_target` so animation frames (:660 tick reads
+                // `transition.current()`) and the watchdog expected ramp
+                // inherit the grey picture. `resolved.target` keeps the
+                // colour picture for the HW/RGB-gain/MHC2 paths below, and
+                // toggling off restores it exactly. Change detection runs
+                // against the effective (possibly grey) target so a toggle
+                // flip alone registers as a change.
+                let effective_target = if self.config.general.grayscale_enabled {
+                    let mut target = resolved.target;
+                    target.rgb_multiplier = grayscale_rgb_multiplier(target.rgb_multiplier);
+                    target
+                } else {
+                    resolved.target
+                };
+                let effective_changed = !prev_target.approx_eq(&effective_target, 0.0005);
+                if effective_changed {
                     let dur = chrono::Duration::milliseconds(resolved.transition_ms as i64);
                     self.monitors[idx]
                         .transition
-                        .set_target(resolved.target, dur);
+                        .set_target(effective_target, dur);
                     if self.monitors[idx].transition.is_animating() {
                         any_started_anim = true;
                     } else {
@@ -2528,6 +2552,20 @@ impl Coordinator {
                     }
                 }
             }
+            HotkeyAction::ToggleGrayscale => {
+                self.clear_schedule_preview();
+                // Persisted runtime toggle (#73): flip through the same
+                // validated save path as UpdateConfig; the reconcile below
+                // applies (or restores) the grey picture on GDI monitors.
+                let mut new_cfg = self.config.clone();
+                new_cfg.general.grayscale_enabled = !self.config.general.grayscale_enabled;
+                match new_cfg.save_atomic(&self.options.config_path) {
+                    Ok(()) => self.config = new_cfg,
+                    Err(err) => {
+                        warn!(error = %err, "Failed persisting grayscale toggle; keeping prior state")
+                    }
+                }
+            }
             HotkeyAction::TogglePause => {
                 self.clear_schedule_preview();
                 let next_mode = if self.state_machine.pause.is_some() {
@@ -2690,6 +2728,7 @@ impl Coordinator {
                 osd_before,
                 after,
                 self.state_machine.pause.is_some(),
+                self.config.general.grayscale_enabled,
             );
             if let Some(outcome) = outcome
                 && let Some(host) = &self.win32_host
@@ -3707,6 +3746,7 @@ impl Coordinator {
             hotkey_errors: self.hotkey_errors.clone(),
             has_manual_offset: self.state_machine.has_manual_offset(),
             schedule_preview_active: self.schedule_preview_at.is_some(),
+            grayscale_enabled: self.config.general.grayscale_enabled,
             monitors,
         }
     }
@@ -3794,6 +3834,7 @@ fn hotkey_osd_outcome(
     before: (u32, u8),
     after: (u32, u8),
     paused_after: bool,
+    grayscale_after: bool,
 ) -> Option<HotkeyOsdOutcome> {
     match action {
         HotkeyAction::TogglePause => Some(if paused_after {
@@ -3819,6 +3860,9 @@ fn hotkey_osd_outcome(
         }
         HotkeyAction::ToggleWindow => None,
         HotkeyAction::TurnOffDisplays => None,
+        HotkeyAction::ToggleGrayscale => Some(HotkeyOsdOutcome::Grayscale {
+            enabled: grayscale_after,
+        }),
     }
 }
 
@@ -6774,6 +6818,129 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn grayscale_desaturates_gdi_only_and_hotkey_toggle_restores_exact_colour() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.schedule.day_kelvin = 3400;
+        cfg.schedule.night_kelvin = 3400;
+        cfg.schedule.day_brightness = 100;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mut sdr = test_mon(false, true);
+        sdr.id = MonitorId("SDR_1".to_string());
+        let mut hdr = test_mon(true, true);
+        hdr.id = MonitorId("HDR_1".to_string());
+        hdr.is_primary = false;
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            sdr.clone(),
+            hdr.clone(),
+        ]));
+        let (win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        async fn wait_for_ramp(
+            backend: &MockDisplayBackend,
+            mon: &MonitorInfo,
+            expected: &GammaRamp,
+        ) {
+            for _ in 0..40 {
+                if backend.read_gamma_ramp(mon).unwrap() == *expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(backend.read_gamma_ramp(mon).unwrap(), *expected);
+        }
+
+        let colour_ramp = build_gamma_ramp(kelvin_to_rgb(3400.0), 1.0, false).ramp;
+        wait_for_ramp(&backend, &sdr, &colour_ramp).await;
+        // The HDR monitor never takes a GDI ramp (mock readback stays
+        // Unsupported) and its status target stays on the colour route.
+        assert!(matches!(
+            backend.read_gamma_ramp(&hdr),
+            Err(lumos_display::DisplayError::Unsupported(_))
+        ));
+        let hdr_status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        let hdr_mon = hdr_status
+            .monitors
+            .iter()
+            .find(|m| m.id == "HDR_1")
+            .expect("hdr monitor in status");
+        assert_ne!(hdr_mon.active_backend, ColorBackendKind::Gdi);
+        assert_eq!(hdr_mon.current_kelvin, 3400);
+        let gain_before = backend.set_rgb_gain_call_count();
+        let hw_before = backend.set_hardware_call_count();
+
+        // Enable via config patch: SDR ramp goes equal-channel grey, the
+        // HDR monitor's picture is unchanged, no HW/RGB-gain writes fire.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({ "general": { "grayscale_enabled": true } }),
+            }),
+        )
+        .await
+        .unwrap();
+        let grey_ramp =
+            build_gamma_ramp(grayscale_rgb_multiplier(kelvin_to_rgb(3400.0)), 1.0, false).ramp;
+        assert_eq!(grey_ramp.red, grey_ramp.green);
+        assert_eq!(grey_ramp.green, grey_ramp.blue);
+        wait_for_ramp(&backend, &sdr, &grey_ramp).await;
+        assert!(matches!(
+            backend.read_gamma_ramp(&hdr),
+            Err(lumos_display::DisplayError::Unsupported(_))
+        ));
+        let hdr_status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        let hdr_mon = hdr_status
+            .monitors
+            .iter()
+            .find(|m| m.id == "HDR_1")
+            .expect("hdr monitor in status");
+        assert_ne!(hdr_mon.active_backend, ColorBackendKind::Gdi);
+        assert_eq!(hdr_mon.current_kelvin, 3400);
+        assert_eq!(backend.set_rgb_gain_call_count(), gain_before);
+        assert_eq!(backend.set_hardware_call_count(), hw_before);
+
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(status.grayscale_enabled);
+
+        // Drift restore re-queues the grey picture (transition.current is
+        // desaturated pre-set_target, so watchdog/force paths agree).
+        backend.corrupt_gamma_ramp(&sdr.id, GammaRamp::neutral());
+        win32_tx.send(Win32Event::SessionUnlocked).unwrap();
+        wait_for_ramp(&backend, &sdr, &grey_ramp).await;
+
+        // Hotkey toggle off: exact prior colour ramp restored, toggle
+        // persisted to the config file.
+        win32_tx
+            .send(Win32Event::HotkeyAction(HotkeyAction::ToggleGrayscale))
+            .unwrap();
+        wait_for_ramp(&backend, &sdr, &colour_ramp).await;
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert!(!status.grayscale_enabled);
+        let persisted = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            persisted.contains("grayscale_enabled = false"),
+            "hotkey toggle must persist: {persisted}"
+        );
+        assert_eq!(backend.set_rgb_gain_call_count(), gain_before);
+        assert_eq!(backend.set_hardware_call_count(), hw_before);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn discrete_rpc_on_block_ddcci_monitor_performs_zero_writes() {
         let mut cfg = identity_test_config();
         cfg.monitors.insert(
@@ -7605,35 +7772,83 @@ mod tests {
     #[test]
     fn hotkey_osd_outcome_only_reports_visible_changes() {
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TempWarmer, (6500, 80), (6300, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TempWarmer,
+                (6500, 80),
+                (6300, 80),
+                false,
+                false
+            ),
             Some(HotkeyOsdOutcome::Temperature { kelvin: 6300 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TempWarmer, (1000, 80), (1000, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TempWarmer,
+                (1000, 80),
+                (1000, 80),
+                false,
+                false
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::BrightnessUp, (6500, 80), (6500, 85), false),
+            hotkey_osd_outcome(
+                HotkeyAction::BrightnessUp,
+                (6500, 80),
+                (6500, 85),
+                false,
+                false
+            ),
             Some(HotkeyOsdOutcome::Brightness { percent: 85 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::BrightnessDown, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::BrightnessDown,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (6500, 80), true),
+            hotkey_osd_outcome(
+                HotkeyAction::TogglePause,
+                (6500, 80),
+                (6500, 80),
+                true,
+                false
+            ),
             Some(HotkeyOsdOutcome::Paused)
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TogglePause, (6500, 80), (3400, 35), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TogglePause,
+                (6500, 80),
+                (3400, 35),
+                false,
+                false
+            ),
             Some(HotkeyOsdOutcome::Resumed { kelvin: 3400 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ResetOffset, (3400, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ResetOffset,
+                (3400, 80),
+                (6500, 80),
+                false,
+                false
+            ),
             Some(HotkeyOsdOutcome::ResetOffset)
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ResetOffset, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ResetOffset,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false
+            ),
             None
         );
         assert_eq!(
@@ -7641,21 +7856,60 @@ mod tests {
                 HotkeyAction::QuickProfileCycle,
                 (6500, 80),
                 (3200, 80),
+                false,
                 false
             ),
             Some(HotkeyOsdOutcome::Temperature { kelvin: 3200 })
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ActivateProfile, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ActivateProfile,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::ToggleWindow, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleWindow,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false
+            ),
             None
         );
         assert_eq!(
-            hotkey_osd_outcome(HotkeyAction::TurnOffDisplays, (6500, 80), (6500, 80), false),
+            hotkey_osd_outcome(
+                HotkeyAction::TurnOffDisplays,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false
+            ),
             None
+        );
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
+                true
+            ),
+            Some(HotkeyOsdOutcome::Grayscale { enabled: true })
+        );
+        assert_eq!(
+            hotkey_osd_outcome(
+                HotkeyAction::ToggleGrayscale,
+                (6500, 80),
+                (6500, 80),
+                false,
+                false
+            ),
+            Some(HotkeyOsdOutcome::Grayscale { enabled: false })
         );
     }
 

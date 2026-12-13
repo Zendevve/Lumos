@@ -639,6 +639,11 @@ pub struct DaemonStatus {
     /// (#59); the UI badges its curve header from this flag.
     #[serde(default)]
     pub schedule_preview_active: bool,
+    /// Live grayscale mode toggle (#73), mirrored from persisted
+    /// `general.grayscale_enabled` so hotkey/CLI flips broadcast via
+    /// `StateChanged` without a config round-trip.
+    #[serde(default)]
+    pub grayscale_enabled: bool,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -859,6 +864,7 @@ mod tests {
         let status: DaemonStatus = serde_json::from_value(v1_json).expect("decode v1 status");
         assert_eq!(status.timed_profile_name, None);
         assert_eq!(status.timed_profile_remaining_secs, None);
+        assert!(!status.grayscale_enabled);
     }
 
     #[test]
