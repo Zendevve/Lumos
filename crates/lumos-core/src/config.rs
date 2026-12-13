@@ -141,6 +141,12 @@ pub struct GeneralConfig {
     /// HDR/ACM monitors keep their colour target unchanged.
     #[serde(default)]
     pub grayscale_enabled: bool,
+    /// Dim-on-disable (#74): when on, entering Pause dips the software
+    /// brightness target to 30% for 1500 ms (injected-time state in core
+    /// resolution), then releases to the Pause neutral target through the
+    /// existing transition engine. Hardware brightness and RGB gain are
+    /// untouched. Default `false`.
+    pub dim_on_pause: bool,
     /// Power signal used by Turn Off Displays (tray item / hotkey): the
     /// software monitor-power broadcast, DDC/CI power (`0xE1`), or both.
     /// Default software-only; the DDC path is capability-gated per monitor.
@@ -241,6 +247,7 @@ impl Default for GeneralConfig {
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
             grayscale_enabled: false,
+            dim_on_pause: false,
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
         }
     }
@@ -294,6 +301,13 @@ pub struct ScheduleConfig {
     pub day_brightness: u8,
     pub night_brightness: u8,
     pub schedule_hardware_brightness: bool,
+    /// Warmth coupling (#74): when on, per-monitor resolution derives the
+    /// scheduled Kelvin from an effective night factor of
+    /// `max(schedule night factor, 1 - hw_target/100)`, so dimming the
+    /// backlight warms the colour. Default `false` (byte-identical
+    /// evaluation); no effect where hardware brightness is unmanaged or
+    /// during Bedtime.
+    pub couple_warmth_to_backlight: bool,
 }
 
 impl Default for ScheduleConfig {
@@ -316,6 +330,7 @@ impl Default for ScheduleConfig {
             day_brightness: 80,
             night_brightness: 35,
             schedule_hardware_brightness: true,
+            couple_warmth_to_backlight: false,
         }
     }
 }
@@ -1376,6 +1391,28 @@ brightness_down = "Ctrl+Alt+Left"
             legacy.general.turn_off_displays_signal,
             TurnOffDisplaysSignal::Software
         );
+    }
+
+    #[test]
+    fn coupling_and_dim_on_pause_default_off_for_default_and_legacy_toml() {
+        let default = LumosConfig::default();
+        assert!(!default.schedule.couple_warmth_to_backlight);
+        assert!(!default.general.dim_on_pause);
+
+        // Legacy TOML without the #74 fields parses (and validates) with
+        // both behaviours off.
+        let legacy = LumosConfig::from_toml_str("schema_version = 1\n")
+            .expect("legacy toml parses and validates");
+        assert!(!legacy.schedule.couple_warmth_to_backlight);
+        assert!(!legacy.general.dim_on_pause);
+    }
+
+    #[test]
+    fn coupling_and_dim_on_pause_parse_when_set_in_toml() {
+        let toml = "schema_version = 1\n[general]\ndim_on_pause = true\n[schedule]\ncouple_warmth_to_backlight = true\n";
+        let cfg = LumosConfig::from_toml_str(toml).expect("toml parses and validates");
+        assert!(cfg.schedule.couple_warmth_to_backlight);
+        assert!(cfg.general.dim_on_pause);
     }
 
     #[test]

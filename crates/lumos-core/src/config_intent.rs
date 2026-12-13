@@ -177,6 +177,16 @@ pub fn build_bedtime_patch(
     })
 }
 
+/// Builds a JSON Merge Patch updating `schedule.couple_warmth_to_backlight` (#74).
+#[must_use]
+pub fn build_couple_warmth_to_backlight_patch(enabled: bool) -> Value {
+    json!({
+        "schedule": {
+            "couple_warmth_to_backlight": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `schedule.schedule_hardware_brightness`.
 #[must_use]
 pub fn build_schedule_hardware_brightness_patch(enabled: bool) -> Value {
@@ -333,6 +343,16 @@ pub fn build_grayscale_patch(enabled: bool) -> Value {
     json!({
         "general": {
             "grayscale_enabled": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.dim_on_pause` (#74).
+#[must_use]
+pub fn build_dim_on_pause_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "dim_on_pause": enabled
         }
     })
 }
@@ -1086,6 +1106,26 @@ mod tests {
         assert_eq!(
             build_turn_off_displays_signal_patch(TurnOffDisplaysSignal::Software)["general"]["turn_off_displays_signal"],
             "software"
+        );
+    }
+
+    #[test]
+    fn coupling_and_dim_on_pause_patches_set_schedule_and_general_fields() {
+        assert_eq!(
+            build_couple_warmth_to_backlight_patch(true),
+            json!({ "schedule": { "couple_warmth_to_backlight": true } })
+        );
+        assert_eq!(
+            build_couple_warmth_to_backlight_patch(false),
+            json!({ "schedule": { "couple_warmth_to_backlight": false } })
+        );
+        assert_eq!(
+            build_dim_on_pause_patch(true),
+            json!({ "general": { "dim_on_pause": true } })
+        );
+        assert_eq!(
+            build_dim_on_pause_patch(false),
+            json!({ "general": { "dim_on_pause": false } })
         );
     }
 
