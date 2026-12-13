@@ -36,10 +36,11 @@ pub enum HotkeySlot {
     QuickProfileCycle,
     ActivateProfile,
     TurnOffDisplays,
+    ToggleGrayscale,
 }
 
 impl HotkeySlot {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
@@ -50,6 +51,7 @@ impl HotkeySlot {
         Self::QuickProfileCycle,
         Self::ActivateProfile,
         Self::TurnOffDisplays,
+        Self::ToggleGrayscale,
     ];
 
     #[must_use]
@@ -65,6 +67,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => "quick_profile_cycle",
             Self::ActivateProfile => "activate_profile",
             Self::TurnOffDisplays => "turn_off_displays",
+            Self::ToggleGrayscale => "toggle_grayscale",
         }
     }
 
@@ -81,6 +84,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => "Quick Profile Cycle",
             Self::ActivateProfile => "Activate Profile",
             Self::TurnOffDisplays => "Turn Off Displays",
+            Self::ToggleGrayscale => "Toggle Grayscale",
         }
     }
 
@@ -99,6 +103,9 @@ impl HotkeySlot {
             Self::QuickProfileCycle => "Step to the next Preset Profile (built-ins, then customs)",
             Self::ActivateProfile => "Activate the profile selected below in one keypress",
             Self::TurnOffDisplays => "Power every display off momentarily (any input wakes them)",
+            Self::ToggleGrayscale => {
+                "Toggle Grayscale reading mode (SDR/GDI displays only; HDR/ACM keep colour)"
+            }
         }
     }
 
@@ -115,6 +122,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
             Self::ActivateProfile => cfg.activate_profile.as_str(),
             Self::TurnOffDisplays => cfg.turn_off_displays.as_str(),
+            Self::ToggleGrayscale => cfg.toggle_grayscale.as_str(),
         }
     }
 
@@ -130,6 +138,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => cfg.quick_profile_cycle = value,
             Self::ActivateProfile => cfg.activate_profile = value,
             Self::TurnOffDisplays => cfg.turn_off_displays = value,
+            Self::ToggleGrayscale => cfg.toggle_grayscale = value,
         }
     }
 
@@ -535,6 +544,7 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_reset_dashboard_position: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_toggle_hotkey_osd: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_fullscreen: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_toggle_dim_on_pause: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_restore_gamma: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_set_watchdog_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
     pub on_toggle_ddcci_enabled: fn(&mut V, bool, &mut Window, &mut Context<V>),
@@ -578,6 +588,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let dashboard_position_saved = props.dashboard_position_saved;
     let show_hotkey_osd = config.is_some_and(|c| c.general.show_hotkey_osd);
     let pause_fullscreen = config.is_some_and(|c| c.automation.pause_on_fullscreen);
+    let dim_on_pause = config.is_some_and(|c| c.general.dim_on_pause);
     let restore_gamma = config.is_some_and(|c| c.general.restore_gamma_on_exit);
     let watchdog_secs = config.map_or(5, |c| c.general.gamma_watchdog_interval_secs);
     let ddcci_enabled = config.is_some_and(|c| c.ddcci.enabled);
@@ -871,6 +882,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let on_reset_dashboard_position = cb.on_reset_dashboard_position;
     let on_toggle_hotkey_osd = cb.on_toggle_hotkey_osd;
     let on_toggle_fullscreen = cb.on_toggle_fullscreen;
+    let on_toggle_dim_on_pause = cb.on_toggle_dim_on_pause;
     let on_toggle_restore_gamma = cb.on_toggle_restore_gamma;
     let on_set_watchdog_interval = cb.on_set_watchdog_interval;
     let on_toggle_ddcci_enabled = cb.on_toggle_ddcci_enabled;
@@ -1426,6 +1438,44 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                         ),
                 )
                 .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Dim on Pause (#74)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Dim on Pause"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Dip software brightness to 30% for 1.5s when Pause engages, then release to neutral"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("dash-sys-dim-on-pause")
+                                .checked(dim_on_pause)
+                                .disabled(config.is_none())
+                                .with_size(Size::Small)
+                                .color(theme::accent_cool())
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle_dim_on_pause(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
                 // Restore Gamma on Exit
                 .child(
                     div()
@@ -1963,7 +2013,7 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_slots_build_patches_and_update_config_cleanly() {
+    fn all_eleven_slots_build_patches_and_update_config_cleanly() {
         let mut cfg = HotkeysConfig::default();
         let expected_keys = [
             "toggle_pause",
@@ -1976,8 +2026,9 @@ mod tests {
             "quick_profile_cycle",
             "activate_profile",
             "turn_off_displays",
+            "toggle_grayscale",
         ];
-        assert_eq!(HotkeySlot::ALL.len(), 10);
+        assert_eq!(HotkeySlot::ALL.len(), 11);
 
         for (slot, key) in HotkeySlot::ALL.into_iter().zip(expected_keys) {
             assert_eq!(slot.config_key(), key);
@@ -2127,6 +2178,7 @@ mod tests {
             hotkey_errors: errors,
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors: Vec::new(),
         };
 

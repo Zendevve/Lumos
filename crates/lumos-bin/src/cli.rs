@@ -64,6 +64,13 @@ pub(crate) enum CliAction {
         #[arg(long)]
         json: bool,
     },
+    /// Set Grayscale mode on/off (omit state to toggle; SDR/GDI displays only).
+    Grayscale {
+        #[arg(value_enum)]
+        state: Option<GrayscaleArg>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Override color temperature and/or brightness on all synced monitors or a specific monitor.
     Set {
         #[arg(long)]
@@ -333,6 +340,16 @@ pub(crate) enum ContrastAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum GrayscaleArg {
+    #[value(name = "on", alias = "true")]
+    On,
+    #[value(name = "off", alias = "false")]
+    Off,
+    #[value(name = "toggle")]
+    Toggle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum HotkeyActionArg {
     #[value(name = "toggle_pause", alias = "toggle-pause")]
     TogglePause,
@@ -354,6 +371,8 @@ pub(crate) enum HotkeyActionArg {
     ActivateProfile,
     #[value(name = "turn_off_displays", alias = "turn-off-displays")]
     TurnOffDisplays,
+    #[value(name = "toggle_grayscale", alias = "toggle-grayscale")]
+    ToggleGrayscale,
 }
 
 impl From<HotkeyActionArg> for HotkeyAction {
@@ -369,13 +388,14 @@ impl From<HotkeyActionArg> for HotkeyAction {
             HotkeyActionArg::QuickProfileCycle => Self::QuickProfileCycle,
             HotkeyActionArg::ActivateProfile => Self::ActivateProfile,
             HotkeyActionArg::TurnOffDisplays => Self::TurnOffDisplays,
+            HotkeyActionArg::ToggleGrayscale => Self::ToggleGrayscale,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HotkeyActionSub {
-    /// List all 10 Hotkey Binding slots and any active OS conflict/parse errors.
+    /// List all 11 Hotkey Binding slots and any active OS conflict/parse errors.
     List {
         #[arg(long)]
         json: bool,
@@ -499,6 +519,43 @@ fn handle_cli_vcp(monitor: String, code_raw: String, value: Option<u8>, json: bo
     ExitCode::SUCCESS
 }
 
+/// `grayscale [on|off|toggle]`: flips the persisted runtime toggle (#73)
+/// via the same validated config-patch path as the Flyout/hotkey.
+fn handle_cli_grayscale(state: Option<GrayscaleArg>, json: bool) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(session) => session,
+        Err(code) => return code,
+    };
+    let enabled = match state {
+        Some(GrayscaleArg::On) => true,
+        Some(GrayscaleArg::Off) => false,
+        Some(GrayscaleArg::Toggle) | None => match fetch_status(&mut session, &pipe_name, json) {
+            Ok(status) => !status.grayscale_enabled,
+            Err(code) => return code,
+        },
+    };
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        LumosCommand::UpdateConfig(UpdateConfigParams {
+            patch: lumos_core::config_intent::build_grayscale_patch(enabled),
+        }),
+        json,
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    println!(
+        "Grayscale {} (SDR/GDI displays only; HDR/ACM unchanged).",
+        if enabled { "on" } else { "off" }
+    );
+    ExitCode::SUCCESS
+}
+
 fn profile_command(name: &str, minutes: Option<u32>) -> LumosCommand {
     match minutes {
         Some(m) => LumosCommand::SetTimedProfile(SetTimedProfileParams {
@@ -540,6 +597,7 @@ pub(crate) fn handle_cli(action: CliAction) -> ExitCode {
             run_status_cmd(LumosCommand::SetPause(SetPauseParams { mode }), json, false)
         }
         CliAction::Auto { json } => run_status_cmd(LumosCommand::ReturnToAuto, json, false),
+        CliAction::Grayscale { state, json } => handle_cli_grayscale(state, json),
         CliAction::Set {
             monitor,
             kelvin,
@@ -2665,13 +2723,14 @@ fn print_human_status(status: &DaemonStatus) {
         },
     );
     println!(
-        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={} | hdr_profiles={}{}",
+        "Lumos v{} | source={} | phase={:?} | next={} | extended_gamma={} | hdr_profiles={} | grayscale={}{}",
         status.version,
         status.active_source.label(),
         status.solar_phase,
         next_str,
         status.extended_gamma_unlocked,
         status.hdr_profiles_installed,
+        status.grayscale_enabled,
         pause_str,
     );
     if !status.hotkey_errors.is_empty() {
@@ -3060,6 +3119,7 @@ mod tests {
             hotkey_errors: Default::default(),
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors: vec![mon],
         };
         let mut cfg = plan_test_config(CustomTintConfig {
