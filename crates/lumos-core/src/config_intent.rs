@@ -370,6 +370,16 @@ pub fn build_dashboard_bounds_patch(bounds: Option<crate::config::DashboardWindo
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.tray_wheel_invert`.
+#[must_use]
+pub fn build_tray_wheel_invert_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "tray_wheel_invert": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.grayscale_enabled` (#73).
 #[must_use]
 pub fn build_grayscale_patch(enabled: bool) -> Value {
@@ -1169,6 +1179,18 @@ mod tests {
         assert_eq!(
             build_dashboard_bounds_patch(None)["general"]["dashboard_bounds"],
             Value::Null
+        );
+    }
+
+    #[test]
+    fn tray_wheel_invert_patch_sets_general_field() {
+        assert_eq!(
+            build_tray_wheel_invert_patch(true)["general"]["tray_wheel_invert"],
+            true
+        );
+        assert_eq!(
+            build_tray_wheel_invert_patch(false)["general"]["tray_wheel_invert"],
+            false
         );
     }
 

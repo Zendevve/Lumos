@@ -299,6 +299,37 @@ fn input_space_percent(config: Option<&LumosConfig>, monitor_id: &str, output: u
         .map_or(output, |c| c.hw_output_mapping().inverse_percent(output))
 }
 
+/// Whole wheel notches for a line-based scroll delta (#79): vertical
+/// (`delta_y`) wins, horizontal (`delta_x`) is the fallback for tilt
+/// wheels, and fractional deltas round to the nearest notch. Non-finite
+/// components never step.
+#[must_use]
+pub fn wheel_notches(delta_y: f32, delta_x: f32) -> i32 {
+    let primary = if delta_y != 0.0 { delta_y } else { delta_x };
+    if !primary.is_finite() {
+        return 0;
+    }
+    primary.round() as i32
+}
+
+/// Slider-value delta for `notches` wheel notches over a slider with the
+/// given step grid (#79). Stepped sliders move one `step` per notch — the
+/// same increment an arrow key produces, so a 0..=100 brightness slider
+/// (step 1) moves exactly 1% per notch. Continuous sliders (no positive
+/// finite step) move range/100 per notch, mirroring the upstream
+/// accessibility step.
+#[must_use]
+pub fn wheel_step_delta(notches: i32, step: f32, min: f32, max: f32) -> f32 {
+    let per_notch = if step > 0.0 && step.is_finite() {
+        step
+    } else if max > min && (max - min).is_finite() {
+        (max - min) / 100.0
+    } else {
+        return 0.0;
+    };
+    notches.clamp(-100, 100) as f32 * per_notch
+}
+
 fn sw_fraction_to_percent(frac: f32) -> u8 {
     if !frac.is_finite() {
         return 100;
@@ -1859,6 +1890,86 @@ mod tests {
         );
         assert_eq!(mapped.method, BrightnessMethod::DdcCi);
         assert_eq!(mapped.value, 100);
+    }
+
+    #[test]
+    fn wheel_notches_prefers_vertical_then_horizontal_lines() {
+        // One wheel notch arrives as ±1.0 lines on the dominant axis.
+        assert_eq!(wheel_notches(1.0, 0.0), 1);
+        assert_eq!(wheel_notches(-1.0, 0.0), -1);
+        assert_eq!(wheel_notches(3.0, 0.0), 3);
+        // Horizontal wheels (tilt wheel / shift-wheel) step when there is
+        // no vertical component.
+        assert_eq!(wheel_notches(0.0, 1.0), 1);
+        assert_eq!(wheel_notches(0.0, -2.0), -2);
+        // Vertical wins when both axes report.
+        assert_eq!(wheel_notches(-1.0, 1.0), -1);
+        assert_eq!(wheel_notches(0.0, 0.0), 0);
+        // Fractional high-resolution deltas round to the nearest notch;
+        // non-finite input never steps.
+        assert_eq!(wheel_notches(0.6, 0.0), 1);
+        assert_eq!(wheel_notches(0.4, 0.0), 0);
+        assert_eq!(wheel_notches(f32::NAN, 0.0), 0);
+        assert_eq!(wheel_notches(0.0, f32::INFINITY), 0);
+    }
+
+    #[test]
+    fn wheel_step_delta_matches_arrow_step_and_percent_grids() {
+        // Brightness sliders step 1 over 0..=100: one notch = 1%.
+        assert_eq!(wheel_step_delta(1, 1.0, 0.0, 100.0), 1.0);
+        assert_eq!(wheel_step_delta(-3, 1.0, 0.0, 100.0), -3.0);
+        // Kelvin sliders step 50: one notch equals one arrow-key step.
+        assert_eq!(wheel_step_delta(1, 50.0, 1000.0, 10000.0), 50.0);
+        assert_eq!(wheel_step_delta(-1, 50.0, 1000.0, 10000.0), -50.0);
+        // A continuous slider (no positive step) moves range/100 per notch,
+        // mirroring the upstream accessibility step.
+        assert_eq!(wheel_step_delta(2, 0.0, 0.0, 1.0), 0.02);
+        assert_eq!(wheel_step_delta(0, 50.0, 1000.0, 10000.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_over_mapped_hw_slider_steps_the_displayed_input_value() {
+        use lumos_core::mapping::CurvePoint;
+
+        // Range-mapped monitor: backend 80 displays as input 100 (#68);
+        // one wheel notch down must land on input 99, the value the
+        // existing slider draft machinery would then send (daemon maps
+        // 99 back to backend 79).
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut mon = sample_monitor("m1", true, true, false, false);
+        mon.hardware_brightness = Some(80);
+        let status = sample_status(vec![mon], now);
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "m1".to_owned(),
+            MonitorConfig {
+                hardware_brightness_range_low: 20,
+                hardware_brightness_range_high: 80,
+                ..MonitorConfig::default()
+            },
+        );
+        let displayed = resolve_brightness_for_target(
+            &status,
+            Some(&cfg),
+            &TargetSelection::Monitor("m1".to_owned()),
+        );
+        assert_eq!(displayed.value, 100);
+        let mapping = cfg.monitors["m1"].hw_output_mapping();
+        assert_eq!(mapping.input_after_step(80, -1, 0), 99);
+        assert_eq!(mapping.input_after_step(80, 1, 0), 100);
+
+        // Curve-mapped monitor: backend 80 is input 50 under this curve;
+        // wheeling up one notch lands on input 51.
+        cfg.monitors
+            .get_mut("m1")
+            .unwrap()
+            .hardware_brightness_curve = vec![
+            CurvePoint::new(0, 0),
+            CurvePoint::new(50, 80),
+            CurvePoint::new(100, 100),
+        ];
+        let mapping = cfg.monitors["m1"].hw_output_mapping();
+        assert_eq!(mapping.input_after_step(80, 1, 0), 51);
     }
 
     #[test]

@@ -181,6 +181,9 @@ pub struct GeneralConfig {
     pub extended_gamma_acknowledged: bool,
     /// Show the transient OSD Toast after hotkey-driven state changes.
     pub show_hotkey_osd: bool,
+    /// Invert the tray-icon mouse-wheel brightness direction (#79).
+    /// Default `false`: wheel forward (away) brightens.
+    pub tray_wheel_invert: bool,
     /// Grayscale reading mode (#73): desaturates the GDI/SDR picture to a
     /// luminance-weighted grey. Persisted runtime toggle (default off);
     /// HDR/ACM monitors keep their colour target unchanged.
@@ -314,6 +317,7 @@ impl Default for GeneralConfig {
             gamma_watchdog_interval_secs: 5,
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
+            tray_wheel_invert: false,
             grayscale_enabled: false,
             dim_on_pause: false,
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
