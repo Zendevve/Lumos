@@ -457,6 +457,7 @@ impl Coordinator {
             let any_animating = self.monitors.iter().any(|m| m.transition.is_animating());
             let next_hw_deadline = self.next_hw_debounce_deadline();
             let next_mhc2_deadline = self.next_mhc2_deadline();
+            let next_dim_pause_deadline = self.next_dim_pause_deadline();
             let watchdog_enabled = self.config.general.gamma_watchdog_interval_secs > 0;
 
             tokio::select! {
@@ -468,6 +469,9 @@ impl Coordinator {
                 }
                 _ = sleep_until_opt(next_mhc2_deadline), if next_mhc2_deadline.is_some() => {
                     self.flush_mature_mhc2_updates();
+                }
+                _ = sleep_until_opt(next_dim_pause_deadline), if next_dim_pause_deadline.is_some() => {
+                    self.reconcile_monitors(false, false);
                 }
                 _ = schedule_interval.tick() => {
                     self.reconcile_monitors(false, false);
@@ -611,6 +615,20 @@ impl Coordinator {
             .chain(generic)
             .chain(contrast)
             .min()
+    }
+
+    /// Dim-on-pause release wakeup (#74): the wall-clock release instant
+    /// from core resolution converted to a Tokio deadline, so the dip
+    /// releases through a reconcile instead of waiting for the next
+    /// 10 s schedule tick (the animation ticker stops once the dip
+    /// transition completes).
+    fn next_dim_pause_deadline(&self) -> Option<Instant> {
+        let now = utc_now();
+        let release = self
+            .state_machine
+            .dim_on_pause_release_at(&self.config, now)?;
+        let remaining = release.signed_duration_since(now).to_std().ok()?;
+        Some(Instant::now() + remaining)
     }
 
     fn next_mhc2_deadline(&self) -> Option<Instant> {
