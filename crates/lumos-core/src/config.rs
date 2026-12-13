@@ -553,6 +553,14 @@ pub struct MonitorConfig {
     /// Skip automatic targets (schedule/preset profile/App Rule/startup);
     /// explicit manual sets still apply.
     pub skip_auto_apply: bool,
+    /// Exclude hold (#76): freeze this Monitor at a runtime snapshot of
+    /// its then-resolved target, immune to schedule/Master/App Rules/
+    /// profiles/timed activation and even global Pause. Stronger than
+    /// `skip_auto_apply`; only an explicit per-monitor manual set updates
+    /// the snapshot. The snapshot itself is runtime-only state (never
+    /// persisted); after a restart with this set, the first resolved
+    /// target becomes the snapshot.
+    pub excluded: bool,
     /// Block DDC/CI for this Monitor: no hardware brightness or RGB gain
     /// writes; brightness falls back to the software path.
     pub block_ddcci: bool,
@@ -644,6 +652,7 @@ impl Default for MonitorConfig {
             display_name: String::new(),
             hidden: false,
             skip_auto_apply: false,
+            excluded: false,
             block_ddcci: false,
             generic_vcp_features: Vec::new(),
             brightness_vcp: None,
@@ -1615,6 +1624,7 @@ friendly_name = "Desk"
         assert_eq!(mon.display_name, "");
         assert!(!mon.hidden);
         assert!(!mon.skip_auto_apply);
+        assert!(!mon.excluded);
         assert!(!mon.block_ddcci);
     }
 

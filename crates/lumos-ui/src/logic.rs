@@ -935,6 +935,10 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
         return ("Manual Override".to_owned(), StatusTone::Override);
     }
 
+    if status.active_source == OverrideSource::Excluded {
+        return ("Excluded • Frozen".to_owned(), StatusTone::Override);
+    }
+
     match status.solar_phase {
         SolarPhase::Day | SolarPhase::PolarDay => {
             ("Active • Daylight".to_owned(), StatusTone::ActiveCool)

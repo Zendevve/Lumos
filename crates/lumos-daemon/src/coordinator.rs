@@ -661,6 +661,7 @@ impl Coordinator {
                 || is_neutral_pause_or_exit(&mon.resolved.source)
                 || mon.resolved.source == OverrideSource::MonitorDisabled
                 || mon.resolved.source == OverrideSource::SkipAutoApply
+                || mon.resolved.source == OverrideSource::Excluded
             {
                 continue;
             }
@@ -700,6 +701,7 @@ impl Coordinator {
             if select_backend(&mon.info, backend_override, false, false) == ColorBackendKind::Gdi
                 && mon.resolved.source != OverrideSource::MonitorDisabled
                 && mon.resolved.source != OverrideSource::SkipAutoApply
+                && mon.resolved.source != OverrideSource::Excluded
             {
                 let cur = mon.transition.current();
                 self.hw_runner.queue_color(
@@ -1103,6 +1105,26 @@ impl Coordinator {
                         });
                     }
                 }
+                continue;
+            }
+
+            // Exclude hold (#76): stronger than skip-auto-apply — the core
+            // resolved target is the frozen snapshot, and no automatic path
+            // (schedule/profile/App Rule/Pause/startup force-reapply/
+            // preview) may write this Monitor. Freeze the transition at
+            // the snapshot and drop all pending automatic work. An
+            // explicit per-monitor manual set resolves as
+            // MonitorIndependent in the core (updating the snapshot) and
+            // never reaches this branch, so it still writes through the
+            // guarded interactive path below.
+            if resolved.source == OverrideSource::Excluded {
+                self.monitors[idx]
+                    .transition
+                    .set_target(resolved.target, chrono::Duration::zero());
+                self.monitors[idx].pending_hw_commit = None;
+                self.monitors[idx].pending_mhc2 = None;
+                self.monitors[idx].pending_rgb_gain = None;
+                self.monitors[idx].pending_contrast = None;
                 continue;
             }
 
@@ -1592,6 +1614,7 @@ impl Coordinator {
             if mon.transition.is_animating()
                 || mon.resolved.source == OverrideSource::MonitorDisabled
                 || mon.resolved.source == OverrideSource::SkipAutoApply
+                || mon.resolved.source == OverrideSource::Excluded
             {
                 continue;
             }
@@ -1874,7 +1897,7 @@ impl Coordinator {
                         .config
                         .monitors
                         .get(&self.monitors[idx].info.id.0)
-                        .is_some_and(|c| c.skip_auto_apply)
+                        .is_some_and(|c| c.skip_auto_apply || c.excluded)
                     && self.monitors[idx].resolved.source != OverrideSource::MonitorDisabled
                     && let Some(target_contrast) = saved_contrast
                 {
@@ -3611,6 +3634,7 @@ impl Coordinator {
                 if select_backend(&m.info, backend_override, true, false) != ColorBackendKind::Mhc2
                     || m.resolved.source == OverrideSource::MonitorDisabled
                     || m.resolved.source == OverrideSource::SkipAutoApply
+                    || m.resolved.source == OverrideSource::Excluded
                     || is_neutral_pause_or_exit(&m.resolved.source)
                 {
                     return None;
@@ -7143,6 +7167,148 @@ mod tests {
         let cmd = backend.last_command(&mon.id).expect("manual color applied");
         assert!((cmd.software_brightness - 0.8).abs() < 1e-6);
         assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_excluded_monitor_gets_no_automatic_writes_but_manual_set_writes_once() {
+        let mut cfg = identity_test_config();
+        cfg.monitors.insert(
+            "TEST_MON_1".to_owned(),
+            MonitorConfig {
+                excluded: true,
+                ..MonitorConfig::default()
+            },
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (_win32_tx, rpc_tx, run_handle, tmp_dir) =
+            spawn_test_coordinator(cfg, backend.clone()).await;
+
+        // Boot with the flag set: the first resolved target becomes the
+        // snapshot, but no automatic write applies it.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].override_source, OverrideSource::Excluded);
+
+        // Profile activation, return-to-auto, and global Pause are all
+        // automatic w.r.t. the excluded monitor: zero writes.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "reading".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(backend.apply_color_call_count(), 0);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].override_source, OverrideSource::Excluded);
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Explicit per-monitor manual set updates the snapshot and writes
+        // hardware exactly once through the guarded interactive path.
+        let hw_before = backend.set_hardware_call_count();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: Some(4000),
+                sw_brightness: Some(0.8),
+                hw_brightness: Some(55),
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: Some(mon.id.0.clone()),
+                kelvin: None,
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: true,
+            }),
+        )
+        .await
+        .unwrap();
+        // MonitorIndependent transition runs 250 ms; wait for it to settle.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            backend.apply_color_call_count() > 0,
+            "manual set must apply color"
+        );
+        assert_eq!(
+            backend.set_hardware_call_count() - hw_before,
+            1,
+            "manual hardware set must write exactly once"
+        );
+        let cmd = backend.last_command(&mon.id).expect("manual color applied");
+        assert!((cmd.software_brightness - 0.8).abs() < 1e-6);
+        assert_eq!(backend.read_hardware_brightness(&mon).unwrap(), 55);
+
+        // After the manual set, automatic events again produce zero writes
+        // (the updated snapshot survives clearing the override).
+        let color_before = backend.apply_color_call_count();
+        let hw_before = backend.set_hardware_call_count();
+        call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::ApplyProfile(ApplyProfileParams {
+                name: "darkroom".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(backend.apply_color_call_count(), color_before);
+        assert_eq!(backend.set_hardware_call_count(), hw_before);
+        assert_eq!(backend.set_rgb_gain_call_count(), 0);
+        let status: DaemonStatus =
+            serde_json::from_value(call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap())
+                .unwrap();
+        assert_eq!(status.monitors[0].override_source, OverrideSource::Excluded);
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
