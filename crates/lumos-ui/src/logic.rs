@@ -515,6 +515,83 @@ pub fn resolve_color_temp_control(
     }
 }
 
+/// Explanation shown when Grayscale cannot apply to the selected
+/// display(s) (#73): the desaturation only exists on the GDI/SDR route.
+pub const GRAYSCALE_UNAVAILABLE_HINT: &str =
+    "Grayscale unavailable: SDR/GDI displays only (HDR/ACM keeps colour).";
+
+/// Flyout Grayscale toggle state (#73): live checked flag plus route-based
+/// availability for the current target selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrayscaleControlState {
+    pub checked: bool,
+    pub enabled: bool,
+    pub hint: Option<&'static str>,
+}
+
+/// Resolves the Flyout Grayscale toggle: `checked` mirrors the daemon's
+/// live `grayscale_enabled`; `enabled` requires at least one GDI-routed
+/// display in scope (the selected monitor, or any synced monitor for
+/// `All`), otherwise the explained unavailable hint is surfaced.
+#[must_use]
+pub fn resolve_grayscale_control(
+    status: &DaemonStatus,
+    config: Option<&LumosConfig>,
+    target: &TargetSelection,
+) -> GrayscaleControlState {
+    let checked = status.grayscale_enabled;
+    let unavailable = |hint| GrayscaleControlState {
+        checked,
+        enabled: false,
+        hint: Some(hint),
+    };
+    match target {
+        TargetSelection::Monitor(id) => match status.monitors.iter().find(|m| &m.id == id) {
+            Some(monitor)
+                if monitor_color_backend(status, config, monitor) == ColorBackendKind::Gdi =>
+            {
+                GrayscaleControlState {
+                    checked,
+                    enabled: true,
+                    hint: None,
+                }
+            }
+            Some(_) => unavailable(GRAYSCALE_UNAVAILABLE_HINT),
+            None => unavailable("Monitor disconnected."),
+        },
+        TargetSelection::All => {
+            let candidates: Vec<&MonitorStatus> = status
+                .monitors
+                .iter()
+                .filter(|m| monitor_syncs_with_master(config, &m.id))
+                .collect();
+            let pool: Vec<&MonitorStatus> = if candidates.is_empty() {
+                status.monitors.iter().collect()
+            } else {
+                candidates
+            };
+            if pool
+                .iter()
+                .any(|m| monitor_color_backend(status, config, m) == ColorBackendKind::Gdi)
+            {
+                GrayscaleControlState {
+                    checked,
+                    enabled: true,
+                    hint: None,
+                }
+            } else if pool.is_empty() {
+                GrayscaleControlState {
+                    checked,
+                    enabled: false,
+                    hint: None,
+                }
+            } else {
+                unavailable(GRAYSCALE_UNAVAILABLE_HINT)
+            }
+        }
+    }
+}
+
 /// Resolves the brightness channel (`DDC/CI`, `WMI`, or `Software`) and percentage (`0..=100`).
 #[must_use]
 pub fn resolve_brightness_for_target(
@@ -1508,8 +1585,43 @@ mod tests {
             hotkey_errors: Default::default(),
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors,
         }
+    }
+
+    #[test]
+    fn grayscale_control_gates_hdr_and_acm_with_explanation() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let sdr = sample_monitor("sdr", true, true, false, false);
+        let mut hdr = sample_monitor("hdr", false, true, false, true);
+        hdr.acm_active = false;
+        let mut acm = sample_monitor("acm", false, true, false, false);
+        acm.acm_active = true;
+        let mut status = sample_status(vec![sdr, hdr, acm], now);
+        status.grayscale_enabled = true;
+
+        let sdr_state =
+            resolve_grayscale_control(&status, None, &TargetSelection::Monitor("sdr".to_owned()));
+        assert!(sdr_state.checked && sdr_state.enabled && sdr_state.hint.is_none());
+
+        for id in ["hdr", "acm"] {
+            let state =
+                resolve_grayscale_control(&status, None, &TargetSelection::Monitor(id.to_owned()));
+            assert!(!state.enabled, "{id} must be unavailable");
+            assert_eq!(state.hint, Some(GRAYSCALE_UNAVAILABLE_HINT));
+            assert!(state.checked, "checked mirrors the live daemon flag");
+        }
+
+        // All: any GDI-routed display in scope keeps the toggle usable.
+        let all_state = resolve_grayscale_control(&status, None, &TargetSelection::All);
+        assert!(all_state.enabled && all_state.hint.is_none());
+
+        // All-HDR pool: unavailable with the explanation.
+        status.monitors.retain(|m| m.id == "hdr");
+        let hdr_only = resolve_grayscale_control(&status, None, &TargetSelection::All);
+        assert!(!hdr_only.enabled);
+        assert_eq!(hdr_only.hint, Some(GRAYSCALE_UNAVAILABLE_HINT));
     }
 
     #[test]

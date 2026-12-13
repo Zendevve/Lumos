@@ -49,16 +49,16 @@ use crate::app_state::{
 };
 use crate::ipc_client::{ConnectionState, IpcBridge, UiCommand};
 use crate::logic::{
-    BrightnessControlState, BrightnessMethod, HardwareDebounceTracker, MAX_KELVIN, MIN_KELVIN,
-    SliderSyncGuard, StatusTone, TargetSelection, active_preset_key, apply_optimistic_monitor_sync,
-    build_app_rules_patch, build_autostart_patch, build_brightness_override,
-    build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
-    build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
-    format_solar_phase_label, format_status_pill, is_status_paused, manual_offset_active,
-    monitor_display_name_for, normalize_hhmm, parse_coordinates, remove_app_rule,
-    resolve_brightness_for_target, resolve_color_temp_control,
-    resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
-    timed_profile_label, upsert_app_rule, visible_monitors,
+    BrightnessControlState, BrightnessMethod, GrayscaleControlState, HardwareDebounceTracker,
+    MAX_KELVIN, MIN_KELVIN, SliderSyncGuard, StatusTone, TargetSelection, active_preset_key,
+    apply_optimistic_monitor_sync, build_app_rules_patch, build_autostart_patch,
+    build_brightness_override, build_coordinates_patch, build_manual_times_patch,
+    build_monitor_sync_patch, build_pause_on_fullscreen_patch, build_schedule_mode_patch,
+    format_solar_countdown_at, format_solar_phase_label, format_status_pill, is_status_paused,
+    manual_offset_active, monitor_display_name_for, normalize_hhmm, parse_coordinates,
+    remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
+    resolve_grayscale_control, resolve_kelvin_for_target_with_config, resolve_override_dispatch,
+    should_show_hdr_setup_banner, timed_profile_label, upsert_app_rule, visible_monitors,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -829,6 +829,21 @@ impl LumosFlyoutView {
             PauseMode::Indefinite
         };
         self.send_ipc(UiCommand::SetPause(SetPauseParams { mode }), cx);
+        cx.notify();
+    }
+
+    fn on_toggle_grayscale(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.grayscale_enabled = checked;
+            }
+        });
+        self.send_ipc(
+            UiCommand::UpdateConfig(UpdateConfigParams {
+                patch: lumos_core::config_intent::build_grayscale_patch(checked),
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1664,6 +1679,14 @@ impl LumosFlyoutView {
 
         let brightness_method_label = self.brightness_control.method.label();
         let brightness_enabled = online && self.brightness_control.enabled;
+        let grayscale_ctrl = status.map_or_else(
+            || GrayscaleControlState {
+                checked: false,
+                enabled: false,
+                hint: None,
+            },
+            |s| resolve_grayscale_control(s, config, &self.target),
+        );
 
         div()
             .flex()
@@ -1845,6 +1868,47 @@ impl LumosFlyoutView {
                             .text_color(theme::text_primary()),
                     ))
                     .when_some(self.brightness_control.hint, |this, hint| {
+                        this.child(div().text_xs().text_color(theme::text_muted()).child(hint))
+                    }),
+            )
+            // Grayscale card (#73): SDR/GDI only; HDR/ACM targets show the
+            // explained unavailable state and stay in colour.
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme::text_primary())
+                                    .child("Grayscale"),
+                            )
+                            .child(
+                                Switch::new("flyout-grayscale-toggle")
+                                    .checked(grayscale_ctrl.checked)
+                                    .disabled(!grayscale_ctrl.enabled)
+                                    .with_size(Size::Small)
+                                    .color(theme::accent_cool())
+                                    .on_change(cx.listener(
+                                        move |this, checked: &bool, _window, cx| {
+                                            this.on_toggle_grayscale(*checked, cx);
+                                        },
+                                    )),
+                            ),
+                    )
+                    .when_some(grayscale_ctrl.hint, |this, hint| {
                         this.child(div().text_xs().text_color(theme::text_muted()).child(hint))
                     }),
             )

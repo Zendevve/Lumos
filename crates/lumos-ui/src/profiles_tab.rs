@@ -2646,6 +2646,7 @@ mod tests {
             hotkey_errors: Default::default(),
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors: Vec::new(),
         }
     }
