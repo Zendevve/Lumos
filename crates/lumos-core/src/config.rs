@@ -205,6 +205,8 @@ pub struct GeneralConfig {
     /// Dashboard "Reset position" control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dashboard_bounds: Option<DashboardWindowBounds>,
+    /// Hold neutral in an active Remote Desktop session (#77); default on.
+    pub disable_in_rdp: bool,
 }
 
 /// Hotkey OSD presentation style (#78).
@@ -317,6 +319,7 @@ impl Default for GeneralConfig {
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
             osd_style: OsdStyle::default(),
             dashboard_bounds: None,
+            disable_in_rdp: true,
         }
     }
 }
@@ -542,6 +545,13 @@ pub struct AutomationConfig {
     pub pause_on_fullscreen: bool,
     pub fullscreen_ignore_list: Vec<String>,
     pub transition_on_pause_ms: u64,
+    /// Opt-in idle dimming (#77): dim to a software-brightness tier after
+    /// the configured inactivity timeout. Default off.
+    pub idle_dim_enabled: bool,
+    /// Inactivity timeout for idle dimming, in minutes. Default `5`.
+    pub idle_dim_timeout_minutes: u32,
+    /// Software-brightness percent applied by the idle-dim tier. Default `30`.
+    pub idle_dim_software_percent: u8,
 }
 
 impl Default for AutomationConfig {
@@ -550,6 +560,9 @@ impl Default for AutomationConfig {
             pause_on_fullscreen: true,
             fullscreen_ignore_list: vec!["explorer.exe".into(), "SearchHost.exe".into()],
             transition_on_pause_ms: 1200,
+            idle_dim_enabled: false,
+            idle_dim_timeout_minutes: 5,
+            idle_dim_software_percent: 30,
         }
     }
 }
@@ -1182,6 +1195,12 @@ impl LumosConfig {
             validate_kelvin("schedule.bedtime_kelvin", bedtime_kelvin)?;
         }
 
+        if self.automation.idle_dim_software_percent > 100 {
+            return Err(ConfigError::Validation(
+                "automation.idle_dim_software_percent must be <= 100".to_string(),
+            ));
+        }
+
         if self.ddcci.eeprom_min_delta_percent > 100 {
             return Err(ConfigError::Validation(
                 "ddcci.eeprom_min_delta_percent must be <= 100".to_string(),
@@ -1471,6 +1490,12 @@ brightness_down = "Ctrl+Alt+Left"
         assert_eq!(cfg.app_rules.len(), 2);
         assert_eq!(cfg.monitors["DEL_41A2_SN12345"].kelvin_offset, 200);
         assert_eq!(cfg.profiles["darkroom"].kelvin, 1900);
+        // Additive #77 fields default on legacy TOML: idle dim off
+        // (5 min / 30%), RDP auto-disable on.
+        assert!(cfg.general.disable_in_rdp);
+        assert!(!cfg.automation.idle_dim_enabled);
+        assert_eq!(cfg.automation.idle_dim_timeout_minutes, 5);
+        assert_eq!(cfg.automation.idle_dim_software_percent, 30);
     }
 
     #[test]

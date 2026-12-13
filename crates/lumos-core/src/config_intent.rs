@@ -327,6 +327,26 @@ pub fn build_pause_on_fullscreen_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `automation.idle_dim_enabled` (#77).
+#[must_use]
+pub fn build_idle_dim_enabled_patch(enabled: bool) -> Value {
+    json!({
+        "automation": {
+            "idle_dim_enabled": enabled
+        }
+    })
+}
+
+/// Builds a JSON Merge Patch updating `general.disable_in_rdp` (#77).
+#[must_use]
+pub fn build_disable_in_rdp_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "disable_in_rdp": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.show_hotkey_osd`.
 #[must_use]
 pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
@@ -1181,6 +1201,26 @@ mod tests {
         assert_eq!(
             build_osd_style_patch(OsdStyle::Toast)["general"]["osd_style"],
             "toast"
+        );
+    }
+
+    #[test]
+    fn idle_dim_and_disable_in_rdp_patches_set_fields() {
+        assert_eq!(
+            build_idle_dim_enabled_patch(true)["automation"]["idle_dim_enabled"],
+            true
+        );
+        assert_eq!(
+            build_idle_dim_enabled_patch(false)["automation"]["idle_dim_enabled"],
+            false
+        );
+        assert_eq!(
+            build_disable_in_rdp_patch(false)["general"]["disable_in_rdp"],
+            false
+        );
+        assert_eq!(
+            build_disable_in_rdp_patch(true)["general"]["disable_in_rdp"],
+            true
         );
     }
 
