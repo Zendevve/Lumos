@@ -327,6 +327,16 @@ pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.grayscale_enabled` (#73).
+#[must_use]
+pub fn build_grayscale_patch(enabled: bool) -> Value {
+    json!({
+        "general": {
+            "grayscale_enabled": enabled
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.restore_gamma_on_exit`.
 #[must_use]
 pub fn build_restore_gamma_on_exit_patch(enabled: bool) -> Value {
@@ -1045,6 +1055,25 @@ mod tests {
             hardware_rgb_gain: None,
             pinned_to_tray: false,
         }
+    }
+
+    #[test]
+    fn grayscale_patch_sets_general_field_and_config_defaults_off() {
+        assert_eq!(
+            build_grayscale_patch(true)["general"]["grayscale_enabled"],
+            true
+        );
+        assert_eq!(
+            build_grayscale_patch(false)["general"]["grayscale_enabled"],
+            false
+        );
+        // Additive field: defaults off, and payloads predating the field
+        // deserialize with grayscale off (schema stays 1).
+        assert!(!LumosConfig::default().general.grayscale_enabled);
+        let legacy: LumosConfig =
+            serde_json::from_value(serde_json::json!({ "general": {} })).expect("legacy payload");
+        assert!(!legacy.general.grayscale_enabled);
+        assert_eq!(legacy.schema_version, crate::config::CURRENT_SCHEMA_VERSION);
     }
 
     #[test]

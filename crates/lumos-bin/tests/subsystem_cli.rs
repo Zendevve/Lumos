@@ -936,6 +936,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
         hotkey_errors: hk_errors,
         has_manual_offset: false,
         schedule_preview_active: false,
+        grayscale_enabled: false,
         monitors: vec![],
     };
     let mock_cfg = LumosConfig::default();
@@ -972,7 +973,8 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
     assert!(list_json_out.status.success());
     let list_val: serde_json::Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
     let slots = list_val["hotkeys"].as_array().unwrap();
-    assert_eq!(slots.len(), 10);
+    assert_eq!(slots.len(), 11);
+    assert_eq!(slots[10]["action"], "toggle_grayscale");
     assert_eq!(slots[0]["action"], "toggle_pause");
     assert!(
         slots[0]["error"]
@@ -1085,6 +1087,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         hotkey_errors: BTreeMap::new(),
         has_manual_offset: false,
         schedule_preview_active: false,
+        grayscale_enabled: false,
         monitors: vec![sample_mon.clone()],
     };
 

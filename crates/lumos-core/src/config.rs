@@ -136,6 +136,11 @@ pub struct GeneralConfig {
     pub extended_gamma_acknowledged: bool,
     /// Show the transient OSD Toast after hotkey-driven state changes.
     pub show_hotkey_osd: bool,
+    /// Grayscale reading mode (#73): desaturates the GDI/SDR picture to a
+    /// luminance-weighted grey. Persisted runtime toggle (default off);
+    /// HDR/ACM monitors keep their colour target unchanged.
+    #[serde(default)]
+    pub grayscale_enabled: bool,
     /// Power signal used by Turn Off Displays (tray item / hotkey): the
     /// software monitor-power broadcast, DDC/CI power (`0xE1`), or both.
     /// Default software-only; the DDC path is capability-gated per monitor.
@@ -235,6 +240,7 @@ impl Default for GeneralConfig {
             gamma_watchdog_interval_secs: 5,
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
+            grayscale_enabled: false,
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
         }
     }
@@ -778,6 +784,8 @@ pub struct HotkeysConfig {
     pub activate_profile_name: String,
     /// Momentary all-displays power-off binding (`""` = unbound, #69).
     pub turn_off_displays: String,
+    /// Grayscale mode toggle binding (`""` = unbound, #73).
+    pub toggle_grayscale: String,
 }
 
 impl Default for HotkeysConfig {
@@ -794,6 +802,7 @@ impl Default for HotkeysConfig {
             activate_profile: String::new(),
             activate_profile_name: String::new(),
             turn_off_displays: String::new(),
+            toggle_grayscale: String::new(),
         }
     }
 }

@@ -36,10 +36,11 @@ pub enum HotkeySlot {
     QuickProfileCycle,
     ActivateProfile,
     TurnOffDisplays,
+    ToggleGrayscale,
 }
 
 impl HotkeySlot {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
@@ -50,6 +51,7 @@ impl HotkeySlot {
         Self::QuickProfileCycle,
         Self::ActivateProfile,
         Self::TurnOffDisplays,
+        Self::ToggleGrayscale,
     ];
 
     #[must_use]
@@ -65,6 +67,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => "quick_profile_cycle",
             Self::ActivateProfile => "activate_profile",
             Self::TurnOffDisplays => "turn_off_displays",
+            Self::ToggleGrayscale => "toggle_grayscale",
         }
     }
 
@@ -81,6 +84,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => "Quick Profile Cycle",
             Self::ActivateProfile => "Activate Profile",
             Self::TurnOffDisplays => "Turn Off Displays",
+            Self::ToggleGrayscale => "Toggle Grayscale",
         }
     }
 
@@ -99,6 +103,9 @@ impl HotkeySlot {
             Self::QuickProfileCycle => "Step to the next Preset Profile (built-ins, then customs)",
             Self::ActivateProfile => "Activate the profile selected below in one keypress",
             Self::TurnOffDisplays => "Power every display off momentarily (any input wakes them)",
+            Self::ToggleGrayscale => {
+                "Toggle Grayscale reading mode (SDR/GDI displays only; HDR/ACM keep colour)"
+            }
         }
     }
 
@@ -115,6 +122,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
             Self::ActivateProfile => cfg.activate_profile.as_str(),
             Self::TurnOffDisplays => cfg.turn_off_displays.as_str(),
+            Self::ToggleGrayscale => cfg.toggle_grayscale.as_str(),
         }
     }
 
@@ -130,6 +138,7 @@ impl HotkeySlot {
             Self::QuickProfileCycle => cfg.quick_profile_cycle = value,
             Self::ActivateProfile => cfg.activate_profile = value,
             Self::TurnOffDisplays => cfg.turn_off_displays = value,
+            Self::ToggleGrayscale => cfg.toggle_grayscale = value,
         }
     }
 
@@ -1916,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_slots_build_patches_and_update_config_cleanly() {
+    fn all_eleven_slots_build_patches_and_update_config_cleanly() {
         let mut cfg = HotkeysConfig::default();
         let expected_keys = [
             "toggle_pause",
@@ -1929,8 +1938,9 @@ mod tests {
             "quick_profile_cycle",
             "activate_profile",
             "turn_off_displays",
+            "toggle_grayscale",
         ];
-        assert_eq!(HotkeySlot::ALL.len(), 10);
+        assert_eq!(HotkeySlot::ALL.len(), 11);
 
         for (slot, key) in HotkeySlot::ALL.into_iter().zip(expected_keys) {
             assert_eq!(slot.config_key(), key);
@@ -2080,6 +2090,7 @@ mod tests {
             hotkey_errors: errors,
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors: Vec::new(),
         };
 

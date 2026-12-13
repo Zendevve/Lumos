@@ -29,11 +29,12 @@ pub enum HotkeyAction {
     QuickProfileCycle,
     ActivateProfile,
     TurnOffDisplays,
+    ToggleGrayscale,
 }
 
 impl HotkeyAction {
     /// Canonical list of all hotkey slots in configuration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::TogglePause,
         Self::TempWarmer,
         Self::TempCooler,
@@ -44,6 +45,7 @@ impl HotkeyAction {
         Self::QuickProfileCycle,
         Self::ActivateProfile,
         Self::TurnOffDisplays,
+        Self::ToggleGrayscale,
     ];
 
     /// Corresponding field name on [`HotkeysConfig`] and key in `DaemonStatus.hotkey_errors`.
@@ -60,6 +62,7 @@ impl HotkeyAction {
             Self::QuickProfileCycle => "quick_profile_cycle",
             Self::ActivateProfile => "activate_profile",
             Self::TurnOffDisplays => "turn_off_displays",
+            Self::ToggleGrayscale => "toggle_grayscale",
         }
     }
 
@@ -77,6 +80,7 @@ impl HotkeyAction {
             "quick_profile_cycle" => Some(Self::QuickProfileCycle),
             "activate_profile" => Some(Self::ActivateProfile),
             "turn_off_displays" => Some(Self::TurnOffDisplays),
+            "toggle_grayscale" => Some(Self::ToggleGrayscale),
             _ => None,
         }
     }
@@ -95,6 +99,7 @@ impl HotkeyAction {
             Self::QuickProfileCycle => cfg.quick_profile_cycle.as_str(),
             Self::ActivateProfile => cfg.activate_profile.as_str(),
             Self::TurnOffDisplays => cfg.turn_off_displays.as_str(),
+            Self::ToggleGrayscale => cfg.toggle_grayscale.as_str(),
         }
     }
 }
@@ -338,7 +343,7 @@ mod tests {
 
     #[test]
     fn new_actions_have_keys_and_bindings() {
-        assert_eq!(HotkeyAction::ALL.len(), 10);
+        assert_eq!(HotkeyAction::ALL.len(), 11);
         for action in HotkeyAction::ALL {
             assert_eq!(
                 HotkeyAction::from_config_key(action.config_key()),
@@ -352,6 +357,7 @@ mod tests {
             activate_profile: "Ctrl+Alt+1".to_string(),
             activate_profile_name: "reading".to_string(),
             turn_off_displays: "Ctrl+Alt+O".to_string(),
+            toggle_grayscale: "Ctrl+Alt+G".to_string(),
             ..HotkeysConfig::default()
         };
         assert_eq!(
@@ -365,6 +371,16 @@ mod tests {
         );
         assert_eq!(HotkeyAction::ActivateProfile.binding_in(&cfg), "Ctrl+Alt+1");
         assert_eq!(HotkeyAction::TurnOffDisplays.binding_in(&cfg), "Ctrl+Alt+O");
+        assert_eq!(HotkeyAction::ToggleGrayscale.binding_in(&cfg), "Ctrl+Alt+G");
+        assert_eq!(
+            HotkeyAction::from_config_key("toggle_grayscale"),
+            Some(HotkeyAction::ToggleGrayscale)
+        );
+        // Default-unbound (#73): empty in the default config.
+        assert_eq!(
+            HotkeyAction::ToggleGrayscale.binding_in(&HotkeysConfig::default()),
+            ""
+        );
         assert_eq!(
             HotkeyAction::from_config_key("turn_off_displays"),
             Some(HotkeyAction::TurnOffDisplays)

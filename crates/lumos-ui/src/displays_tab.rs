@@ -4657,6 +4657,7 @@ mod tests {
             hotkey_errors: BTreeMap::new(),
             has_manual_offset: false,
             schedule_preview_active: false,
+            grayscale_enabled: false,
             monitors,
         }
     }
