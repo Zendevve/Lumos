@@ -22,7 +22,9 @@ use gpui_kit::gpui::{
     size,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
-use lumos_core::config_intent::{SchedulePreset, build_schedule_preset_patch};
+use lumos_core::config_intent::{
+    SchedulePreset, build_couple_warmth_to_backlight_patch, build_schedule_preset_patch,
+};
 use lumos_core::coordinates::build_map_search_url;
 use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
@@ -926,6 +928,15 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_schedule_hardware_brightness_patch(checked), cx);
+    }
+
+    fn on_toggle_couple_warmth(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.schedule.couple_warmth_to_backlight = checked;
+            }
+        });
+        self.send_config_patch(build_couple_warmth_to_backlight_patch(checked), cx);
     }
 
     /// Sends the tracker decision to the daemon: apply the synthetic-time
@@ -2355,6 +2366,43 @@ impl LumosDashboardView {
                                         this.on_toggle_schedule_hardware_brightness(*checked, cx);
                                     })),
                             ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child("Couple Warmth to Backlight"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Dimming the backlight warms the colour lamp-style; no effect where hardware brightness is unmanaged."),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("dash-couple-warmth")
+                                    .checked(base_schedule.couple_warmth_to_backlight)
+                                    .disabled(config.is_none())
+                                    .with_size(Size::Small)
+                                    .color(theme::accent_cool())
+                                    .on_change(cx.listener(|this, checked: &bool, _window, cx| {
+                                        this.on_toggle_couple_warmth(*checked, cx);
+                                    })),
+                            ),
                     ),
             )
             // 4. Bedtime (wake-anchored) Card (#54; Solar/Manual only,
@@ -2607,6 +2655,24 @@ impl LumosDashboardView {
         self.send_config_patch(build_pause_on_fullscreen_patch(checked), cx);
     }
 
+    fn on_toggle_dim_on_pause(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.dim_on_pause = checked;
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_dim_on_pause_patch(checked),
+            cx,
+        );
+    }
+
     fn on_toggle_restore_gamma(
         &mut self,
         checked: bool,
@@ -2756,6 +2822,7 @@ impl LumosDashboardView {
                 on_toggle_autostart: Self::on_toggle_autostart,
                 on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
                 on_toggle_fullscreen: Self::on_toggle_fullscreen,
+                on_toggle_dim_on_pause: Self::on_toggle_dim_on_pause,
                 on_toggle_restore_gamma: Self::on_toggle_restore_gamma,
                 on_set_watchdog_interval: Self::on_set_watchdog_interval,
                 on_toggle_ddcci_enabled: Self::on_toggle_ddcci_enabled,
