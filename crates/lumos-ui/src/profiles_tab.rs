@@ -3090,6 +3090,7 @@ mod tests {
                 generic_vcp_features: Vec::new(),
                 generic_vcp_values: Vec::new(),
                 brightness_vcp: None,
+                pause_remaining_secs: None,
             }],
             ..sample_status(OverrideSource::Scheduled)
         };

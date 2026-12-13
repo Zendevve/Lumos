@@ -47,7 +47,7 @@ use crate::dashboard::LumosDashboardView;
 use crate::ipc_client::UiCommand;
 use crate::logic::{
     SliderSyncGuard, build_monitor_sync_patch, hidden_monitors, monitor_display_name_for,
-    visible_monitors,
+    monitor_pause_label, visible_monitors,
 };
 use crate::{cap_badge, color_mode_accent, pill_button_variant, theme};
 
@@ -3428,12 +3428,16 @@ impl DisplaysTabState {
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(format!(
-                                        "Monitor ID: {} • Connection: {} • {}K • {} • {}",
+                                        "Monitor ID: {} • Connection: {} • {}K • {} • {}{}",
                                         mon.id,
                                         connection_label(mon),
                                         mon.current_kelvin,
                                         brightness_readout,
-                                        mon.override_source.label()
+                                        mon.override_source.label(),
+                                        monitor_pause_label(mon).map_or_else(
+                                            String::new,
+                                            |label| format!(" • {label}")
+                                        )
                                     ))),
                             ),
                     )
@@ -4640,6 +4644,7 @@ mod tests {
             generic_vcp_features: Vec::new(),
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
+            pause_remaining_secs: None,
         }
     }
 

@@ -15,8 +15,8 @@ use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
     ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, GetColorPresetParams,
     GetInputSourceParams, IPC_PIPE_NAME, LumosCommand, MonitorStatus, SetColorPresetParams,
-    SetGenericVcpParams, SetInputSourceParams, SetOverrideParams, SetPauseParams,
-    SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
+    SetGenericVcpParams, SetInputSourceParams, SetMonitorPauseParams, SetOverrideParams,
+    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -41,6 +41,8 @@ pub enum UiCommand {
     RefreshAll,
     SetOverride(SetOverrideParams),
     SetPause(SetPauseParams),
+    /// Per-monitor Pause (#75) from the Flyout per-monitor tab.
+    SetMonitorPause(SetMonitorPauseParams),
     ApplyProfile(ApplyProfileParams),
     SetTimedProfile(SetTimedProfileParams),
     ReturnToAuto,
@@ -412,6 +414,9 @@ async fn dispatch_command(
         UiCommand::SetPause(params) => {
             call_status_rpc(rpc_client, LumosCommand::SetPause(params), event_tx).await
         }
+        UiCommand::SetMonitorPause(params) => {
+            call_status_rpc(rpc_client, LumosCommand::SetMonitorPause(params), event_tx).await
+        }
         UiCommand::ApplyProfile(params) => {
             call_status_rpc(rpc_client, LumosCommand::ApplyProfile(params), event_tx).await
         }
@@ -722,6 +727,7 @@ mod tests {
                                     generic_vcp_features: Vec::new(),
                                     generic_vcp_values: Vec::new(),
                                     brightness_vcp: None,
+                                    pause_remaining_secs: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -913,6 +919,7 @@ mod tests {
                                     generic_vcp_features: Vec::new(),
                                     generic_vcp_values: Vec::new(),
                                     brightness_vcp: None,
+                                    pause_remaining_secs: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())

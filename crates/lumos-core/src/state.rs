@@ -77,6 +77,9 @@ impl TargetDisplayState {
 pub enum OverrideSource {
     SystemExit,
     ManualPause,
+    /// Per-monitor Pause (#75): below global `ManualPause`, above
+    /// AppRule/Fullscreen tiers.
+    MonitorPause,
     AppRule {
         process_name: String,
         profile_name: Option<String>,
@@ -107,6 +110,7 @@ impl OverrideSource {
         match self {
             Self::SystemExit => "system_exit".to_string(),
             Self::ManualPause => "manual_pause".to_string(),
+            Self::MonitorPause => "monitor_pause".to_string(),
             Self::AppRule {
                 process_name,
                 profile_name: Some(p),
@@ -131,6 +135,30 @@ impl OverrideSource {
 pub struct PauseState {
     pub mode: PauseMode,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Builds a [`PauseState`] for `mode` at the injected `now` (`None` mode
+/// clears, mirroring the global Pause setter).
+fn pause_state_for(
+    mode: PauseMode,
+    now: DateTime<Utc>,
+    schedule_eval: &ScheduleEvaluation,
+) -> Option<PauseState> {
+    match mode {
+        PauseMode::None => None,
+        PauseMode::Indefinite => Some(PauseState {
+            mode,
+            expires_at: None,
+        }),
+        PauseMode::Minutes(mins) => Some(PauseState {
+            mode,
+            expires_at: Some(now + Duration::minutes(i64::from(mins))),
+        }),
+        PauseMode::UntilSunrise => Some(PauseState {
+            mode,
+            expires_at: schedule_eval.next_sunrise,
+        }),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -170,7 +198,8 @@ pub struct ResolvedMonitorState {
 }
 
 /// Central deterministic override state machine (Priority:
-/// SystemExit > ManualPause > AppRule/Fullscreen > ManualProfile/Override > Schedule).
+/// SystemExit > ManualPause > MonitorPause > AppRule/Fullscreen >
+/// ManualProfile/Override > Schedule).
 #[derive(Debug, Clone)]
 pub struct StateMachine {
     pub exiting: bool,
@@ -179,6 +208,9 @@ pub struct StateMachine {
     pub timed_profile: Option<TimedProfileState>,
     pub master_override: Option<ManualOverride>,
     pub monitor_overrides: BTreeMap<String, ManualOverride>,
+    /// Per-monitor Pause entries (#75), keyed by Monitor ID and expiring
+    /// independently of the global `pause`.
+    pub monitor_pauses: BTreeMap<String, PauseState>,
     pub foreground: ForegroundContext,
     /// Previous distinct-timestamp schedule evaluation, threaded into the
     /// next evaluation for DST-offset smoothing (#56).
@@ -211,6 +243,7 @@ impl StateMachine {
             timed_profile: None,
             master_override: None,
             monitor_overrides: BTreeMap::new(),
+            monitor_pauses: BTreeMap::new(),
             foreground: ForegroundContext::default(),
             schedule_eval_context: None,
             last_schedule_tick: None,
@@ -227,21 +260,48 @@ impl StateMachine {
         now: DateTime<Utc>,
         schedule_eval: &ScheduleEvaluation,
     ) {
-        self.pause = match mode {
-            PauseMode::None => None,
-            PauseMode::Indefinite => Some(PauseState {
-                mode,
-                expires_at: None,
-            }),
-            PauseMode::Minutes(mins) => Some(PauseState {
-                mode,
-                expires_at: Some(now + Duration::minutes(i64::from(mins))),
-            }),
-            PauseMode::UntilSunrise => Some(PauseState {
-                mode,
-                expires_at: schedule_eval.next_sunrise,
-            }),
-        };
+        self.pause = pause_state_for(mode, now, schedule_eval);
+    }
+
+    /// Sets (or, with [`PauseMode::None`], clears) one Monitor's Pause
+    /// (#75), mirroring [`Self::set_pause`] expiry math with the injected
+    /// `now`. Other monitors' entries are untouched.
+    pub fn set_monitor_pause(
+        &mut self,
+        monitor_id: &str,
+        mode: PauseMode,
+        now: DateTime<Utc>,
+        schedule_eval: &ScheduleEvaluation,
+    ) {
+        match pause_state_for(mode, now, schedule_eval) {
+            Some(state) => {
+                self.monitor_pauses.insert(monitor_id.to_string(), state);
+            }
+            None => {
+                self.monitor_pauses.remove(monitor_id);
+            }
+        }
+    }
+
+    /// Stored per-monitor Pause entry, if any (even when a higher tier
+    /// masks its resolved source).
+    #[must_use]
+    pub fn monitor_pause(&self, monitor_id: &str) -> Option<&PauseState> {
+        self.monitor_pauses.get(monitor_id)
+    }
+
+    /// Seconds until this Monitor's Pause expires at `now`: `None` when
+    /// the Monitor is not paused or its Pause is indefinite.
+    #[must_use]
+    pub fn monitor_pause_remaining_secs(
+        &self,
+        monitor_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<u64> {
+        self.monitor_pauses.get(monitor_id).and_then(|p| {
+            p.expires_at
+                .map(|exp| u64::try_from((exp - now).num_seconds().max(0)).unwrap_or(0))
+        })
     }
 
     pub fn apply_profile(&mut self, profile_name: impl Into<String>) {
@@ -323,6 +383,7 @@ impl StateMachine {
         self.timed_profile = None;
         self.master_override = None;
         self.monitor_overrides.clear();
+        self.monitor_pauses.clear();
     }
 
     /// Clears manual temperature/brightness overrides (master and
@@ -367,6 +428,9 @@ impl StateMachine {
             ov.clear_at_next_transition
                 .is_none_or(|clear_at| now < clear_at)
         });
+
+        self.monitor_pauses
+            .retain(|_, pause| pause.expires_at.is_none_or(|exp| now < exp));
     }
 
     /// Resolves the master/global state plus per-monitor state for `monitor_id`.
@@ -471,6 +535,19 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::ManualPause,
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                    transition_ms: config.automation.transition_on_pause_ms,
+                },
+            );
+        }
+
+        // Tier 2b: Per-monitor Pause (#75) — below global ManualPause,
+        // above AppRule/Fullscreen and every Sync-with-Master tier.
+        if self.monitor_pauses.contains_key(monitor_id) {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::MonitorPause,
                     target: neutral_target_with_gain(config, monitor_id, mon_cfg),
                     transition_ms: config.automation.transition_on_pause_ms,
                 },
@@ -1617,6 +1694,138 @@ mod tests {
             sm.resolve_monitor("MON_1", &cfg, night + Duration::minutes(15), 0)
                 .1
                 .source,
+            OverrideSource::Scheduled
+        );
+    }
+
+    #[test]
+    fn monitor_pause_sits_below_global_pause_and_above_app_rule_and_sync() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+
+        // Per-monitor pause on MON_2 only; MON_1 keeps the scheduled tier.
+        sm.set_monitor_pause("MON_2", PauseMode::Indefinite, night, &eval);
+        let (_, paused) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(paused.source, OverrideSource::MonitorPause);
+        assert_eq!(paused.target, TargetDisplayState::neutral());
+        assert_eq!(paused.transition_ms, cfg.automation.transition_on_pause_ms);
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night, 0).1.source,
+            OverrideSource::Scheduled
+        );
+
+        // Sync-with-Master / master manual override does not override it.
+        sm.set_override(None, Some(4000), None, None, None);
+        assert_eq!(
+            sm.resolve_monitor("MON_2", &cfg, night, 0).1.source,
+            OverrideSource::MonitorPause
+        );
+        sm.return_to_auto();
+        // return_to_auto restored; re-set for the AppRule ordering check.
+        sm.set_monitor_pause("MON_2", PauseMode::Indefinite, night, &eval);
+        sm.foreground = ForegroundContext {
+            process_name: Some("photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        assert_eq!(
+            sm.resolve_monitor("MON_2", &cfg, night, 0).1.source,
+            OverrideSource::MonitorPause
+        );
+        assert!(matches!(
+            sm.resolve_monitor("MON_1", &cfg, night, 0).1.source,
+            OverrideSource::AppRule { .. }
+        ));
+
+        // Global Pause dominates every monitor.
+        sm.set_pause(PauseMode::Indefinite, night, &eval);
+        assert_eq!(
+            sm.resolve_monitor("MON_2", &cfg, night, 0).1.source,
+            OverrideSource::ManualPause
+        );
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, night, 0).1.source,
+            OverrideSource::ManualPause
+        );
+    }
+
+    #[test]
+    fn monitor_pauses_expire_independently_per_monitor() {
+        let cfg = test_config();
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.set_monitor_pause("MON_1", PauseMode::Minutes(15), night, &eval);
+        sm.set_monitor_pause("MON_2", PauseMode::Minutes(60), night, &eval);
+        assert_eq!(
+            sm.monitor_pause_remaining_secs("MON_1", night + Duration::seconds(30)),
+            Some(870)
+        );
+        assert_eq!(
+            sm.monitor_pause_remaining_secs("MON_2", night + Duration::seconds(30)),
+            Some(3570)
+        );
+
+        // MON_1's 15m Pause expires; MON_2's 60m Pause still holds.
+        let at20 = night + Duration::minutes(20);
+        assert_eq!(
+            sm.resolve_monitor("MON_1", &cfg, at20, 0).1.source,
+            OverrideSource::Scheduled
+        );
+        assert_eq!(
+            sm.resolve_monitor("MON_2", &cfg, at20, 0).1.source,
+            OverrideSource::MonitorPause
+        );
+        assert_eq!(sm.monitor_pause("MON_1"), None);
+
+        let at61 = night + Duration::minutes(61);
+        assert_eq!(
+            sm.resolve_monitor("MON_2", &cfg, at61, 0).1.source,
+            OverrideSource::Scheduled
+        );
+    }
+
+    #[test]
+    fn monitor_pause_forms_indefinite_until_sunrise_and_clear() {
+        let cfg = test_config();
+        let afternoon = Utc.with_ymd_and_hms(2026, 6, 15, 14, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, afternoon, 0);
+
+        // Indefinite: no expiry, remaining is None (source carries state).
+        sm.set_monitor_pause("MON_2", PauseMode::Indefinite, afternoon, &eval);
+        assert_eq!(sm.monitor_pause_remaining_secs("MON_2", afternoon), None);
+        let next_day = Utc.with_ymd_and_hms(2026, 6, 17, 12, 0, 0).unwrap();
+        assert_eq!(
+            sm.resolve_monitor("MON_2", &cfg, next_day, 0).1.source,
+            OverrideSource::MonitorPause
+        );
+
+        // Clear removes only that Monitor's entry.
+        sm.set_monitor_pause("MON_1", PauseMode::Minutes(30), afternoon, &eval);
+        sm.set_monitor_pause("MON_2", PauseMode::None, afternoon, &eval);
+        assert_eq!(sm.monitor_pause("MON_2"), None);
+        assert!(sm.monitor_pause("MON_1").is_some());
+
+        // UntilSunrise expires at the schedule's next sunrise (06:30 next day).
+        let mut sm2 = StateMachine::new();
+        let (eval2, _) = sm2.resolve_monitor("MON_1", &cfg, afternoon, 0);
+        sm2.set_monitor_pause("MON_2", PauseMode::UntilSunrise, afternoon, &eval2);
+        let evening = Utc.with_ymd_and_hms(2026, 6, 15, 22, 0, 0).unwrap();
+        assert_eq!(
+            sm2.resolve_monitor("MON_2", &cfg, evening, 0).1.source,
+            OverrideSource::MonitorPause
+        );
+        assert_eq!(
+            sm2.resolve_monitor("MON_1", &cfg, evening, 0).1.source,
+            OverrideSource::Scheduled
+        );
+        // MON_2 carries a +10pt brightness offset, so its scheduled source
+        // at sunrise is Scheduled (not MonitorPause) once expired.
+        let sunrise = Utc.with_ymd_and_hms(2026, 6, 16, 6, 30, 0).unwrap();
+        assert_eq!(
+            sm2.resolve_monitor("MON_2", &cfg, sunrise, 0).1.source,
             OverrideSource::Scheduled
         );
     }

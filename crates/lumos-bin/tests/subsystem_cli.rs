@@ -1071,6 +1071,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         generic_vcp_features: Vec::new(),
         generic_vcp_values: Vec::new(),
         brightness_vcp: None,
+        pause_remaining_secs: None,
     };
     let sample_status = DaemonStatus {
         version: "0.2.0".to_string(),

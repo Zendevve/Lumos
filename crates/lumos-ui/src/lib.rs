@@ -33,7 +33,7 @@ use gpui_kit::gpui::{
 use lumos_core::config::{AppRuleAction, LumosConfig, ScheduleMode};
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonStatus, MonitorColorMode, MonitorStatus, PauseMode,
-    SetOverrideParams, SetPauseParams, UpdateConfigParams,
+    SetMonitorPauseParams, SetOverrideParams, SetPauseParams, UpdateConfigParams,
 };
 use lumos_core::schedule::SolarPhase;
 use lumos_win32::flyout::{
@@ -54,9 +54,9 @@ use crate::logic::{
     build_app_rules_patch, build_autostart_patch, build_brightness_override,
     build_coordinates_patch, build_manual_times_patch, build_monitor_sync_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, format_solar_countdown_at,
-    format_solar_phase_label, format_status_pill, is_status_paused, manual_offset_active,
-    monitor_display_name_for, normalize_hhmm, parse_coordinates, remove_app_rule,
-    resolve_brightness_for_target, resolve_color_temp_control,
+    format_solar_phase_label, format_status_pill, is_monitor_paused, is_status_paused,
+    manual_offset_active, monitor_display_name_for, monitor_pause_label, normalize_hhmm,
+    parse_coordinates, remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
     resolve_kelvin_for_target_with_config, resolve_override_dispatch, should_show_hdr_setup_banner,
     timed_profile_label, upsert_app_rule, visible_monitors,
 };
@@ -784,6 +784,22 @@ impl LumosFlyoutView {
         cx.notify();
     }
 
+    /// Per-monitor Pause (#75) from the Flyout per-monitor tab; mirrors
+    /// [`Self::quick_pause`] for the selected Monitor only.
+    fn quick_pause_monitor(&mut self, monitor_id: &str, mode: PauseMode, cx: &mut Context<Self>) {
+        self.hw_debounce.reset();
+        self.sw_sync_guard.reset();
+        self.kelvin_sync_guard.reset();
+        self.send_ipc(
+            UiCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: monitor_id.to_owned(),
+                mode,
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
     fn reset_offset(&mut self, cx: &mut Context<Self>) {
         self.hw_debounce.reset();
         self.sw_sync_guard.reset();
@@ -1466,7 +1482,21 @@ impl LumosFlyoutView {
                 let sync = config
                     .and_then(|c| c.monitors.get(&mon.id))
                     .is_none_or(|m| m.sync_with_master);
-                this.child(
+                // Per-monitor Pause (#75): static row mirroring the global
+                // footer quick-pause chips, scoped to the selected Monitor.
+                let mon_paused = is_monitor_paused(&mon);
+                let pause_label =
+                    monitor_pause_label(&mon).unwrap_or_else(|| "Pause this monitor".to_owned());
+                let pause_online = status.is_some();
+                let pause_row = {
+                    let resume_id = mon_id.clone();
+                    let id_15m = mon_id.clone();
+                    let id_1h = mon_id.clone();
+                    let id_sunrise = mon_id.clone();
+                    let (r_style, r_border) = pill_button_variant(false, None, cx);
+                    let (m15_style, m15_border) = pill_button_variant(false, None, cx);
+                    let (h1_style, h1_border) = pill_button_variant(false, None, cx);
+                    let (sun_style, sun_border) = pill_button_variant(false, None, cx);
                     div()
                         .px(px(8.0))
                         .py(px(4.0))
@@ -1477,47 +1507,151 @@ impl LumosFlyoutView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_secondary())
-                                .child("Sync this monitor with All"),
+                                .truncate()
+                                .child(SharedString::from(pause_label)),
                         )
-                        .child(
-                            Switch::new("mon-sync-toggle")
-                                .checked(sync)
-                                .disabled(config.is_none())
-                                .with_size(Size::Small)
-                                .color(theme::accent_cool())
-                                .on_change(cx.listener(
-                                    move |this, checked: &bool, _window, cx| {
-                                        let patch = {
-                                            let s = this.shared.read(cx);
-                                            s.config.as_ref().map(|cfg| {
-                                                build_monitor_sync_patch(
-                                                    cfg, &mon_id, &friendly, *checked,
-                                                )
-                                            })
-                                        };
-                                        let Some(patch) = patch else {
-                                            return;
-                                        };
-                                        this.shared.update(cx, |s, _| {
-                                            apply_optimistic_monitor_sync(
-                                                &mut s.config,
-                                                &mon_id,
-                                                &friendly,
-                                                *checked,
+                        .when(mon_paused, |row| {
+                            row.child(
+                                Button::new("mon-pause-resume")
+                                    .compact()
+                                    .xsmall()
+                                    .custom(r_style)
+                                    .border_1()
+                                    .border_color(r_border)
+                                    .label("Resume")
+                                    .disabled(!pause_online)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.quick_pause_monitor(&resume_id, PauseMode::None, cx);
+                                    })),
+                            )
+                        })
+                        .when(!mon_paused, |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        Button::new("mon-pause-15m")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(m15_style)
+                                            .border_1()
+                                            .border_color(m15_border)
+                                            .label("15m")
+                                            .disabled(!pause_online)
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    this.quick_pause_monitor(
+                                                        &id_15m,
+                                                        PauseMode::Minutes(15),
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("mon-pause-1h")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(h1_style)
+                                            .border_1()
+                                            .border_color(h1_border)
+                                            .label("1h")
+                                            .disabled(!pause_online)
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    this.quick_pause_monitor(
+                                                        &id_1h,
+                                                        PauseMode::Minutes(60),
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("mon-pause-sunrise")
+                                            .compact()
+                                            .xsmall()
+                                            .custom(sun_style)
+                                            .border_1()
+                                            .border_color(sun_border)
+                                            .label("Sunrise")
+                                            .disabled(!pause_online)
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    this.quick_pause_monitor(
+                                                        &id_sunrise,
+                                                        PauseMode::UntilSunrise,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    ),
+                            )
+                        })
+                };
+                this.child(
+                    div().flex().flex_col().gap(px(6.0)).child(pause_row).child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Sync this monitor with All"),
+                            )
+                            .child(
+                                Switch::new("mon-sync-toggle")
+                                    .checked(sync)
+                                    .disabled(config.is_none())
+                                    .with_size(Size::Small)
+                                    .color(theme::accent_cool())
+                                    .on_change(cx.listener(
+                                        move |this, checked: &bool, _window, cx| {
+                                            let patch = {
+                                                let s = this.shared.read(cx);
+                                                s.config.as_ref().map(|cfg| {
+                                                    build_monitor_sync_patch(
+                                                        cfg, &mon_id, &friendly, *checked,
+                                                    )
+                                                })
+                                            };
+                                            let Some(patch) = patch else {
+                                                return;
+                                            };
+                                            this.shared.update(cx, |s, _| {
+                                                apply_optimistic_monitor_sync(
+                                                    &mut s.config,
+                                                    &mon_id,
+                                                    &friendly,
+                                                    *checked,
+                                                );
+                                            });
+                                            this.send_ipc(
+                                                UiCommand::UpdateConfig(UpdateConfigParams {
+                                                    patch,
+                                                }),
+                                                cx,
                                             );
-                                        });
-                                        this.send_ipc(
-                                            UiCommand::UpdateConfig(UpdateConfigParams { patch }),
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    },
-                                )),
-                        ),
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                    ),
                 )
             })
     }
