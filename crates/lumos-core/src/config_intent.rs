@@ -347,6 +347,16 @@ pub fn build_grayscale_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.osd_style` (#78).
+#[must_use]
+pub fn build_osd_style_patch(style: crate::config::OsdStyle) -> Value {
+    json!({
+        "general": {
+            "osd_style": style
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.dim_on_pause` (#74).
 #[must_use]
 pub fn build_dim_on_pause_patch(enabled: bool) -> Value {
@@ -1108,6 +1118,19 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "general": {} })).expect("legacy payload");
         assert!(!legacy.general.grayscale_enabled);
         assert_eq!(legacy.schema_version, crate::config::CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn osd_style_patch_sets_general_field() {
+        use crate::config::OsdStyle;
+        assert_eq!(
+            build_osd_style_patch(OsdStyle::Slider)["general"]["osd_style"],
+            "slider"
+        );
+        assert_eq!(
+            build_osd_style_patch(OsdStyle::Toast)["general"]["osd_style"],
+            "toast"
+        );
     }
 
     #[test]

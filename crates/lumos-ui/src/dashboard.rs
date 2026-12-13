@@ -21,7 +21,7 @@ use gpui_kit::gpui::{
     Styled, Subscription, WeakEntity, Window, canvas, div, ease_out_quint, fill, point, px, quad,
     size,
 };
-use lumos_core::config::{HotkeysConfig, LumosConfig, ScheduleMode};
+use lumos_core::config::{HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode};
 use lumos_core::config_intent::{
     SchedulePreset, build_couple_warmth_to_backlight_patch, build_schedule_preset_patch,
 };
@@ -2640,6 +2640,16 @@ impl LumosDashboardView {
         );
     }
 
+    fn on_set_osd_style(&mut self, style: OsdStyle, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.osd_style = style;
+            }
+        });
+        self.send_config_patch(lumos_core::config_intent::build_osd_style_patch(style), cx);
+    }
+
     fn on_toggle_fullscreen(
         &mut self,
         checked: bool,
@@ -2821,6 +2831,7 @@ impl LumosDashboardView {
                 on_reset_hotkeys: Self::on_reset_hotkeys_defaults,
                 on_toggle_autostart: Self::on_toggle_autostart,
                 on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
+                on_set_osd_style: Self::on_set_osd_style,
                 on_toggle_fullscreen: Self::on_toggle_fullscreen,
                 on_toggle_dim_on_pause: Self::on_toggle_dim_on_pause,
                 on_toggle_restore_gamma: Self::on_toggle_restore_gamma,

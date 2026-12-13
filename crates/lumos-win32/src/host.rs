@@ -40,6 +40,11 @@ pub enum Win32Control {
     UpdateTray(TrayStateUpdate),
     UpdateHotkeys(HotkeysConfig),
     ShowToast(String),
+    /// Slider-overlay HUD (#78): bar + percent for a brightness hotkey
+    /// action, drawn by the same lazily-created OSD host window.
+    ShowSlider {
+        percent: u8,
+    },
     Shutdown,
 }
 
@@ -227,6 +232,19 @@ mod win {
         should_quit: bool,
     }
 
+    /// Lazily creates the shared OSD host window on the pump thread
+    /// (toast and slider overlay draw in the same HWND, #78).
+    fn ensure_osd_toast(pump_state: &mut PumpState) {
+        if pump_state.osd_toast.is_none() {
+            match crate::osd::OsdToast::new() {
+                Ok(toast) => pump_state.osd_toast = Some(toast),
+                Err(err) => {
+                    warn!(error = %err, "Failed to create OSD toast window");
+                }
+            }
+        }
+    }
+
     fn process_pending_controls(
         controls: &Arc<Mutex<Vec<Win32Control>>>,
         pump_state: &mut PumpState,
@@ -262,16 +280,15 @@ mod win {
                     }
                 }
                 Win32Control::ShowToast(text) => {
-                    if pump_state.osd_toast.is_none() {
-                        match crate::osd::OsdToast::new() {
-                            Ok(toast) => pump_state.osd_toast = Some(toast),
-                            Err(err) => {
-                                warn!(error = %err, "Failed to create OSD toast window");
-                            }
-                        }
-                    }
+                    ensure_osd_toast(pump_state);
                     if let Some(toast) = &mut pump_state.osd_toast {
                         toast.show(&text);
+                    }
+                }
+                Win32Control::ShowSlider { percent } => {
+                    ensure_osd_toast(pump_state);
+                    if let Some(toast) = &mut pump_state.osd_toast {
+                        toast.show_slider(percent);
                     }
                 }
                 Win32Control::Shutdown => {
@@ -555,6 +572,48 @@ mod tests {
         host.send_control(Win32Control::ShowToast("3400K".to_string()));
         std::thread::sleep(std::time::Duration::from_millis(150));
         host.send_control(Win32Control::ShowToast("Paused".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        host.shutdown_and_join();
+    }
+
+    #[test]
+    fn win32_host_shows_slider_overlay_and_shuts_down_cleanly() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let opts = Win32HostOptions {
+            enable_power_window: true,
+            enable_tray: false,
+            enable_hotkeys: false,
+            enable_window_watch: false,
+            ..Win32HostOptions::default()
+        };
+        let mut host = Win32HostHandle::spawn(opts, tx).expect("spawn Win32HostHandle");
+        host.send_control(Win32Control::ShowSlider { percent: 85 });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        host.send_control(Win32Control::ShowSlider { percent: 40 });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        host.send_control(Win32Control::ShowToast("Paused".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        host.shutdown_and_join();
+    }
+
+    #[test]
+    fn win32_host_retriggering_slider_overlay_shuts_down_cleanly() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let opts = Win32HostOptions {
+            enable_power_window: true,
+            enable_tray: false,
+            enable_hotkeys: false,
+            enable_window_watch: false,
+            ..Win32HostOptions::default()
+        };
+        let mut host = Win32HostHandle::spawn(opts, tx).expect("spawn Win32HostHandle");
+        // Retrigger inside fade-in, then fall back to a text toast during
+        // the slider hold: each retrigger must reset cleanly.
+        host.send_control(Win32Control::ShowSlider { percent: 85 });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        host.send_control(Win32Control::ShowSlider { percent: 90 });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        host.send_control(Win32Control::ShowToast("3200K".to_string()));
         std::thread::sleep(std::time::Duration::from_millis(20));
         host.shutdown_and_join();
     }

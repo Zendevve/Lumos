@@ -122,6 +122,10 @@ _Avoid_: Main window, settings drawer, full panel
 A transient on-screen text display announcing the result of a **Hotkey Binding** action, shown without interaction and dismissed automatically.
 _Avoid_: Toast notification, HUD, popup
 
+**Slider Overlay**:
+The opt-in alternative presentation of the **OSD Toast** host for brightness **Hotkey Binding** actions: a bar plus percent shown in the same transient window and dismissed automatically. Temperature, Pause, and Preset Profile outcomes keep the text **OSD Toast** in both styles.
+_Avoid_: HUD, slider toast, brightness popup
+
 **Hotkey Binding**:
 A configurable global keyboard shortcut mapping a modifier-plus-key combination to a Lumos control action.
 _Avoid_: Keybind, macro, keyboard hook
