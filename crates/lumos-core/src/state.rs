@@ -99,6 +99,11 @@ pub enum OverrideSource {
     /// this Monitor (`skip_auto_apply`); explicit manual sets still resolve
     /// through the ManualInteractive/MonitorIndependent tiers (#49).
     SkipAutoApply,
+    /// Exclude hold (#76): target is the frozen runtime snapshot taken when
+    /// exclusion first resolved (or last updated by an explicit per-monitor
+    /// manual set). Just below `SystemExit`: immune to schedule/Master/
+    /// App Rules/profiles/timed activation and even global Pause.
+    Excluded,
     Scheduled,
 }
 
@@ -122,6 +127,7 @@ impl OverrideSource {
             Self::MonitorIndependent => "monitor_independent".to_string(),
             Self::MonitorDisabled => "disabled".to_string(),
             Self::SkipAutoApply => "skip_auto_apply".to_string(),
+            Self::Excluded => "excluded".to_string(),
             Self::Scheduled => "scheduled".to_string(),
         }
     }
@@ -179,6 +185,12 @@ pub struct StateMachine {
     pub timed_profile: Option<TimedProfileState>,
     pub master_override: Option<ManualOverride>,
     pub monitor_overrides: BTreeMap<String, ManualOverride>,
+    /// Frozen exclude-hold snapshots (#76), keyed by Monitor ID. Runtime
+    /// only: captured from the first resolved target after exclusion
+    /// enables (boot re-snapshot falls out of this), updated only by an
+    /// explicit per-monitor manual set, and dropped when exclusion is
+    /// off so re-enabling re-captures. Never persisted.
+    pub excluded_snapshots: BTreeMap<String, TargetDisplayState>,
     pub foreground: ForegroundContext,
     /// Previous distinct-timestamp schedule evaluation, threaded into the
     /// next evaluation for DST-offset smoothing (#56).
@@ -211,6 +223,7 @@ impl StateMachine {
             timed_profile: None,
             master_override: None,
             monitor_overrides: BTreeMap::new(),
+            excluded_snapshots: BTreeMap::new(),
             foreground: ForegroundContext::default(),
             schedule_eval_context: None,
             last_schedule_tick: None,
@@ -392,6 +405,42 @@ impl StateMachine {
             resolved.target.rgb_gain = RgbGainPercent::NEUTRAL;
         }
 
+        // Exclude hold (#76): the snapshot is the first resolved target
+        // (post Block-DDC fold) after exclusion enables — at runtime or
+        // at boot when the persisted flag is already set. When exclusion
+        // is off the snapshot drops, so re-enabling re-captures from the
+        // then-current target. Placeholder-neutral tiers (SystemExit /
+        // MonitorDisabled / SkipAutoApply sink) never capture, and an
+        // explicit per-monitor manual resolution keeps its
+        // MonitorIndependent source for this tick so the coordinator
+        // writes it through the guarded interactive path (the snapshot
+        // itself was already updated in the Excluded tier, or is
+        // captured here when no snapshot existed yet).
+        let excluded = config.monitors.get(monitor_id).is_some_and(|m| m.excluded);
+        if !excluded {
+            self.excluded_snapshots.remove(monitor_id);
+        } else {
+            match resolved.source {
+                OverrideSource::SystemExit
+                | OverrideSource::MonitorDisabled
+                | OverrideSource::SkipAutoApply
+                | OverrideSource::Excluded => {}
+                OverrideSource::MonitorIndependent
+                    if self.monitor_overrides.contains_key(monitor_id) =>
+                {
+                    self.excluded_snapshots
+                        .insert(monitor_id.to_string(), resolved.target);
+                }
+                _ if !self.excluded_snapshots.contains_key(monitor_id) => {
+                    self.excluded_snapshots
+                        .insert(monitor_id.to_string(), resolved.target);
+                    resolved.source = OverrideSource::Excluded;
+                    resolved.transition_ms = 0;
+                }
+                _ => {}
+            }
+        }
+
         (schedule_eval, resolved)
     }
 
@@ -460,6 +509,64 @@ impl StateMachine {
                 ResolvedMonitorState {
                     source: OverrideSource::SystemExit,
                     target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                    transition_ms: 0,
+                },
+            );
+        }
+
+        // Tier 1b: Exclude hold (#76), just below SystemExit. With a
+        // snapshot in place the frozen target wins over every automatic
+        // tier AND global Pause; the sole exception is an explicit
+        // per-monitor manual set (the Tier 4a gate), which re-resolves
+        // through the MonitorIndependent target computation, updates the
+        // snapshot, and reports MonitorIndependent for that tick so the
+        // coordinator applies it via the guarded interactive path. With
+        // no snapshot yet, resolution falls through the normal chain and
+        // the `resolve_monitor` wrapper captures the outcome.
+        if mon_cfg.is_some_and(|m| m.excluded)
+            && let Some(snapshot) = self.excluded_snapshots.get(monitor_id).copied()
+        {
+            let sync_with_master = mon_cfg.is_none_or(|m| m.sync_with_master);
+            let manual_applies = self.monitor_overrides.contains_key(monitor_id)
+                && (!sync_with_master
+                    || (self.master_override.is_none()
+                        && self.active_profile.is_none()
+                        && self.timed_profile.is_none()));
+            if manual_applies {
+                let mon_ov = self
+                    .monitor_overrides
+                    .get(monitor_id)
+                    .expect("contains_key checked above")
+                    .clone();
+                let baseline_hw = if config.schedule.schedule_hardware_brightness {
+                    Some(schedule_eval.brightness.round().clamp(0.0, 100.0) as u8)
+                } else {
+                    None
+                };
+                let target = monitor_independent_target(
+                    config,
+                    monitor_id,
+                    mon_cfg,
+                    &mon_ov,
+                    &schedule_eval,
+                    baseline_hw,
+                );
+                self.excluded_snapshots
+                    .insert(monitor_id.to_string(), target);
+                return (
+                    schedule_eval,
+                    ResolvedMonitorState {
+                        source: OverrideSource::MonitorIndependent,
+                        target,
+                        transition_ms: 250,
+                    },
+                );
+            }
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::Excluded,
+                    target: snapshot,
                     transition_ms: 0,
                 },
             );
@@ -570,32 +677,13 @@ impl StateMachine {
                     && self.active_profile.is_none()
                     && self.timed_profile.is_none()))
         {
-            let kelvin = match mon_ov.kelvin {
-                Some(k) => f64::from(k),
-                None => {
-                    let offset =
-                        f64::from(mon_cfg.map_or(0, |m| clamp_kelvin_offset(m.kelvin_offset)));
-                    (schedule_eval.kelvin + offset).clamp(MIN_KELVIN, MAX_KELVIN)
-                }
-            };
-            // Explicit per-monitor sw wins (mirroring explicit kelvin above); otherwise the
-            // brightness Calibration Offset shifts Software Brightness in percentage points.
-            let sw = match mon_ov.sw_brightness {
-                Some(v) => v,
-                None => offset_software_brightness(1.0, mon_cfg.map_or(0, |m| m.brightness_offset)),
-            };
-            let hw = match mon_ov.hw_brightness {
-                Some(h) => Some(h.min(100)),
-                None => baseline_hw.map(|b| {
-                    let offset =
-                        mon_cfg.map_or(0, |m| clamp_brightness_offset(m.brightness_offset));
-                    apply_brightness_offset(b, offset)
-                }),
-            };
-            let base = TargetDisplayState::from_kelvin(kelvin, sw, hw);
-            let target = apply_monitor_tint(
-                with_rgb_gain(base, effective_rgb_gain(config, monitor_id, mon_cfg, None)),
+            let target = monitor_independent_target(
+                config,
+                monitor_id,
                 mon_cfg,
+                mon_ov,
+                &schedule_eval,
+                baseline_hw,
             );
             return (
                 schedule_eval,
@@ -782,6 +870,44 @@ fn sanitize_channel(val: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Tier 4a per-monitor independent target computation, shared with the
+/// Exclude-hold manual exception (#76) so a manual set resolves (offsets,
+/// tint, gain, hardware fallback) identically in both paths.
+fn monitor_independent_target(
+    config: &LumosConfig,
+    monitor_id: &str,
+    mon_cfg: Option<&MonitorConfig>,
+    mon_ov: &ManualOverride,
+    schedule_eval: &ScheduleEvaluation,
+    baseline_hw: Option<u8>,
+) -> TargetDisplayState {
+    let kelvin = match mon_ov.kelvin {
+        Some(k) => f64::from(k),
+        None => {
+            let offset = f64::from(mon_cfg.map_or(0, |m| clamp_kelvin_offset(m.kelvin_offset)));
+            (schedule_eval.kelvin + offset).clamp(MIN_KELVIN, MAX_KELVIN)
+        }
+    };
+    // Explicit per-monitor sw wins (mirroring explicit kelvin above); otherwise the
+    // brightness Calibration Offset shifts Software Brightness in percentage points.
+    let sw = match mon_ov.sw_brightness {
+        Some(v) => v,
+        None => offset_software_brightness(1.0, mon_cfg.map_or(0, |m| m.brightness_offset)),
+    };
+    let hw = match mon_ov.hw_brightness {
+        Some(h) => Some(h.min(100)),
+        None => baseline_hw.map(|b| {
+            let offset = mon_cfg.map_or(0, |m| clamp_brightness_offset(m.brightness_offset));
+            apply_brightness_offset(b, offset)
+        }),
+    };
+    let base = TargetDisplayState::from_kelvin(kelvin, sw, hw);
+    apply_monitor_tint(
+        with_rgb_gain(base, effective_rgb_gain(config, monitor_id, mon_cfg, None)),
+        mon_cfg,
+    )
 }
 
 fn apply_monitor_offsets(
@@ -1488,6 +1614,153 @@ mod tests {
         sm.set_pause(PauseMode::Minutes(30), night, &eval);
         let (_, r_pause) = sm.resolve_monitor("MON_2", &cfg, night, 0);
         assert_eq!(r_pause.source, OverrideSource::ManualPause);
+    }
+
+    #[test]
+    fn excluded_freezes_first_resolved_target_against_all_automatic_tiers() {
+        let mut cfg = test_config();
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2 in test_config")
+            .excluded = true;
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 6, 16, 12, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        // First resolution after exclusion enables becomes the snapshot:
+        // night schedule (3200K) + MON_2 kelvin offset (-300), hw 35 + 10.
+        let (_, first) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(first.source, OverrideSource::Excluded);
+        assert_eq!(OverrideSource::Excluded.label(), "excluded");
+        assert!((first.target.kelvin - 2900.0).abs() < 1e-3);
+        assert_eq!(first.target.hw_brightness, Some(45));
+        let snapshot = first.target;
+
+        // Schedule moving to day must not move the frozen monitor.
+        let (_, r_day) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_day.source, OverrideSource::Excluded);
+        assert_eq!(r_day.target, snapshot);
+
+        // Master manual override must not move it.
+        sm.set_override(None, Some(4200), None, None, None);
+        let (_, r_master) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_master.source, OverrideSource::Excluded);
+        assert_eq!(r_master.target, snapshot);
+        sm.return_to_auto();
+
+        // Manual and timed profiles must not move it.
+        sm.apply_profile("darkroom");
+        let (_, r_prof) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_prof.source, OverrideSource::Excluded);
+        assert_eq!(r_prof.target, snapshot);
+        sm.return_to_auto();
+        assert!(sm.set_timed_profile(&cfg, "movie", 30, day));
+        let (_, r_timed) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_timed.source, OverrideSource::Excluded);
+        assert_eq!(r_timed.target, snapshot);
+        sm.return_to_auto();
+
+        // App Rules (profile and pause) must not move it.
+        sm.foreground = ForegroundContext {
+            process_name: Some(r"C:\Apps\Obsidian.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r_app) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_app.source, OverrideSource::Excluded);
+        assert_eq!(r_app.target, snapshot);
+        sm.foreground = ForegroundContext {
+            process_name: Some("photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r_app_pause) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_app_pause.source, OverrideSource::Excluded);
+        assert_eq!(r_app_pause.target, snapshot);
+        sm.foreground = ForegroundContext::default();
+
+        // Even global Pause must not move it (stronger than skip-auto-apply).
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, day, 0);
+        sm.set_pause(PauseMode::Minutes(30), day, &eval);
+        let (_, r_pause) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_pause.source, OverrideSource::Excluded);
+        assert_eq!(r_pause.target, snapshot);
+        // The non-excluded monitor still pauses.
+        let (_, r_other) = sm.resolve_monitor("MON_1", &cfg, day, 0);
+        assert_eq!(r_other.source, OverrideSource::ManualPause);
+    }
+
+    #[test]
+    fn excluded_manual_per_monitor_set_updates_snapshot() {
+        let mut cfg = test_config();
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2 in test_config")
+            .excluded = true;
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 6, 16, 12, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        let (_, first) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(first.source, OverrideSource::Excluded);
+
+        // Explicit per-monitor manual set is the one exception: it updates
+        // the frozen snapshot.
+        sm.set_override(Some("MON_2"), Some(5000), Some(0.8), Some(60), None);
+        let (_, r_manual) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_manual.source, OverrideSource::MonitorIndependent);
+        assert!((r_manual.target.kelvin - 5000.0).abs() < 1e-6);
+        assert!((r_manual.target.sw_brightness - 0.8).abs() < 1e-6);
+        assert_eq!(r_manual.target.hw_brightness, Some(60));
+
+        // Global Pause still must not move it while the manual override is
+        // in place, and clearing the override keeps the manual snapshot.
+        let (eval, _) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(30), night, &eval);
+        let (_, r_paused) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert!((r_paused.target.kelvin - 5000.0).abs() < 1e-6);
+
+        sm.return_to_auto();
+        let (_, r_cleared) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_cleared.source, OverrideSource::Excluded);
+        assert!((r_cleared.target.kelvin - 5000.0).abs() < 1e-6);
+        assert!((r_cleared.target.sw_brightness - 0.8).abs() < 1e-6);
+        assert_eq!(r_cleared.target.hw_brightness, Some(60));
+    }
+
+    #[test]
+    fn excluded_snapshot_is_recaptured_on_restart_and_on_reenable() {
+        let mut cfg = test_config();
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2 in test_config")
+            .excluded = true;
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 6, 16, 12, 0, 0).unwrap();
+
+        // Restart with the flag set from boot: first resolved target (day
+        // schedule here) becomes the snapshot.
+        let mut sm = StateMachine::new();
+        let (_, r_boot) = sm.resolve_monitor("MON_2", &cfg, day, 0);
+        assert_eq!(r_boot.source, OverrideSource::Excluded);
+        assert!((r_boot.target.kelvin - 6200.0).abs() < 1e-3);
+        let (_, r_night) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_night.source, OverrideSource::Excluded);
+        assert!((r_night.target.kelvin - 6200.0).abs() < 1e-3);
+
+        // Toggling exclusion off drops the snapshot and resumes normal
+        // resolution; re-enabling re-snapshots from the then-current target.
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2 in test_config")
+            .excluded = false;
+        let (_, r_off) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_off.source, OverrideSource::Scheduled);
+        assert!((r_off.target.kelvin - 2900.0).abs() < 1e-3);
+        cfg.monitors
+            .get_mut("MON_2")
+            .expect("MON_2 in test_config")
+            .excluded = true;
+        let (_, r_on) = sm.resolve_monitor("MON_2", &cfg, night, 0);
+        assert_eq!(r_on.source, OverrideSource::Excluded);
+        assert!((r_on.target.kelvin - 2900.0).abs() < 1e-3);
     }
 
     #[test]

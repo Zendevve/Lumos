@@ -722,6 +722,20 @@ pub fn build_monitor_skip_auto_apply_patch(
     build_monitor_entry_patch(monitor_id, &entry)
 }
 
+/// Builds a patch toggling a Monitor's exclude-hold flag (#76): distinct
+/// from skip-auto-apply — the frozen snapshot also ignores global Pause.
+#[must_use]
+pub fn build_monitor_excluded_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    excluded: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.excluded = excluded;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
 /// Builds a patch toggling a Monitor's block-DDC/CI flag.
 #[must_use]
 pub fn build_monitor_block_ddcci_patch(
@@ -1193,6 +1207,12 @@ mod tests {
 
         let skip = build_monitor_skip_auto_apply_patch(&cfg, "M1", "Primary", true);
         assert_eq!(skip["monitors"]["M1"]["skip_auto_apply"], true);
+        assert_eq!(skip["monitors"]["M1"]["excluded"], false);
+
+        let excluded = build_monitor_excluded_patch(&cfg, "M1", "Primary", true);
+        assert_eq!(excluded["monitors"]["M1"]["excluded"], true);
+        assert_eq!(excluded["monitors"]["M1"]["skip_auto_apply"], false);
+        assert_eq!(excluded["monitors"]["M1"]["sync_with_master"], false);
 
         let block = build_monitor_block_ddcci_patch(&cfg, "M1", "Primary", true);
         assert_eq!(block["monitors"]["M1"]["block_ddcci"], true);
