@@ -327,6 +327,16 @@ pub fn build_show_hotkey_osd_patch(enabled: bool) -> Value {
     })
 }
 
+/// Builds a JSON Merge Patch updating `general.osd_style` (#78).
+#[must_use]
+pub fn build_osd_style_patch(style: crate::config::OsdStyle) -> Value {
+    json!({
+        "general": {
+            "osd_style": style
+        }
+    })
+}
+
 /// Builds a JSON Merge Patch updating `general.restore_gamma_on_exit`.
 #[must_use]
 pub fn build_restore_gamma_on_exit_patch(enabled: bool) -> Value {
@@ -1045,6 +1055,19 @@ mod tests {
             hardware_rgb_gain: None,
             pinned_to_tray: false,
         }
+    }
+
+    #[test]
+    fn osd_style_patch_sets_general_field() {
+        use crate::config::OsdStyle;
+        assert_eq!(
+            build_osd_style_patch(OsdStyle::Slider)["general"]["osd_style"],
+            "slider"
+        );
+        assert_eq!(
+            build_osd_style_patch(OsdStyle::Toast)["general"]["osd_style"],
+            "toast"
+        );
     }
 
     #[test]

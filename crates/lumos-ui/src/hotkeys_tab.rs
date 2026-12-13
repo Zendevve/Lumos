@@ -12,7 +12,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Context, Div, Keystroke, ParentElement, SharedString, Styled, Window, div, px,
 };
-use lumos_core::config::{HotkeysConfig, LumosConfig};
+use lumos_core::config::{HotkeysConfig, LumosConfig, OsdStyle};
 use lumos_core::ipc::{DaemonStatus, DiagnosticsReport};
 use lumos_display::registry::GammaRangeStatus;
 use lumos_win32::hotkey::parse_hotkey_binding;
@@ -530,6 +530,7 @@ pub(crate) struct HotkeysTabCallbacks<V: 'static> {
     pub on_reset_hotkeys: fn(&mut V, &mut Window, &mut Context<V>),
     pub on_toggle_autostart: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_hotkey_osd: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    pub on_set_osd_style: fn(&mut V, OsdStyle, &mut Window, &mut Context<V>),
     pub on_toggle_fullscreen: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_toggle_restore_gamma: fn(&mut V, bool, &mut Window, &mut Context<V>),
     pub on_set_watchdog_interval: fn(&mut V, u64, &mut Window, &mut Context<V>),
@@ -572,6 +573,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
 
     let autostart = config.is_some_and(|c| c.general.autostart);
     let show_hotkey_osd = config.is_some_and(|c| c.general.show_hotkey_osd);
+    let osd_style = config.map_or(OsdStyle::Toast, |c| c.general.osd_style);
     let pause_fullscreen = config.is_some_and(|c| c.automation.pause_on_fullscreen);
     let restore_gamma = config.is_some_and(|c| c.general.restore_gamma_on_exit);
     let watchdog_secs = config.map_or(5, |c| c.general.gamma_watchdog_interval_secs);
@@ -864,6 +866,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
     let on_reset_hotkeys = cb.on_reset_hotkeys;
     let on_toggle_autostart = cb.on_toggle_autostart;
     let on_toggle_hotkey_osd = cb.on_toggle_hotkey_osd;
+    let on_set_osd_style = cb.on_set_osd_style;
     let on_toggle_fullscreen = cb.on_toggle_fullscreen;
     let on_toggle_restore_gamma = cb.on_toggle_restore_gamma;
     let on_set_watchdog_interval = cb.on_set_watchdog_interval;
@@ -947,6 +950,32 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                 }))
         })
         .collect();
+
+    // Brightness OSD style (#78): Toast (text for every hotkey outcome)
+    // vs Slider (slider overlay for brightness hotkeys only; temperature,
+    // pause, and profile actions keep text toasts). The whole style row
+    // is inert while the hotkey OSD itself is switched off.
+    let osd_style_chips: Vec<_> = [
+        (OsdStyle::Toast, "Toast", 0usize),
+        (OsdStyle::Slider, "Slider", 1usize),
+    ]
+    .into_iter()
+    .map(|(style, label, idx)| {
+        let selected = osd_style == style;
+        let (st, bd) = pill_button_variant(selected, Some(theme::accent_cool()), cx);
+        Button::new(("dash-sys-osd-style", idx))
+            .compact()
+            .xsmall()
+            .custom(st)
+            .border_1()
+            .border_color(bd)
+            .label(label)
+            .disabled(config.is_none() || !show_hotkey_osd)
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                on_set_osd_style(this, style, window, cx);
+            }))
+    })
+    .collect();
 
     // 3. System Diagnostics Card (#48): read-only probe report, rescan via
     // the existing topology refresh, operation-log toggle/copy. Rendering
@@ -1338,6 +1367,41 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_hotkey_osd(this, *checked, window, cx);
                                 })),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+                // Brightness OSD Style (#78)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child("Brightness OSD Style"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Slider shows a bar + percent for brightness hotkeys only; other outcomes stay text"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(osd_style_chips),
                         ),
                 )
                 .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))

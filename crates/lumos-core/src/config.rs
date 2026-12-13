@@ -140,6 +140,22 @@ pub struct GeneralConfig {
     /// software monitor-power broadcast, DDC/CI power (`0xE1`), or both.
     /// Default software-only; the DDC path is capability-gated per monitor.
     pub turn_off_displays_signal: TurnOffDisplaysSignal,
+    /// Hotkey OSD presentation for brightness actions (#78): text toast
+    /// (default) or slider overlay. Temperature/Pause/profile actions keep
+    /// text toasts in both styles; `show_hotkey_osd` gates both.
+    pub osd_style: OsdStyle,
+}
+
+/// Hotkey OSD presentation style (#78).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdStyle {
+    /// Text OSD Toast for every hotkey outcome (legacy behaviour).
+    #[default]
+    Toast,
+    /// Slider overlay (bar + percent) for brightness hotkey actions;
+    /// text toasts for everything else.
+    Slider,
 }
 
 /// Which power signal(s) Turn Off Displays sends (#69).
@@ -236,6 +252,7 @@ impl Default for GeneralConfig {
             extended_gamma_acknowledged: false,
             show_hotkey_osd: true,
             turn_off_displays_signal: TurnOffDisplaysSignal::default(),
+            osd_style: OsdStyle::default(),
         }
     }
 }
@@ -1352,6 +1369,28 @@ brightness_down = "Ctrl+Alt+Left"
         assert_eq!(cfg.app_rules.len(), 2);
         assert_eq!(cfg.monitors["DEL_41A2_SN12345"].kelvin_offset, 200);
         assert_eq!(cfg.profiles["darkroom"].kelvin, 1900);
+    }
+
+    #[test]
+    fn osd_style_defaults_to_toast_for_default_and_legacy_toml() {
+        assert_eq!(LumosConfig::default().general.osd_style, OsdStyle::Toast);
+        let legacy =
+            LumosConfig::from_toml_str("schema_version = 1\n[general]\nautostart = true\n")
+                .expect("legacy toml parses");
+        assert_eq!(legacy.general.osd_style, OsdStyle::Toast);
+        assert!(legacy.validate().is_ok());
+    }
+
+    #[test]
+    fn osd_style_parses_each_variant_and_rejects_unknown_values() {
+        for (raw, expected) in [("toast", OsdStyle::Toast), ("slider", OsdStyle::Slider)] {
+            let toml = format!("schema_version = 1\n[general]\nosd_style = \"{raw}\"\n");
+            let cfg = LumosConfig::from_toml_str(&toml).expect("variant toml parses");
+            assert_eq!(cfg.general.osd_style, expected);
+            assert!(cfg.validate().is_ok());
+        }
+        let bad = "schema_version = 1\n[general]\nosd_style = \"bogus\"\n";
+        assert!(LumosConfig::from_toml_str(bad).is_err());
     }
 
     #[test]

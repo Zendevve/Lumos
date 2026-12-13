@@ -10,7 +10,7 @@ use lumos_core::color_backend::{
     skipped_color_backend,
 };
 use lumos_core::config::{
-    BackendOverride, LumosConfig, MonitorConfig, ProfileConfig, TurnOffMonitorFacts,
+    BackendOverride, LumosConfig, MonitorConfig, OsdStyle, ProfileConfig, TurnOffMonitorFacts,
     build_turn_off_intent,
 };
 use lumos_core::ipc::{
@@ -2673,12 +2673,20 @@ impl Coordinator {
                 after,
                 self.state_machine.pause.is_some(),
             );
-            if let Some(outcome) = outcome
+            if let Some(presentation) =
+                hotkey_osd_presentation(action, self.config.general.osd_style, outcome)
                 && let Some(host) = &self.win32_host
             {
-                let text = format_hotkey_osd_text(outcome);
-                debug!(%text, "Showing OSD toast for hotkey action");
-                host.send_control(Win32Control::ShowToast(text));
+                match presentation {
+                    HotkeyOsdPresentation::Toast(text) => {
+                        debug!(%text, "Showing OSD toast for hotkey action");
+                        host.send_control(Win32Control::ShowToast(text));
+                    }
+                    HotkeyOsdPresentation::Slider { percent } => {
+                        debug!(percent, "Showing slider overlay for hotkey action");
+                        host.send_control(Win32Control::ShowSlider { percent });
+                    }
+                }
             }
         }
     }
@@ -3802,6 +3810,41 @@ fn hotkey_osd_outcome(
         HotkeyAction::ToggleWindow => None,
         HotkeyAction::TurnOffDisplays => None,
     }
+}
+
+/// Chosen hotkey OSD presentation (#78): a text toast, or the slider
+/// overlay carrying a clamped brightness percent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HotkeyOsdPresentation {
+    Toast(String),
+    Slider { percent: u8 },
+}
+
+/// Pure presentation choice for a hotkey OSD outcome: brightness hotkey
+/// actions (`BrightnessUp`/`BrightnessDown`) present the slider overlay
+/// when `general.osd_style` is `Slider`; every other action — including
+/// profile actions whose outcome happens to be a brightness change —
+/// keeps the text toast. `None` outcomes present nothing.
+fn hotkey_osd_presentation(
+    action: HotkeyAction,
+    style: OsdStyle,
+    outcome: Option<HotkeyOsdOutcome>,
+) -> Option<HotkeyOsdPresentation> {
+    let outcome = outcome?;
+    if style == OsdStyle::Slider
+        && matches!(
+            action,
+            HotkeyAction::BrightnessUp | HotkeyAction::BrightnessDown
+        )
+        && let HotkeyOsdOutcome::Brightness { percent } = outcome
+    {
+        return Some(HotkeyOsdPresentation::Slider {
+            percent: percent.min(100),
+        });
+    }
+    Some(HotkeyOsdPresentation::Toast(format_hotkey_osd_text(
+        outcome,
+    )))
 }
 
 /// Whether a JSON Merge Patch mentions `key` anywhere.
@@ -7637,6 +7680,78 @@ mod tests {
         );
         assert_eq!(
             hotkey_osd_outcome(HotkeyAction::TurnOffDisplays, (6500, 80), (6500, 80), false),
+            None
+        );
+    }
+
+    #[test]
+    fn hotkey_osd_presentation_slider_only_for_brightness_hotkeys_when_configured() {
+        use lumos_core::config::OsdStyle;
+
+        // Brightness hotkey actions in slider style -> slider overlay.
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::BrightnessUp,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Brightness { percent: 85 })
+            ),
+            Some(HotkeyOsdPresentation::Slider { percent: 85 })
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::BrightnessDown,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Brightness { percent: 250 })
+            ),
+            Some(HotkeyOsdPresentation::Slider { percent: 100 })
+        );
+        // Style toggle off (toast) restores text-for-all.
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::BrightnessUp,
+                OsdStyle::Toast,
+                Some(HotkeyOsdOutcome::Brightness { percent: 85 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("85%".to_string()))
+        );
+        // Temperature / pause keep text toasts even in slider style.
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::TempWarmer,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Temperature { kelvin: 6300 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("6300K".to_string()))
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::TogglePause,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Paused)
+            ),
+            Some(HotkeyOsdPresentation::Toast("Paused".to_string()))
+        );
+        // Profile actions keep text toasts even when the outcome is a
+        // brightness change (slider HUD is brightness-hotkey-only, #78).
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::QuickProfileCycle,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Brightness { percent: 85 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("85%".to_string()))
+        );
+        assert_eq!(
+            hotkey_osd_presentation(
+                HotkeyAction::ActivateProfile,
+                OsdStyle::Slider,
+                Some(HotkeyOsdOutcome::Temperature { kelvin: 3200 })
+            ),
+            Some(HotkeyOsdPresentation::Toast("3200K".to_string()))
+        );
+        // No outcome -> no presentation in either style.
+        assert_eq!(
+            hotkey_osd_presentation(HotkeyAction::BrightnessUp, OsdStyle::Slider, None),
             None
         );
     }
