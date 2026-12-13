@@ -773,6 +773,7 @@ fn parse_pause_like_source(
 ) -> Option<(&'static str, Option<String>)> {
     match active_source {
         OverrideSource::ManualPause => Some(("manual", None)),
+        OverrideSource::MonitorPause => Some(("monitor", None)),
         OverrideSource::FullscreenPause { process_name } => {
             Some(("fullscreen", Some(process_name.clone())))
         }
@@ -868,6 +869,28 @@ pub fn is_status_paused(status: &DaemonStatus) -> bool {
         || parse_pause_like_source(&status.active_source).is_some()
 }
 
+/// Returns `true` when this Monitor carries its own Pause (#75): a stored
+/// timed entry (even masked by a higher tier) or a resolved
+/// `MonitorPause` source (the indefinite form carries no remaining).
+#[must_use]
+pub fn is_monitor_paused(monitor: &MonitorStatus) -> bool {
+    monitor.pause_remaining_secs.is_some()
+        || monitor.override_source == OverrideSource::MonitorPause
+}
+
+/// Per-monitor Pause label for Flyout/Dashboard display (#75), mirroring
+/// the global pill wording next to the global remaining.
+#[must_use]
+pub fn monitor_pause_label(monitor: &MonitorStatus) -> Option<String> {
+    if let Some(secs) = monitor.pause_remaining_secs {
+        return Some(format!("Paused • {} left", format_short_duration(secs)));
+    }
+    if monitor.override_source == OverrideSource::MonitorPause {
+        return Some("Paused • Indefinite".to_owned());
+    }
+    None
+}
+
 /// Returns `true` when a manual temperature/brightness offset is stored
 /// in the daemon state machine (`StateMachine::has_manual_offset`, mirrored
 /// into [`DaemonStatus::has_manual_offset`]), which gates the Flyout
@@ -893,6 +916,19 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
                 Some(proc_name) => format!("App Rule • {}", shorten_label(&proc_name, 16)),
                 None => "Paused • App Rule".to_owned(),
             },
+            "monitor" => {
+                // The paused Monitor's own remaining, not the global field.
+                let remaining = status
+                    .monitors
+                    .iter()
+                    .find(|m| m.override_source == OverrideSource::MonitorPause)
+                    .and_then(|m| m.pause_remaining_secs)
+                    .or(status.pause_remaining_secs);
+                match remaining {
+                    Some(secs) => format!("Paused • {} left", format_short_duration(secs)),
+                    None => "Paused • Indefinite".to_owned(),
+                }
+            }
             _ => match status.pause_remaining_secs {
                 Some(secs) => format!("Paused • {} left", format_short_duration(secs)),
                 None => "Paused • Indefinite".to_owned(),
@@ -1537,6 +1573,7 @@ mod tests {
             generic_vcp_features: Vec::new(),
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
+            pause_remaining_secs: None,
         }
     }
 
@@ -1981,6 +2018,60 @@ mod tests {
         );
         status.timed_profile_remaining_secs = None;
         assert_eq!(timed_profile_label(&status), None);
+    }
+
+    #[test]
+    fn monitor_pause_label_and_pill_reflect_per_monitor_remaining() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut mon = sample_monitor("MON_2", false, false, false, false);
+        let mut status = sample_status(vec![mon.clone()], now);
+
+        // Not paused.
+        assert!(!is_monitor_paused(&mon));
+        assert_eq!(monitor_pause_label(&mon), None);
+        assert!(!is_status_paused(&status));
+
+        // Timed per-monitor pause: remaining drives the label.
+        mon.override_source = OverrideSource::MonitorPause;
+        mon.pause_remaining_secs = Some(900);
+        assert!(is_monitor_paused(&mon));
+        assert_eq!(
+            monitor_pause_label(&mon),
+            Some("Paused • 15m left".to_owned())
+        );
+
+        // Primary-monitor per-monitor pause surfaces in the global pill
+        // using the monitor's remaining, not the (null) global field.
+        status.monitors[0] = mon.clone();
+        status.active_source = OverrideSource::MonitorPause;
+        assert!(is_status_paused(&status));
+        assert_eq!(
+            format_status_pill(&status),
+            ("Paused • 15m left".to_owned(), StatusTone::Paused)
+        );
+
+        // Indefinite: no remaining, source alone carries the state.
+        mon.pause_remaining_secs = None;
+        assert!(is_monitor_paused(&mon));
+        assert_eq!(
+            monitor_pause_label(&mon),
+            Some("Paused • Indefinite".to_owned())
+        );
+        status.monitors[0].pause_remaining_secs = None;
+        assert_eq!(
+            format_status_pill(&status),
+            ("Paused • Indefinite".to_owned(), StatusTone::Paused)
+        );
+
+        // Stored timed entry masked by a higher tier still reports its
+        // remaining per-monitor (mirrors the timed-profile precedent).
+        mon.override_source = OverrideSource::ManualPause;
+        mon.pause_remaining_secs = Some(300);
+        assert!(is_monitor_paused(&mon));
+        assert_eq!(
+            monitor_pause_label(&mon),
+            Some("Paused • 5m left".to_owned())
+        );
     }
 
     #[test]

@@ -19,8 +19,9 @@ use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, LumosCommand, MonitorBounds,
     MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError,
-    SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams, SetOverrideParams,
-    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
+    SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams, SetMonitorPauseParams,
+    SetOverrideParams, SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams,
+    UpdateConfigParams,
 };
 use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
@@ -137,6 +138,7 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::GetConfig => "get_config",
         LumosCommand::SetOverride(_) => "set_override",
         LumosCommand::SetPause(_) => "set_pause",
+        LumosCommand::SetMonitorPause(_) => "set_monitor_pause",
         LumosCommand::ApplyProfile(_) => "apply_profile",
         LumosCommand::SetTimedProfile(_) => "set_timed_profile",
         LumosCommand::ReturnToAuto => "return_to_auto",
@@ -2796,6 +2798,7 @@ impl Coordinator {
             LumosCommand::GetConfig => serde_json::to_value(&self.config).map_err(internal_err),
             LumosCommand::SetOverride(params) => self.rpc_set_override(params),
             LumosCommand::SetPause(params) => self.rpc_set_pause(params),
+            LumosCommand::SetMonitorPause(params) => self.rpc_set_monitor_pause(params),
             LumosCommand::ApplyProfile(params) => self.rpc_apply_profile(params),
             LumosCommand::SetTimedProfile(params) => self.rpc_set_timed_profile(params),
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
@@ -3430,6 +3433,36 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
+    /// Per-monitor Pause (#75): unknown monitors error like `set_override`
+    /// (`invalid_params`, no mutation); `PauseMode::None` clears only that
+    /// Monitor's entry. Runtime-only — never persisted to config.
+    fn rpc_set_monitor_pause(&mut self, params: SetMonitorPauseParams) -> Result<Value, RpcError> {
+        self.clear_schedule_preview();
+        if !self
+            .monitors
+            .iter()
+            .any(|m| m.info.id.0 == params.monitor_id)
+        {
+            return Err(invalid_params(format!(
+                "unknown monitor_id '{}'",
+                params.monitor_id
+            )));
+        }
+        let now = utc_now();
+        let utc_offset = (self.options.utc_offset_fn)();
+        self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+        self.state_machine.set_monitor_pause(
+            &params.monitor_id,
+            params.mode,
+            now,
+            &self.last_schedule_eval,
+        );
+
+        self.reconcile_monitors(false, false);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
     /// Applies a manual-tier Preset Profile activation, shared by the
     /// `apply_profile` RPC and tray Profiles submenu clicks. Unknown names
     /// error without mutating state. Returns the interactive hardware mode
@@ -3658,6 +3691,7 @@ impl Coordinator {
     }
 
     fn build_monitor_statuses(&self) -> Vec<MonitorStatus> {
+        let now = utc_now();
         self.monitors
             .iter()
             .map(|m| {
@@ -3720,6 +3754,9 @@ impl Coordinator {
                         })
                         .collect(),
                     brightness_vcp: mon_cfg.and_then(|c| c.brightness_vcp),
+                    pause_remaining_secs: self
+                        .state_machine
+                        .monitor_pause_remaining_secs(&m.info.id.0, now),
                 }
             })
             .collect()
@@ -3990,6 +4027,7 @@ fn is_neutral_pause_or_exit(source: &OverrideSource) -> bool {
         source,
         OverrideSource::SystemExit
             | OverrideSource::ManualPause
+            | OverrideSource::MonitorPause
             | OverrideSource::FullscreenPause { .. }
             | OverrideSource::AppRule {
                 profile_name: None,
@@ -4214,6 +4252,153 @@ mod tests {
         .unwrap();
         let status = call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
         assert_eq!(status["timed_profile_name"], serde_json::Value::Null);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_set_monitor_pause_validates_isolates_and_clears_per_monitor() {
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Static;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mon1 = test_mon(false, true);
+        let mut mon2 = test_mon(false, true);
+        mon2.id = MonitorId("TEST_MON_2".to_string());
+        mon2.device_name = r"\\.\DISPLAY2".to_string();
+        mon2.is_primary = false;
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![
+            mon1.clone(),
+            mon2.clone(),
+        ]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_monpause_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        let mon_status = |status: &Value, id: &str| {
+            status["monitors"]
+                .as_array()
+                .expect("monitors array")
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("monitor {id} in status"))
+                .clone()
+        };
+
+        // Unknown monitor errors like set_override, mutating nothing.
+        let err = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "NOPE".to_string(),
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RPC_INVALID_PARAMS);
+
+        // Timed per-monitor pause: only TEST_MON_2 pauses, with remaining
+        // seconds; the global remaining stays null.
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "TEST_MON_2".to_string(),
+                mode: PauseMode::Minutes(30),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["pause_remaining_secs"], serde_json::Value::Null);
+        let m2 = mon_status(&status, "TEST_MON_2");
+        assert_eq!(m2["override_source"], "monitor_pause");
+        let remaining = m2["pause_remaining_secs"].as_u64().unwrap();
+        assert!((1..=1800).contains(&remaining), "remaining={remaining}");
+        let m1 = mon_status(&status, "TEST_MON_1");
+        assert_ne!(m1["override_source"], "monitor_pause");
+        assert_eq!(m1["pause_remaining_secs"], serde_json::Value::Null);
+
+        // Clearing TEST_MON_2 leaves an indefinite TEST_MON_1 pause intact.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "TEST_MON_1".to_string(),
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetMonitorPause(SetMonitorPauseParams {
+                monitor_id: "TEST_MON_2".to_string(),
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+        let m1 = mon_status(&status, "TEST_MON_1");
+        assert_eq!(m1["override_source"], "monitor_pause");
+        assert_eq!(m1["pause_remaining_secs"], serde_json::Value::Null);
+        let m2 = mon_status(&status, "TEST_MON_2");
+        assert_ne!(m2["override_source"], "monitor_pause");
+
+        // Global Pause dominates per-monitor entries.
+        let status = call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mon_status(&status, "TEST_MON_1")["override_source"],
+            "manual_pause"
+        );
+        assert_eq!(
+            mon_status(&status, "TEST_MON_2")["override_source"],
+            "manual_pause"
+        );
+
+        // ReturnToAuto clears global and per-monitor pauses alike.
+        let status = call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
+        assert_ne!(
+            mon_status(&status, "TEST_MON_1")["override_source"],
+            "monitor_pause"
+        );
+        assert_ne!(
+            mon_status(&status, "TEST_MON_1")["override_source"],
+            "manual_pause"
+        );
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

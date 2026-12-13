@@ -338,6 +338,85 @@ mod tests {
         );
         assert!(CliArgs::try_parse_from(["lumos", "cli", "pause", "--minutes", "0"]).is_err());
 
+        // Per-monitor pause (#75): minutes / until-sunrise / indefinite / clear forms.
+        let mon_pause = CliArgs::try_parse_from([
+            "lumos",
+            "cli",
+            "monitor",
+            "pause",
+            "MON_2",
+            "--minutes",
+            "30",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mon_pause.command,
+            Some(TopSubcommand::Cli {
+                action: CliAction::Monitor {
+                    action: MonitorAction::Pause {
+                        minutes: Some(30),
+                        until_sunrise: false,
+                        clear: false,
+                        json: false,
+                        ..
+                    }
+                }
+            })
+        ));
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "monitor",
+                "pause",
+                "MON_2",
+                "--until-sunrise"
+            ])
+            .is_ok()
+        );
+        assert!(
+            CliArgs::try_parse_from(["lumos", "cli", "monitor", "pause", "MON_2", "--clear"])
+                .is_ok()
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "monitor",
+                "pause",
+                "MON_2",
+                "--minutes",
+                "30",
+                "--until-sunrise"
+            ])
+            .is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "monitor",
+                "pause",
+                "MON_2",
+                "--minutes",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "lumos",
+                "cli",
+                "monitor",
+                "pause",
+                "MON_2",
+                "--clear",
+                "--minutes",
+                "30"
+            ])
+            .is_err()
+        );
+
         let set_cmd = CliArgs::try_parse_from([
             "lumos",
             "cli",
@@ -815,6 +894,7 @@ mod tests {
                 generic_vcp_features: Vec::new(),
                 generic_vcp_values: Vec::new(),
                 brightness_vcp: None,
+                pause_remaining_secs: None,
             }],
         };
 
