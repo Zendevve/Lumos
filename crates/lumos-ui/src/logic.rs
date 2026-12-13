@@ -696,6 +696,7 @@ fn parse_pause_like_source(
 ) -> Option<(&'static str, Option<String>)> {
     match active_source {
         OverrideSource::ManualPause => Some(("manual", None)),
+        OverrideSource::RemoteSessionPause => Some(("remote", None)),
         OverrideSource::FullscreenPause { process_name } => {
             Some(("fullscreen", Some(process_name.clone())))
         }
@@ -806,6 +807,7 @@ pub fn manual_offset_active(status: &DaemonStatus) -> bool {
 pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
     if let Some((kind, detail)) = parse_pause_like_source(&status.active_source) {
         let label = match kind {
+            "remote" => "Paused • Remote Desktop".to_owned(),
             "fullscreen" => match detail.filter(|s| !s.is_empty()) {
                 Some(proc_name) => {
                     format!("Paused • Fullscreen ({})", shorten_label(&proc_name, 14))
@@ -856,6 +858,10 @@ pub fn format_status_pill(status: &DaemonStatus) -> (String, StatusTone) {
         OverrideSource::ManualInteractive | OverrideSource::MonitorIndependent
     ) {
         return ("Manual Override".to_owned(), StatusTone::Override);
+    }
+
+    if status.active_source == OverrideSource::IdleDim {
+        return ("Idle Dim".to_owned(), StatusTone::Override);
     }
 
     match status.solar_phase {
@@ -1787,6 +1793,23 @@ mod tests {
             ("Manual • Darkroom".to_owned(), StatusTone::Override)
         );
         assert_eq!(active_preset_key(&status), Some("darkroom"));
+
+        // Remote-session hold reads as paused (#77); idle dim is an
+        // override-toned state of its own, not a pause.
+        status.pause_remaining_secs = None;
+        status.active_source = OverrideSource::RemoteSessionPause;
+        assert!(is_status_paused(&status));
+        assert_eq!(
+            format_status_pill(&status),
+            ("Paused • Remote Desktop".to_owned(), StatusTone::Paused)
+        );
+
+        status.active_source = OverrideSource::IdleDim;
+        assert!(!is_status_paused(&status));
+        assert_eq!(
+            format_status_pill(&status),
+            ("Idle Dim".to_owned(), StatusTone::Override)
+        );
     }
 
     #[test]

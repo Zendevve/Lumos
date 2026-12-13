@@ -77,6 +77,10 @@ impl TargetDisplayState {
 pub enum OverrideSource {
     SystemExit,
     ManualPause,
+    /// Remote-session hold (#77): an active Remote Desktop session holds
+    /// neutral like a Pause, below ManualPause and above the App Rule /
+    /// Fullscreen tiers. Gated by `general.disable_in_rdp`.
+    RemoteSessionPause,
     AppRule {
         process_name: String,
         profile_name: Option<String>,
@@ -99,6 +103,10 @@ pub enum OverrideSource {
     /// this Monitor (`skip_auto_apply`); explicit manual sets still resolve
     /// through the ManualInteractive/MonitorIndependent tiers (#49).
     SkipAutoApply,
+    /// Idle-dim tier (#77): below every explicit manual tier, above
+    /// Scheduled. Software-brightness only (`hw_brightness` is always
+    /// `None` on its target), so entering/leaving it never writes hardware.
+    IdleDim,
     Scheduled,
 }
 
@@ -107,6 +115,7 @@ impl OverrideSource {
         match self {
             Self::SystemExit => "system_exit".to_string(),
             Self::ManualPause => "manual_pause".to_string(),
+            Self::RemoteSessionPause => "remote_session_pause".to_string(),
             Self::AppRule {
                 process_name,
                 profile_name: Some(p),
@@ -122,6 +131,7 @@ impl OverrideSource {
             Self::MonitorIndependent => "monitor_independent".to_string(),
             Self::MonitorDisabled => "disabled".to_string(),
             Self::SkipAutoApply => "skip_auto_apply".to_string(),
+            Self::IdleDim => "idle_dim".to_string(),
             Self::Scheduled => "scheduled".to_string(),
         }
     }
@@ -148,6 +158,20 @@ pub struct ForegroundContext {
     pub is_fullscreen: bool,
 }
 
+/// Injected presence facts for the idle-dim / Remote-Desktop tiers (#77),
+/// written by the daemon coordinator before each resolve (the
+/// [`StateMachine::foreground`] precedent). `idle_duration` is `None` when
+/// the last-input query failed or idle dimming is disabled — unknown idle
+/// time never dims. `media_playing` is a blocker seam: production v1
+/// passes `false` (fullscreen-only detection; see `lumos-win32`
+/// `presence`), so future media detection plugs in without tier changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PresenceFacts {
+    pub idle_duration: Option<Duration>,
+    pub media_playing: bool,
+    pub remote_session: bool,
+}
+
 /// Runtime-only timed profile activation (#58): a Preset Profile applied at
 /// the manual-profile tier until `expires_at` (injected-now expiry, mirroring
 /// [`PauseState`]). Never persisted.
@@ -170,7 +194,8 @@ pub struct ResolvedMonitorState {
 }
 
 /// Central deterministic override state machine (Priority:
-/// SystemExit > ManualPause > AppRule/Fullscreen > ManualProfile/Override > Schedule).
+/// SystemExit > ManualPause > RemoteSessionPause > AppRule/Fullscreen >
+/// ManualProfile/Override > IdleDim > Schedule).
 #[derive(Debug, Clone)]
 pub struct StateMachine {
     pub exiting: bool,
@@ -180,6 +205,9 @@ pub struct StateMachine {
     pub master_override: Option<ManualOverride>,
     pub monitor_overrides: BTreeMap<String, ManualOverride>,
     pub foreground: ForegroundContext,
+    /// Injected presence facts (#77), refreshed by the coordinator on its
+    /// reconcile cadence before resolving.
+    pub presence: PresenceFacts,
     /// Previous distinct-timestamp schedule evaluation, threaded into the
     /// next evaluation for DST-offset smoothing (#56).
     pub schedule_eval_context: Option<ScheduleEvalContext>,
@@ -212,6 +240,7 @@ impl StateMachine {
             master_override: None,
             monitor_overrides: BTreeMap::new(),
             foreground: ForegroundContext::default(),
+            presence: PresenceFacts::default(),
             schedule_eval_context: None,
             last_schedule_tick: None,
         }
@@ -477,6 +506,21 @@ impl StateMachine {
             );
         }
 
+        // Remote-session hold (#77): polled by the coordinator on its
+        // reconcile cadence (the WTS session-change plumbing conflates
+        // remote-connect with unlock, so it is not reused here). Mirrors
+        // the ManualPause neutral target/transition exactly.
+        if config.general.disable_in_rdp && self.presence.remote_session {
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::RemoteSessionPause,
+                    target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                    transition_ms: config.automation.transition_on_pause_ms,
+                },
+            );
+        }
+
         // Tier 3: Foreground App Rules & Fullscreen Detection
         // (automatic targets: skipped entirely when `skip_auto_apply`, #49)
         if !skip_auto_apply && let Some(proc_raw) = &self.foreground.process_name {
@@ -684,6 +728,35 @@ impl StateMachine {
                 ResolvedMonitorState {
                     source: OverrideSource::SkipAutoApply,
                     target: neutral_target_with_gain(config, monitor_id, mon_cfg),
+                    transition_ms: 0,
+                },
+            );
+        }
+
+        // Idle-dim tier (#77): below every explicit manual tier above,
+        // above Scheduled. Software-only by construction — the scheduled
+        // target with the idle software percent substituted and NO
+        // hardware target, so entering/leaving it issues zero hardware
+        // writes. Blocked by a fullscreen foreground window (existing
+        // watcher state, independent of the fullscreen-pause setting) and
+        // by playing media (injected fact; production v1 is
+        // fullscreen-only, see `PresenceFacts`). Placed after the
+        // `skip_auto_apply` sink so skipped Monitors never idle-dim.
+        if config.automation.idle_dim_enabled
+            && !self.foreground.is_fullscreen
+            && !self.presence.media_playing
+            && self.presence.idle_duration.is_some_and(|idle| {
+                idle >= Duration::minutes(i64::from(config.automation.idle_dim_timeout_minutes))
+            })
+        {
+            let idle_sw =
+                f32::from(config.automation.idle_dim_software_percent.clamp(10, 100)) / 100.0;
+            let target = apply_monitor_offsets(schedule_eval.kelvin, idle_sw, None, mon_cfg);
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::IdleDim,
+                    target,
                     transition_ms: 0,
                 },
             );
@@ -1488,6 +1561,141 @@ mod tests {
         sm.set_pause(PauseMode::Minutes(30), night, &eval);
         let (_, r_pause) = sm.resolve_monitor("MON_2", &cfg, night, 0);
         assert_eq!(r_pause.source, OverrideSource::ManualPause);
+    }
+
+    #[test]
+    fn idle_dim_tier_gates_on_timeout_blockers_and_explicit_tiers() {
+        let mut cfg = test_config();
+        cfg.automation.idle_dim_enabled = true;
+        // defaults: timeout 5 minutes, software percent 30
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+
+        // Below the timeout the scheduled tier still wins.
+        sm.presence.idle_duration = Some(Duration::minutes(4));
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+
+        // Exactly at the timeout idle dim applies: scheduled kelvin at the
+        // configured software percent, and never a hardware-brightness
+        // target (software-only application, #77).
+        sm.presence.idle_duration = Some(Duration::minutes(5));
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::IdleDim);
+        assert_eq!(r.source.label(), "idle_dim");
+        assert!((r.target.kelvin - 3200.0).abs() < 1e-6);
+        assert!((r.target.sw_brightness - 0.30).abs() < 1e-6);
+        assert_eq!(r.target.hw_brightness, None);
+
+        // Disabled in config: idle never dims.
+        cfg.automation.idle_dim_enabled = false;
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        cfg.automation.idle_dim_enabled = true;
+
+        // Unknown idle duration (query failed) never dims.
+        sm.presence.idle_duration = None;
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        sm.presence.idle_duration = Some(Duration::minutes(30));
+
+        // Media playback blocks idle dimming.
+        sm.presence.media_playing = true;
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        sm.presence.media_playing = false;
+
+        // Fullscreen foreground blocks idle dimming (isolated from the
+        // fullscreen-pause tier by disabling that automation here).
+        cfg.automation.pause_on_fullscreen = false;
+        sm.foreground = ForegroundContext {
+            process_name: Some("Game.exe".to_string()),
+            is_fullscreen: true,
+        };
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        sm.foreground = ForegroundContext::default();
+        cfg.automation.pause_on_fullscreen = true;
+
+        // Explicit manual tiers all win over idle dim.
+        sm.apply_profile("darkroom");
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert!(matches!(r.source, OverrideSource::ManualProfile { .. }));
+        sm.return_to_auto();
+
+        sm.set_override(None, Some(5000), None, None, None);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::ManualInteractive);
+        sm.return_to_auto();
+
+        sm.foreground = ForegroundContext {
+            process_name: Some("photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert!(matches!(r.source, OverrideSource::AppRule { .. }));
+        sm.foreground = ForegroundContext::default();
+
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(30), night, &eval);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::ManualPause);
+
+        // Activity restores via normal resolution (idle below timeout).
+        sm.return_to_auto();
+        sm.presence.idle_duration = Some(Duration::seconds(5));
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        assert!((r.target.sw_brightness - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remote_session_pause_tier_sits_below_manual_pause_above_app_rule() {
+        let mut cfg = test_config();
+        assert!(cfg.general.disable_in_rdp, "default: RDP auto-disable on");
+        let night = Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        sm.presence.remote_session = true;
+
+        // Active remote session holds neutral, like a Pause-hold.
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::RemoteSessionPause);
+        assert_eq!(r.source.label(), "remote_session_pause");
+        assert_eq!(r.target, TargetDisplayState::neutral());
+        assert_eq!(r.transition_ms, cfg.automation.transition_on_pause_ms);
+
+        // Opting out of RDP auto-disable restores normal resolution.
+        cfg.general.disable_in_rdp = false;
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        cfg.general.disable_in_rdp = true;
+
+        // Remote hold beats App Rules (pause and profile alike).
+        sm.foreground = ForegroundContext {
+            process_name: Some("photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::RemoteSessionPause);
+        sm.foreground = ForegroundContext {
+            process_name: Some("Obsidian.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::RemoteSessionPause);
+        sm.foreground = ForegroundContext::default();
+
+        // Manual Pause still beats the remote hold.
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        sm.set_pause(PauseMode::Minutes(30), night, &eval);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::ManualPause);
+
+        // Local-session return releases the hold via normal resolution.
+        sm.return_to_auto();
+        sm.presence.remote_session = false;
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, night, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
     }
 
     #[test]

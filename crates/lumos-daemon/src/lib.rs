@@ -59,6 +59,15 @@ pub struct DaemonOptions {
     /// Software monitor-power broadcast override (#69); `None` uses the
     /// production `SC_MONITORPOWER` broadcast. Tests inject a counter here.
     pub monitor_power_off_signal: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Last-input idle duration source (#77); production is the win32
+    /// `GetLastInputInfo` wrapper. `None` (query failed) never dims.
+    pub last_input_fn: Arc<dyn Fn() -> Option<Duration> + Send + Sync>,
+    /// Remote-session flag source (#77); production is the win32
+    /// `SM_REMOTESESSION` wrapper.
+    pub remote_session_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Media-playback blocker fact (#77). Production v1 passes `false`
+    /// (fullscreen-only detection; see `lumos_win32::presence`).
+    pub media_playing_fn: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Default for DaemonOptions {
@@ -76,6 +85,9 @@ impl Default for DaemonOptions {
             install_panic_hook: true,
             utc_offset_fn: Arc::new(local_utc_offset_seconds),
             monitor_power_off_signal: None,
+            last_input_fn: Arc::new(lumos_win32::presence::last_input_idle),
+            remote_session_fn: Arc::new(lumos_win32::presence::is_remote_session),
+            media_playing_fn: Arc::new(|| false),
         }
     }
 }
@@ -425,6 +437,7 @@ mod tests {
             install_panic_hook: false,
             utc_offset_fn: Arc::new(|| 0),
             monitor_power_off_signal: None,
+            ..DaemonOptions::default()
         }
     }
 

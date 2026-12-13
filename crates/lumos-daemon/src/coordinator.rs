@@ -24,8 +24,9 @@ use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::state::{
-    DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, ResolvedMonitorState,
-    StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES, TargetDisplayState,
+    DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, PresenceFacts,
+    ResolvedMonitorState, StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES,
+    TargetDisplayState,
 };
 use lumos_display::guard::{HardwareWriteStatus, utc_now};
 use lumos_display::mhc2::{CustomMhc2Key, QuantizedMhc2Key};
@@ -972,6 +973,28 @@ impl Coordinator {
         );
     }
 
+    /// Refreshes the injected presence facts (#77) from the host queries
+    /// on the existing reconcile cadence (the 10 s schedule tick plus
+    /// every event-driven reconcile). The win32 syscalls run only when
+    /// the matching feature is enabled — no idle-CPU cost otherwise —
+    /// and a failed last-input query stays `None` (never dims). Media
+    /// playback is not probed in v1 (fullscreen-only blockers; see
+    /// `lumos_win32::presence`), so that fact stays `false` in production.
+    fn refresh_presence_facts(&mut self) {
+        let idle_enabled = self.config.automation.idle_dim_enabled;
+        let idle_duration = if idle_enabled {
+            (self.options.last_input_fn)().and_then(|d| chrono::Duration::from_std(d).ok())
+        } else {
+            None
+        };
+        self.state_machine.presence = PresenceFacts {
+            idle_duration,
+            media_playing: idle_enabled && (self.options.media_playing_fn)(),
+            remote_session: self.config.general.disable_in_rdp
+                && (self.options.remote_session_fn)(),
+        };
+    }
+
     fn reconcile_monitors(&mut self, force_reapply_color: bool, allow_scheduled_hw: bool) {
         self.reconcile_monitors_inner(
             force_reapply_color,
@@ -995,6 +1018,7 @@ impl Coordinator {
         let utc_offset = (self.options.utc_offset_fn)();
         // Always expire timed pauses/overrides even if `self.monitors` is temporarily empty.
         self.state_machine.expire_timers(now);
+        self.refresh_presence_facts();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
 
         let debounce_ms = self
@@ -1373,7 +1397,11 @@ impl Coordinator {
 
             // Scheduled/App-rule hardware brightness (strictly guarded by EEPROM policy;
             // never runs during interactive debounce, in-flight interactive commit, or animation ticks).
+            // IdleDim (#77) is software-only by construction (its target
+            // carries no hardware brightness); the source check keeps that
+            // guarantee even if the core target shape ever changes.
             if !interactive_handled
+                && resolved.source != OverrideSource::IdleDim
                 && self.monitors[idx].pending_hw_commit.is_none()
                 && self.monitors[idx].in_flight_hw.is_none()
                 && !self.monitors[idx].transition.is_animating()
@@ -1685,6 +1713,7 @@ impl Coordinator {
                 updated.push(existing);
             } else {
                 topology_changed = true;
+                self.refresh_presence_facts();
                 let (_, resolved) =
                     self.state_machine
                         .resolve_monitor(&info.id.0, &self.config, now, utc_offset);
@@ -3861,6 +3890,7 @@ fn is_neutral_pause_or_exit(source: &OverrideSource) -> bool {
         source,
         OverrideSource::SystemExit
             | OverrideSource::ManualPause
+            | OverrideSource::RemoteSessionPause
             | OverrideSource::FullscreenPause { .. }
             | OverrideSource::AppRule {
                 profile_name: None,
@@ -4085,6 +4115,162 @@ mod tests {
         .unwrap();
         let status = call_rpc(&rpc_tx, LumosCommand::ReturnToAuto).await.unwrap();
         assert_eq!(status["timed_profile_name"], serde_json::Value::Null);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_dim_and_rdp_presence_facts_drive_coordinator_resolution() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let mut cfg = LumosConfig::default();
+        cfg.schedule.mode = ScheduleMode::Manual;
+        cfg.schedule.manual_sunrise = "06:30".to_string();
+        cfg.schedule.manual_sunset = "18:00".to_string();
+        cfg.schedule.day_kelvin = 4000;
+        cfg.schedule.night_kelvin = 4000;
+        cfg.schedule.day_brightness = 60;
+        cfg.schedule.night_brightness = 60;
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        // Isolate the idle fullscreen blocker from the fullscreen-pause tier.
+        cfg.automation.pause_on_fullscreen = false;
+        cfg.automation.idle_dim_enabled = true;
+
+        let idle_secs = Arc::new(AtomicU64::new(0));
+        let media_playing = Arc::new(AtomicBool::new(false));
+        let remote_session = Arc::new(AtomicBool::new(false));
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_presence_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mut opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            ..DaemonOptions::default()
+        };
+        {
+            let idle_secs = Arc::clone(&idle_secs);
+            opts.last_input_fn = Arc::new(move || {
+                Some(std::time::Duration::from_secs(
+                    idle_secs.load(Ordering::SeqCst),
+                ))
+            });
+            let media_playing = Arc::clone(&media_playing);
+            opts.media_playing_fn = Arc::new(move || media_playing.load(Ordering::SeqCst));
+            let remote_session = Arc::clone(&remote_session);
+            opts.remote_session_fn = Arc::new(move || remote_session.load(Ordering::SeqCst));
+        }
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+
+        // A foreground change is the reconcile trigger for each phase
+        // (the 10 s schedule tick would be too slow); unique process names
+        // make every trigger an actual change.
+        async fn trigger(win32_tx: &mpsc::UnboundedSender<Win32Event>, proc: &str, fs: bool) {
+            win32_tx
+                .send(Win32Event::ForegroundChanged(ForegroundContext {
+                    process_name: Some(proc.to_string()),
+                    is_fullscreen: fs,
+                }))
+                .unwrap();
+        }
+        async fn wait_for_source(rpc_tx: &mpsc::Sender<IncomingRpc>, expected: &str) -> Value {
+            for _ in 0..100 {
+                let status = call_rpc(rpc_tx, LumosCommand::GetStatus).await.unwrap();
+                if status["active_source"] == serde_json::json!(expected) {
+                    return status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("source never became {expected}");
+        }
+
+        // Settle on the scheduled tier; the scheduled 60% hardware write
+        // lands exactly once (the mock panel seeds at 80%).
+        wait_for_source(&rpc_tx, "scheduled").await;
+        for _ in 0..100 {
+            if backend.set_hardware_call_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let hw_writes_before_idle = backend.set_hardware_call_count();
+        assert!(hw_writes_before_idle >= 1, "scheduled HW write settled");
+
+        // Idle past the timeout: software-only dim, zero hardware writes.
+        idle_secs.store(600, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigIdle.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "idle_dim").await;
+        let sw = status["monitors"][0]["software_brightness"]
+            .as_f64()
+            .expect("monitor sw");
+        assert!((sw - 0.30).abs() < 1e-6, "idle sw={sw}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            backend.set_hardware_call_count(),
+            hw_writes_before_idle,
+            "idle dim must not write hardware brightness"
+        );
+
+        // Fullscreen foreground blocks idle dim (no fullscreen-pause here).
+        trigger(&win32_tx, "Game.exe", true).await;
+        wait_for_source(&rpc_tx, "scheduled").await;
+
+        // Leaving fullscreen resumes idle dim.
+        trigger(&win32_tx, "TrigIdle2.exe", false).await;
+        wait_for_source(&rpc_tx, "idle_dim").await;
+
+        // Media playback blocks idle dim.
+        media_playing.store(true, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigMedia.exe", false).await;
+        wait_for_source(&rpc_tx, "scheduled").await;
+
+        // Activity restores the scheduled target via normal resolution.
+        media_playing.store(false, Ordering::SeqCst);
+        idle_secs.store(0, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigActive.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "scheduled").await;
+        let sw = status["monitors"][0]["software_brightness"]
+            .as_f64()
+            .expect("monitor sw");
+        assert!((sw - 1.0).abs() < 1e-6, "restored sw={sw}");
+
+        // Remote session holds neutral (6500K, not the 4000K schedule).
+        remote_session.store(true, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigRdp.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "remote_session_pause").await;
+        assert_eq!(status["monitors"][0]["current_kelvin"], 6500);
+
+        // Local return releases the hold.
+        remote_session.store(false, Ordering::SeqCst);
+        trigger(&win32_tx, "TrigLocal.exe", false).await;
+        let status = wait_for_source(&rpc_tx, "scheduled").await;
+        assert_eq!(status["monitors"][0]["current_kelvin"], 4000);
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

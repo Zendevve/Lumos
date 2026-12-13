@@ -49,6 +49,7 @@ impl DaemonHarness {
             install_panic_hook: false,
             utc_offset_fn: Arc::new(|| 0),
             monitor_power_off_signal: None,
+            ..DaemonOptions::default()
         };
         let backend = Arc::new(MockDisplayBackend::with_monitors(monitors));
         let backend_thread = Arc::clone(&backend);

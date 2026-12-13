@@ -2607,6 +2607,37 @@ impl LumosDashboardView {
         self.send_config_patch(build_pause_on_fullscreen_patch(checked), cx);
     }
 
+    fn on_toggle_idle_dim(&mut self, checked: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.automation.idle_dim_enabled = checked;
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_idle_dim_enabled_patch(checked),
+            cx,
+        );
+    }
+
+    fn on_toggle_disable_in_rdp(
+        &mut self,
+        checked: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkeys_tab.clear_hint();
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.general.disable_in_rdp = checked;
+            }
+        });
+        self.send_config_patch(
+            lumos_core::config_intent::build_disable_in_rdp_patch(checked),
+            cx,
+        );
+    }
+
     fn on_toggle_restore_gamma(
         &mut self,
         checked: bool,
@@ -2756,6 +2787,8 @@ impl LumosDashboardView {
                 on_toggle_autostart: Self::on_toggle_autostart,
                 on_toggle_hotkey_osd: Self::on_toggle_hotkey_osd,
                 on_toggle_fullscreen: Self::on_toggle_fullscreen,
+                on_toggle_idle_dim: Self::on_toggle_idle_dim,
+                on_toggle_disable_in_rdp: Self::on_toggle_disable_in_rdp,
                 on_toggle_restore_gamma: Self::on_toggle_restore_gamma,
                 on_set_watchdog_interval: Self::on_set_watchdog_interval,
                 on_toggle_ddcci_enabled: Self::on_toggle_ddcci_enabled,
