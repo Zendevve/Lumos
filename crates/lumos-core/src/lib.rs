@@ -7,6 +7,7 @@
 //! solar, scheduling, state machine, configuration, and IPC logic can be tested
 //! deterministically.
 
+pub mod als;
 pub mod color;
 pub mod color_backend;
 pub mod config;

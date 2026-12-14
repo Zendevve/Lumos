@@ -102,6 +102,9 @@ pub struct LumosConfig {
     pub monitors: BTreeMap<String, MonitorConfig>,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub hotkeys: HotkeysConfig,
+    /// Global Ambient Light Sensor settings (#85): `off` by default, so a
+    /// v0.8.0 config loads with byte-identical behaviour.
+    pub als: AlsConfig,
 }
 
 impl Default for LumosConfig {
@@ -122,6 +125,7 @@ impl Default for LumosConfig {
             monitors: BTreeMap::new(),
             profiles,
             hotkeys: HotkeysConfig::default(),
+            als: AlsConfig::default(),
         }
     }
 }
@@ -521,6 +525,46 @@ impl ScheduleConfig {
     }
 }
 
+/// Global Ambient Light Sensor mode (#85, FR-18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlsMode {
+    /// ALS off: resolution is identical to pre-feature behaviour.
+    #[default]
+    Off,
+    /// Display-only readout (Monitorian parity): the mapped preview is
+    /// computed and exposed but nothing is ever written.
+    Display,
+    /// Full control: the `AmbientLight` Override Source tier drives
+    /// Hardware Brightness for opted-in Monitors.
+    Auto,
+}
+
+/// Global `[als]` section (#85, FR-18): sensor smoothing/staleness shared
+/// by every Monitor. Per-Monitor endpoints live on [`MonitorConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlsConfig {
+    /// `off` (default, byte-identical behaviour) / `display` (preview only,
+    /// zero writes) / `auto` (full control).
+    pub mode: AlsMode,
+    /// Exponential-smoothing time constant in seconds (`1..=300`).
+    pub smoothing_secs: u32,
+    /// Sensor-fact expiry in seconds (`10..=3600`): older readings resolve
+    /// as absent and fall through to Scheduled.
+    pub stale_secs: u32,
+}
+
+impl Default for AlsConfig {
+    fn default() -> Self {
+        Self {
+            mode: AlsMode::Off,
+            smoothing_secs: crate::als::DEFAULT_SMOOTHING_SECS,
+            stale_secs: crate::als::DEFAULT_STALE_SECS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DdcciConfig {
@@ -674,6 +718,18 @@ pub struct MonitorConfig {
     /// input->output points; a configured curve wins over the range remap.
     /// Empty = no curve.
     pub hardware_brightness_curve: Vec<crate::mapping::CurvePoint>,
+    /// Opt in to Ambient Light Sensor brightness control (#85): only takes
+    /// effect while the global `[als].mode` is `auto`. Default `false`.
+    pub als_enabled: bool,
+    /// Lux endpoint mapped to `als_min_brightness_percent`.
+    pub als_dark_lux: f32,
+    /// Lux endpoint mapped to `als_max_brightness_percent`; must exceed
+    /// `als_dark_lux`.
+    pub als_bright_lux: f32,
+    /// Brightness percent floor at/below `als_dark_lux`.
+    pub als_min_brightness_percent: u8,
+    /// Brightness percent ceiling at/above `als_bright_lux`.
+    pub als_max_brightness_percent: u8,
 }
 
 /// One user-added generic VCP feature (#67): a VCP `code` plus an optional
@@ -745,6 +801,11 @@ impl Default for MonitorConfig {
             hardware_brightness_range_low: 0,
             hardware_brightness_range_high: 100,
             hardware_brightness_curve: Vec::new(),
+            als_enabled: false,
+            als_dark_lux: crate::als::DEFAULT_ALS_DARK_LUX,
+            als_bright_lux: crate::als::DEFAULT_ALS_BRIGHT_LUX,
+            als_min_brightness_percent: crate::als::DEFAULT_ALS_MIN_BRIGHTNESS_PERCENT,
+            als_max_brightness_percent: crate::als::DEFAULT_ALS_MAX_BRIGHTNESS_PERCENT,
         }
     }
 }
@@ -1199,6 +1260,27 @@ impl LumosConfig {
             validate_kelvin("schedule.bedtime_kelvin", bedtime_kelvin)?;
         }
 
+        if !(crate::als::MIN_SMOOTHING_SECS..=crate::als::MAX_SMOOTHING_SECS)
+            .contains(&self.als.smoothing_secs)
+        {
+            return Err(ConfigError::Validation(format!(
+                "als.smoothing_secs ({}) must be within {}..={}",
+                self.als.smoothing_secs,
+                crate::als::MIN_SMOOTHING_SECS,
+                crate::als::MAX_SMOOTHING_SECS
+            )));
+        }
+
+        if !(crate::als::MIN_STALE_SECS..=crate::als::MAX_STALE_SECS).contains(&self.als.stale_secs)
+        {
+            return Err(ConfigError::Validation(format!(
+                "als.stale_secs ({}) must be within {}..={}",
+                self.als.stale_secs,
+                crate::als::MIN_STALE_SECS,
+                crate::als::MAX_STALE_SECS
+            )));
+        }
+
         if self.automation.idle_dim_software_percent > 100 {
             return Err(ConfigError::Validation(
                 "automation.idle_dim_software_percent must be <= 100".to_string(),
@@ -1285,6 +1367,30 @@ impl LumosConfig {
             if let Err(detail) = mon.hw_output_mapping().validate() {
                 return Err(ConfigError::Validation(format!(
                     "monitors.{id}.hardware_brightness_mapping: {detail}"
+                )));
+            }
+            if !mon.als_dark_lux.is_finite() || !mon.als_bright_lux.is_finite() {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id} ALS lux endpoints must be finite"
+                )));
+            }
+            if mon.als_dark_lux <= 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.als_dark_lux ({}) must be > 0",
+                    mon.als_dark_lux
+                )));
+            }
+            if mon.als_bright_lux <= mon.als_dark_lux {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id}.als_bright_lux ({}) must exceed als_dark_lux ({})",
+                    mon.als_bright_lux, mon.als_dark_lux
+                )));
+            }
+            if mon.als_min_brightness_percent > mon.als_max_brightness_percent
+                || mon.als_max_brightness_percent > 100
+            {
+                return Err(ConfigError::Validation(format!(
+                    "monitors.{id} ALS brightness percent bounds must satisfy min <= max <= 100"
                 )));
             }
         }
@@ -2712,5 +2818,163 @@ brightness_down = "Ctrl+Alt+Left"
             cfg.validate()
                 .unwrap_or_else(|err| panic!("bounds {bounds:?} are valid edges: {err}"));
         }
+    }
+
+    // ---- Ambient Light Sensor config (#85, FR-18) ----
+
+    #[test]
+    fn als_config_defaults_off_and_v080_config_loads_unchanged() {
+        // A v0.8.0-style TOML with no `[als]` section and no per-Monitor
+        // ALS keys loads with ALS fully off.
+        let legacy = r#"
+schema_version = 1
+[general]
+autostart = false
+[schedule]
+mode = "manual"
+manual_sunrise = "06:30"
+manual_sunset = "18:00"
+day_kelvin = 6500
+night_kelvin = 3200
+day_brightness = 80
+night_brightness = 35
+[ddcci]
+enabled = true
+"#;
+        let cfg = LumosConfig::from_toml_str(legacy).expect("legacy config parses");
+        assert_eq!(cfg.als.mode, crate::config::AlsMode::Off);
+        assert_eq!(cfg.als.smoothing_secs, 15);
+        assert_eq!(cfg.als.stale_secs, 120);
+        cfg.validate().expect("legacy config validates");
+
+        // Defaults on a fresh config are identical.
+        let def = LumosConfig::default();
+        assert_eq!(def.als, cfg.als);
+        let mon = MonitorConfig::default();
+        assert!(!mon.als_enabled);
+        assert_eq!(mon.als_dark_lux, 10.0);
+        assert_eq!(mon.als_bright_lux, 1000.0);
+        assert_eq!(mon.als_min_brightness_percent, 10);
+        assert_eq!(mon.als_max_brightness_percent, 100);
+    }
+
+    #[test]
+    fn als_config_parses_section_and_monitor_fields() {
+        let toml_src = r#"
+schema_version = 1
+[als]
+mode = "auto"
+smoothing_secs = 30
+stale_secs = 300
+[monitors.M1]
+als_enabled = true
+als_dark_lux = 5.0
+als_bright_lux = 500.0
+als_min_brightness_percent = 20
+als_max_brightness_percent = 90
+"#;
+        let cfg = LumosConfig::from_toml_str(toml_src).expect("ALS config parses");
+        assert_eq!(cfg.als.mode, crate::config::AlsMode::Auto);
+        assert_eq!(cfg.als.smoothing_secs, 30);
+        assert_eq!(cfg.als.stale_secs, 300);
+        let mon = &cfg.monitors["M1"];
+        assert!(mon.als_enabled);
+        assert_eq!(mon.als_dark_lux, 5.0);
+        assert_eq!(mon.als_bright_lux, 500.0);
+        assert_eq!(mon.als_min_brightness_percent, 20);
+        assert_eq!(mon.als_max_brightness_percent, 90);
+        // Round-trips through serialization.
+        let ser = cfg.to_toml_string().expect("serializes");
+        let cfg2 = LumosConfig::from_toml_str(&ser).expect("reparses");
+        assert_eq!(cfg, cfg2);
+    }
+
+    #[test]
+    fn als_config_validation_rejects_out_of_bounds() {
+        let mut cfg = LumosConfig::default();
+        for bad in [0, 301] {
+            cfg.als.smoothing_secs = bad;
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "smoothing_secs {bad} must fail"
+            );
+        }
+        for bad in [9, 3601] {
+            cfg.als.stale_secs = bad;
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Validation(_))),
+                "stale_secs {bad} must fail"
+            );
+        }
+        cfg.als = crate::config::AlsConfig::default();
+
+        let with_mon = |mon: MonitorConfig| {
+            let mut cfg = LumosConfig::default();
+            cfg.monitors.insert("M1".to_string(), mon);
+            cfg
+        };
+        // Non-finite lux endpoints.
+        for mon in [
+            MonitorConfig {
+                als_dark_lux: f32::NAN,
+                ..MonitorConfig::default()
+            },
+            MonitorConfig {
+                als_bright_lux: f32::INFINITY,
+                ..MonitorConfig::default()
+            },
+        ] {
+            assert!(matches!(
+                with_mon(mon).validate(),
+                Err(ConfigError::Validation(_))
+            ));
+        }
+        // Non-positive dark endpoint.
+        assert!(matches!(
+            with_mon(MonitorConfig {
+                als_dark_lux: 0.0,
+                ..MonitorConfig::default()
+            })
+            .validate(),
+            Err(ConfigError::Validation(_))
+        ));
+        // bright must exceed dark.
+        for mon in [
+            MonitorConfig {
+                als_bright_lux: 10.0,
+                ..MonitorConfig::default()
+            },
+            MonitorConfig {
+                als_dark_lux: 20.0,
+                als_bright_lux: 10.0,
+                ..MonitorConfig::default()
+            },
+        ] {
+            assert!(matches!(
+                with_mon(mon).validate(),
+                Err(ConfigError::Validation(_))
+            ));
+        }
+        // Percent bounds: max <= 100 and min <= max.
+        for mon in [
+            MonitorConfig {
+                als_max_brightness_percent: 101,
+                ..MonitorConfig::default()
+            },
+            MonitorConfig {
+                als_min_brightness_percent: 80,
+                als_max_brightness_percent: 50,
+                ..MonitorConfig::default()
+            },
+        ] {
+            assert!(matches!(
+                with_mon(mon).validate(),
+                Err(ConfigError::Validation(_))
+            ));
+        }
+        // Defaults validate clean.
+        with_mon(MonitorConfig::default())
+            .validate()
+            .expect("default monitor ALS fields validate");
     }
 }
