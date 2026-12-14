@@ -240,6 +240,50 @@ pub struct GetColorPresetParams {
     pub monitor_id: String,
 }
 
+/// Pairs a Hue Bridge by manual address (#90): the user presses the
+/// physical link button, the daemon creates a local API user and stores
+/// its token only in the local config. No discovery, no cloud endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairHueBridgeParams {
+    /// Smart-lighting target key to create/update.
+    pub target: String,
+    /// Manually entered Bridge address (LAN host/IP; validated local).
+    pub host: String,
+}
+
+/// Lists a paired Bridge's lights with capability facts (#90): runtime
+/// status only, never persisted as config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListHueLightsParams {
+    pub target: String,
+}
+
+/// Removes a Hue target (#90): deletes the local token, best-effort
+/// bridge-side user deletion, and issues no light off-send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveHueBridgeParams {
+    pub target: String,
+}
+
+/// One Hue light in smart-lighting status (#90): identity, selection,
+/// and reported capability facts. Carries no secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HueLightStatus {
+    pub id: String,
+    pub name: String,
+    pub light_type: String,
+    pub modelid: String,
+    pub reachable: bool,
+    /// True when this light is in the positive inclusion selection
+    /// (configured and enabled); unselected lights are never addressed.
+    pub selected: bool,
+    pub color_temperature_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirek_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirek_max: Option<u32>,
+}
+
 /// Write one caps-enumerated discrete DDC/CI value (#66). One-shot
 /// panel verbs: never persisted and never re-applied by reconcile, so
 /// they cannot fight the panel OSD state or Lumos's Kelvin path.
@@ -326,6 +370,14 @@ pub enum LumosCommand {
     /// and material gates on the next policy tick for every enabled
     /// target. Runtime-only; sends nothing itself.
     SyncSmartLights,
+    /// Hue pairing (#90): manual Bridge address + link-button window;
+    /// creates a local API user, token stored only in local config.
+    PairHueBridge(PairHueBridgeParams),
+    /// Lists a paired Bridge's lights + capability facts (#90).
+    ListHueLights(ListHueLightsParams),
+    /// Removes a Hue target (#90): local token deleted, best-effort
+    /// bridge-side user deletion, no off-send.
+    RemoveHueBridge(RemoveHueBridgeParams),
 }
 
 impl LumosCommand {
@@ -356,6 +408,9 @@ impl LumosCommand {
             Self::GetColorPreset(p) => ("get_color_preset", serde_json::to_value(p)?),
             Self::SetColorPreset(p) => ("set_color_preset", serde_json::to_value(p)?),
             Self::SyncSmartLights => ("sync_smart_lights", serde_json::json!({})),
+            Self::PairHueBridge(p) => ("pair_hue_bridge", serde_json::to_value(p)?),
+            Self::ListHueLights(p) => ("list_hue_lights", serde_json::to_value(p)?),
+            Self::RemoveHueBridge(p) => ("remove_hue_bridge", serde_json::to_value(p)?),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -438,6 +493,15 @@ impl LumosCommand {
                 .map(Self::SetColorPreset)
                 .map_err(|e| invalid_params(e.to_string())),
             "sync_smart_lights" => Ok(Self::SyncSmartLights),
+            "pair_hue_bridge" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::PairHueBridge)
+                .map_err(|e| invalid_params(e.to_string())),
+            "list_hue_lights" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::ListHueLights)
+                .map_err(|e| invalid_params(e.to_string())),
+            "remove_hue_bridge" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::RemoveHueBridge)
+                .map_err(|e| invalid_params(e.to_string())),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -714,6 +778,10 @@ pub struct SmartTargetStatus {
     /// RFC3339 instant the manual-change back-off expires, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backed_off_until: Option<String>,
+    /// Hue lights with capability facts (#90); empty for non-Hue
+    /// targets and before the first listing. Runtime status only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hue_lights: Vec<HueLightStatus>,
 }
 
 /// Additive smart-lighting block on [`DaemonStatus`] (#89).
@@ -1329,6 +1397,37 @@ mod tests {
     }
 
     #[test]
+    fn hue_pairing_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (
+                LumosCommand::PairHueBridge(PairHueBridgeParams {
+                    target: "bridge".to_string(),
+                    host: "192.168.1.10".to_string(),
+                }),
+                "pair_hue_bridge",
+            ),
+            (
+                LumosCommand::ListHueLights(ListHueLightsParams {
+                    target: "bridge".to_string(),
+                }),
+                "list_hue_lights",
+            ),
+            (
+                LumosCommand::RemoveHueBridge(RemoveHueBridgeParams {
+                    target: "bridge".to_string(),
+                }),
+                "remove_hue_bridge",
+            ),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
     fn daemon_status_smart_lighting_block_is_additive_and_secret_free() {
         // v1 payload without the block decodes with an empty default.
         let prior_json = serde_json::json!({
@@ -1357,6 +1456,7 @@ mod tests {
                     last_send_at: Some("2026-12-14T10:00:00Z".to_string()),
                     last_error: Some("connect timeout".to_string()),
                     backed_off_until: Some("2026-12-14T10:30:00Z".to_string()),
+                    hue_lights: Vec::new(),
                 }],
             },
             ..decoded
