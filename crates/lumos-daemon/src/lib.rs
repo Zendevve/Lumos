@@ -68,6 +68,13 @@ pub struct DaemonOptions {
     /// Media-playback blocker fact (#77). Production v1 passes `false`
     /// (fullscreen-only detection; see `lumos_win32::presence`).
     pub media_playing_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Latest raw lux fact published by the ALS producer (#86): `Some`
+    /// lux = sensor reading, `None` = no sensor. Production subscribes to
+    /// the `lumos_win32::light_sensor` watch channel; tests inject their
+    /// own channel. The coordinator copies each new value into the state
+    /// machine on its reconcile cadence — no sensor/COM/WinRT types leak
+    /// past this plain `Option<f64>`.
+    pub als_lux_rx: lumos_win32::light_sensor::AlsLuxChannel,
 }
 
 impl Default for DaemonOptions {
@@ -88,6 +95,7 @@ impl Default for DaemonOptions {
             last_input_fn: Arc::new(lumos_win32::presence::last_input_idle),
             remote_session_fn: Arc::new(lumos_win32::presence::is_remote_session),
             media_playing_fn: Arc::new(|| false),
+            als_lux_rx: lumos_win32::light_sensor::spawn_light_sensor(),
         }
     }
 }
@@ -289,6 +297,10 @@ fn run_daemon_with_loaded(
 
         coordinator.run().await;
         let _ = pipe_handle.await;
+        // ALS producer (#86): release the sensor subscription and COM
+        // apartment before the runtime tears down (no-op off Windows or
+        // when the producer never started).
+        lumos_win32::light_sensor::shutdown_light_sensor();
 
         Ok::<(), DaemonError>(())
     });

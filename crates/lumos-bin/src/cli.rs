@@ -1909,6 +1909,8 @@ fn backend_direct_merged_view(
         generic_vcp_values: Vec::new(),
         brightness_vcp: cfg.monitors.get(&info.id.0).and_then(|c| c.brightness_vcp),
         pause_remaining_secs: None,
+        als_active: false,
+        als_mapped_percent: None,
     };
     build_merged_monitor_view(&synthetic, cfg)
 }
@@ -3115,6 +3117,8 @@ mod tests {
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
             pause_remaining_secs: None,
+            als_active: false,
+            als_mapped_percent: None,
         }
     }
 
@@ -3210,6 +3214,7 @@ mod tests {
             has_manual_offset: false,
             schedule_preview_active: false,
             grayscale_enabled: false,
+            als: Default::default(),
             monitors: vec![mon],
         };
         let mut cfg = plan_test_config(CustomTintConfig {

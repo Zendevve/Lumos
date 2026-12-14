@@ -938,6 +938,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
         has_manual_offset: false,
         schedule_preview_active: false,
         grayscale_enabled: false,
+        als: Default::default(),
         monitors: vec![],
     };
     let mock_cfg = LumosConfig::default();
@@ -1075,6 +1076,8 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         generic_vcp_values: Vec::new(),
         brightness_vcp: None,
         pause_remaining_secs: None,
+        als_active: false,
+        als_mapped_percent: None,
     };
     let sample_status = DaemonStatus {
         version: "0.2.0".to_string(),
@@ -1090,6 +1093,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         has_manual_offset: false,
         schedule_preview_active: false,
         grayscale_enabled: false,
+        als: Default::default(),
         monitors: vec![sample_mon.clone()],
     };
 
@@ -1117,7 +1121,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         );
 
         events_tx
-            .send(DaemonEvent::StateChanged(sample_status.clone()))
+            .send(DaemonEvent::StateChanged(Box::new(sample_status.clone())))
             .unwrap();
         events_tx
             .send(DaemonEvent::TopologyChanged {

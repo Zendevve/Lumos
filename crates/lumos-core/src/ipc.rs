@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::config::AlsMode;
 use crate::schedule::{NextSolarEvent, SolarPhase};
 use crate::state::OverrideSource;
 
@@ -622,6 +623,17 @@ pub struct MonitorStatus {
     /// `override_source == MonitorPause`, mirroring the global field).
     #[serde(default)]
     pub pause_remaining_secs: Option<u64>,
+    /// `true` while the AmbientLight Override Source tier (#86) drives
+    /// this Monitor's resolved target — i.e. `override_source ==
+    /// "ambient_light"`. Always `false` in `display`/`off` ALS modes.
+    #[serde(default)]
+    pub als_active: bool,
+    /// ALS-mapped brightness percent (0..=100) for this Monitor (#86):
+    /// the backend-space percent when `als_active` is true, else the
+    /// `display`-mode preview percent for `als_enabled` Monitors while
+    /// the sensor fact is fresh. `None` when no mapping applies.
+    #[serde(default)]
+    pub als_mapped_percent: Option<f64>,
 }
 
 impl MonitorStatus {
@@ -663,7 +675,46 @@ pub struct DaemonStatus {
     /// `StateChanged` without a config round-trip.
     #[serde(default)]
     pub grayscale_enabled: bool,
+    /// Additive ALS status block (#86): effective mode, sensor
+    /// availability + source label, latest raw/smoothed lux, and the
+    /// last-sample age. `None` only in payloads that predate the field —
+    /// current daemons always populate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub als: Option<AlSStatus>,
     pub monitors: Vec<MonitorStatus>,
+}
+
+/// Ambient Light Sensor status block carried on [`DaemonStatus`] (#86).
+///
+/// `mode` is the configured `[als].mode` verbatim (`off` / `display` /
+/// `auto`); `sensor_available` reports whether the Win32 producer has
+/// seen a light sensor at all (independent of whether a fresh reading
+/// exists right now); `sensor_source` names the producer when a reading
+/// has been published; `raw_lux`/`smoothed_lux`/`sample_age_secs` mirror
+/// the latest accepted fact and are `None`/`0` before the first sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AlSStatus {
+    /// Configured `[als].mode` (`off` default).
+    #[serde(default)]
+    pub mode: AlsMode,
+    /// Whether the sensor producer has ever reported a light sensor.
+    #[serde(default)]
+    pub sensor_available: bool,
+    /// Sensor source label (e.g. `"windows_light_sensor"`) once a
+    /// reading has been published; `None` while no sensor has reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_source: Option<String>,
+    /// Newest accepted raw lux reading; `None` before the first sample.
+    #[serde(default)]
+    pub raw_lux: Option<f64>,
+    /// Exponentially smoothed lux estimate; `None` before the first
+    /// sample.
+    #[serde(default)]
+    pub smoothed_lux: Option<f64>,
+    /// Age of the latest accepted sample in whole seconds at status
+    /// build time; `0` when no sample exists yet.
+    #[serde(default)]
+    pub sample_age_secs: u64,
 }
 
 /// Read-only per-monitor diagnostics probe entry (#48).
@@ -684,6 +735,14 @@ pub struct MonitorDiagnostics {
     pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
+    /// Whether the AmbientLight Override Source tier (#86) drives this
+    /// Monitor at report assembly time (snapshot of `als_active`).
+    #[serde(default)]
+    pub als_active: bool,
+    /// ALS-mapped brightness percent for this Monitor at assembly time,
+    /// mirroring [`MonitorStatus::als_mapped_percent`].
+    #[serde(default)]
+    pub als_mapped_percent: Option<f64>,
 }
 
 /// Read-only diagnostics report served over the existing IPC request/response (#48).
@@ -693,6 +752,11 @@ pub struct DiagnosticsReport {
     /// Bounded recent daemon operation entries (newest last).
     #[serde(default)]
     pub operation_log: Vec<String>,
+    /// ALS sensor snapshot carried into the report (#86): assembled from
+    /// the already-published latest fact — zero sensor subscriptions and
+    /// zero hardware writes. `None` when the daemon predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub als: Option<AlSStatus>,
 }
 
 impl DiagnosticsReport {
@@ -731,6 +795,35 @@ impl DiagnosticsReport {
                     hex(&ddc.vcp_codes),
                 ));
             }
+            if mon.als_active || mon.als_mapped_percent.is_some() {
+                out.push_str(&format!(
+                    "  ALS: {} mapped {}%\n",
+                    if mon.als_active { "active" } else { "inactive" },
+                    mon.als_mapped_percent
+                        .map_or_else(|| "n/a".to_string(), |p| format!("{p:.0}")),
+                ));
+            }
+        }
+        if let Some(als) = &self.als
+            && (als.mode != AlsMode::Off || als.sensor_available)
+        {
+            out.push_str(&format!(
+                "ALS sensor: mode {}, {}{}, raw {}, smoothed {}, sample age {}s\n",
+                als.mode.as_str(),
+                if als.sensor_available {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                als.sensor_source
+                    .as_deref()
+                    .map_or(String::new(), |s| format!(" ({s})")),
+                als.raw_lux
+                    .map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}")),
+                als.smoothed_lux
+                    .map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}")),
+                als.sample_age_secs,
+            ));
         }
         out
     }
@@ -745,7 +838,10 @@ impl DiagnosticsReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum DaemonEvent {
-    StateChanged(DaemonStatus),
+    // Boxed: `DaemonStatus` grew past clippy's `large_enum_variant`
+    // threshold with the #86 ALS block; the wire format is unchanged
+    // (serde serializes `Box<T>` transparently).
+    StateChanged(Box<DaemonStatus>),
     TopologyChanged {
         monitors: Vec<MonitorStatus>,
     },
@@ -990,8 +1086,11 @@ mod tests {
                     }],
                 }),
                 active_backend: ColorBackendKind::Gdi,
+                als_active: false,
+                als_mapped_percent: None,
             }],
             operation_log: vec!["2026-12-09T00:00:00Z rescan".to_owned()],
+            als: None,
         };
 
         let text = report.render_text();
@@ -1024,6 +1123,7 @@ mod tests {
                 ..report.monitors[0].clone()
             }],
             operation_log: Vec::new(),
+            als: None,
         };
         let text = no_caps.render_text();
         assert!(text.contains("Unknown"));
@@ -1274,5 +1374,143 @@ mod tests {
             let roundtrip: MonitorStatus = serde_json::from_value(val).expect("roundtrip monitor");
             assert_eq!(roundtrip.active_backend, kind);
         }
+    }
+
+    /// v1 `MonitorStatus` JSON predates `als_active`/`als_mapped_percent`
+    /// (#86): they must decode with safe defaults, and populated values
+    /// must round-trip.
+    #[test]
+    fn monitor_status_als_fields_default_from_old_json_and_round_trip() {
+        let v1_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": false,
+            "supports_ddcci": true,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "ambient_light"
+        });
+        let decoded: MonitorStatus = serde_json::from_value(v1_json).expect("decode v1 monitor");
+        assert!(!decoded.als_active);
+        assert_eq!(decoded.als_mapped_percent, None);
+
+        let mut als_mon = decoded.clone();
+        als_mon.als_active = true;
+        als_mon.als_mapped_percent = Some(42.5);
+        let val = serde_json::to_value(&als_mon).unwrap();
+        assert_eq!(val["als_active"], true);
+        assert_eq!(val["als_mapped_percent"], 42.5);
+        let roundtrip: MonitorStatus = serde_json::from_value(val).unwrap();
+        assert!(roundtrip.als_active);
+        assert_eq!(roundtrip.als_mapped_percent, Some(42.5));
+    }
+
+    /// v1 `DaemonStatus` JSON predates the additive `als` block (#86):
+    /// it must decode as `None`, and a populated block must round-trip
+    /// with every field serde-defaulted.
+    #[test]
+    fn daemon_status_als_block_defaults_from_old_json_and_round_trips() {
+        let prior_json = serde_json::json!({
+            "version": "0.8.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "hdr_profiles_installed": false,
+            "monitors": []
+        });
+        let decoded: DaemonStatus =
+            serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
+        assert_eq!(decoded.als, None);
+
+        let with_als = DaemonStatus {
+            als: Some(AlSStatus {
+                mode: AlsMode::Auto,
+                sensor_available: true,
+                sensor_source: Some("windows_light_sensor".to_string()),
+                raw_lux: Some(350.0),
+                smoothed_lux: Some(342.5),
+                sample_age_secs: 3,
+            }),
+            ..decoded
+        };
+        let val = serde_json::to_value(&with_als).unwrap();
+        assert_eq!(val["als"]["mode"], "auto");
+        assert_eq!(val["als"]["sensor_available"], true);
+        assert_eq!(val["als"]["sensor_source"], "windows_light_sensor");
+        assert_eq!(val["als"]["raw_lux"], 350.0);
+        assert_eq!(val["als"]["smoothed_lux"], 342.5);
+        assert_eq!(val["als"]["sample_age_secs"], 3);
+        let roundtrip: DaemonStatus = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, with_als);
+
+        // A partial `als` object still decodes: every field defaults.
+        let partial: DaemonStatus = serde_json::from_value(serde_json::json!({
+            "version": "0.9.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "monitors": [],
+            "als": { "mode": "display" }
+        }))
+        .expect("decode partial als block");
+        let als = partial.als.expect("als block present");
+        assert_eq!(als.mode, AlsMode::Display);
+        assert!(!als.sensor_available);
+        assert_eq!(als.sensor_source, None);
+        assert_eq!(als.raw_lux, None);
+        assert_eq!(als.smoothed_lux, None);
+        assert_eq!(als.sample_age_secs, 0);
+    }
+
+    /// v1 `DiagnosticsReport` JSON predates the `als` block and the
+    /// per-monitor ALS fields (#86): they decode with safe defaults, and
+    /// a populated report round-trips.
+    #[test]
+    fn diagnostics_report_als_fields_default_from_old_json_and_round_trip() {
+        let v1_json = serde_json::json!({
+            "monitors": [{
+                "monitor_id": "MON_1",
+                "friendly_name": "Test Display",
+                "active_backend": "gdi"
+            }],
+            "operation_log": ["2026-12-14T00:00:00Z get_diagnostics"]
+        });
+        let decoded: DiagnosticsReport =
+            serde_json::from_value(v1_json).expect("decode v1 diagnostics");
+        assert_eq!(decoded.als, None);
+        assert!(!decoded.monitors[0].als_active);
+        assert_eq!(decoded.monitors[0].als_mapped_percent, None);
+
+        let populated = DiagnosticsReport {
+            als: Some(AlSStatus {
+                mode: AlsMode::Display,
+                sensor_available: true,
+                sensor_source: Some("windows_light_sensor".to_string()),
+                raw_lux: Some(120.0),
+                smoothed_lux: Some(118.0),
+                sample_age_secs: 1,
+            }),
+            monitors: vec![MonitorDiagnostics {
+                als_active: true,
+                als_mapped_percent: Some(55.0),
+                ..decoded.monitors[0].clone()
+            }],
+            ..decoded
+        };
+        let val = serde_json::to_value(&populated).unwrap();
+        assert_eq!(val["als"]["mode"], "display");
+        assert_eq!(val["monitors"][0]["als_active"], true);
+        assert_eq!(val["monitors"][0]["als_mapped_percent"], 55.0);
+        let roundtrip: DiagnosticsReport = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, populated);
+        assert!(roundtrip.render_text().contains("ALS sensor"));
+        assert!(roundtrip.render_text().contains("ALS: active mapped 55%"));
     }
 }

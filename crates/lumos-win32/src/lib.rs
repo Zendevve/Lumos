@@ -10,6 +10,7 @@ pub mod autostart;
 pub mod flyout;
 pub mod host;
 pub mod hotkey;
+pub mod light_sensor;
 pub mod motion;
 pub mod osd;
 pub mod pipe;

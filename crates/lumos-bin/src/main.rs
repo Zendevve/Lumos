@@ -870,6 +870,7 @@ mod tests {
             has_manual_offset: false,
             schedule_preview_active: false,
             grayscale_enabled: false,
+            als: Default::default(),
             monitors: vec![MonitorStatus {
                 id: "MON_A".to_string(),
                 friendly_name: "Monitor A".to_string(),
@@ -895,10 +896,13 @@ mod tests {
                 generic_vcp_values: Vec::new(),
                 brightness_vcp: None,
                 pause_remaining_secs: None,
+                als_active: false,
+                als_mapped_percent: None,
             }],
         };
 
-        let s_line = crate::cli::format_human_event(&DaemonEvent::StateChanged(st.clone()));
+        let s_line =
+            crate::cli::format_human_event(&DaemonEvent::StateChanged(Box::new(st.clone())));
         assert!(s_line.contains("[state_changed]"));
         assert!(s_line.contains("MON_A=3800K(gdi)"));
         assert!(s_line.contains("hotkey_errors=1"));

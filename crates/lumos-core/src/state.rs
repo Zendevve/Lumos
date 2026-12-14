@@ -596,6 +596,14 @@ impl StateMachine {
         self.als_fact = None;
     }
 
+    /// The latest ALS sensor fact (#86), read-only: status surfaces and
+    /// the diagnostics report read the already-published fact without
+    /// mutating state or subscribing to anything.
+    #[must_use]
+    pub fn als_fact(&self) -> Option<crate::als::AlSFact> {
+        self.als_fact
+    }
+
     /// Clears manual temperature/brightness overrides (master and
     /// per-monitor) and cancels any timed profile (spec: manual overrides
     /// cancel), preserving Pause, active Preset Profile, and foreground
