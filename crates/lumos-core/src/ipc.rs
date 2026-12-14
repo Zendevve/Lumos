@@ -778,6 +778,11 @@ pub struct SmartTargetStatus {
     /// RFC3339 instant the manual-change back-off expires, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backed_off_until: Option<String>,
+    /// Why the target is backed off (e.g. a manual change was detected
+    /// while polling readback, #91); present only alongside
+    /// `backed_off_until`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backed_off_reason: Option<String>,
     /// Hue lights with capability facts (#90); empty for non-Hue
     /// targets and before the first listing. Runtime status only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1456,6 +1461,7 @@ mod tests {
                     last_send_at: Some("2026-12-14T10:00:00Z".to_string()),
                     last_error: Some("connect timeout".to_string()),
                     backed_off_until: Some("2026-12-14T10:30:00Z".to_string()),
+                    backed_off_reason: Some("manual change detected".to_string()),
                     hue_lights: Vec::new(),
                 }],
             },
