@@ -8,10 +8,15 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::als::{
+    DEFAULT_ALS_BRIGHT_LUX, DEFAULT_ALS_DARK_LUX, MAX_SMOOTHING_SECS, MAX_STALE_SECS,
+    MIN_SMOOTHING_SECS, MIN_STALE_SECS,
+};
 use crate::config::{
-    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, GenericVcpFeatureConfig,
-    HotkeysConfig, LumosConfig, MonitorConfig, ProfileConfig, ScheduleConfig, ScheduleMode,
-    canonical_builtin_profile_name, clamp_brightness_offset, clamp_kelvin_offset,
+    AlsConfig, AlsMode, AppRule, AppRuleAction, BackendOverride, CustomTintConfig,
+    GenericVcpFeatureConfig, HotkeysConfig, LumosConfig, MonitorConfig, ProfileConfig,
+    ScheduleConfig, ScheduleMode, canonical_builtin_profile_name, clamp_brightness_offset,
+    clamp_kelvin_offset,
 };
 use crate::state::{EEPROM_MIN_DELTA_PERCENT_FLOOR, EEPROM_MIN_INTERVAL_SECS_FLOOR};
 
@@ -936,6 +941,104 @@ pub fn build_monitor_hw_curve_patch(
 }
 
 // ---------------------------------------------------------------------------
+// Ambient Light Sensor intents (#87, FR-18)
+// ---------------------------------------------------------------------------
+
+/// Clamps a parsed lux endpoint to the finite-positive domain the daemon
+/// `validate()` requires (`als_dark_lux` positive, `als_bright_lux` finite);
+/// non-finite input falls back to the Monitor's current endpoint.
+/// (Signature probe: fn probe(a: f32) -> f32)
+fn als_lux_or(current: f32, parsed: f32, fallback: f32) -> f32 {
+    if parsed.is_finite() && parsed > 0.0 {
+        parsed
+    } else if current.is_finite() && current > 0.0 {
+        current
+    } else {
+        fallback
+    }
+}
+
+/// Builds a patch setting the global `[als]` section fields. `None`
+/// fields keep their current values; out-of-range smoothing/stale values
+/// are clamped to the validated `1..=300` / `10..=3600` bounds so the
+/// builder never emits a config the daemon validation would reject.
+#[must_use]
+pub fn build_als_config_patch(
+    current: &AlsConfig,
+    mode: Option<AlsMode>,
+    smoothing_secs: Option<u32>,
+    stale_secs: Option<u32>,
+) -> Value {
+    let mut next = current.clone();
+    if let Some(mode) = mode {
+        next.mode = mode;
+    }
+    if let Some(secs) = smoothing_secs {
+        next.smoothing_secs = secs.clamp(MIN_SMOOTHING_SECS, MAX_SMOOTHING_SECS);
+    }
+    if let Some(secs) = stale_secs {
+        next.stale_secs = secs.clamp(MIN_STALE_SECS, MAX_STALE_SECS);
+    }
+    json!({ "als": next })
+}
+
+/// Builds a patch toggling a Monitor's `als_enabled` opt-in flag (#87).
+/// The flag only takes effect while `[als].mode` is `auto`, but it is
+/// stored regardless so pre-configuring before enabling `auto` works.
+#[must_use]
+pub fn build_monitor_als_enabled_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    enabled: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.als_enabled = enabled;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's ALS lux endpoints
+/// (`als_dark_lux`/`als_bright_lux`) and brightness percent bounds
+/// (`als_min_brightness_percent`/`als_max_brightness_percent`).
+///
+/// `None` arguments keep the current value. Clamps: lux endpoints must be
+/// finite and positive with `bright` above `dark` (the builder nudges
+/// `bright` above `dark` rather than emitting a rejected patch); percent
+/// bounds are clamped to `0..=100` and ordered min first.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_monitor_als_endpoints_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    dark_lux: Option<f32>,
+    bright_lux: Option<f32>,
+    min_percent: Option<u8>,
+    max_percent: Option<u8>,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+
+    let dark = dark_lux.unwrap_or(entry.als_dark_lux);
+    let bright = bright_lux.unwrap_or(entry.als_bright_lux);
+    entry.als_dark_lux = als_lux_or(entry.als_dark_lux, dark, DEFAULT_ALS_DARK_LUX);
+    entry.als_bright_lux = als_lux_or(entry.als_bright_lux, bright, DEFAULT_ALS_BRIGHT_LUX);
+    if entry.als_bright_lux <= entry.als_dark_lux {
+        // `validate()` requires bright above dark; nudge bright just above
+        // dark instead of emitting a patch the daemon would reject. The
+        // nudge scales with magnitude: `f32::EPSILON` alone is a no-op
+        // at large lux values (ULP there exceeds it).
+        entry.als_bright_lux =
+            entry.als_dark_lux + entry.als_dark_lux.abs().max(1.0) * f32::EPSILON;
+    }
+
+    let min = min_percent.unwrap_or(entry.als_min_brightness_percent);
+    let max = max_percent.unwrap_or(entry.als_max_brightness_percent);
+    let (lo, hi) = (min.min(100), max.min(100));
+    entry.als_min_brightness_percent = lo.min(hi);
+    entry.als_max_brightness_percent = lo.max(hi);
+
+    build_monitor_entry_patch(monitor_id, &entry)
+}
 // Preset Profile intents
 // ---------------------------------------------------------------------------
 
@@ -1754,5 +1857,122 @@ mod tests {
             build_hotkey_activate_profile_name_patch(" reading ")["hotkeys"]["activate_profile_name"],
             "reading"
         );
+    }
+
+    #[test]
+    fn als_config_patch_clamps_ranges_and_keeps_untouched_fields() {
+        let current = AlsConfig {
+            mode: AlsMode::Display,
+            smoothing_secs: 20,
+            stale_secs: 200,
+        };
+
+        // No-op intent keeps every field.
+        let patch = build_als_config_patch(&current, None, None, None);
+        assert_eq!(patch["als"]["mode"], "display");
+        assert_eq!(patch["als"]["smoothing_secs"], 20);
+        assert_eq!(patch["als"]["stale_secs"], 200);
+
+        // Mode only; the rest stay.
+        let patch = build_als_config_patch(&current, Some(AlsMode::Auto), None, None);
+        assert_eq!(patch["als"]["mode"], "auto");
+        assert_eq!(patch["als"]["smoothing_secs"], 20);
+
+        // Out-of-range values clamp to the validated daemon bounds.
+        let patch = build_als_config_patch(&current, None, Some(0), Some(99_999));
+        assert_eq!(patch["als"]["smoothing_secs"], MIN_SMOOTHING_SECS);
+        assert_eq!(patch["als"]["stale_secs"], MAX_STALE_SECS);
+        let patch = build_als_config_patch(&current, None, Some(9_999), Some(0));
+        assert_eq!(patch["als"]["smoothing_secs"], MAX_SMOOTHING_SECS);
+        assert_eq!(patch["als"]["stale_secs"], MIN_STALE_SECS);
+
+        // In-range values pass through untouched.
+        let patch = build_als_config_patch(&current, None, Some(45), Some(300));
+        assert_eq!(patch["als"]["smoothing_secs"], 45);
+        assert_eq!(patch["als"]["stale_secs"], 300);
+    }
+
+    #[test]
+    fn als_monitor_patches_preserve_existing_fields_and_order_endpoints() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                kelvin_offset: 123,
+                als_enabled: true,
+                als_dark_lux: 5.0,
+                als_bright_lux: 500.0,
+                als_min_brightness_percent: 20,
+                als_max_brightness_percent: 90,
+                ..MonitorConfig::default()
+            },
+        );
+
+        // Enabled toggle preserves the whole saved entry (incl. ALS
+        // endpoints and unrelated fields).
+        let patch = build_monitor_als_enabled_patch(&cfg, "M1", "Primary", false);
+        assert_eq!(patch["monitors"]["M1"]["als_enabled"], false);
+        assert_eq!(patch["monitors"]["M1"]["als_dark_lux"], 5.0);
+        assert_eq!(patch["monitors"]["M1"]["als_bright_lux"], 500.0);
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 20);
+        assert_eq!(patch["monitors"]["M1"]["als_max_brightness_percent"], 90);
+        assert_eq!(patch["monitors"]["M1"]["kelvin_offset"], 123);
+
+        // Endpoint patch with only dark_lux set keeps the rest, and the
+        // builder nudges bright above dark rather than emitting an
+        // invalid pair.
+        let patch =
+            build_monitor_als_endpoints_patch(&cfg, "M1", "Primary", Some(600.0), None, None, None);
+        assert_eq!(patch["monitors"]["M1"]["als_dark_lux"], 600.0);
+        assert!(patch["monitors"]["M1"]["als_bright_lux"].as_f64().unwrap() > 600.0);
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 20);
+        assert_eq!(patch["monitors"]["M1"]["als_enabled"], true);
+
+        // Percent bounds clamp to 0..=100 and order min first.
+        let patch = build_monitor_als_endpoints_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            None,
+            None,
+            Some(80),
+            Some(120),
+        );
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 80);
+        assert_eq!(patch["monitors"]["M1"]["als_max_brightness_percent"], 100);
+        let patch = build_monitor_als_endpoints_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            None,
+            None,
+            Some(95),
+            Some(10),
+        );
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 10);
+        assert_eq!(patch["monitors"]["M1"]["als_max_brightness_percent"], 95);
+
+        // A fresh monitor entry seeds defaults rather than zeros.
+        let patch =
+            build_monitor_als_endpoints_patch(&cfg, "NEW", "New Panel", None, None, None, None);
+        assert_eq!(patch["monitors"]["NEW"]["friendly_name"], "New Panel");
+        assert_eq!(patch["monitors"]["NEW"]["als_dark_lux"], 10.0);
+        assert_eq!(patch["monitors"]["NEW"]["als_bright_lux"], 1000.0);
+        assert_eq!(patch["monitors"]["NEW"]["als_min_brightness_percent"], 10);
+        assert_eq!(patch["monitors"]["NEW"]["als_max_brightness_percent"], 100);
+
+        // Non-finite / non-positive lux input falls back to the entry.
+        let patch = build_monitor_als_endpoints_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            Some(f32::NAN),
+            Some(-1.0),
+            None,
+            None,
+        );
+        assert_eq!(patch["monitors"]["M1"]["als_dark_lux"], 5.0);
+        assert_eq!(patch["monitors"]["M1"]["als_bright_lux"], 500.0);
     }
 }

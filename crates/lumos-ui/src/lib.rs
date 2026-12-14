@@ -52,15 +52,15 @@ use crate::ipc_client::{ConnectionState, IpcBridge, UiCommand};
 use crate::logic::{
     BrightnessControlState, BrightnessMethod, GrayscaleControlState, HardwareDebounceTracker,
     MAX_KELVIN, MIN_KELVIN, SliderSyncGuard, StatusTone, TargetSelection, active_preset_key,
-    apply_optimistic_monitor_sync, build_app_rules_patch, build_autostart_patch,
-    build_brightness_override, build_coordinates_patch, build_manual_times_patch,
-    build_monitor_sync_patch, build_pause_on_fullscreen_patch, build_schedule_mode_patch,
-    format_solar_countdown_at, format_solar_phase_label, format_status_pill, is_monitor_paused,
-    is_status_paused, manual_offset_active, monitor_display_name_for, monitor_pause_label,
-    normalize_hhmm, parse_coordinates, remove_app_rule, resolve_brightness_for_target,
-    resolve_color_temp_control, resolve_grayscale_control, resolve_kelvin_for_target_with_config,
-    resolve_override_dispatch, should_show_hdr_setup_banner, timed_profile_label, upsert_app_rule,
-    visible_monitors,
+    als_flyout_chip_label, apply_optimistic_monitor_sync, build_app_rules_patch,
+    build_autostart_patch, build_brightness_override, build_coordinates_patch,
+    build_manual_times_patch, build_monitor_sync_patch, build_pause_on_fullscreen_patch,
+    build_schedule_mode_patch, format_solar_countdown_at, format_solar_phase_label,
+    format_status_pill, is_monitor_paused, is_status_paused, manual_offset_active,
+    monitor_display_name_for, monitor_pause_label, normalize_hhmm, parse_coordinates,
+    remove_app_rule, resolve_brightness_for_target, resolve_color_temp_control,
+    resolve_grayscale_control, resolve_kelvin_for_target_with_config, resolve_override_dispatch,
+    should_show_hdr_setup_banner, timed_profile_label, upsert_app_rule, visible_monitors,
 };
 use crate::settings::{SettingsCallbacks, SettingsViewProps, render_settings_drawer};
 
@@ -1435,6 +1435,36 @@ impl LumosFlyoutView {
             )
     }
 
+    /// Read-only ambient-light chip (#87, ADR-0008: no Flyout motion).
+    fn render_als_chip(&self, label: &str) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Ambient light"),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme::text_primary())
+                            .child(SharedString::from(label.to_owned())),
+                    ),
+            )
+    }
+
     /// Display-only timed-profile countdown chip (#58, ADR-0008: no Flyout motion).
     fn render_timed_profile_chip(&self, label: &str) -> impl IntoElement {
         div()
@@ -2357,7 +2387,11 @@ impl Render for LumosFlyoutView {
                                 )
                                 .when(status.as_ref().is_some_and(manual_offset_active), |this| {
                                     this.child(self.render_reset_offset_chip(cx))
-                                }),
+                                })
+                                .when_some(
+                                    status.as_ref().and_then(als_flyout_chip_label),
+                                    |this, label| this.child(self.render_als_chip(&label)),
+                                ),
                         )
                         .child(self.render_footer(
                             &connection,
