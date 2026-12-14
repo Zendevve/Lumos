@@ -17,5 +17,6 @@ pub mod ipc;
 pub mod mapping;
 pub mod osd;
 pub mod schedule;
+pub mod smart_lighting;
 pub mod solar;
 pub mod state;

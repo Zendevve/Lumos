@@ -102,6 +102,10 @@ pub struct LumosConfig {
     pub monitors: BTreeMap<String, MonitorConfig>,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub hotkeys: HotkeysConfig,
+    /// Smart-lighting targets and send policy (#88). Additive: absent in
+    /// v0.8.0 TOML, defaults to disabled (zero-network posture).
+    #[serde(default)]
+    pub smart_lighting: crate::smart_lighting::SmartLightingConfig,
 }
 
 impl Default for LumosConfig {
@@ -122,6 +126,7 @@ impl Default for LumosConfig {
             monitors: BTreeMap::new(),
             profiles,
             hotkeys: HotkeysConfig::default(),
+            smart_lighting: crate::smart_lighting::SmartLightingConfig::default(),
         }
     }
 }
@@ -1288,6 +1293,8 @@ impl LumosConfig {
                 )));
             }
         }
+
+        self.smart_lighting.validate()?;
 
         for (name, profile) in &self.profiles {
             if name.trim().is_empty() {
