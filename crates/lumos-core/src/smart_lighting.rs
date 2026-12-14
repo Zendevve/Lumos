@@ -1123,6 +1123,15 @@ impl SmartTargetRuntime {
         }
     }
 
+    /// Clears every light's manual-change back-off (explicit sync-now is
+    /// user intent to reassert control, #91). Enable flags are untouched:
+    /// `evaluate_send` still suppresses disabled targets/lights.
+    pub fn clear_backoff(&mut self) {
+        for light in self.lights.values_mut() {
+            light.backoff_until = None;
+        }
+    }
+
     /// Back-off expiry for the target as a whole: the latest light-level
     /// back-off still in the future (sends are suppressed target-wide while
     /// any selected light is backed off — conservative, matches "suppressed
@@ -1245,8 +1254,13 @@ impl SmartLightingPolicy {
                 },
             };
 
-            let backed_off = runtime.backed_off_until(now);
             let sync_now = sync_now_targets.iter().any(|t| t == name);
+            if sync_now {
+                // Explicit sync-now clears manual-change back-off before
+                // the send gates run (#91); enable gates are unaffected.
+                runtime.clear_backoff();
+            }
+            let backed_off = runtime.backed_off_until(now);
             let ctx = SmartSendContext {
                 config_enabled: sl.enabled,
                 last_sent: runtime.last_sent.as_ref(),
@@ -2324,6 +2338,88 @@ bearer_secret = "hook-secret"
         assert_eq!(
             decision_for(&out4, "bridge"),
             &SmartSendDecision::Suppressed
+        );
+    }
+
+    #[test]
+    fn backoff_suppresses_until_expiry_and_sync_now_clears_it() {
+        let mut cfg = base_config();
+        enable_with_hue(&mut cfg);
+        let mut sm = StateMachine::new();
+        let mut policy = SmartLightingPolicy::new();
+        let t0 = at(2026, 6, 1, 12, 0);
+
+        let out = policy.tick(&mut sm, &cfg, t0, 0, &[]);
+        let desired = out.decisions[0].desired.clone();
+        let states = sent_states_for_target(
+            &cfg.smart_lighting.targets["bridge"],
+            &desired,
+            &BTreeMap::new(),
+        );
+        policy.record_send("bridge", &desired, states, t0);
+
+        // Simulate a manual-change poll: every light backed off 30 min.
+        let runtime = policy.runtime_mut("bridge").unwrap();
+        for light in runtime.lights.values_mut() {
+            light.backoff_until = Some(t0 + Duration::minutes(30));
+        }
+
+        // While backed off, ordinary ticks suppress sends.
+        let out = policy.tick(&mut sm, &cfg, t0 + Duration::minutes(5), 0, &[]);
+        assert_eq!(decision_for(&out, "bridge"), &SmartSendDecision::Suppressed);
+
+        // Sync-now is explicit user intent: it clears the back-off and
+        // sends (it never clears enable flags — those gates stay).
+        let out = policy.tick(
+            &mut sm,
+            &cfg,
+            t0 + Duration::minutes(6),
+            0,
+            &["bridge".to_string()],
+        );
+        assert_eq!(
+            decision_for(&out, "bridge"),
+            &SmartSendDecision::WouldSend(SmartSendKind::Full)
+        );
+        let runtime = policy.runtime("bridge").unwrap();
+        assert!(
+            runtime.lights.values().all(|l| l.backoff_until.is_none()),
+            "sync-now must clear per-light back-off"
+        );
+
+        // Expiry recalibrates on the next material send: back off again
+        // for 10 minutes, make the next desired materially different,
+        // and confirm suppression before expiry but a send after it.
+        let runtime = policy.runtime_mut("bridge").unwrap();
+        for light in runtime.lights.values_mut() {
+            light.backoff_until = Some(t0 + Duration::minutes(16));
+        }
+        let mut stale = desired.clone();
+        stale.kelvin -= 1000.0;
+        policy.runtime_mut("bridge").unwrap().last_sent = Some(stale);
+        let out = policy.tick(&mut sm, &cfg, t0 + Duration::minutes(10), 0, &[]);
+        assert_eq!(decision_for(&out, "bridge"), &SmartSendDecision::Suppressed);
+        let out = policy.tick(&mut sm, &cfg, t0 + Duration::minutes(17), 0, &[]);
+        assert_eq!(
+            decision_for(&out, "bridge"),
+            &SmartSendDecision::WouldSend(SmartSendKind::Full)
+        );
+        // Recording that recalibrating send clears the stale back-off.
+        let sent = out.decisions[0].desired.clone();
+        policy.record_send(
+            "bridge",
+            &sent,
+            sent_states_for_target(
+                &cfg.smart_lighting.targets["bridge"],
+                &sent,
+                &BTreeMap::new(),
+            ),
+            t0 + Duration::minutes(17),
+        );
+        let runtime = policy.runtime("bridge").unwrap();
+        assert!(
+            runtime.lights.values().all(|l| l.backoff_until.is_none()),
+            "the recalibrating send must clear back-off"
         );
     }
 

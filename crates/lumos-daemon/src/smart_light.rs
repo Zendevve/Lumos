@@ -10,8 +10,13 @@
 //! sockets, zero discovery, zero polls.
 //!
 //! Transports in v1: generic LAN webhook (Home Assistant webhook shape,
-//! fire-only) and WLED (`/json/state`). Hue pairing/sync is #90; readback
-//! divergence polling is #91.
+//! fire-only), WLED (`/json/state`), and Hue per-light sync (#90).
+//! Readback-capable targets (Hue per light, WLED per device) are polled
+//! at the coarse configured interval for manual changes (#91): divergence
+//! from the last Lumos-sent state outside the post-send grace window
+//! backs that light/device off (the coordinator's pure policy then
+//! suppresses sends) until expiry, sync-now, or the next recalibrating
+//! send. Webhook targets never poll.
 //!
 //! Secrets (`api_user_token`, `bearer_secret`) exist only inside this
 //! module's send path — they never appear on [`SmartTargetStatus`],
@@ -27,11 +32,12 @@ use lumos_core::color::kelvin_to_rgb;
 use lumos_core::ipc::{HueLightStatus, SmartLightingStatus, SmartTargetStatus};
 use lumos_core::schedule::SolarPhase;
 use lumos_core::smart_lighting::{
-    HueLightRuntime, HuePairOutcome, HueTargetConfig, SmartDesiredState, SmartLightCapability,
-    SmartLightingConfig, SmartRecalibration, SmartSendKind, SmartTargetConfig, WebhookTargetConfig,
-    WledTargetConfig, hue_brightness_scale, is_local_endpoint_host, kelvin_to_mirek,
-    parse_hue_lights_response, parse_hue_pair_response, per_light_on_states,
-    sent_states_for_target,
+    DIVERGENCE_BRIGHTNESS_DELTA_PERCENT, DIVERGENCE_KELVIN_DELTA, HueLightRuntime, HuePairOutcome,
+    HueTargetConfig, SmartDesiredState, SmartLightCapability, SmartLightingConfig,
+    SmartPollOutcome, SmartReadState, SmartRecalibration, SmartSendKind, SmartSentState,
+    SmartTargetConfig, WebhookTargetConfig, WledTargetConfig, apply_poll_outcome,
+    hue_brightness_scale, is_local_endpoint_host, kelvin_to_mirek, parse_hue_lights_response,
+    parse_hue_pair_response, per_light_on_states, poll_divergence, sent_states_for_target,
 };
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -49,6 +55,10 @@ const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 /// is not used; WLED `ct` accepts kelvin directly, clamped here).
 const WLED_KELVIN_MIN: f64 = 1900.0;
 const WLED_KELVIN_MAX: f64 = 10091.0;
+/// Post-send grace window for divergence polling (#91): a manual change
+/// noticed within this long after a Lumos send is not judged (the device
+/// may still be applying the send).
+const POLL_POST_SEND_GRACE: chrono::Duration = chrono::Duration::seconds(30);
 
 // ---------------------------------------------------------------------------
 // Transport seam (mockable; no network types leak into lumos-core)
@@ -100,7 +110,7 @@ impl SmartSendError {
     }
 }
 
-/// Readback state for divergence polling (#91 seam; unused in #89).
+/// Readback state for divergence polling (#91).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmartReadback {
     pub on: bool,
@@ -125,7 +135,8 @@ pub trait SmartTransport: Send + Sync {
 
     /// Optional readback (WLED `GET /json/state`, Hue `GET /api/<token>/
     /// lights/<id>`). `None` for fire-only webhook targets and for
-    /// transports without readback. Unused in #89 (polling is #91).
+    /// transports without readback. Polled at the coarse configured
+    /// interval by the worker (#91).
     fn read_state<'a>(
         &'a self,
         _target: &'a SmartTargetConfig,
@@ -418,6 +429,15 @@ pub enum SmartWorkerEvent {
     },
     /// Latest per-target status snapshot for `DaemonStatus`.
     Status(SmartLightingStatus),
+    /// A poll detected a manual change: this light/device is backed off
+    /// until `until` (#91). The coordinator records it into the pure
+    /// policy runtime so subsequent sends are suppressed.
+    ManualChangeBackoff {
+        target: String,
+        light_id: String,
+        until: DateTime<Utc>,
+        reason: String,
+    },
 }
 
 /// Per-target mutable status the worker reports.
@@ -426,6 +446,7 @@ struct TargetStatusEntry {
     last_send_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
     backed_off_until: Option<DateTime<Utc>>,
+    backed_off_reason: Option<String>,
 }
 
 fn kind_str(target: &SmartTargetConfig) -> &'static str {
@@ -659,6 +680,168 @@ async fn send_target_inner(
 }
 
 // ---------------------------------------------------------------------------
+// Manual-change back-off polling (#91)
+// ---------------------------------------------------------------------------
+
+/// Outcome of polling one target's readback-capable lights.
+#[derive(Debug, Default)]
+struct PollTargetOutcome {
+    /// `(light_id, backed_off_until, reason)` per diverged light.
+    backed_off: Vec<(String, DateTime<Utc>, String)>,
+    /// Per-light poll failure messages (`"<light>: <error>"`).
+    errors: Vec<String>,
+}
+
+/// Lights/devices of `target` that may be polled: enabled Hue lights and
+/// the single enabled WLED device. Webhook targets are fire-only and
+/// yield no pollable lights — they never poll and never back off.
+fn pollable_light_ids(target: &SmartTargetConfig) -> Vec<String> {
+    match target {
+        SmartTargetConfig::Hue(t) => t
+            .lights
+            .iter()
+            .filter(|l| l.enabled)
+            .map(|l| l.id.clone())
+            .collect(),
+        SmartTargetConfig::Wled(t) => {
+            if t.light.enabled {
+                vec![if t.light.id.is_empty() {
+                    "main".to_string()
+                } else {
+                    t.light.id.clone()
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        SmartTargetConfig::Webhook(_) => Vec::new(),
+    }
+}
+
+/// Human-readable divergence reason for the per-target status surface.
+fn divergence_reason(sent: &SmartSentState, read: &SmartReadState) -> String {
+    if sent.on != read.on {
+        "manual change detected (on/off differs)".to_string()
+    } else if (i64::from(sent.brightness_percent) - i64::from(read.brightness_percent)).abs()
+        > DIVERGENCE_BRIGHTNESS_DELTA_PERCENT
+    {
+        "manual change detected (brightness differs)".to_string()
+    } else if matches!(
+        (sent.kelvin, read.kelvin),
+        (Some(a), Some(b)) if (a - b).abs() > DIVERGENCE_KELVIN_DELTA
+    ) {
+        "manual change detected (colour temperature differs)".to_string()
+    } else {
+        "manual change detected".to_string()
+    }
+}
+
+/// Polls one target's selected lights/devices against their last
+/// Lumos-sent states at `now`, applying divergences into `sent_states`
+/// via the pure core policy. Lights with no sent state are not read
+/// (nothing to diverge from); a failing read is collected in `errors`
+/// and never stops the remaining lights from polling.
+async fn poll_target_divergence(
+    transport: &dyn SmartTransport,
+    config: &SmartLightingConfig,
+    target: &SmartTargetConfig,
+    sent_states: &mut BTreeMap<String, SmartSentState>,
+    now: DateTime<Utc>,
+) -> PollTargetOutcome {
+    let mut outcome = PollTargetOutcome::default();
+    if !target.enabled() {
+        return outcome;
+    }
+    for light_id in pollable_light_ids(target) {
+        let Some(sent) = sent_states.get(&light_id) else {
+            continue;
+        };
+        let readback = match transport.read_state(target, &light_id).await {
+            Ok(readback) => readback,
+            Err(e) => {
+                outcome.errors.push(format!("{light_id}: {}", e.message));
+                continue;
+            }
+        };
+        let Some(readback) = readback else {
+            continue;
+        };
+        let read = SmartReadState {
+            on: readback.on,
+            kelvin: readback.kelvin,
+            brightness_percent: readback.brightness_percent,
+        };
+        let poll = poll_divergence(
+            Some(sent),
+            &read,
+            now,
+            POLL_POST_SEND_GRACE,
+            config.effective_backoff(),
+        );
+        if let SmartPollOutcome::Diverged { until } = poll {
+            let reason = divergence_reason(sent, &read);
+            if let Some(state) = sent_states.get_mut(&light_id) {
+                apply_poll_outcome(state, poll);
+            }
+            outcome.backed_off.push((light_id, until, reason));
+        }
+    }
+    outcome
+}
+
+/// One polling round over every configured target (#91). Poll failures
+/// are recorded per-target in `statuses` (never blocking other targets
+/// or reconcile); divergences update status and emit
+/// [`SmartWorkerEvent::ManualChangeBackoff`] for the coordinator's
+/// policy. A disabled smart-lighting config polls nothing.
+async fn run_poll_round(
+    transport: &dyn SmartTransport,
+    config: &SmartLightingConfig,
+    sent_states: &mut BTreeMap<String, BTreeMap<String, SmartSentState>>,
+    statuses: &mut BTreeMap<String, TargetStatusEntry>,
+    now: DateTime<Utc>,
+    evt_tx: &mpsc::UnboundedSender<SmartWorkerEvent>,
+) {
+    if !config.enabled {
+        return;
+    }
+    for (name, target) in &config.targets {
+        if !target.enabled() {
+            continue;
+        }
+        let Some(sent_map) = sent_states.get_mut(name) else {
+            continue;
+        };
+        if sent_map.is_empty() {
+            continue;
+        }
+        let outcome = poll_target_divergence(transport, config, target, sent_map, now).await;
+        if outcome.backed_off.is_empty() && outcome.errors.is_empty() {
+            continue;
+        }
+        let entry = statuses.entry(name.clone()).or_default();
+        for (light_id, until, reason) in &outcome.backed_off {
+            entry.backed_off_until = Some(
+                entry
+                    .backed_off_until
+                    .map_or(*until, |current| current.max(*until)),
+            );
+            entry.backed_off_reason = Some(reason.clone());
+            let _ = evt_tx.send(SmartWorkerEvent::ManualChangeBackoff {
+                target: name.clone(),
+                light_id: light_id.clone(),
+                until: *until,
+                reason: reason.clone(),
+            });
+        }
+        for error in &outcome.errors {
+            entry.last_error = Some(format!("poll failed: {error}"));
+            warn!(target = %name, error = %error, "smart-light poll failed");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Worker
 // ---------------------------------------------------------------------------
 
@@ -745,10 +928,17 @@ async fn run_worker(
     // Latest-only coalescing: at most one pending job per target.
     let mut pending: BTreeMap<String, SmartSendJob> = BTreeMap::new();
     let mut statuses: BTreeMap<String, TargetStatusEntry> = BTreeMap::new();
+    // Last Lumos-sent state per target/light: the divergence baseline
+    // for polling (#91), stamped on every successful send.
+    let mut sent_states: BTreeMap<String, BTreeMap<String, SmartSentState>> = BTreeMap::new();
+    // Poll clock starts at spawn so the first round runs one full
+    // configured interval later (past the post-send grace window).
+    let mut last_poll_at: Option<DateTime<Utc>> = Some(now_fn());
 
     let report_status = |statuses: &BTreeMap<String, TargetStatusEntry>,
                          config: &SmartLightingConfig,
-                         evt_tx: &mpsc::UnboundedSender<SmartWorkerEvent>| {
+                         evt_tx: &mpsc::UnboundedSender<SmartWorkerEvent>,
+                         now: DateTime<Utc>| {
         let mut targets = Vec::with_capacity(config.targets.len());
         for (name, target) in &config.targets {
             let st = statuses.get(name);
@@ -790,9 +980,16 @@ async fn run_worker(
                     .and_then(|s| s.last_send_at)
                     .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
                 last_error: st.and_then(|s| s.last_error.clone()),
+                // Expired back-offs (and their reasons) leave the status
+                // surface even before the next recalibrating send (#91).
                 backed_off_until: st
                     .and_then(|s| s.backed_off_until)
+                    .filter(|until| *until > now)
                     .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                backed_off_reason: st.and_then(|s| s.backed_off_reason.clone()).filter(|_| {
+                    st.and_then(|s| s.backed_off_until)
+                        .is_some_and(|until| until > now)
+                }),
             });
         }
         let _ = evt_tx.send(SmartWorkerEvent::Status(SmartLightingStatus {
@@ -801,7 +998,7 @@ async fn run_worker(
         }));
     };
 
-    report_status(&statuses, &config, &evt_tx);
+    report_status(&statuses, &config, &evt_tx, now_fn());
 
     loop {
         // Drain all immediately-available commands first so a burst of
@@ -818,6 +1015,7 @@ async fn run_worker(
                     // (they re-resolve against the new config at send time).
                     pending.retain(|name, _| config.targets.contains_key(name));
                     statuses.retain(|name, _| config.targets.contains_key(name));
+                    sent_states.retain(|name, _| config.targets.contains_key(name));
                 }
                 SmartWorkerCommand::Shutdown => {
                     shutdown = true;
@@ -830,20 +1028,59 @@ async fn run_worker(
             return;
         }
 
+        // Manual-change polling (#91): one read-only round per configured
+        // interval, only while enabled and only for targets with a
+        // Lumos-sent baseline. Failures stay inside `run_poll_round`.
+        let poll_due = config.enabled
+            && last_poll_at.is_some_and(|at| now_fn() - at >= config.effective_poll_interval())
+            && sent_states.values().any(|lights| !lights.is_empty());
+        if poll_due {
+            last_poll_at = Some(now_fn());
+            let now = now_fn();
+            run_poll_round(
+                transport.as_ref(),
+                &config,
+                &mut sent_states,
+                &mut statuses,
+                now,
+                &evt_tx,
+            )
+            .await;
+            report_status(&statuses, &config, &evt_tx, now);
+        }
+
         if pending.is_empty() {
-            match cmd_rx.recv().await {
-                Some(SmartWorkerCommand::Shutdown) => return,
-                Some(SmartWorkerCommand::Send(job)) => {
+            // Idle wait bounded by the next poll deadline so polling
+            // continues while no sends are flowing; commands still wake
+            // the worker immediately.
+            let wait = if config.enabled {
+                match last_poll_at {
+                    Some(at) => (at + config.effective_poll_interval() - now_fn())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO),
+                    None => config
+                        .effective_poll_interval()
+                        .to_std()
+                        .unwrap_or(Duration::from_secs(60)),
+                }
+            } else {
+                Duration::from_secs(3600)
+            };
+            match tokio::time::timeout(wait, cmd_rx.recv()).await {
+                Err(_) => continue,
+                Ok(Some(SmartWorkerCommand::Shutdown)) => return,
+                Ok(Some(SmartWorkerCommand::Send(job))) => {
                     pending.insert(job.target.clone(), job);
                     continue;
                 }
-                Some(SmartWorkerCommand::Sync(new_config)) => {
+                Ok(Some(SmartWorkerCommand::Sync(new_config))) => {
                     config = new_config;
                     pending.retain(|name, _| config.targets.contains_key(name));
                     statuses.retain(|name, _| config.targets.contains_key(name));
+                    sent_states.retain(|name, _| config.targets.contains_key(name));
                     continue;
                 }
-                None => return,
+                Ok(None) => return,
             }
         }
 
@@ -862,6 +1099,11 @@ async fn run_worker(
             Ok(()) => {
                 entry.last_send_at = Some(now);
                 entry.last_error = None;
+                // A completed send reasserts control: any manual-change
+                // back-off for this target is over (#91 expiry recalibration
+                // and sync-now both land here).
+                entry.backed_off_until = None;
+                entry.backed_off_reason = None;
             }
             Err(e) => {
                 entry.last_error = Some(e.clone());
@@ -884,13 +1126,23 @@ async fn run_worker(
         } else {
             BTreeMap::new()
         };
+        // Remember the sent baseline for divergence polling (#91);
+        // webhook targets carry no per-light states and never poll.
+        if result.is_ok() && !light_states.is_empty() {
+            let mut stamped = light_states.clone();
+            for state in stamped.values_mut() {
+                state.sent_at = Some(now);
+                state.backoff_until = None;
+            }
+            sent_states.insert(target_name.clone(), stamped);
+        }
         let _ = evt_tx.send(SmartWorkerEvent::SendOutcome {
             target: target_name,
             desired: job.desired.clone(),
             light_states,
             result,
         });
-        report_status(&statuses, &config, &evt_tx);
+        report_status(&statuses, &config, &evt_tx, now);
     }
 }
 
@@ -924,6 +1176,108 @@ impl Default for HttpSmartTransport {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl HttpSmartTransport {
+    /// One JSON request/response round-trip with local-endpoint
+    /// re-validation before any socket opens, per-request timeout, no
+    /// redirects (client policy), and status-based retry classification.
+    /// Shared by the Hue Bridge API (#90) and readback polling (#91);
+    /// `host_label`/`source_label` keep error strings device-shaped.
+    async fn request_json(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&serde_json::Value>,
+        host_label: &str,
+        source_label: &str,
+    ) -> Result<serde_json::Value, SmartSendError> {
+        let parsed = reqwest::Url::parse(endpoint)
+            .map_err(|e| SmartSendError::fatal(format!("invalid endpoint url: {e}")))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(SmartSendError::fatal(
+                "endpoint scheme must be http or https",
+            ));
+        }
+        let host = parsed.host_str().unwrap_or("");
+        if !is_local_endpoint_host(host) {
+            return Err(SmartSendError::fatal(format!(
+                "{host_label} '{host}' is not a local destination"
+            )));
+        }
+        let mut rb = match method {
+            "PUT" => self.client.put(parsed.clone()),
+            "GET" => self.client.get(parsed.clone()),
+            "DELETE" => self.client.delete(parsed.clone()),
+            _ => self.client.post(parsed.clone()),
+        }
+        .timeout(REQUEST_TIMEOUT);
+        if let Some(body) = body {
+            rb = rb.json(body);
+        }
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| transport_err(&format!("{source_label} request failed"), e))?;
+        let status = resp.status();
+        if status.is_server_error() {
+            return Err(SmartSendError::retryable(format!(
+                "HTTP {} from {source_label}",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(SmartSendError::fatal(format!(
+                "HTTP {} from {source_label}",
+                status.as_u16()
+            )));
+        }
+        resp.json::<serde_json::Value>().await.map_err(|e| {
+            SmartSendError::fatal(format!("{source_label} returned non-JSON response: {e}"))
+        })
+    }
+}
+
+/// Parses a Hue `GET /api/<token>/lights/<id>` body into readback state
+/// (#91): `state.on`, `state.bri` (vendor 1..=254), `state.ct` (mirek).
+/// Malformed bodies decode to `None`, never a panic.
+fn parse_hue_readback(value: &serde_json::Value) -> Option<SmartReadback> {
+    let state = value.get("state")?;
+    let on = state.get("on")?.as_bool()?;
+    let bri = state.get("bri")?.as_f64()?;
+    let brightness_percent = ((bri - 1.0).clamp(0.0, 253.0) / 253.0 * 100.0).round() as u8;
+    let kelvin = state
+        .get("ct")
+        .and_then(|ct| ct.as_f64())
+        .filter(|ct| *ct > 0.0)
+        .map(|ct| 1_000_000.0 / ct);
+    Some(SmartReadback {
+        on,
+        kelvin,
+        brightness_percent,
+    })
+}
+
+/// Parses a WLED `GET /json/state` body into readback state (#91):
+/// top-level `on`/`bri` (0..=255) plus segment 0 `ct` in kelvin when
+/// present. Malformed bodies decode to `None`, never a panic.
+fn parse_wled_readback(value: &serde_json::Value) -> Option<SmartReadback> {
+    let on = value.get("on")?.as_bool()?;
+    let brightness_percent = value
+        .get("bri")
+        .and_then(|bri| bri.as_f64())
+        .map(|bri| (bri.clamp(0.0, 255.0) / 255.0 * 100.0).round() as u8)
+        .unwrap_or(100);
+    let kelvin = value
+        .get("seg")
+        .and_then(|seg| seg.get(0))
+        .and_then(|seg| seg.get("ct"))
+        .and_then(|ct| ct.as_f64());
+    Some(SmartReadback {
+        on,
+        kelvin,
+        brightness_percent,
+    })
 }
 
 fn transport_err(context: &str, err: reqwest::Error) -> SmartSendError {
@@ -994,55 +1348,52 @@ impl SmartTransport for HttpSmartTransport {
         body: Option<&'a serde_json::Value>,
     ) -> SmartTransportFuture<'a, Result<serde_json::Value, HueApiError>> {
         Box::pin(async move {
-            let parsed = reqwest::Url::parse(endpoint)
-                .map_err(|e| HueApiError::fatal(format!("invalid endpoint url: {e}")))?;
-            if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                return Err(HueApiError::fatal("endpoint scheme must be http or https"));
-            }
             // Only the manually-entered Bridge host may be addressed:
-            // re-validate locality before any socket is opened (#90).
-            let host = parsed.host_str().unwrap_or("");
-            if !is_local_endpoint_host(host) {
-                return Err(HueApiError::fatal(format!(
-                    "hue host '{host}' is not a local destination"
-                )));
-            }
-            let mut rb = match method {
-                "PUT" => self.client.put(parsed.clone()),
-                "GET" => self.client.get(parsed.clone()),
-                "DELETE" => self.client.delete(parsed.clone()),
-                _ => self.client.post(parsed.clone()),
-            }
-            .timeout(REQUEST_TIMEOUT);
-            if let Some(body) = body {
-                rb = rb.json(body);
-            }
-            let resp = rb.send().await.map_err(|e| {
-                let send_err = transport_err("hue api request failed", e);
-                if send_err.retryable {
-                    HueApiError::retryable(send_err.message)
-                } else {
-                    HueApiError::fatal(send_err.message)
-                }
-            })?;
-            let status = resp.status();
-            if status.is_server_error() {
-                return Err(HueApiError::retryable(format!(
-                    "HTTP {} from bridge",
-                    status.as_u16()
-                )));
-            }
-            if !status.is_success() {
-                return Err(HueApiError::fatal(format!(
-                    "HTTP {} from bridge",
-                    status.as_u16()
-                )));
-            }
+            // locality is re-validated before any socket is opened (#90).
             // Bridge error arrays ride 200 responses (pairing); the pure
-            // core parser classifies them. Unparseable bodies are fatal.
-            resp.json::<serde_json::Value>()
+            // core parser classifies them.
+            self.request_json(method, endpoint, body, "hue host", "bridge")
                 .await
-                .map_err(|e| HueApiError::fatal(format!("bridge returned non-JSON response: {e}")))
+                .map_err(|e| {
+                    if e.retryable {
+                        HueApiError::retryable(e.message)
+                    } else {
+                        HueApiError::fatal(e.message)
+                    }
+                })
+        })
+    }
+
+    fn read_state<'a>(
+        &'a self,
+        target: &'a SmartTargetConfig,
+        light_id: &'a str,
+    ) -> SmartTransportFuture<'a, Result<Option<SmartReadback>, SmartSendError>> {
+        Box::pin(async move {
+            match target {
+                SmartTargetConfig::Hue(t) => {
+                    if t.api_user_token.trim().is_empty() {
+                        return Err(SmartSendError::fatal("hue target has no api_user_token"));
+                    }
+                    let host = t.host.trim().trim_end_matches('.');
+                    let endpoint =
+                        format!("http://{host}/api/{}/lights/{light_id}", t.api_user_token);
+                    let value = self
+                        .request_json("GET", &endpoint, None, "hue host", "bridge")
+                        .await?;
+                    Ok(parse_hue_readback(&value))
+                }
+                SmartTargetConfig::Wled(t) => {
+                    let host = t.host.trim().trim_end_matches('.');
+                    let endpoint = format!("http://{host}/json/state");
+                    let value = self
+                        .request_json("GET", &endpoint, None, "wled host", "wled device")
+                        .await?;
+                    Ok(parse_wled_readback(&value))
+                }
+                // Fire-only: no wire read is ever attempted (#91).
+                SmartTargetConfig::Webhook(_) => Ok(None),
+            }
         })
     }
 }
@@ -1173,6 +1524,8 @@ mod tests {
         gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         gate_remaining: Mutex<u32>,
         fail_targets: Mutex<BTreeMap<String, SmartSendError>>,
+        readbacks: Mutex<BTreeMap<String, Result<Option<SmartReadback>, SmartSendError>>>,
+        read_calls: Mutex<Vec<String>>,
     }
 
     impl MockTransport {
@@ -1209,6 +1562,23 @@ mod tests {
         fn fail_next(&self, n: u32, err: SmartSendError) {
             *self.fail_times.lock().unwrap() = n;
             *self.fail_with.lock().unwrap() = Some(err);
+        }
+
+        /// Script the readback returned for one light id (#91 polling).
+        fn script_readback(
+            &self,
+            light_id: &str,
+            read: Result<Option<SmartReadback>, SmartSendError>,
+        ) {
+            self.readbacks
+                .lock()
+                .unwrap()
+                .insert(light_id.to_string(), read);
+        }
+
+        /// `(target_name:light_id)` read_state calls, in order.
+        fn read_calls(&self) -> Vec<String> {
+            self.read_calls.lock().unwrap().clone()
         }
     }
 
@@ -1258,6 +1628,25 @@ mod tests {
                     return Err(err);
                 }
                 Ok(serde_json::json!({ "ok": true }))
+            })
+        }
+
+        fn read_state<'a>(
+            &'a self,
+            target: &'a SmartTargetConfig,
+            light_id: &'a str,
+        ) -> SmartTransportFuture<'a, Result<Option<SmartReadback>, SmartSendError>> {
+            Box::pin(async move {
+                self.read_calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{light_id}", target.name()));
+                self.readbacks
+                    .lock()
+                    .unwrap()
+                    .get(light_id)
+                    .cloned()
+                    .unwrap_or(Ok(None))
             })
         }
     }
@@ -1763,7 +2152,7 @@ mod tests {
                         break;
                     }
                 }
-                SmartWorkerEvent::Status(_) => {}
+                SmartWorkerEvent::Status(_) | SmartWorkerEvent::ManualChangeBackoff { .. } => {}
             }
         }
         assert_eq!(outcomes, 2);
@@ -1824,7 +2213,7 @@ mod tests {
                         break;
                     }
                 }
-                SmartWorkerEvent::Status(_) => {}
+                SmartWorkerEvent::Status(_) | SmartWorkerEvent::ManualChangeBackoff { .. } => {}
             }
         }
         assert_eq!(outcomes.len(), 2);
@@ -1882,6 +2271,376 @@ mod tests {
         drop(tx);
     }
 
+    // -- manual-change back-off polling (#91) --------------------------------
+
+    fn sent_state(
+        on: bool,
+        kelvin: Option<f64>,
+        pct: u8,
+        sent_at: Option<DateTime<Utc>>,
+    ) -> lumos_core::smart_lighting::SmartSentState {
+        lumos_core::smart_lighting::SmartSentState {
+            on,
+            kelvin,
+            brightness_percent: pct,
+            sent_at,
+            backoff_until: None,
+        }
+    }
+
+    fn readback(on: bool, kelvin: Option<f64>, pct: u8) -> SmartReadback {
+        SmartReadback {
+            on,
+            kelvin,
+            brightness_percent: pct,
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_divergence_inside_grace_is_ignored() {
+        use chrono::TimeZone;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let transport = MockTransport::default();
+        // The light was manually turned off right after our send.
+        transport.script_readback("hue-1", Ok(Some(readback(false, Some(6500.0), 80))));
+        let target = hue_target("192.168.1.10", "tok");
+        let cfg = config_with(vec![("bridge", target.clone())]);
+        let mut sent = BTreeMap::from([(
+            "hue-1".to_string(),
+            sent_state(true, Some(6500.0), 80, Some(t0)),
+        )]);
+
+        // 10s after the send: inside the post-send grace window.
+        let out = poll_target_divergence(
+            &transport,
+            &cfg,
+            &target,
+            &mut sent,
+            t0 + chrono::Duration::seconds(10),
+        )
+        .await;
+        assert!(
+            out.backed_off.is_empty(),
+            "grace divergence must be ignored"
+        );
+        assert!(out.errors.is_empty());
+        assert_eq!(sent["hue-1"].backoff_until, None);
+        assert_eq!(transport.read_calls(), vec!["bridge:hue-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn poll_outside_grace_backs_off_for_configured_minutes() {
+        use chrono::TimeZone;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let transport = MockTransport::default();
+        // Brightness was manually dropped 80% -> 10% (beyond coarse 10%).
+        transport.script_readback("hue-1", Ok(Some(readback(true, Some(6500.0), 10))));
+        let target = hue_target("192.168.1.10", "tok");
+        let mut cfg = config_with(vec![("bridge", target.clone())]);
+        cfg.backoff_minutes = 45;
+        let mut sent = BTreeMap::from([(
+            "hue-1".to_string(),
+            sent_state(true, Some(6500.0), 80, Some(t0)),
+        )]);
+        let now = t0 + chrono::Duration::seconds(120);
+
+        let out = poll_target_divergence(&transport, &cfg, &target, &mut sent, now).await;
+        assert_eq!(out.backed_off.len(), 1);
+        let (light_id, until, reason) = &out.backed_off[0];
+        assert_eq!(light_id, "hue-1");
+        assert_eq!(*until, now + chrono::Duration::minutes(45));
+        assert!(reason.contains("brightness"), "reason: {reason}");
+        assert_eq!(
+            sent["hue-1"].backoff_until,
+            Some(now + chrono::Duration::minutes(45))
+        );
+        // hue-2 has no Lumos-sent state, so it is never polled.
+        assert_eq!(transport.read_calls(), vec!["bridge:hue-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn poll_never_touches_webhook_disabled_or_unselected() {
+        use chrono::TimeZone;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let now = t0 + chrono::Duration::seconds(600);
+        let transport = MockTransport::default();
+        transport.script_readback("hue-1", Ok(Some(readback(false, None, 0))));
+        transport.script_readback("hue-2", Ok(Some(readback(false, None, 0))));
+
+        // Webhook: fire-only — read_state is never called, never backs off.
+        let hook = webhook_target("http://192.168.1.20/hook", "");
+        let cfg = config_with(vec![("ha", hook.clone())]);
+        let mut sent = BTreeMap::from([(
+            "ha".to_string(),
+            sent_state(true, Some(6500.0), 80, Some(t0)),
+        )]);
+        let out = poll_target_divergence(&transport, &cfg, &hook, &mut sent, now).await;
+        assert!(out.backed_off.is_empty());
+        assert!(transport.read_calls().is_empty(), "webhook must never poll");
+
+        // Disabled light on a Hue target: never polled even with sent state.
+        let mut hue = hue_target("192.168.1.10", "tok");
+        if let SmartTargetConfig::Hue(h) = &mut hue {
+            h.lights[1].enabled = false;
+        }
+        let cfg = config_with(vec![("bridge", hue.clone())]);
+        let mut sent = BTreeMap::from([
+            ("hue-1".to_string(), sent_state(true, None, 80, Some(t0))),
+            ("hue-2".to_string(), sent_state(true, None, 80, Some(t0))),
+        ]);
+        poll_target_divergence(&transport, &cfg, &hue, &mut sent, now).await;
+        assert_eq!(transport.read_calls(), vec!["bridge:hue-1".to_string()]);
+
+        // Disabled WLED target: never polled.
+        let mut wled = wled_target("192.168.1.30");
+        if let SmartTargetConfig::Wled(w) = &mut wled {
+            w.enabled = false;
+        }
+        let cfg = config_with(vec![("strip", wled.clone())]);
+        let mut sent = BTreeMap::from([("main".to_string(), sent_state(true, None, 80, Some(t0)))]);
+        let out = poll_target_divergence(&transport, &cfg, &wled, &mut sent, now).await;
+        assert!(out.backed_off.is_empty());
+        assert_eq!(transport.read_calls(), vec!["bridge:hue-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn poll_failure_is_isolated_per_target() {
+        use chrono::TimeZone;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let now = t0 + chrono::Duration::seconds(600);
+        let transport = MockTransport::default();
+        transport.script_readback("main", Err(SmartSendError::fatal("wled connect failed")));
+        transport.script_readback("hue-1", Ok(Some(readback(false, None, 80))));
+        let cfg = config_with(vec![
+            ("bridge", hue_target("192.168.1.10", "tok")),
+            ("strip", wled_target("192.168.1.30")),
+        ]);
+        let mut sent_states: BTreeMap<
+            String,
+            BTreeMap<String, lumos_core::smart_lighting::SmartSentState>,
+        > = BTreeMap::from([
+            (
+                "bridge".to_string(),
+                BTreeMap::from([("hue-1".to_string(), sent_state(true, None, 80, Some(t0)))]),
+            ),
+            (
+                "strip".to_string(),
+                BTreeMap::from([("main".to_string(), sent_state(true, None, 80, Some(t0)))]),
+            ),
+        ]);
+        let mut statuses: BTreeMap<String, TargetStatusEntry> = BTreeMap::new();
+        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<SmartWorkerEvent>();
+
+        run_poll_round(
+            &transport,
+            &cfg,
+            &mut sent_states,
+            &mut statuses,
+            now,
+            &evt_tx,
+        )
+        .await;
+
+        // The Hue light backed off; the WLED failure landed only on the
+        // WLED target's status and neither blocked the other poll nor
+        // backed the WLED device off.
+        let bridge_sent = &sent_states["bridge"]["hue-1"];
+        assert_eq!(
+            bridge_sent.backoff_until,
+            Some(now + chrono::Duration::minutes(30))
+        );
+        assert_eq!(sent_states["strip"]["main"].backoff_until, None);
+        let strip_status = &statuses["strip"];
+        assert!(
+            strip_status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("poll failed")),
+            "strip error: {:?}",
+            strip_status.last_error
+        );
+        let bridge_status = &statuses["bridge"];
+        assert_eq!(
+            bridge_status.backed_off_until,
+            Some(now + chrono::Duration::minutes(30))
+        );
+        assert!(
+            bridge_status
+                .backed_off_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("manual change")),
+        );
+        // The coordinator-facing event fired for the diverged light only.
+        let mut events = Vec::new();
+        while let Ok(ev) = evt_rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            SmartWorkerEvent::ManualChangeBackoff { target, light_id, .. }
+                if target == "bridge" && light_id == "hue-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn poll_round_with_smart_lighting_disabled_polls_nothing() {
+        use chrono::TimeZone;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let transport = MockTransport::default();
+        transport.script_readback("hue-1", Ok(Some(readback(false, None, 0))));
+        let mut cfg = config_with(vec![("bridge", hue_target("192.168.1.10", "tok"))]);
+        cfg.enabled = false;
+        let mut sent_states = BTreeMap::from([(
+            "bridge".to_string(),
+            BTreeMap::from([("hue-1".to_string(), sent_state(true, None, 80, Some(t0)))]),
+        )]);
+        let mut statuses: BTreeMap<String, TargetStatusEntry> = BTreeMap::new();
+        let (evt_tx, _evt_rx) = mpsc::unbounded_channel::<SmartWorkerEvent>();
+
+        run_poll_round(
+            &transport,
+            &cfg,
+            &mut sent_states,
+            &mut statuses,
+            t0 + chrono::Duration::hours(2),
+            &evt_tx,
+        )
+        .await;
+        assert!(
+            transport.read_calls().is_empty(),
+            "disabled smart lighting performs zero polls"
+        );
+        assert_eq!(sent_states["bridge"]["hue-1"].backoff_until, None);
+    }
+
+    #[tokio::test]
+    async fn worker_polls_after_interval_and_reports_backoff_status() {
+        use chrono::TimeZone;
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let transport = Arc::new(MockTransport::default());
+        transport.script_readback("hue-1", Ok(Some(readback(false, Some(6500.0), 80))));
+        transport.script_readback("hue-2", Ok(Some(readback(true, Some(6500.0), 80))));
+        let cfg = config_with(vec![("bridge", hue_target("192.168.1.10", "tok"))]);
+        let now_cell = Arc::new(Mutex::new(t0));
+        let now_fn = {
+            let cell = Arc::clone(&now_cell);
+            Arc::new(move || *cell.lock().unwrap())
+        };
+        let (worker, mut rx) = spawn_smart_light_worker(cfg.clone(), transport.clone(), now_fn);
+        let tx = worker.commands;
+        let _ = recv_event(&mut rx).await; // initial status
+
+        // A normal send stamps hue-1's sent state at fake t0.
+        tx.send(SmartWorkerCommand::Send(job(
+            "bridge",
+            desired(true, 6500.0, 80),
+        )))
+        .await
+        .unwrap();
+        let mut saw_send = false;
+        for _ in 0..20 {
+            match recv_event(&mut rx).await {
+                SmartWorkerEvent::SendOutcome { .. } => {
+                    saw_send = true;
+                    break;
+                }
+                SmartWorkerEvent::Status(_) | SmartWorkerEvent::ManualChangeBackoff { .. } => {}
+            }
+        }
+        assert!(saw_send);
+        assert!(transport.read_calls().is_empty());
+        let _ = drain_events(&mut rx).await;
+
+        // Advance fake time past the 60s poll interval (and the grace
+        // window) and wake the worker with a config sync.
+        *now_cell.lock().unwrap() = t0 + chrono::Duration::seconds(61);
+        tx.send(SmartWorkerCommand::Sync(cfg)).await.unwrap();
+
+        let expected_until = (t0 + chrono::Duration::seconds(61) + chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut saw_event = false;
+        let mut saw_status = false;
+        for _ in 0..20 {
+            match recv_event(&mut rx).await {
+                SmartWorkerEvent::ManualChangeBackoff {
+                    target,
+                    light_id,
+                    until,
+                    reason,
+                } => {
+                    assert_eq!(target, "bridge");
+                    assert_eq!(light_id, "hue-1");
+                    assert_eq!(
+                        until,
+                        t0 + chrono::Duration::seconds(61) + chrono::Duration::minutes(30)
+                    );
+                    assert!(reason.contains("manual change"), "{reason}");
+                    saw_event = true;
+                }
+                SmartWorkerEvent::Status(s) => {
+                    if let Some(t) = s.targets.iter().find(|t| t.name == "bridge")
+                        && t.backed_off_until.as_deref() == Some(expected_until.as_str())
+                    {
+                        assert!(
+                            t.backed_off_reason
+                                .as_deref()
+                                .is_some_and(|r| r.contains("manual change")),
+                            "status reason missing: {t:?}"
+                        );
+                        saw_status = true;
+                    }
+                }
+                SmartWorkerEvent::SendOutcome { .. } => {}
+            }
+            if saw_event && saw_status {
+                break;
+            }
+        }
+        assert!(saw_event, "no ManualChangeBackoff event");
+        assert!(saw_status, "no backed-off status snapshot");
+        // Both selected lights were polled exactly once this round.
+        assert_eq!(
+            transport.read_calls(),
+            vec!["bridge:hue-1".to_string(), "bridge:hue-2".to_string()]
+        );
+        drop(tx);
+    }
+
+    #[test]
+    fn readback_parsers_decode_hue_and_wled_state() {
+        // Hue GET lights/<id>: bri 1..=254, ct in mirek.
+        let hue: serde_json::Value = serde_json::json!({
+            "state": { "on": true, "bri": 128, "ct": 333 }
+        });
+        let read = parse_hue_readback(&hue).expect("hue readback");
+        assert!(read.on);
+        assert_eq!(read.brightness_percent, 50);
+        let kelvin = read.kelvin.expect("kelvin from mirek");
+        assert!((kelvin - 3003.0).abs() < 1.0, "kelvin {kelvin}");
+
+        // WLED GET /json/state: bri 0..=255, seg ct in kelvin.
+        let wled: serde_json::Value = serde_json::json!({
+            "on": true, "bri": 255, "seg": [{ "ct": 4000 }]
+        });
+        let read = parse_wled_readback(&wled).expect("wled readback");
+        assert!(read.on);
+        assert_eq!(read.brightness_percent, 100);
+        assert_eq!(read.kelvin, Some(4000.0));
+
+        let wled_off: serde_json::Value = serde_json::json!({
+            "on": false, "bri": 0, "seg": []
+        });
+        let read = parse_wled_readback(&wled_off).expect("wled off readback");
+        assert!(!read.on);
+        assert_eq!(read.brightness_percent, 0);
+        assert_eq!(read.kelvin, None);
+
+        // Malformed bodies decode to no fact, never a panic.
+        assert_eq!(parse_hue_readback(&serde_json::json!({})), None);
+        assert_eq!(parse_wled_readback(&serde_json::json!({})), None);
+    }
+
     // -- status snapshot ----------------------------------------------------
 
     #[tokio::test]
@@ -1910,7 +2669,8 @@ mod tests {
                     assert!(!json.contains("secret"));
                     break;
                 }
-                SmartWorkerEvent::SendOutcome { .. } => {}
+                SmartWorkerEvent::SendOutcome { .. }
+                | SmartWorkerEvent::ManualChangeBackoff { .. } => {}
             }
         }
         assert!(saw_status);
@@ -1929,7 +2689,8 @@ mod tests {
                         break;
                     }
                 }
-                SmartWorkerEvent::SendOutcome { .. } => {}
+                SmartWorkerEvent::SendOutcome { .. }
+                | SmartWorkerEvent::ManualChangeBackoff { .. } => {}
             }
         }
         drop(tx);

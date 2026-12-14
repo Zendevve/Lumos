@@ -27,8 +27,9 @@ use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
 use lumos_core::smart_lighting::{
-    HueTargetConfig, SmartLightCapability, SmartLightingPolicy, SmartSendDecision,
-    SmartTargetConfig, is_local_endpoint_host, sent_states_for_target,
+    HueTargetConfig, SmartLightCapability, SmartLightingPolicy, SmartPollOutcome,
+    SmartSendDecision, SmartTargetConfig, apply_poll_outcome, is_local_endpoint_host,
+    sent_states_for_target,
 };
 use lumos_core::state::{
     DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, PresenceFacts,
@@ -4271,7 +4272,9 @@ impl Coordinator {
 
     /// Drains worker events: `SendOutcome` feeds policy `record_send`
     /// (only on success, with per-light sent states); `Status` refreshes
-    /// the secret-free per-target snapshot for `DaemonStatus`.
+    /// the secret-free per-target snapshot for `DaemonStatus`;
+    /// `ManualChangeBackoff` (#91) stamps the diverged light's policy
+    /// back-off so subsequent ticks suppress its sends.
     fn drain_smart_worker_events(&mut self) {
         while let Ok(ev) = self.smart_worker_events.try_recv() {
             self.handle_smart_worker_event(ev);
@@ -4302,6 +4305,22 @@ impl Coordinator {
             }
             SmartWorkerEvent::Status(status) => {
                 self.smart_target_status = status.targets;
+            }
+            SmartWorkerEvent::ManualChangeBackoff {
+                target,
+                light_id,
+                until,
+                ..
+            } => {
+                // Record the manual-change back-off into the pure policy
+                // runtime (#91): subsequent ticks suppress sends to this
+                // light until expiry, sync-now, or a recalibrating send.
+                // Status/reason already ride the worker's Status event.
+                if let Some(runtime) = self.smart_policy.runtime_mut(&target)
+                    && let Some(state) = runtime.lights.get_mut(&light_id)
+                {
+                    apply_poll_outcome(state, SmartPollOutcome::Diverged { until });
+                }
             }
         }
     }
@@ -10869,6 +10888,120 @@ mod tests {
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn smart_backoff_event_suppresses_sends_and_sync_now_clears_it() {
+        // Direct coordinator (no run loop): drive ticks and worker
+        // events by hand so suppression/clearing are deterministic.
+        let transport = Arc::new(CoordMockTransport::default());
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.smart_lighting.enabled = true;
+        cfg.smart_lighting.targets.insert(
+            "strip".to_string(),
+            lumos_core::smart_lighting::SmartTargetConfig::Wled(
+                lumos_core::smart_lighting::WledTargetConfig {
+                    name: "strip".to_string(),
+                    host: "192.168.1.30".to_string(),
+                    light: lumos_core::smart_lighting::SmartLightConfig::default(),
+                    enabled: true,
+                },
+            ),
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (_rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_sl_backoff_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let transport_fn: Arc<
+            dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync,
+        > = Arc::new({
+            let t = Arc::clone(&transport);
+            move || t.clone() as Arc<dyn crate::smart_light::SmartTransport>
+        });
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            smart_light_transport_fn: Some(transport_fn),
+            ..DaemonOptions::default()
+        };
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        assert!(coord.smart_light_worker.is_some());
+
+        let t0 = chrono::Utc::now();
+        coord.tick_smart_lighting(t0, 0);
+        wait_until(|| !transport.requests.lock().unwrap().is_empty()).await;
+        coord.drain_smart_worker_events();
+        let runtime = coord.smart_policy.runtime("strip").expect("policy runtime");
+        assert_eq!(runtime.lights.len(), 1, "WLED sent state recorded");
+
+        // A manual-change poll backs the device off for 30 minutes.
+        let until = chrono::Utc::now() + chrono::Duration::minutes(30);
+        coord.handle_smart_worker_event(SmartWorkerEvent::ManualChangeBackoff {
+            target: "strip".to_string(),
+            light_id: "main".to_string(),
+            until,
+            reason: "manual change detected (on/off differs)".to_string(),
+        });
+        let runtime = coord.smart_policy.runtime("strip").unwrap();
+        assert_eq!(runtime.lights["main"].backoff_until, Some(until));
+
+        // Make the next tick material + past the send interval by
+        // perturbing the recorded last-sent picture: only the back-off
+        // can suppress it now.
+        let tick_now = chrono::Utc::now() + chrono::Duration::seconds(16);
+        coord
+            .smart_policy
+            .runtime_mut("strip")
+            .unwrap()
+            .last_sent
+            .as_mut()
+            .unwrap()
+            .kelvin -= 1000.0;
+        coord.tick_smart_lighting(tick_now, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            transport.requests.lock().unwrap().len(),
+            1,
+            "backed-off target must receive no sends"
+        );
+
+        // Sync-now is explicit user intent: it clears the back-off
+        // (never the enable flags) and sends again.
+        coord.smart_pending_sync = true;
+        coord.tick_smart_lighting(tick_now, 0);
+        let runtime = coord.smart_policy.runtime("strip").unwrap();
+        assert!(
+            runtime.lights.values().all(|l| l.backoff_until.is_none()),
+            "sync-now must clear policy back-off before the send"
+        );
+        wait_until(|| transport.requests.lock().unwrap().len() >= 2).await;
+
+        if let Some(worker) = coord.smart_light_worker.take() {
+            worker.shutdown();
+        }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
