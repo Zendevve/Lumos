@@ -43,6 +43,11 @@ pause_on_fullscreen = true
 fullscreen_ignore_list = ["explorer.exe", "SearchHost.exe"]
 transition_on_pause_ms = 1200
 
+[als]                               # ambient light sensor (#85); "off" default
+mode = "off"                        # "off" | "display" | "auto"
+smoothing_secs = 15                 # 1..=300
+stale_secs = 120                    # 10..=3600
+
 [[app_rules]]
 process_name = "Photoshop.exe"
 action = "pause"
@@ -59,6 +64,11 @@ kelvin_offset = 200
 brightness_offset = 0
 backend_override = "auto"          # "auto" | "gdi" | "mhc2" | "disabled" ("overlay" accepted as alias)
 custom_tint = { enabled = false, r = 1.0, g = 0.95, b = 0.85 }
+als_enabled = false                 # per-Monitor ALS opt-in (mode "auto" only)
+als_dark_lux = 10.0                 # lux -> als_min_brightness_percent
+als_bright_lux = 1000.0             # must exceed als_dark_lux
+als_min_brightness_percent = 10
+als_max_brightness_percent = 100
 
 [profiles.darkroom]
 kelvin = 1900

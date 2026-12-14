@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::als::{AlSFact, map_lux_to_percent, resolve_als_fact};
 use crate::color::{MAX_KELVIN, MIN_KELVIN, NEUTRAL_KELVIN, kelvin_to_rgb};
 use crate::color_backend::RgbGainPercent;
 use crate::config::{
@@ -116,6 +117,13 @@ pub enum OverrideSource {
     /// Scheduled. Software-brightness only (`hw_brightness` is always
     /// `None` on its target), so entering/leaving it never writes hardware.
     IdleDim,
+    /// Ambient-light tier (#85, FR-18): below IdleDim, above Scheduled —
+    /// and below the `SkipAutoApply`/`Excluded` leave-alone sinks, which
+    /// never reach it. Drives Hardware Brightness from the smoothed lux
+    /// reading (scheduled Kelvin; warmth coupling reads the ALS-final
+    /// hardware target); Block-DDC folds it onto the software path and
+    /// software-only panels substitute it as Software Brightness.
+    AmbientLight,
     Scheduled,
 }
 
@@ -143,6 +151,7 @@ impl OverrideSource {
             Self::SkipAutoApply => "skip_auto_apply".to_string(),
             Self::Excluded => "excluded".to_string(),
             Self::IdleDim => "idle_dim".to_string(),
+            Self::AmbientLight => "ambient_light".to_string(),
             Self::Scheduled => "scheduled".to_string(),
         }
     }
@@ -241,6 +250,21 @@ pub struct ResolvedMonitorState {
     pub transition_ms: u64,
 }
 
+/// ALS readout for the `display` mode / Dashboard card (#85): the latest
+/// raw and smoothed lux plus the per-Monitor mapped brightness percent
+/// for every Monitor with `als_enabled` and a fresh sensor fact. Carries
+/// no target and no hardware component — `display` mode writes nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlsPreview {
+    /// Newest accepted raw lux reading.
+    pub raw_lux: f64,
+    /// Exponentially smoothed lux estimate.
+    pub smoothed_lux: f64,
+    /// `monitor_id -> mapped brightness percent (0..=100)` for each
+    /// `als_enabled` Monitor while the fact is fresh.
+    pub mapped_percents: BTreeMap<String, f64>,
+}
+
 /// Central deterministic override state machine (priority, highest
 /// first): MonitorDisabled > SystemExit > Excluded (with the
 /// MonitorIndependent exception tick: an explicit per-monitor manual set
@@ -248,7 +272,7 @@ pub struct ResolvedMonitorState {
 /// the frozen snapshot) > ManualPause > MonitorPause >
 /// RemoteSessionPause > AppRule/Fullscreen > MonitorIndependent >
 /// TimedProfile > ManualProfile > ManualInteractive > SkipAutoApply
-/// sink > IdleDim > Scheduled.
+/// sink > IdleDim > AmbientLight > Scheduled.
 ///
 /// The SkipAutoApply sink sits below every manual tier: monitors with
 /// `skip_auto_apply` still resolve Pause tiers, AppRule/Fullscreen is
@@ -256,9 +280,13 @@ pub struct ResolvedMonitorState {
 /// apply — but when no manual tier wins, the sink returns a placeholder
 /// neutral target whose source tells the coordinator to leave the
 /// monitor entirely alone (no automatic schedule/profile target, and
-/// IdleDim/Scheduled below it never run). Excluded sits above the sink
-/// for the same leave-alone semantics, with its snapshot frozen before
-/// any of these tiers can move it.
+/// IdleDim/AmbientLight/Scheduled below it never run). Excluded sits
+/// above the sink for the same leave-alone semantics, with its snapshot
+/// frozen before any of these tiers can move it. AmbientLight (#85)
+/// sits between IdleDim and Scheduled: it participates only when the
+/// global `[als].mode` is `auto`, the Monitor opts in, and the injected
+/// sensor fact is fresh — otherwise resolution falls through to
+/// Scheduled unchanged.
 #[derive(Debug, Clone)]
 pub struct StateMachine {
     pub exiting: bool,
@@ -280,6 +308,11 @@ pub struct StateMachine {
     /// Injected presence facts (#77), refreshed by the coordinator on its
     /// reconcile cadence before resolving.
     pub presence: PresenceFacts,
+    /// Latest ambient-light sensor fact (#85), published by the daemon's
+    /// ALS producer on its reconcile cadence. `None` = no sensor / no
+    /// reading yet; stale facts expire at resolve time via
+    /// `als.stale_secs`.
+    als_fact: Option<AlSFact>,
     /// Previous distinct-timestamp schedule evaluation, threaded into the
     /// next evaluation for DST-offset smoothing (#56).
     pub schedule_eval_context: Option<ScheduleEvalContext>,
@@ -331,6 +364,7 @@ impl StateMachine {
             monitor_pauses: BTreeMap::new(),
             foreground: ForegroundContext::default(),
             presence: PresenceFacts::default(),
+            als_fact: None,
             foreground_pause_since: None,
             foreground_pause_prev: None,
             foreground_pause_observed: false,
@@ -548,6 +582,20 @@ impl StateMachine {
         self.monitor_pauses.clear();
     }
 
+    /// Publishes one raw lux reading into the ALS fact at injected `now`
+    /// (#85): the first accepted sample seeds the smoothed value, later
+    /// samples apply the configured EMA. Non-finite or non-positive
+    /// readings are absent facts — the previous fact is kept unchanged.
+    pub fn set_als_reading(&mut self, lux: f64, now: DateTime<Utc>, smoothing_secs: u32) {
+        self.als_fact = crate::als::apply_sample(self.als_fact, lux, now, smoothing_secs);
+    }
+
+    /// Drops the ALS fact (sensor removed / producer stopped), so
+    /// resolution falls through to Scheduled on the next tick.
+    pub fn clear_als_fact(&mut self) {
+        self.als_fact = None;
+    }
+
     /// Clears manual temperature/brightness overrides (master and
     /// per-monitor) and cancels any timed profile (spec: manual overrides
     /// cancel), preserving Pause, active Preset Profile, and foreground
@@ -655,6 +703,33 @@ impl StateMachine {
         }
 
         (schedule_eval, resolved)
+    }
+
+    /// Ambient-light preview for `display` mode and status surfaces (#85):
+    /// `Some` whenever the global mode is not `off` and the injected
+    /// sensor fact is fresh at `now`; `None` otherwise (off mode, no
+    /// sensor, or a stale fact). Pure read — never mutates state and
+    /// never carries a hardware target.
+    #[must_use]
+    pub fn als_preview(&self, config: &LumosConfig, now: DateTime<Utc>) -> Option<AlsPreview> {
+        if config.als.mode == crate::config::AlsMode::Off {
+            return None;
+        }
+        let fact = self.als_fact?;
+        crate::als::fresh_smoothed_lux(Some(fact), now, config.als.stale_secs)?;
+        let mut mapped_percents = BTreeMap::new();
+        for (id, mon) in &config.monitors {
+            if mon.als_enabled
+                && let Some(percent) = map_lux_to_percent(fact.smoothed_lux, mon)
+            {
+                mapped_percents.insert(id.clone(), percent);
+            }
+        }
+        Some(AlsPreview {
+            raw_lux: fact.raw_lux,
+            smoothed_lux: fact.smoothed_lux,
+            mapped_percents,
+        })
     }
 
     fn resolve_monitor_inner(
@@ -1089,8 +1164,8 @@ impl StateMachine {
 
         // Scheduled Kelvin for this monitor: warmth coupling (#74)
         // re-derives it from the hardware target; the master evaluation
-        // is untouched. IdleDim below shares it so entering/leaving the
-        // tier changes only software brightness, never colour.
+        // is untouched. IdleDim/AmbientLight below share it so entering
+        // or leaving either tier changes only brightness, never colour.
         let scheduled_kelvin = effective_schedule_kelvin(config, &schedule_eval, baseline_hw);
 
         // Idle-dim tier (#77): below every explicit manual tier above,
@@ -1122,6 +1197,50 @@ impl StateMachine {
                 schedule_eval,
                 ResolvedMonitorState {
                     source: OverrideSource::IdleDim,
+                    target,
+                    transition_ms: 0,
+                },
+            );
+        }
+
+        // Ambient-light tier (#85): below IdleDim, above Scheduled, and
+        // unreachable for SkipAutoApply/Excluded monitors (their sinks
+        // returned above). Participates only in `auto` mode with the
+        // Monitor opted in and a fresh sensor fact; the ALS-mapped percent
+        // replaces the scheduled Hardware Brightness target (composed
+        // through Calibration Offsets -> range/curve -> backend
+        // normalization exactly like the scheduled percent). Warmth
+        // coupling reads the ALS-final hardware target. When hardware
+        // brightness is unmanaged (`schedule_hardware_brightness ==
+        // false`) the percent substitutes as Software Brightness with the
+        // 10% floor — the same software-only route the coordinator
+        // applies for panels with no hardware path (#86). Block-DDC
+        // folds it onto the software path in the `resolve_monitor`
+        // wrapper like every other tier. Lux moves brightness only —
+        // never colour.
+        if let Some(als_fact) = resolve_als_fact(self.als_fact, &config.als, mon_cfg, now)
+            && let Some(als_percent) =
+                mon_cfg.and_then(|m| map_lux_to_percent(als_fact.smoothed_lux, m))
+        {
+            let als_hw_target = if config.schedule.schedule_hardware_brightness {
+                Some(als_percent.round().clamp(0.0, 100.0) as u8)
+            } else {
+                None
+            };
+            // Warmth coupling reads the ALS-final hardware target (before
+            // Calibration Offsets, mirroring the scheduled path).
+            let als_kelvin = effective_schedule_kelvin(config, &schedule_eval, als_hw_target);
+            let mut target = apply_monitor_offsets(als_kelvin, 1.0, als_hw_target, mon_cfg);
+            if als_hw_target.is_none() {
+                let brightness_offset =
+                    mon_cfg.map_or(0, |m| clamp_brightness_offset(m.brightness_offset));
+                target.sw_brightness =
+                    offset_software_brightness((als_percent / 100.0) as f32, brightness_offset);
+            }
+            return (
+                schedule_eval,
+                ResolvedMonitorState {
+                    source: OverrideSource::AmbientLight,
                     target,
                     transition_ms: 0,
                 },
@@ -3891,5 +4010,326 @@ mod tests {
         // Invalidate resets the clock.
         guard.invalidate();
         assert!(guard.should_write(0x62, 80, t0, false, &cfg));
+    }
+
+    // ---- Ambient Light Sensor tier (#85, FR-18) ----
+
+    /// `test_config` plus global `[als] mode = auto` and per-Monitor ALS
+    /// endpoints on MON_1 (dark 10 / bright 1000 lux, 10%..100%).
+    fn als_auto_config() -> LumosConfig {
+        let mut cfg = test_config();
+        cfg.als.mode = crate::config::AlsMode::Auto;
+        let mon = cfg.monitors.entry("MON_1".to_string()).or_default();
+        mon.als_enabled = true;
+        mon.als_dark_lux = 10.0;
+        mon.als_bright_lux = 1000.0;
+        mon.als_min_brightness_percent = 10;
+        mon.als_max_brightness_percent = 100;
+        cfg
+    }
+
+    fn als_night() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn als_tier_maps_lux_to_hw_brightness_and_scheduled_kelvin() {
+        let cfg = als_auto_config();
+        let now = als_night();
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::AmbientLight);
+        assert_eq!(r.source.label(), "ambient_light");
+        // Dark endpoint (10 lux) -> min percent 10 -> hw 10, scheduled
+        // night kelvin 3200 (coupling off), sw untouched.
+        assert_eq!(r.target.hw_brightness, Some(10));
+        assert!((r.target.kelvin - 3200.0).abs() < 1e-6);
+        assert!((r.target.sw_brightness - 1.0).abs() < 1e-6);
+
+        // Bright endpoint -> max percent 100 (fresh fact so the sample
+        // seeds the smoothed value directly).
+        sm.clear_als_fact();
+        sm.set_als_reading(1000.0, now + Duration::seconds(1), cfg.als.smoothing_secs);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now + Duration::seconds(1), 0);
+        assert_eq!(r.source, OverrideSource::AmbientLight);
+        assert_eq!(r.target.hw_brightness, Some(100));
+
+        // Stale fact expires back to Scheduled (zero ALS writes).
+        let stale_at = now + Duration::seconds(1) + Duration::seconds(121);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, stale_at, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        assert_eq!(r.target.hw_brightness, Some(35));
+    }
+
+    #[test]
+    fn als_off_and_display_modes_resolve_identically_to_scheduled() {
+        let now = als_night();
+        for mode in [crate::config::AlsMode::Off, crate::config::AlsMode::Display] {
+            let mut cfg = als_auto_config();
+            cfg.als.mode = mode;
+            let mut sm = StateMachine::new();
+            sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+            let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+            assert_eq!(r.source, OverrideSource::Scheduled, "mode {mode:?}");
+            assert_eq!(r.target.hw_brightness, Some(35), "mode {mode:?}");
+            assert!((r.target.sw_brightness - 1.0).abs() < 1e-6);
+        }
+        // `off` also reports no preview; `display` exposes it.
+        let mut cfg = als_auto_config();
+        cfg.als.mode = crate::config::AlsMode::Off;
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(100.0, now, cfg.als.smoothing_secs);
+        assert!(sm.als_preview(&cfg, now).is_none());
+        cfg.als.mode = crate::config::AlsMode::Display;
+        let preview = sm.als_preview(&cfg, now).expect("display preview");
+        assert_eq!(preview.raw_lux, 100.0);
+        assert!((preview.smoothed_lux - 100.0).abs() < 1e-9);
+        assert_eq!(preview.mapped_percents.get("MON_1"), Some(&55.0));
+        // Preview carries no target/hardware component by construction.
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+    }
+
+    #[test]
+    fn als_display_preview_none_without_sensor_or_when_stale() {
+        let now = als_night();
+        let mut cfg = als_auto_config();
+        cfg.als.mode = crate::config::AlsMode::Display;
+        let sm = StateMachine::new();
+        assert!(sm.als_preview(&cfg, now).is_none());
+
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(100.0, now, cfg.als.smoothing_secs);
+        assert!(sm.als_preview(&cfg, now + Duration::seconds(121)).is_none());
+        // Non-positive/NaN readings are absent facts: they never seed a
+        // preview and never overwrite an existing one.
+        sm.clear_als_fact();
+        sm.set_als_reading(f64::NAN, now, cfg.als.smoothing_secs);
+        assert!(sm.als_preview(&cfg, now).is_none());
+        sm.set_als_reading(100.0, now, cfg.als.smoothing_secs);
+        sm.set_als_reading(f64::NAN, now + Duration::seconds(1), cfg.als.smoothing_secs);
+        let preview = sm
+            .als_preview(&cfg, now + Duration::seconds(1))
+            .expect("prior fact survives a bad reading");
+        assert_eq!(preview.raw_lux, 100.0);
+    }
+
+    #[test]
+    fn als_requires_monitor_opt_in_and_auto_mode() {
+        let cfg = als_auto_config();
+        let now = als_night();
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+        // MON_2 has no als_enabled: falls through to Scheduled.
+        let (_, r) = sm.resolve_monitor("MON_2", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+        // MON_1 opted in but no fresh fact at all -> Scheduled.
+        let mut sm2 = StateMachine::new();
+        let (_, r) = sm2.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+    }
+
+    #[test]
+    fn als_tier_ordering_against_every_higher_tier() {
+        let cfg = als_auto_config();
+        let now = als_night();
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+
+        // IdleDim wins over AmbientLight (checked first: it sits above).
+        let mut cfg_idle = als_auto_config();
+        cfg_idle.automation.idle_dim_enabled = true;
+        cfg_idle.automation.idle_dim_timeout_minutes = 1;
+        sm.presence.idle_duration = Some(Duration::minutes(30));
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg_idle, now, 0);
+        assert_eq!(r.source, OverrideSource::IdleDim);
+        sm.presence.idle_duration = None;
+
+        // Manual interactive override wins.
+        sm.set_override(None, Some(5000), None, None, None);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::ManualInteractive);
+        sm.return_to_auto();
+
+        // Manual profile wins.
+        sm.apply_profile("darkroom");
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert!(matches!(r.source, OverrideSource::ManualProfile { .. }));
+        sm.return_to_auto();
+
+        // Timed profile wins (same tier as ManualProfile).
+        assert!(sm.set_timed_profile(&cfg, "darkroom", 30, now));
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert!(matches!(r.source, OverrideSource::TimedProfile { .. }));
+        sm.return_to_auto();
+
+        // Monitor-independent per-monitor override wins.
+        let mut cfg_indep = als_auto_config();
+        cfg_indep
+            .monitors
+            .get_mut("MON_1")
+            .unwrap()
+            .sync_with_master = false;
+        sm.set_override(Some("MON_1"), Some(4500), None, None, None);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg_indep, now, 0);
+        assert_eq!(r.source, OverrideSource::MonitorIndependent);
+        sm.return_to_auto();
+
+        // App Rule pause wins.
+        sm.foreground = ForegroundContext {
+            process_name: Some("Photoshop.exe".to_string()),
+            is_fullscreen: false,
+        };
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert!(matches!(r.source, OverrideSource::AppRule { .. }));
+        sm.foreground = ForegroundContext::default();
+
+        // Fullscreen pause wins (app rules cleared so only the
+        // fullscreen check can fire).
+        let mut cfg_fs = cfg.clone();
+        cfg_fs.app_rules.clear();
+        sm.foreground = ForegroundContext {
+            process_name: Some("Game.exe".to_string()),
+            is_fullscreen: true,
+        };
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg_fs, now, 0);
+        assert!(matches!(r.source, OverrideSource::FullscreenPause { .. }));
+        sm.foreground = ForegroundContext::default();
+
+        // Remote-session pause wins (fullscreen cleared above; the app
+        // rules in `cfg` do not match Game.exe).
+        let mut cfg_rdp = cfg.clone();
+        cfg_rdp.general.disable_in_rdp = true;
+        sm.presence.remote_session = true;
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg_rdp, now, 0);
+        assert_eq!(r.source, OverrideSource::RemoteSessionPause);
+        sm.presence.remote_session = false;
+
+        // Per-monitor pause wins.
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        sm.set_monitor_pause("MON_1", PauseMode::Minutes(30), now, &eval);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::MonitorPause);
+        sm.monitor_pauses.clear();
+
+        // Global pause wins.
+        let (eval, _) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        sm.set_pause(PauseMode::Minutes(30), now, &eval);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::ManualPause);
+        sm.return_to_auto();
+
+        // SystemExit wins.
+        sm.request_exit();
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::SystemExit);
+    }
+
+    #[test]
+    fn als_tier_sits_between_idle_dim_and_scheduled() {
+        // With no higher tier active ALS wins over Scheduled; dropping
+        // the fact (or disabling the mode) returns to Scheduled.
+        let cfg = als_auto_config();
+        let now = als_night();
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::AmbientLight);
+        sm.clear_als_fact();
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::Scheduled);
+    }
+
+    #[test]
+    fn als_skip_auto_apply_and_excluded_leave_alone() {
+        let now = als_night();
+        // skip_auto_apply: ALS never touches the Monitor.
+        let mut cfg = als_auto_config();
+        cfg.monitors.get_mut("MON_1").unwrap().skip_auto_apply = true;
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::SkipAutoApply);
+
+        // Excluded: frozen snapshot immune to ALS readings.
+        let mut cfg = als_auto_config();
+        cfg.monitors.get_mut("MON_1").unwrap().excluded = true;
+        let mut sm = StateMachine::new();
+        // First resolution captures the snapshot under Scheduled (no ALS
+        // fact yet), then ALS arrives — the hold must not move.
+        let (_, first) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(first.source, OverrideSource::Excluded);
+        sm.set_als_reading(1000.0, now + Duration::seconds(1), cfg.als.smoothing_secs);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now + Duration::seconds(1), 0);
+        assert_eq!(r.source, OverrideSource::Excluded);
+        assert_eq!(r.target, first.target);
+    }
+
+    #[test]
+    fn als_warmth_coupling_reads_als_final_hw_target() {
+        let mut cfg = als_auto_config();
+        cfg.schedule.couple_warmth_to_backlight = true;
+        // Solar noon: schedule night factor ~0, so the ALS hw target
+        // (10% -> factor 0.9) dominates the coupled Kelvin.
+        let noon = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, noon, cfg.als.smoothing_secs);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, noon, 0);
+        assert_eq!(r.source, OverrideSource::AmbientLight);
+        // coupled factor = max(~0, 1 - 10/100) = 0.9 ->
+        // kelvin = 6500 + (3200-6500)*0.9 = 3530.
+        assert!(
+            (r.target.kelvin - 3530.0).abs() < 1e-6,
+            "kelvin {}",
+            r.target.kelvin
+        );
+        // Without ALS the scheduled hw (80% -> factor 0.2) gives ~5840K.
+        sm.clear_als_fact();
+        let (_, r_sched) = sm.resolve_monitor("MON_1", &cfg, noon, 0);
+        assert_eq!(r_sched.source, OverrideSource::Scheduled);
+        assert!(
+            (r_sched.target.kelvin - 5840.0).abs() < 1e-6,
+            "scheduled kelvin {}",
+            r_sched.target.kelvin
+        );
+    }
+
+    #[test]
+    fn als_block_ddc_folds_hw_into_software_brightness() {
+        let mut cfg = als_auto_config();
+        cfg.monitors.get_mut("MON_1").unwrap().block_ddcci = true;
+        let now = als_night();
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::AmbientLight);
+        // hw 10 folds: sw = 1.0 * 0.10 = 0.10, then +10pt brightness
+        // offset? No — fold happens on the resolved target (sw already
+        // offset-adjusted to 1.0); MON_1 has brightness_offset 0.
+        assert_eq!(r.target.hw_brightness, None);
+        assert!((r.target.sw_brightness - 0.10).abs() < 1e-6);
+    }
+
+    #[test]
+    fn als_software_only_substitution_when_hw_unmanaged() {
+        let mut cfg = als_auto_config();
+        cfg.schedule.schedule_hardware_brightness = false;
+        let now = als_night();
+        let mut sm = StateMachine::new();
+        sm.set_als_reading(10.0, now, cfg.als.smoothing_secs);
+        let (_, r) = sm.resolve_monitor("MON_1", &cfg, now, 0);
+        assert_eq!(r.source, OverrideSource::AmbientLight);
+        assert_eq!(r.target.hw_brightness, None);
+        // ALS 10% substitutes as software brightness (10% floor).
+        assert!((r.target.sw_brightness - 0.10).abs() < 1e-6);
+
+        // MON_2 carries brightness_offset +10: the offset shifts the
+        // substituted software percent like any other brightness target.
+        cfg.monitors.get_mut("MON_2").unwrap().als_enabled = true;
+        let (_, r2) = sm.resolve_monitor("MON_2", &cfg, now, 0);
+        assert_eq!(r2.source, OverrideSource::AmbientLight);
+        assert!((r2.target.sw_brightness - 0.20).abs() < 1e-6);
     }
 }
