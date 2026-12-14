@@ -8,6 +8,7 @@
 pub mod coordinator;
 pub mod hardware;
 pub mod patch;
+pub mod smart_light;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -68,6 +69,14 @@ pub struct DaemonOptions {
     /// Media-playback blocker fact (#77). Production v1 passes `false`
     /// (fullscreen-only detection; see `lumos_win32::presence`).
     pub media_playing_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Smart-lighting transport factory (#89): `None` in production uses
+    /// the reqwest HTTP transport; tests inject a mock. The worker is
+    /// spawned only while `[smart_lighting] enabled` is true.
+    pub smart_light_transport_fn:
+        Option<Arc<dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync>>,
+    /// Smart-lighting wall clock (#89): production is `Utc::now`; tests
+    /// inject a fixed/advancing clock for deterministic status stamps.
+    pub smart_light_now_fn: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
 }
 
 impl Default for DaemonOptions {
@@ -88,6 +97,8 @@ impl Default for DaemonOptions {
             last_input_fn: Arc::new(lumos_win32::presence::last_input_idle),
             remote_session_fn: Arc::new(lumos_win32::presence::is_remote_session),
             media_playing_fn: Arc::new(|| false),
+            smart_light_transport_fn: None,
+            smart_light_now_fn: Arc::new(chrono::Utc::now),
         }
     }
 }

@@ -13,10 +13,19 @@ chrono.workspace = true
 lumos-core.workspace = true
 lumos-display.workspace = true
 lumos-win32.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# First network dependency in the tree (#89): pinned reqwest 0.12 with
+# rustls TLS for HTTPS LAN endpoints, per-request timeouts, and redirects
+# disabled (no redirect may leave the local network).
+reqwest = { version = "=0.12.15", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "charset",
+] }
 
 [lints]
 workspace = true
