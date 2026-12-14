@@ -12,11 +12,11 @@ use lumos_core::color_backend::{
     skipped_color_backend,
 };
 use lumos_core::config::{
-    BackendOverride, LumosConfig, MonitorConfig, OsdStyle, ProfileConfig, TurnOffMonitorFacts,
-    build_turn_off_intent,
+    AlsMode, BackendOverride, LumosConfig, MonitorConfig, OsdStyle, ProfileConfig,
+    TurnOffMonitorFacts, build_turn_off_intent,
 };
 use lumos_core::ipc::{
-    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
+    AlSStatus, ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, LumosCommand, MonitorBounds,
     MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError,
     SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams, SetMonitorPauseParams,
@@ -127,12 +127,24 @@ fn apply_grayscale_if_enabled(
 /// Queues a WCS restore for `mon` when an MHC2 profile is active and clears its
 /// active/target bookkeeping. Single home for the queue+clear triple used at every
 /// restore site (backend switch, pause/exit source, missing target, topology change).
-/// Assembles the read-only diagnostics probe report (#48) from backend
-/// queries only. Never issues hardware writes: the only backend calls are
+fn restore_mhc2_runtime(runner: &HardwareRunner, mon: &mut MonitorRuntime) {
+    if mon.mhc2_active {
+        runner.queue_mhc2_restore(mon.info.clone());
+        mon.mhc2_active = false;
+        mon.last_mhc2_target = None;
+    }
+}
+
+/// Assembles the read-only diagnostics probe report (#48, #86) from
+/// backend queries and status snapshots only. Never issues hardware
+/// writes: the only backend calls are
 /// [`DisplayBackend::capabilities_string`] and
-/// [`DisplayBackend::connection_type`].
+/// [`DisplayBackend::connection_type`]. `monitor_statuses` carries the
+/// per-monitor ALS fields; `als` is the daemon-wide sensor block.
 fn assemble_diagnostics_report(
     monitors: &[(MonitorInfo, ColorBackendKind)],
+    monitor_statuses: &[MonitorStatus],
+    als: &AlSStatus,
     backend: &dyn DisplayBackend,
     operation_log: &[String],
     config: &LumosConfig,
@@ -140,24 +152,31 @@ fn assemble_diagnostics_report(
     DiagnosticsReport {
         monitors: monitors
             .iter()
-            .map(|(info, active_backend)| MonitorDiagnostics {
-                monitor_id: info.id.0.clone(),
-                // Rename precedence (#49): user display_name > live friendly
-                // name > saved label > Monitor ID.
-                friendly_name: config.monitors.get(&info.id.0).map_or_else(
-                    || {
-                        MonitorConfig::default()
-                            .effective_display_name(&info.friendly_name, &info.id.0)
-                    },
-                    |c| c.effective_display_name(&info.friendly_name, &info.id.0),
-                ),
-                connection_type: backend.connection_type(info),
-                capabilities_string: backend.capabilities_string(info),
-                ddc_capabilities: info.ddc_capabilities.clone(),
-                active_backend: *active_backend,
+            .enumerate()
+            .map(|(i, (info, active_backend))| {
+                let status = monitor_statuses.get(i);
+                MonitorDiagnostics {
+                    monitor_id: info.id.0.clone(),
+                    // Rename precedence (#49): user display_name > live friendly
+                    // name > saved label > Monitor ID.
+                    friendly_name: config.monitors.get(&info.id.0).map_or_else(
+                        || {
+                            MonitorConfig::default()
+                                .effective_display_name(&info.friendly_name, &info.id.0)
+                        },
+                        |c| c.effective_display_name(&info.friendly_name, &info.id.0),
+                    ),
+                    connection_type: backend.connection_type(info),
+                    capabilities_string: backend.capabilities_string(info),
+                    ddc_capabilities: info.ddc_capabilities.clone(),
+                    active_backend: *active_backend,
+                    als_active: status.is_some_and(|s| s.als_active),
+                    als_mapped_percent: status.and_then(|s| s.als_mapped_percent),
+                }
             })
             .collect(),
         operation_log: operation_log.to_vec(),
+        als: Some(als.clone()),
     }
 }
 
@@ -189,14 +208,6 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::GetColorPreset(_) => "get_color_preset",
         LumosCommand::SetColorPreset(_) => "set_color_preset",
         LumosCommand::SyncSmartLights => "sync_smart_lights",
-    }
-}
-
-fn restore_mhc2_runtime(runner: &HardwareRunner, mon: &mut MonitorRuntime) {
-    if mon.mhc2_active {
-        runner.queue_mhc2_restore(mon.info.clone());
-        mon.mhc2_active = false;
-        mon.last_mhc2_target = None;
     }
 }
 
@@ -383,6 +394,15 @@ pub(crate) struct Coordinator {
     smart_in_flight: std::collections::BTreeSet<String>,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
+    /// #86: set once the ALS watch channel reports a real sensor
+    /// reading; drives `sensor_available`/`sensor_source` in status.
+    als_sensor_seen: bool,
+    /// #86: last lux value fed into the state machine; the watch channel
+    /// retains its newest value, so `borrow_and_update` returns it on
+    /// EVERY reconcile — re-feeding an unchanged value would keep
+    /// `sampled_at` fresh forever and the stale_secs expiry could never
+    /// fire. Only an actual lux change counts as a new sample.
+    last_als_lux: Option<f64>,
 }
 
 impl Coordinator {
@@ -508,6 +528,8 @@ impl Coordinator {
             smart_in_flight: std::collections::BTreeSet::new(),
             exiting: false,
             pending_endsession_ack: None,
+            als_sensor_seen: false,
+            last_als_lux: None,
         };
 
         coord.reconcile_monitors(true, true);
@@ -1096,6 +1118,92 @@ impl Coordinator {
         };
     }
 
+    /// #86: pulls the newest raw-lux sample from the Win32 light-sensor
+    /// producer channel and feeds the core ALS fact. `None` (sensorless
+    /// machine, producer disabled, or no reading yet) clears the fact so
+    /// resolution falls back to Scheduled — the sensorless path is
+    /// byte-identical to pre-#86 behaviour. Smoothing, staleness, and
+    /// lux→percent mapping all stay in `lumos-core`; this is the only
+    /// place the watch channel is consumed.
+    fn refresh_als_fact(&mut self) {
+        let mut rx = self.options.als_lux_rx.clone();
+        match *rx.borrow_and_update() {
+            Some(lux) => {
+                self.als_sensor_seen = true;
+                // Dedup: an unchanged lux value is NOT a new sample —
+                // re-stamping `sampled_at` every reconcile would make the
+                // fact permanently fresh and defeat `stale_secs`.
+                if self.last_als_lux != Some(lux) {
+                    self.last_als_lux = Some(lux);
+                    self.state_machine.set_als_reading(
+                        lux,
+                        utc_now(),
+                        self.config.als.smoothing_secs,
+                    );
+                }
+            }
+            None => {
+                self.last_als_lux = None;
+                self.state_machine.clear_als_fact();
+            }
+        }
+    }
+
+    /// Builds the daemon-wide ALS status block (#86) from the state
+    /// machine's current fact plus the producer-availability flag.
+    fn build_als_status(&self) -> AlSStatus {
+        let fact = self.state_machine.als_fact();
+        AlSStatus {
+            mode: self.config.als.mode,
+            sensor_available: self.als_sensor_seen,
+            sensor_source: self
+                .als_sensor_seen
+                .then(|| lumos_win32::light_sensor::ALS_SENSOR_SOURCE.to_string()),
+            raw_lux: fact.map(|f| f.raw_lux),
+            smoothed_lux: fact.map(|f| f.smoothed_lux),
+            sample_age_secs: fact.map_or(0, |f| {
+                let age = utc_now() - f.sampled_at;
+                u64::try_from(age.num_seconds().max(0)).unwrap_or(0)
+            }),
+        }
+    }
+
+    /// Per-monitor ALS mapped percent for status (#86): the
+    /// backend-space percent while the AmbientLight tier is driving the
+    /// Monitor, else the `display`-mode preview percent for opted-in
+    /// Monitors while the fact is fresh. `None` when no mapping applies.
+    fn als_mapped_percent_for(&self, m: &MonitorRuntime) -> Option<f64> {
+        // `m.resolved` is the pre-substitution snapshot, so
+        // `hw_brightness` still carries the ALS-mapped percent even when
+        // the no-hardware-route substitution folded it onto the software
+        // path for this tick — the reported percent stays truthful.
+        if m.resolved.source == OverrideSource::AmbientLight
+            && let Some(hw) = m.resolved.target.hw_brightness
+        {
+            return Some(f64::from(self.mapped_hw_percent(&m.info.id.0, hw)));
+        }
+        // Substituted panels: `hw_brightness` was cleared above, so
+        // recover the ALS percent from the software brightness the fold
+        // wrote (`sw = pct/100`, floored at 10%).
+        if m.resolved.source == OverrideSource::AmbientLight
+            && m.resolved.target.hw_brightness.is_none()
+            && !self.config.monitor_block_ddcci(&m.info.id.0)
+            && !self.hw_route_capable(&m.info)
+        {
+            let sw = f64::from(m.resolved.target.sw_brightness);
+            return Some((sw * 100.0).round().clamp(10.0, 100.0));
+        }
+        // The preview fallback only applies in `display` mode: in `auto`
+        // a non-AmbientLight source means the tier lost (higher tier or
+        // stale fact), so reporting a mapped percent would be a lie.
+        if self.config.als.mode != AlsMode::Display {
+            return None;
+        }
+        self.state_machine
+            .als_preview(&self.config, utc_now())
+            .and_then(|p| p.mapped_percents.get(&m.info.id.0).copied())
+    }
+
     fn reconcile_monitors(&mut self, force_reapply_color: bool, allow_scheduled_hw: bool) {
         self.reconcile_monitors_inner(
             force_reapply_color,
@@ -1120,6 +1228,7 @@ impl Coordinator {
         // Always expire timed pauses/overrides even if `self.monitors` is temporarily empty.
         self.state_machine.expire_timers(now);
         self.refresh_presence_facts();
+        self.refresh_als_fact();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
         // Smart-lighting (#89): drain worker events, tick the pure send
         // policy against the resolved Master target, and hand WouldSend
@@ -1140,7 +1249,7 @@ impl Coordinator {
         let mut any_started_anim = false;
 
         for idx in 0..self.monitors.len() {
-            let (sched_eval, resolved) = self.state_machine.resolve_monitor(
+            let (sched_eval, mut resolved) = self.state_machine.resolve_monitor(
                 &self.monitors[idx].info.id.0,
                 &self.config,
                 now,
@@ -1337,6 +1446,39 @@ impl Coordinator {
                 self.monitors[idx].pending_mhc2 = None;
                 self.monitors[idx].active_backend = ColorBackendKind::Disabled;
                 continue;
+            }
+
+            // ALS software substitution (#86, carry-forward from #85):
+            // when the AmbientLight tier won but this panel has NO
+            // hardware-brightness route at all (no DDC/CI luminance, no
+            // WMI backlight, no SDR-white path — `hw_route_capable`
+            // false), the core's ALS-mapped percent would otherwise be
+            // silently dropped because every hardware queue is gated on
+            // `hw_capable`. Fold it onto the software path exactly like
+            // the unmanaged-hardware route in core and the Block-DDC
+            // fold: `sw_brightness = percent/100` (the core already
+            // applied the brightness Calibration Offset to `hw`), and
+            // `hw_brightness` clears so no stale hardware target lingers
+            // in status. Higher tiers (IdleDim/Pause/Excluded/SkipAutoApply)
+            // never reach this branch — their sources are not
+            // AmbientLight.
+            let als_substituted = resolved.source == OverrideSource::AmbientLight
+                && resolved.target.hw_brightness.is_some()
+                && !self
+                    .config
+                    .monitor_block_ddcci(&self.monitors[idx].info.id.0)
+                && !self.hw_route_capable(&self.monitors[idx].info);
+            if als_substituted {
+                let pct = f32::from(resolved.target.hw_brightness.unwrap_or(0)) / 100.0;
+                resolved.target.sw_brightness = pct.clamp(0.10, 1.0);
+                resolved.target.hw_brightness = None;
+                // Keep the status snapshot truthful: no hardware route
+                // exists, so `hardware_brightness` must report null rather
+                // than the ALS percent that was folded onto software, and
+                // `als_mapped_percent_for` recovers the percent from the
+                // substituted software brightness.
+                self.monitors[idx].resolved.target.hw_brightness = None;
+                self.monitors[idx].resolved.target.sw_brightness = resolved.target.sw_brightness;
             }
 
             if use_gdi {
@@ -3042,8 +3184,19 @@ impl Coordinator {
         let operation_log: Vec<String> = self.operation_log.iter().cloned().collect();
         let backend = Arc::clone(self.hw_runner.backend());
         let config = self.config.clone();
+        // Status snapshots are cheap clones; building them here keeps the
+        // probe's ALS fields identical to what `get_status` reports.
+        let monitor_statuses = self.build_monitor_statuses();
+        let als = self.build_als_status();
         let report = tokio::task::spawn_blocking(move || {
-            assemble_diagnostics_report(&snapshot, &*backend, &operation_log, &config)
+            assemble_diagnostics_report(
+                &snapshot,
+                &monitor_statuses,
+                &als,
+                &*backend,
+                &operation_log,
+                &config,
+            )
         })
         .await
         .map_err(|err| RpcError {
@@ -4076,6 +4229,8 @@ impl Coordinator {
                     pause_remaining_secs: self
                         .state_machine
                         .monitor_pause_remaining_secs(&m.info.id.0, now),
+                    als_active: m.resolved.source == OverrideSource::AmbientLight,
+                    als_mapped_percent: self.als_mapped_percent_for(m),
                 }
             })
             .collect()
@@ -4139,6 +4294,7 @@ impl Coordinator {
                 enabled: self.config.smart_lighting.enabled,
                 targets: self.smart_target_status.clone(),
             },
+            als: Some(self.build_als_status()),
             monitors,
         }
     }
@@ -4202,7 +4358,9 @@ impl Coordinator {
         let status = self.build_status();
         if self.last_broadcast_status.as_ref() != Some(&status) {
             self.last_broadcast_status = Some(status.clone());
-            let _ = self.events_tx.send(DaemonEvent::StateChanged(status));
+            let _ = self
+                .events_tx
+                .send(DaemonEvent::StateChanged(Box::new(status)));
         }
     }
 }
@@ -5708,6 +5866,8 @@ mod tests {
         );
         let report = assemble_diagnostics_report(
             &[(mon.clone(), ColorBackendKind::Gdi)],
+            &[],
+            &AlSStatus::default(),
             &backend,
             &["2026-12-09T00:00:00Z rescan".to_owned()],
             &cfg,
@@ -5729,6 +5889,521 @@ mod tests {
         assert_eq!(backend.set_rgb_gain_call_count(), 0);
         assert_eq!(backend.apply_mhc2_call_count(), 0);
         assert_eq!(backend.restore_mhc2_call_count(), 0);
+    }
+
+    /// ALS config helper (#86): global `auto`/`display` mode plus the
+    /// per-Monitor opt-in with explicit endpoints (dark 10 / bright
+    /// 1000 lux -> 10%..100%).
+    fn als_test_config(mode: AlsMode) -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.als.mode = mode;
+        let mon = cfg.monitors.entry("TEST_MON_1".to_string()).or_default();
+        mon.als_enabled = true;
+        mon.als_dark_lux = 10.0;
+        mon.als_bright_lux = 1000.0;
+        mon.als_min_brightness_percent = 10;
+        mon.als_max_brightness_percent = 100;
+        cfg
+    }
+
+    /// DaemonOptions with an injected ALS channel; the returned sender
+    /// stands in for the Win32 light-sensor producer.
+    fn als_test_options(
+        tmp_dir: &std::path::Path,
+    ) -> (DaemonOptions, tokio::sync::watch::Sender<Option<f64>>) {
+        let (als_tx, als_rx) = tokio::sync::watch::channel(None);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            als_lux_rx: als_rx,
+            ..DaemonOptions::default()
+        };
+        (opts, als_tx)
+    }
+
+    /// Polls `GetStatus` until `active_source` matches `expected`.
+    async fn als_wait_for_source(rpc_tx: &mpsc::Sender<IncomingRpc>, expected: &str) -> Value {
+        let mut last = serde_json::Value::Null;
+        for _ in 0..100 {
+            let status = call_rpc(rpc_tx, LumosCommand::GetStatus).await.unwrap();
+            if status["active_source"] == serde_json::json!(expected) {
+                return status;
+            }
+            last = status;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("source never became {expected}; last={last}");
+    }
+
+    /// Forces a reconcile through a foreground-change Win32 event.
+    async fn als_trigger(win32_tx: &mpsc::UnboundedSender<Win32Event>, proc: &str) {
+        win32_tx
+            .send(Win32Event::ForegroundChanged(ForegroundContext {
+                process_name: Some(proc.to_string()),
+                is_fullscreen: false,
+            }))
+            .unwrap();
+    }
+
+    /// Polls the mock backend until the panel reports `percent`.
+    async fn wait_for_hw_percent(
+        backend: &Arc<MockDisplayBackend>,
+        mon: &MonitorInfo,
+        percent: u8,
+    ) -> bool {
+        for _ in 0..100 {
+            if backend.read_hardware_brightness(mon).ok() == Some(percent) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_auto_consumes_sensor_fact_and_writes_hardware_brightness() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_auto_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        // Mid-range reading BEFORE initialize: the first reconcile sees
+        // the fact (500 lux -> ~86.5% on the log10 10..1000 lux map).
+        als_tx.send(Some(500.0)).unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        let status = als_wait_for_source(&rpc_tx, "ambient_light").await;
+        let mon_status = &status["monitors"][0];
+        assert_eq!(mon_status["override_source"], "ambient_light");
+        assert_eq!(mon_status["als_active"], true);
+        let mapped = mon_status["als_mapped_percent"]
+            .as_f64()
+            .expect("als mapped percent");
+        assert!((mapped - 86.5).abs() < 3.0, "mapped={mapped}");
+        assert!(
+            wait_for_hw_percent(&backend, &mon, mapped.round() as u8).await,
+            "ALS-mapped hardware write never landed"
+        );
+        assert_eq!(status["als"]["sensor_available"], true);
+        assert_eq!(status["als"]["sensor_source"], "windows_light_sensor");
+        assert_eq!(status["als"]["raw_lux"], 500.0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_stale_fact_falls_back_to_scheduled_with_zero_als_writes() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.als.stale_secs = 1; // sub-minute staleness for the test
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_stale_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx.send(Some(500.0)).unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        // Let the fact age past stale_secs, then force a reconcile: the
+        // tier must fall back to Scheduled with zero further ALS writes.
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        als_trigger(&win32_tx, "TrigStale.exe").await;
+        als_wait_for_source(&rpc_tx, "scheduled").await;
+        // Give the queue a beat, then prove no ALS hardware write ever ran:
+        // the only scheduled write is the initial 80->scheduled-target one.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        assert_eq!(
+            status["monitors"][0]["als_mapped_percent"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["als"]["raw_lux"], 500.0);
+        assert!(
+            backend.read_hardware_brightness(&mon).unwrap() > 0,
+            "scheduled write should still have landed"
+        );
+        // No write targeted the ALS-mapped percent (~55% for 500 lux).
+        assert!(
+            !wait_for_hw_percent(&backend, &mon, 55).await,
+            "stale ALS fact must never produce a hardware write"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_sensor_absent_keeps_scheduled_and_reports_unavailable() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_als_absent_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        // Channel stays None forever: sensorless machine behaviour.
+        let (opts, _als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "scheduled").await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        assert_eq!(
+            status["monitors"][0]["als_mapped_percent"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["als"]["sensor_available"], false);
+        assert_eq!(status["als"]["mode"], "auto");
+        assert_eq!(status["als"]["raw_lux"], serde_json::Value::Null);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_higher_tiers_win_and_produce_zero_als_writes() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_tiers_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_tx.send(Some(10.0)).unwrap(); // would map to 10%
+        als_trigger(&win32_tx, "TrigTiers.exe").await;
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        let hw_after_als = backend.set_hardware_call_count();
+
+        // Global pause: ALS fact stays fresh but ManualPause outranks it.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        let status = als_wait_for_source(&rpc_tx, "manual_pause").await;
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(backend.set_hardware_call_count(), hw_after_als);
+
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+
+        // Manual override outranks ALS too.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: None,
+                kelvin: Some(3200),
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        als_wait_for_source(&rpc_tx, "manual_interactive").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(backend.set_hardware_call_count(), hw_after_als);
+
+        call_rpc(&rpc_tx, LumosCommand::ResetOffset).await.unwrap();
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_display_mode_reports_preview_with_zero_writes() {
+        let mut cfg = als_test_config(AlsMode::Display);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_disp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx.send(Some(120.0)).unwrap(); // ~11% on the 10..1000 lux map
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        // Display mode never takes control: source stays scheduled, no
+        // ALS write, but the preview percent is reported.
+        als_wait_for_source(&rpc_tx, "scheduled").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let hw_calls = backend.set_hardware_call_count();
+        als_trigger(&win32_tx, "TrigDisplay.exe").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        assert_eq!(status["active_source"], "scheduled");
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        let mapped = status["monitors"][0]["als_mapped_percent"]
+            .as_f64()
+            .expect("display-mode preview percent");
+        assert!((mapped - 58.6).abs() < 3.0, "mapped={mapped}");
+        assert_eq!(backend.set_hardware_call_count(), hw_calls);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_no_hw_route_substitutes_software_brightness() {
+        // Carry-forward deviation from #85: a panel with NO hardware
+        // brightness route at all (no DDC/CI, no WMI, no SDR-white) folds
+        // the ALS percent onto the software path instead of dropping it.
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, false); // supports_ddcci=false, wmi=false
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_sub_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx.send(Some(10.0)).unwrap(); // -> 10% floor -> sw 0.10
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let mon_status = &status["monitors"][0];
+        assert_eq!(mon_status["override_source"], "ambient_light");
+        assert_eq!(mon_status["als_active"], true);
+        assert_eq!(mon_status["als_mapped_percent"], 10.0);
+        let sw = mon_status["software_brightness"]
+            .as_f64()
+            .expect("sw brightness");
+        assert!((sw - 0.10).abs() < 1e-6, "substituted sw={sw}");
+        assert_eq!(mon_status["hardware_brightness"], serde_json::Value::Null);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_diagnostics_reports_sensor_block_with_zero_writes() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_diag_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx.send(Some(500.0)).unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+
+        let report = call_rpc(&rpc_tx, LumosCommand::GetDiagnostics)
+            .await
+            .unwrap();
+        let als = &report["als"];
+        assert_eq!(als["mode"], "auto");
+        assert_eq!(als["sensor_available"], true);
+        assert_eq!(als["sensor_source"], "windows_light_sensor");
+        assert_eq!(als["raw_lux"], 500.0);
+        assert!(als["sample_age_secs"].as_u64().unwrap() < 60);
+        assert_eq!(report["monitors"][0]["als_active"], true);
+        assert!(
+            report["monitors"][0]["als_mapped_percent"]
+                .as_f64()
+                .is_some()
+        );
+        // Diagnostics is a read-only probe: it must not add writes.
+        let hw_after_probe = backend.set_hardware_call_count();
+        let _ = call_rpc(&rpc_tx, LumosCommand::GetDiagnostics)
+            .await
+            .unwrap();
+        assert_eq!(backend.set_hardware_call_count(), hw_after_probe);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -77,6 +77,13 @@ pub struct DaemonOptions {
     /// Smart-lighting wall clock (#89): production is `Utc::now`; tests
     /// inject a fixed/advancing clock for deterministic status stamps.
     pub smart_light_now_fn: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
+    /// Latest raw lux fact published by the ALS producer (#86): `Some`
+    /// lux = sensor reading, `None` = no sensor. Production subscribes to
+    /// the `lumos_win32::light_sensor` watch channel; tests inject their
+    /// own channel. The coordinator copies each new value into the state
+    /// machine on its reconcile cadence — no sensor/COM/WinRT types leak
+    /// past this plain `Option<f64>`.
+    pub als_lux_rx: lumos_win32::light_sensor::AlsLuxChannel,
 }
 
 impl Default for DaemonOptions {
@@ -99,6 +106,7 @@ impl Default for DaemonOptions {
             media_playing_fn: Arc::new(|| false),
             smart_light_transport_fn: None,
             smart_light_now_fn: Arc::new(chrono::Utc::now),
+            als_lux_rx: lumos_win32::light_sensor::spawn_light_sensor(),
         }
     }
 }
@@ -300,6 +308,10 @@ fn run_daemon_with_loaded(
 
         coordinator.run().await;
         let _ = pipe_handle.await;
+        // ALS producer (#86): release the sensor subscription and COM
+        // apartment before the runtime tears down (no-op off Windows or
+        // when the producer never started).
+        lumos_win32::light_sensor::shutdown_light_sensor();
 
         Ok::<(), DaemonError>(())
     });

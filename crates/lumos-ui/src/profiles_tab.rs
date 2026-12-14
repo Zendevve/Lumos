@@ -2648,6 +2648,7 @@ mod tests {
             schedule_preview_active: false,
             grayscale_enabled: false,
             smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+            als: Default::default(),
             monitors: Vec::new(),
         }
     }
@@ -3099,6 +3100,8 @@ mod tests {
                 generic_vcp_values: Vec::new(),
                 brightness_vcp: None,
                 pause_remaining_secs: None,
+                als_active: false,
+                als_mapped_percent: None,
             }],
             ..sample_status(OverrideSource::Scheduled)
         };

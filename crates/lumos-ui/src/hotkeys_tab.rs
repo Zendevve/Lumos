@@ -2289,11 +2289,14 @@ mod tests {
                 capabilities_string: Some("vcp(10 16(0 255))".to_owned()),
                 ddc_capabilities: None,
                 active_backend: ColorBackendKind::Gdi,
+                als_active: false,
+                als_mapped_percent: None,
             }],
             operation_log: vec![
                 "2026-12-09T00:00:00Z get_diagnostics".to_owned(),
                 "2026-12-09T00:01:00Z rescan".to_owned(),
             ],
+            als: None,
         };
         // Toggling visibility must never mutate the copyable log text.
         assert_eq!(
@@ -2326,6 +2329,7 @@ mod tests {
             schedule_preview_active: false,
             grayscale_enabled: false,
             smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+            als: Default::default(),
             monitors: Vec::new(),
         };
 

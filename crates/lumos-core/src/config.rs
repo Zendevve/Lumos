@@ -547,6 +547,19 @@ pub enum AlsMode {
     Auto,
 }
 
+impl AlsMode {
+    /// Stable lowercase label (`"off"` / `"display"` / `"auto"`) for
+    /// status surfaces and config-intent patches.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Display => "display",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Global `[als]` section (#85, FR-18): sensor smoothing/staleness shared
 /// by every Monitor. Per-Monitor endpoints live on [`MonitorConfig`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
