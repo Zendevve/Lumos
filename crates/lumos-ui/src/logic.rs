@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use lumos_core::color_backend::{ColorBackendFacts, select_color_backend};
 use lumos_core::config::{
-    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, DashboardWindowBounds, LumosConfig,
-    MonitorConfig, ScheduleMode, canonical_builtin_profile_name,
+    AlsMode, AppRule, AppRuleAction, BackendOverride, CustomTintConfig, DashboardWindowBounds,
+    LumosConfig, MonitorConfig, ScheduleMode, canonical_builtin_profile_name,
 };
 use lumos_core::ipc::{
     ColorBackendKind, DaemonStatus, MonitorBounds, MonitorColorMode, MonitorStatus,
@@ -69,6 +69,23 @@ pub fn timed_profile_label(status: &DaemonStatus) -> Option<String> {
         );
     Some(format!("{who} • {} left", format_short_duration(secs)))
 }
+/// Flyout read-only ALS lux chip label (#87, ADR-0008: no Flyout
+/// motion changes). Shown only when the daemon reports a sensor and
+/// the mode is not `off`; prefers the smoothed estimate and falls
+/// back to the newest raw reading. `None` before the first sample.
+#[must_use]
+pub fn als_flyout_chip_label(status: &DaemonStatus) -> Option<String> {
+    let als = status.als.as_ref()?;
+    if !als.sensor_available || als.mode == AlsMode::Off {
+        return None;
+    }
+    let lux = als.smoothed_lux.or(als.raw_lux)?;
+    if !lux.is_finite() {
+        return None;
+    }
+    Some(format!("{lux:.0} lux"))
+}
+
 pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
 pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
 
@@ -2419,6 +2436,41 @@ mod tests {
         );
         status.timed_profile_remaining_secs = None;
         assert_eq!(timed_profile_label(&status), None);
+    }
+
+    #[test]
+    fn als_flyout_chip_label_gates_on_sensor_and_mode() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 17, 0, 0).unwrap();
+        let mut status = sample_status(Vec::new(), now);
+
+        // Older daemon / no sensor / off mode: no chip.
+        assert_eq!(als_flyout_chip_label(&status), None);
+        status.als = Some(lumos_core::ipc::AlSStatus {
+            mode: AlsMode::Display,
+            sensor_available: false,
+            raw_lux: Some(200.0),
+            smoothed_lux: Some(190.0),
+            ..Default::default()
+        });
+        assert_eq!(als_flyout_chip_label(&status), None);
+        status.als.as_mut().unwrap().sensor_available = true;
+        status.als.as_mut().unwrap().mode = AlsMode::Off;
+        assert_eq!(als_flyout_chip_label(&status), None);
+
+        // Display/Auto with a sensor: smoothed wins, raw fallback.
+        status.als.as_mut().unwrap().mode = AlsMode::Display;
+        assert_eq!(als_flyout_chip_label(&status), Some("190 lux".to_owned()));
+        status.als.as_mut().unwrap().smoothed_lux = None;
+        assert_eq!(als_flyout_chip_label(&status), Some("200 lux".to_owned()));
+        status.als.as_mut().unwrap().mode = AlsMode::Auto;
+        status.als.as_mut().unwrap().raw_lux = Some(212.4);
+        assert_eq!(als_flyout_chip_label(&status), Some("212 lux".to_owned()));
+
+        // No sample yet / non-finite reading: no chip, never a fake 0.
+        status.als.as_mut().unwrap().raw_lux = None;
+        assert_eq!(als_flyout_chip_label(&status), None);
+        status.als.as_mut().unwrap().raw_lux = Some(f64::NAN);
+        assert_eq!(als_flyout_chip_label(&status), None);
     }
 
     #[test]

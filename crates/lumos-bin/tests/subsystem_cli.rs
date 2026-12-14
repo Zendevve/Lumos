@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lumos_core::config::LumosConfig;
+use lumos_core::config::{AlsMode, LumosConfig};
 use lumos_core::ipc::LumosCommand;
 use lumos_core::state::OverrideSource;
 use lumos_daemon::{DaemonOptions, run_daemon_with_backend};
@@ -1242,4 +1242,160 @@ fn powershell_out_host_pipeline_receives_gui_subsystem_cli_json_cleanly() {
     let parsed: serde_json::Value = serde_json::from_slice(&ps.stdout)
         .expect("PowerShell | Out-Host must flush full JSON stdout from GUI-subsystem binary");
     assert_eq!(parsed["monitors"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cli_als_show_and_set_round_trip_with_real_daemon_pipe() {
+    let harness = DaemonHarness::start(sample_monitors(), LumosConfig::default());
+
+    // Initial show (JSON): default off mode, no sensor on the mock daemon.
+    let show = harness.run_cli(&["cli", "als", "show", "--json"]);
+    assert!(
+        show.status.success(),
+        "als show failed: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["mode"], "off");
+    assert_eq!(show_json["smoothing_secs"], 15);
+    assert_eq!(show_json["stale_secs"], 120);
+    assert_eq!(show_json["sensor_available"], false);
+    let mons = show_json["monitors"].as_array().unwrap();
+    assert_eq!(mons.len(), 2);
+    assert_eq!(mons[0]["id"], "MOCK_SDR_1");
+    assert_eq!(mons[0]["als_enabled"], false);
+    assert_eq!(mons[0]["als_dark_lux"].as_f64().unwrap(), 10.0);
+    assert_eq!(mons[0]["als_bright_lux"].as_f64().unwrap(), 1000.0);
+
+    // Human-readable show renders the same facts.
+    let show_human = harness.run_cli(&["cli", "als", "show"]);
+    assert!(show_human.status.success());
+    let human = String::from_utf8_lossy(&show_human.stdout);
+    assert!(
+        human.contains("ALS mode=off"),
+        "unexpected show output: {human}"
+    );
+    assert!(human.contains("sensor="), "unexpected show output: {human}");
+
+    // Set mode + durations through the config patch; daemon validates.
+    let set_out = harness.run_cli(&[
+        "cli",
+        "als",
+        "set",
+        "--mode",
+        "auto",
+        "--smoothing-secs",
+        "30",
+        "--stale-secs",
+        "240",
+        "--json",
+    ]);
+    assert!(
+        set_out.status.success(),
+        "als set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_json: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(set_json["config"]["als"]["mode"], "auto");
+    assert_eq!(set_json["config"]["als"]["smoothing_secs"], 30);
+    assert_eq!(set_json["config"]["als"]["stale_secs"], 240);
+
+    let show_after = harness.run_cli(&["cli", "als", "show", "--json"]);
+    assert!(show_after.status.success());
+    let after_json: serde_json::Value = serde_json::from_slice(&show_after.stdout).unwrap();
+    assert_eq!(after_json["mode"], "auto");
+    assert_eq!(after_json["smoothing_secs"], 30);
+    assert_eq!(after_json["stale_secs"], 240);
+
+    // Persisted TOML matches.
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    assert_eq!(persisted.als.mode, AlsMode::Auto);
+    assert_eq!(persisted.als.smoothing_secs, 30);
+    assert_eq!(persisted.als.stale_secs, 240);
+
+    // No settings and an unknown mode both fail cleanly.
+    let no_flags = harness.run_cli(&["cli", "als", "set"]);
+    assert!(!no_flags.status.success());
+    let bogus = harness.run_cli(&["cli", "als", "set", "--mode", "bogus"]);
+    assert!(!bogus.status.success());
+}
+
+#[test]
+fn cli_monitor_set_als_flags_round_trip_and_daemon_validation() {
+    let harness = DaemonHarness::start(sample_monitors(), LumosConfig::default());
+
+    let set_out = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--als-enabled",
+        "true",
+        "--als-dark-lux",
+        "20",
+        "--als-bright-lux",
+        "800",
+        "--als-min-brightness-percent",
+        "15",
+        "--als-max-brightness-percent",
+        "95",
+        "--json",
+    ]);
+    assert!(
+        set_out.status.success(),
+        "monitor set ALS failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_json: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(set_json["monitor"]["als_enabled"], true);
+    assert_eq!(set_json["monitor"]["als_dark_lux"].as_f64().unwrap(), 20.0);
+    assert_eq!(
+        set_json["monitor"]["als_bright_lux"].as_f64().unwrap(),
+        800.0
+    );
+    assert_eq!(set_json["monitor"]["als_min_brightness_percent"], 15);
+    assert_eq!(set_json["monitor"]["als_max_brightness_percent"], 95);
+
+    // Merged monitor list carries the ALS fields too.
+    let list = harness.run_cli(&["cli", "monitor", "list", "--json"]);
+    assert!(list.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let sdr = &list_json["monitors"][0];
+    assert_eq!(sdr["als_enabled"], true);
+    assert_eq!(sdr["als_dark_lux"].as_f64().unwrap(), 20.0);
+    assert_eq!(sdr["als_active"], false);
+
+    // Inverted lux endpoints are rejected daemon-side; config is unchanged.
+    let inverted = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--als-dark-lux",
+        "900",
+        "--als-bright-lux",
+        "100",
+    ]);
+    assert!(!inverted.status.success());
+
+    // Inverted brightness percents are likewise rejected daemon-side.
+    let inverted_pct = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--als-min-brightness-percent",
+        "90",
+        "--als-max-brightness-percent",
+        "10",
+    ]);
+    assert!(!inverted_pct.status.success());
+
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    let mon_cfg = &persisted.monitors["MOCK_SDR_1"];
+    assert!(mon_cfg.als_enabled);
+    assert_eq!(mon_cfg.als_dark_lux, 20.0);
+    assert_eq!(mon_cfg.als_bright_lux, 800.0);
+    assert_eq!(mon_cfg.als_min_brightness_percent, 15);
+    assert_eq!(mon_cfg.als_max_brightness_percent, 95);
 }
