@@ -114,7 +114,7 @@ impl SmartRecalibration {
 
 /// Colour-temperature capability reported by a light at runtime (never
 /// config): whether the light accepts mirek and its supported range.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum SmartLightCapability {
     /// White-only light: brightness/on sends only, no colour.
     BrightnessOnly,
@@ -159,6 +159,13 @@ pub struct HueTargetConfig {
     pub api_user_token: String,
     pub lights: Vec<SmartLightConfig>,
     pub enabled: bool,
+    /// Runtime capability facts captured by listing the Bridge's lights
+    /// (#90): keyed by light id, never serialized to config/IPC (the
+    /// bridge remains the source of truth; list_hue_lights refreshes
+    /// them). Sends are capability-driven: only lights listed as
+    /// ColorTemperature receive ct.
+    #[serde(skip, default)]
+    pub capabilities: BTreeMap<String, HueLightRuntime>,
 }
 
 impl fmt::Debug for HueTargetConfig {
@@ -169,6 +176,7 @@ impl fmt::Debug for HueTargetConfig {
             .field("api_user_token", &"<redacted>")
             .field("lights", &self.lights)
             .field("enabled", &self.enabled)
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
@@ -181,8 +189,144 @@ impl Default for HueTargetConfig {
             api_user_token: String::new(),
             lights: Vec::new(),
             enabled: true,
+            capabilities: BTreeMap::new(),
         }
     }
+}
+
+/// Runtime facts reported by one Hue light when the Bridge's lights are
+/// listed (#90). Runtime status only — never persisted to config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HueLightRuntime {
+    pub name: String,
+    pub light_type: String,
+    pub modelid: String,
+    pub reachable: bool,
+    pub capability: SmartLightCapability,
+}
+
+/// Outcome of parsing one POST /api pairing response (#90; vendor Hue
+/// API docs: response is an array whose first element carries either a
+/// success.username or an error object; error type 101 means the
+/// link-button window is still open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HuePairOutcome {
+    Paired(String),
+    LinkButtonNotPressed,
+    Failed(String),
+}
+
+/// Parses a Hue POST /api response body. Pure: no I/O, no clock.
+#[must_use]
+pub fn parse_hue_pair_response(body: &serde_json::Value) -> HuePairOutcome {
+    let first = body.as_array().and_then(|a| a.first());
+    let Some(first) = first else {
+        return HuePairOutcome::Failed("pairing: unexpected bridge response".to_string());
+    };
+    if let Some(username) = first
+        .get("success")
+        .and_then(|s| s.get("username"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| !u.trim().is_empty())
+    {
+        return HuePairOutcome::Paired(username.to_string());
+    }
+    if let Some(err) = first.get("error") {
+        let description = err
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown bridge error");
+        let err_type = err.get("type").and_then(serde_json::Value::as_i64);
+        if err_type == Some(101) || description.to_ascii_lowercase().contains("link button") {
+            return HuePairOutcome::LinkButtonNotPressed;
+        }
+        return HuePairOutcome::Failed(format!("pairing refused by bridge: {description}"));
+    }
+    HuePairOutcome::Failed("pairing: unexpected bridge response".to_string())
+}
+
+fn mirek_bound(obj: &serde_json::Value, keys: &[&str]) -> Option<u32> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_u64))
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+}
+
+/// Derives a light's colour-temperature capability from its reported
+/// facts (#90): capabilities ct ranges when present, otherwise a
+/// colour-temperature-capable type, otherwise brightness-only. Mirek
+/// bounds default to the vendor 153..=500 range when unreported.
+#[must_use]
+pub fn hue_light_capability(light: &serde_json::Value) -> SmartLightCapability {
+    let caps = light.get("capabilities");
+    let ct_range = caps.and_then(|c| {
+        let direct = c.get("control").and_then(|ctl| ctl.get("ct"));
+        let colorct = c.get("colorct").and_then(|cc| cc.get("ct").or(Some(cc)));
+        let either = direct.or(colorct).or_else(|| c.get("ct"));
+        either.and_then(|ct| {
+            let min = mirek_bound(ct, &["min", "min_mirek"]);
+            let max = mirek_bound(ct, &["max", "max_mirek"]);
+            match (min, max) {
+                (Some(lo), Some(hi)) => Some((lo, hi)),
+                _ => None,
+            }
+        })
+    });
+    let has_colorct = caps.is_some_and(|c| c.get("colorct").is_some());
+    let light_type = light
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ct_capable_type =
+        light_type.contains("color temperature") || light_type.contains("extended color");
+    if let Some((mirek_min, mirek_max)) = ct_range {
+        return SmartLightCapability::ColorTemperature {
+            mirek_min,
+            mirek_max,
+        };
+    }
+    if has_colorct || ct_capable_type {
+        return SmartLightCapability::ColorTemperature {
+            mirek_min: 153,
+            mirek_max: 500,
+        };
+    }
+    SmartLightCapability::BrightnessOnly
+}
+
+/// Parses a GET /api/token/lights response (object keyed by light id)
+/// into runtime facts. Pure: malformed entries degrade, never panic.
+#[must_use]
+pub fn parse_hue_lights_response(body: &serde_json::Value) -> BTreeMap<String, HueLightRuntime> {
+    let mut out = BTreeMap::new();
+    let Some(map) = body.as_object() else {
+        return out;
+    };
+    for (id, light) in map {
+        let text = |key: &str| {
+            light
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let reachable = light
+            .get("state")
+            .and_then(|s| s.get("reachable"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        out.insert(
+            id.clone(),
+            HueLightRuntime {
+                name: text("name"),
+                light_type: text("type"),
+                modelid: text("modelid"),
+                reachable,
+                capability: hue_light_capability(light),
+            },
+        );
+    }
+    out
 }
 
 /// WLED target: a LAN host/address; per-device options live on the single
@@ -312,6 +456,32 @@ impl SmartTargetConfig {
     }
 }
 
+impl SmartTargetConfig {
+    /// Runtime capability for a Hue light id (None for other kinds or
+    /// lights never listed): sends are brightness-only until a listing
+    /// reports colour-temperature support (#90).
+    #[must_use]
+    pub fn hue_capability(&self, light_id: &str) -> Option<SmartLightCapability> {
+        match self {
+            Self::Hue(t) => t.capabilities.get(light_id).map(|r| r.capability),
+            Self::Wled(_) | Self::Webhook(_) => None,
+        }
+    }
+
+    /// Capability map for sent_states_for_target (#90).
+    #[must_use]
+    pub fn hue_capabilities(&self) -> BTreeMap<String, SmartLightCapability> {
+        match self {
+            Self::Hue(t) => t
+                .capabilities
+                .iter()
+                .map(|(id, r)| (id.clone(), r.capability))
+                .collect(),
+            Self::Wled(_) | Self::Webhook(_) => BTreeMap::new(),
+        }
+    }
+}
+
 impl fmt::Debug for SmartTargetConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -435,6 +605,38 @@ impl SmartLightingConfig {
 
     /// Effective send interval floored at [`MIN_SEND_INTERVAL_SECS`] at the
     /// point of use (AGENTS.md floor-at-use rule).
+    /// Restores smart-lighting secrets and runtime capabilities that the
+    /// JSON merge-patch path cannot carry (api_user_token /
+    /// bearer_secret are skip_serializing; capabilities are
+    /// runtime-only): a target present under the same key and kind in
+    /// previous keeps its secret (unless the patch set a new one) and,
+    /// for Hue, its listed capability facts. Removed or re-kinded
+    /// targets lose both — removal deletes the local token (#90).
+    pub fn preserve_secrets_and_capabilities(&mut self, previous: &Self) {
+        for (key, target) in &mut self.targets {
+            let Some(prev) = previous.targets.get(key) else {
+                continue;
+            };
+            match (target, prev) {
+                (SmartTargetConfig::Hue(next), SmartTargetConfig::Hue(prev))
+                    if next.api_user_token.trim().is_empty() =>
+                {
+                    next.api_user_token = prev.api_user_token.clone();
+                    next.capabilities = prev.capabilities.clone();
+                }
+                (SmartTargetConfig::Hue(next), SmartTargetConfig::Hue(prev)) => {
+                    next.capabilities = prev.capabilities.clone();
+                }
+                (SmartTargetConfig::Webhook(next), SmartTargetConfig::Webhook(prev))
+                    if next.bearer_secret.trim().is_empty() =>
+                {
+                    next.bearer_secret = prev.bearer_secret.clone();
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[must_use]
     pub fn effective_send_interval(&self) -> Duration {
         Duration::seconds(self.send_interval_secs.max(MIN_SEND_INTERVAL_SECS) as i64)
@@ -1100,10 +1302,10 @@ pub fn sent_states_for_target(
         SmartTargetConfig::Hue(t) => {
             for light in t.lights.iter().filter(|l| l.enabled) {
                 let cap = capabilities.get(&light.id);
-                let color = matches!(
-                    cap,
-                    Some(SmartLightCapability::ColorTemperature { .. }) | None
-                );
+                // Capability-driven (#90): no listing fact means
+                // brightness-only — colour is sent only to lights a
+                // listing reported as colour-temperature capable.
+                let color = matches!(cap, Some(SmartLightCapability::ColorTemperature { .. }));
                 map.insert(
                     light.id.clone(),
                     SmartSentState {
@@ -1179,6 +1381,7 @@ mod tests {
                 recalibration: SmartRecalibration::default(),
             }],
             enabled: true,
+            capabilities: BTreeMap::new(),
         })
     }
 
@@ -2170,5 +2373,126 @@ bearer_secret = "hook-secret"
             panic!("expected webhook target");
         };
         assert_eq!(hook.bearer_secret, "hook-secret");
+    }
+
+    // -- Hue pairing/list parsing (#90) --------------------------------------
+
+    #[test]
+    fn hue_pair_response_classifies_success_link_and_failure() {
+        let ok: serde_json::Value =
+            serde_json::from_str(r#"[{"success":{"username":"abc123token"}}]"#).unwrap();
+        assert_eq!(
+            parse_hue_pair_response(&ok),
+            HuePairOutcome::Paired("abc123token".to_string())
+        );
+        let link: serde_json::Value = serde_json::from_str(
+            r#"[{"error":{"type":101,"address":"","description":"link button not pressed"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_hue_pair_response(&link),
+            HuePairOutcome::LinkButtonNotPressed
+        );
+        let refused: serde_json::Value = serde_json::from_str(
+            r#"[{"error":{"type":7,"address":"/username","description":"invalid value"}}]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_hue_pair_response(&refused),
+            HuePairOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            parse_hue_pair_response(&serde_json::json!({})),
+            HuePairOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            parse_hue_pair_response(&serde_json::json!([])),
+            HuePairOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn hue_lights_listing_captures_capability_facts() {
+        let body: serde_json::Value = serde_json::from_str(
+            r#"{
+              "1": {"name":"Desk","type":"Extended color light","modelid":"LCT001",
+                    "state":{"on":true,"reachable":true},
+                    "capabilities":{"control":{"ct":{"min":200,"max":400}}}},
+              "2": {"name":"Porch","type":"Color temperature light","modelid":"LTW001",
+                    "state":{"on":false,"reachable":true},
+                    "capabilities":{"colorct":{"ct":{"min_mirek":180,"max_mirek":450}}}},
+              "3": {"name":"Hall","type":"Dimmable light","modelid":"LWB004",
+                    "state":{"on":true,"reachable":false},
+                    "capabilities":{"control":{"mindimlevel":2000}}}
+            }"#,
+        )
+        .unwrap();
+        let lights = parse_hue_lights_response(&body);
+        assert_eq!(lights.len(), 3);
+        assert_eq!(lights["1"].name, "Desk");
+        assert!(lights["1"].reachable);
+        assert_eq!(
+            lights["1"].capability,
+            SmartLightCapability::ColorTemperature {
+                mirek_min: 200,
+                mirek_max: 400
+            }
+        );
+        assert_eq!(
+            lights["2"].capability,
+            SmartLightCapability::ColorTemperature {
+                mirek_min: 180,
+                mirek_max: 450
+            }
+        );
+        assert_eq!(lights["3"].capability, SmartLightCapability::BrightnessOnly);
+        assert!(!lights["3"].reachable);
+        // Malformed bodies degrade to an empty listing, never a panic.
+        assert!(parse_hue_lights_response(&serde_json::json!([])).is_empty());
+    }
+
+    #[test]
+    fn preserve_secrets_and_capabilities_keeps_token_through_patch_shape() {
+        let mut previous = SmartLightingConfig {
+            enabled: true,
+            ..SmartLightingConfig::default()
+        };
+        previous.targets.insert(
+            "bridge".to_string(),
+            SmartTargetConfig::Hue(HueTargetConfig {
+                name: "bridge".to_string(),
+                host: "192.168.1.10".to_string(),
+                api_user_token: "paired-token".to_string(),
+                lights: vec![SmartLightConfig::default()],
+                enabled: true,
+                capabilities: BTreeMap::from([(
+                    "1".to_string(),
+                    HueLightRuntime {
+                        name: "Desk".to_string(),
+                        light_type: "Extended color light".to_string(),
+                        modelid: "LCT001".to_string(),
+                        reachable: true,
+                        capability: SmartLightCapability::ColorTemperature {
+                            mirek_min: 200,
+                            mirek_max: 400,
+                        },
+                    },
+                )]),
+            }),
+        );
+        // The JSON patch shape: token/capabilities do not survive serde.
+        let mut next: SmartLightingConfig =
+            serde_json::from_value(serde_json::to_value(&previous).unwrap()).unwrap();
+        next.preserve_secrets_and_capabilities(&previous);
+        let SmartTargetConfig::Hue(t) = &next.targets["bridge"] else {
+            panic!("expected hue target");
+        };
+        assert_eq!(t.api_user_token, "paired-token");
+        assert_eq!(t.capabilities.len(), 1);
+        // A removed target loses its token with the config entry.
+        let mut removed = previous.clone();
+        removed.targets.clear();
+        removed.preserve_secrets_and_capabilities(&previous);
+        assert!(removed.targets.is_empty());
     }
 }

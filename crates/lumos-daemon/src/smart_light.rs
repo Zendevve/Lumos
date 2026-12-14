@@ -24,12 +24,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use lumos_core::color::kelvin_to_rgb;
-use lumos_core::ipc::{SmartLightingStatus, SmartTargetStatus};
+use lumos_core::ipc::{HueLightStatus, SmartLightingStatus, SmartTargetStatus};
 use lumos_core::schedule::SolarPhase;
 use lumos_core::smart_lighting::{
-    HueTargetConfig, SmartDesiredState, SmartLightCapability, SmartLightingConfig,
-    SmartRecalibration, SmartSendKind, SmartTargetConfig, WebhookTargetConfig, WledTargetConfig,
-    hue_brightness_scale, is_local_endpoint_host, kelvin_to_mirek, per_light_on_states,
+    HueLightRuntime, HuePairOutcome, HueTargetConfig, SmartDesiredState, SmartLightCapability,
+    SmartLightingConfig, SmartRecalibration, SmartSendKind, SmartTargetConfig, WebhookTargetConfig,
+    WledTargetConfig, hue_brightness_scale, is_local_endpoint_host, kelvin_to_mirek,
+    parse_hue_lights_response, parse_hue_pair_response, per_light_on_states,
     sent_states_for_target,
 };
 use serde::Serialize;
@@ -132,6 +133,151 @@ pub trait SmartTransport: Send + Sync {
     ) -> SmartTransportFuture<'a, Result<Option<SmartReadback>, SmartSendError>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// One raw Hue Bridge API call (#90): builds no secrets into logs;
+    /// the returned JSON is parsed by the pure core helpers. Default:
+    /// unsupported (mock transports override when scripting pairing).
+    #[allow(clippy::too_many_arguments)]
+    fn hue_api<'a>(
+        &'a self,
+        _method: &'a str,
+        _endpoint: &'a str,
+        _body: Option<&'a serde_json::Value>,
+    ) -> SmartTransportFuture<'a, Result<serde_json::Value, HueApiError>> {
+        Box::pin(async {
+            Err(HueApiError::fatal(
+                "hue api is not available on this transport",
+            ))
+        })
+    }
+}
+
+/// Hue API call failure. Messages never carry the api user token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HueApiError {
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl HueApiError {
+    pub fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+    pub fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
+
+impl std::fmt::Display for HueApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HueApiError {}
+
+/// Link-button pairing window (#90): how long pair_hue_bridge polls the
+/// Bridge for an authenticated POST /api before surfacing a timeout.
+pub const HUE_PAIR_LINK_BUTTON_WINDOW: Duration = Duration::from_secs(30);
+/// Poll cadence inside the pairing window.
+pub const HUE_PAIR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Bridge-assigned username label sent as devicetype when pairing.
+const HUE_PAIR_DEVICETYPE: &str = "lumos#daemon";
+
+fn hue_host_error(host: &str) -> Option<HueApiError> {
+    if is_local_endpoint_host(host) {
+        None
+    } else {
+        Some(HueApiError::fatal(format!(
+            "hue host '{host}' is not a local destination"
+        )))
+    }
+}
+
+/// Pairs with a Bridge at a manually entered local address (#90):
+/// polls POST /api with devicetype until the user presses the link
+/// button or the window closes. On success returns the created local
+/// API user token (the caller persists it in the local config only).
+/// Failure/timeout stores nothing — no token ever leaves on Err.
+pub async fn pair_hue_bridge(
+    transport: &dyn SmartTransport,
+    host: &str,
+    window: Duration,
+    poll_interval: Duration,
+    now_fn: &(dyn Fn() -> DateTime<Utc> + Send + Sync),
+) -> Result<String, HueApiError> {
+    if let Some(err) = hue_host_error(host) {
+        return Err(err);
+    }
+    let host = host.trim().trim_end_matches('.');
+    let endpoint = format!("http://{host}/api");
+    let body = serde_json::json!({ "devicetype": HUE_PAIR_DEVICETYPE });
+    let deadline = now_fn() + chrono::Duration::from_std(window).unwrap_or_default();
+    loop {
+        match transport.hue_api("POST", &endpoint, Some(&body)).await {
+            Ok(value) => match parse_hue_pair_response(&value) {
+                HuePairOutcome::Paired(token) => return Ok(token),
+                HuePairOutcome::Failed(message) => return Err(HueApiError::fatal(message)),
+                HuePairOutcome::LinkButtonNotPressed => {
+                    if now_fn() >= deadline {
+                        return Err(HueApiError::fatal(
+                            "pairing timed out: press the Bridge link button and retry",
+                        ));
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                }
+            },
+            Err(err) => {
+                if err.retryable && now_fn() < deadline {
+                    tokio::time::sleep(poll_interval).await;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+/// Lists a paired Bridge's lights with capability facts (#90).
+pub async fn list_hue_lights(
+    transport: &dyn SmartTransport,
+    host: &str,
+    token: &str,
+) -> Result<BTreeMap<String, HueLightRuntime>, HueApiError> {
+    if let Some(err) = hue_host_error(host) {
+        return Err(err);
+    }
+    let host = host.trim().trim_end_matches('.');
+    let endpoint = format!("http://{host}/api/{token}/lights");
+    let value = transport.hue_api("GET", &endpoint, None).await?;
+    Ok(parse_hue_lights_response(&value))
+}
+
+/// Best-effort bridge-side deletion of the local API user (#90):
+/// DELETE /api/token/config/whitelist/token. Errors are returned for
+/// logging; callers must not let them block local token removal and
+/// must never send a light off-state in place of this call.
+pub async fn delete_hue_bridge_user(
+    transport: &dyn SmartTransport,
+    host: &str,
+    token: &str,
+) -> Result<(), HueApiError> {
+    if let Some(err) = hue_host_error(host) {
+        return Err(err);
+    }
+    if token.trim().is_empty() {
+        return Ok(());
+    }
+    let host = host.trim().trim_end_matches('.');
+    let endpoint = format!("http://{host}/api/{token}/config/whitelist/{token}");
+    transport.hue_api("DELETE", &endpoint, None).await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -161,28 +307,31 @@ fn hue_light_body(
     desired: &SmartDesiredState,
     light_recal: &SmartRecalibration,
     capability: Option<&SmartLightCapability>,
+    send_interval_secs: u64,
 ) -> serde_json::Value {
+    // Bridge transitiontime is in 100 ms units (#90): the transition spans
+    // the send interval so successive sends glide instead of stepping.
+    let transitiontime = (send_interval_secs.saturating_mul(10)).min(65535) as u32;
     if !desired_on {
-        return serde_json::json!({ "on": false });
+        return serde_json::json!({ "on": false, "transitiontime": transitiontime });
     }
     let pct = recalibrated_percent(light_recal, desired.brightness_percent);
     let mut body = serde_json::json!({
         "on": true,
         "bri": hue_brightness_scale(pct),
-        "transitiontime": 10, // ~1s floor; the send interval dominates
+        "transitiontime": transitiontime,
     });
-    // White-only lights get brightness only; colour-temperature lights get
-    // mirek clamped to their reported range (default 153..=500).
-    let color_capable = !matches!(capability, Some(SmartLightCapability::BrightnessOnly));
-    if desired.kind == SmartSendKind::Full && color_capable {
-        let (mirek_min, mirek_max) = match capability {
-            Some(SmartLightCapability::ColorTemperature {
-                mirek_min,
-                mirek_max,
-            }) => (*mirek_min, *mirek_max),
-            _ => (153, 500),
-        };
-        body["ct"] = serde_json::json!(kelvin_to_mirek(desired.kelvin, mirek_min, mirek_max));
+    // Capability-driven (#90): colour (ct, mirek clamped to the light's
+    // reported range) goes only to lights a listing reported as
+    // colour-temperature capable. White-only and never-listed lights
+    // receive brightness only — never colour.
+    if desired.kind == SmartSendKind::Full
+        && let Some(SmartLightCapability::ColorTemperature {
+            mirek_min,
+            mirek_max,
+        }) = capability
+    {
+        body["ct"] = serde_json::json!(kelvin_to_mirek(desired.kelvin, *mirek_min, *mirek_max,));
     }
     body
 }
@@ -305,7 +454,13 @@ fn build_requests(
         .to_std()
         .unwrap_or(Duration::from_secs(15));
     match target {
-        SmartTargetConfig::Hue(t) => build_hue_requests(t, target_name, job, &phase_on_states),
+        SmartTargetConfig::Hue(t) => build_hue_requests(
+            t,
+            target_name,
+            job,
+            &phase_on_states,
+            config.send_interval_secs,
+        ),
         SmartTargetConfig::Wled(t) => {
             build_wled_requests(t, target_name, job, &phase_on_states, interval)
         }
@@ -320,6 +475,7 @@ fn build_hue_requests(
     target_name: &str,
     job: &SmartSendJob,
     on_states: &BTreeMap<String, bool>,
+    send_interval_secs: u64,
 ) -> Result<Vec<SmartSendRequest>, SmartSendError> {
     if t.api_user_token.trim().is_empty() {
         return Err(SmartSendError::fatal("hue target has no api_user_token"));
@@ -333,13 +489,22 @@ fn build_hue_requests(
     }
     let host = t.host.trim().trim_end_matches('.');
     let mut reqs = Vec::new();
+    // Positive inclusion (#90): only configured+enabled lights are ever
+    // addressed. Unselected lights (absent from the list or disabled)
+    // receive zero calls — not even an off-send.
     for light in t.lights.iter().filter(|l| l.enabled) {
         let light_on = on_states.get(&light.id).copied().unwrap_or(false);
-        // Capability facts are runtime status (#90); until pairing lands,
-        // assume colour-temperature capable — white-only lights simply
-        // ignore `ct` on most firmware, and #90 will supply real caps.
-        let capability = None;
-        let body = hue_light_body(light_on, &job.desired, &light.recalibration, capability);
+        // Capability facts are runtime status captured by listing (#90):
+        // colour-temperature lights get clamped mirek; white-only and
+        // never-listed lights get brightness only.
+        let capability = t.capabilities.get(&light.id).map(|r| &r.capability);
+        let body = hue_light_body(
+            light_on,
+            &job.desired,
+            &light.recalibration,
+            capability,
+            send_interval_secs,
+        );
         reqs.push(SmartSendRequest {
             target: target_name.to_string(),
             kind: "hue",
@@ -587,10 +752,40 @@ async fn run_worker(
         let mut targets = Vec::with_capacity(config.targets.len());
         for (name, target) in &config.targets {
             let st = statuses.get(name);
+            // Hue capability facts ride status as runtime facts (#90):
+            // discovered lights with selection + reported mirek range.
+            let hue_lights = match target {
+                SmartTargetConfig::Hue(t) => t
+                    .capabilities
+                    .iter()
+                    .map(|(id, r)| {
+                        let (ct, lo, hi) = match r.capability {
+                            SmartLightCapability::ColorTemperature {
+                                mirek_min,
+                                mirek_max,
+                            } => (true, Some(mirek_min), Some(mirek_max)),
+                            SmartLightCapability::BrightnessOnly => (false, None, None),
+                        };
+                        HueLightStatus {
+                            id: id.clone(),
+                            name: r.name.clone(),
+                            light_type: r.light_type.clone(),
+                            modelid: r.modelid.clone(),
+                            reachable: r.reachable,
+                            selected: t.lights.iter().any(|l| l.enabled && l.id == *id),
+                            color_temperature_capable: ct,
+                            mirek_min: lo,
+                            mirek_max: hi,
+                        }
+                    })
+                    .collect(),
+                SmartTargetConfig::Wled(_) | SmartTargetConfig::Webhook(_) => Vec::new(),
+            };
             targets.push(SmartTargetStatus {
                 name: name.clone(),
                 kind: kind_str(target).to_string(),
                 enabled: target.enabled(),
+                hue_lights,
                 last_send_at: st
                     .and_then(|s| s.last_send_at)
                     .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
@@ -680,8 +875,9 @@ async fn run_worker(
                 .targets
                 .get(&target_name)
                 .map(|t| {
-                    let caps = BTreeMap::<String, SmartLightCapability>::new();
-                    let _ = &caps;
+                    // Capability-driven sent states (#90): kelvin is
+                    // recorded only for colour-temperature lights.
+                    let caps = t.hue_capabilities();
                     sent_states_for_target(t, &job.desired, &caps)
                 })
                 .unwrap_or_default()
@@ -757,6 +953,7 @@ impl SmartTransport for HttpSmartTransport {
             let mut rb = match req.method {
                 "PUT" => self.client.put(parsed.clone()),
                 "GET" => self.client.get(parsed.clone()),
+                "DELETE" => self.client.delete(parsed.clone()),
                 _ => self.client.post(parsed.clone()),
             }
             .timeout(REQUEST_TIMEOUT);
@@ -787,6 +984,65 @@ impl SmartTransport for HttpSmartTransport {
                     status.as_u16()
                 )))
             }
+        })
+    }
+
+    fn hue_api<'a>(
+        &'a self,
+        method: &'a str,
+        endpoint: &'a str,
+        body: Option<&'a serde_json::Value>,
+    ) -> SmartTransportFuture<'a, Result<serde_json::Value, HueApiError>> {
+        Box::pin(async move {
+            let parsed = reqwest::Url::parse(endpoint)
+                .map_err(|e| HueApiError::fatal(format!("invalid endpoint url: {e}")))?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err(HueApiError::fatal("endpoint scheme must be http or https"));
+            }
+            // Only the manually-entered Bridge host may be addressed:
+            // re-validate locality before any socket is opened (#90).
+            let host = parsed.host_str().unwrap_or("");
+            if !is_local_endpoint_host(host) {
+                return Err(HueApiError::fatal(format!(
+                    "hue host '{host}' is not a local destination"
+                )));
+            }
+            let mut rb = match method {
+                "PUT" => self.client.put(parsed.clone()),
+                "GET" => self.client.get(parsed.clone()),
+                "DELETE" => self.client.delete(parsed.clone()),
+                _ => self.client.post(parsed.clone()),
+            }
+            .timeout(REQUEST_TIMEOUT);
+            if let Some(body) = body {
+                rb = rb.json(body);
+            }
+            let resp = rb.send().await.map_err(|e| {
+                let send_err = transport_err("hue api request failed", e);
+                if send_err.retryable {
+                    HueApiError::retryable(send_err.message)
+                } else {
+                    HueApiError::fatal(send_err.message)
+                }
+            })?;
+            let status = resp.status();
+            if status.is_server_error() {
+                return Err(HueApiError::retryable(format!(
+                    "HTTP {} from bridge",
+                    status.as_u16()
+                )));
+            }
+            if !status.is_success() {
+                return Err(HueApiError::fatal(format!(
+                    "HTTP {} from bridge",
+                    status.as_u16()
+                )));
+            }
+            // Bridge error arrays ride 200 responses (pairing); the pure
+            // core parser classifies them. Unparseable bodies are fatal.
+            resp.json::<serde_json::Value>()
+                .await
+                .map_err(|e| HueApiError::fatal(format!("bridge returned non-JSON response: {e}")))
         })
     }
 }
@@ -853,6 +1109,36 @@ mod tests {
                 },
             ],
             enabled: true,
+            capabilities: [
+                (
+                    "hue-1".to_string(),
+                    HueLightRuntime {
+                        name: "Lamp 1".to_string(),
+                        light_type: "Extended color light".to_string(),
+                        modelid: "LCT001".to_string(),
+                        reachable: true,
+                        capability: SmartLightCapability::ColorTemperature {
+                            mirek_min: 153,
+                            mirek_max: 500,
+                        },
+                    },
+                ),
+                (
+                    "hue-2".to_string(),
+                    HueLightRuntime {
+                        name: "Lamp 2".to_string(),
+                        light_type: "Color temperature light".to_string(),
+                        modelid: "LTW001".to_string(),
+                        reachable: true,
+                        capability: SmartLightCapability::ColorTemperature {
+                            mirek_min: 153,
+                            mirek_max: 500,
+                        },
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
         })
     }
 
@@ -1103,6 +1389,8 @@ mod tests {
             assert_eq!(body["on"], true);
             assert_eq!(body["bri"], 128); // 50% -> 1 + 0.5*253 = 127.5 -> 128
             assert_eq!(body["ct"], kelvin_to_mirek(3000.0, 153, 500));
+            // Bridge transition spans the 15s send interval (100 ms units).
+            assert_eq!(body["transitiontime"], 150);
         }
     }
 
@@ -1126,6 +1414,216 @@ mod tests {
         assert_eq!(b1["on"], false);
         assert!(b1.get("bri").is_none());
         assert_eq!(b2["on"], true);
+    }
+
+    // -- Hue pairing / listing / deletion (#90) ------------------------------
+
+    /// Scripted Hue API transport: queued hue_api responses, recorded
+    /// (method, endpoint, body) calls. Localhost-shaped endpoints only.
+    #[derive(Default)]
+    struct HueMockTransport {
+        hue_responses: Mutex<std::collections::VecDeque<Result<serde_json::Value, HueApiError>>>,
+        hue_requests: Mutex<Vec<(String, String, Option<serde_json::Value>)>>,
+    }
+
+    impl HueMockTransport {
+        fn queue(&self, value: serde_json::Value) {
+            self.hue_responses.lock().unwrap().push_back(Ok(value));
+        }
+        fn calls(&self) -> Vec<(String, String, Option<serde_json::Value>)> {
+            self.hue_requests.lock().unwrap().clone()
+        }
+    }
+
+    impl SmartTransport for HueMockTransport {
+        fn send<'a>(
+            &'a self,
+            _req: &'a SmartSendRequest,
+        ) -> SmartTransportFuture<'a, Result<serde_json::Value, SmartSendError>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+
+        fn hue_api<'a>(
+            &'a self,
+            method: &'a str,
+            endpoint: &'a str,
+            body: Option<&'a serde_json::Value>,
+        ) -> SmartTransportFuture<'a, Result<serde_json::Value, HueApiError>> {
+            Box::pin(async move {
+                self.hue_requests.lock().unwrap().push((
+                    method.to_string(),
+                    endpoint.to_string(),
+                    body.cloned(),
+                ));
+                self.hue_responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(serde_json::json!({})))
+            })
+        }
+    }
+
+    fn link_error() -> serde_json::Value {
+        serde_json::json!([{ "error": { "type": 101, "description": "link button not pressed" } }])
+    }
+
+    #[tokio::test]
+    async fn hue_pairing_succeeds_within_link_button_window() {
+        let transport = HueMockTransport::default();
+        transport.queue(link_error());
+        transport.queue(link_error());
+        transport.queue(serde_json::json!([{ "success": { "username": "paired-token-1" } }]));
+        let token = pair_hue_bridge(
+            &transport,
+            "192.168.1.10",
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            &Utc::now,
+        )
+        .await
+        .expect("pairing succeeds once the button is pressed");
+        assert_eq!(token, "paired-token-1");
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 3);
+        for (method, endpoint, body) in &calls {
+            assert_eq!(method, "POST");
+            assert_eq!(endpoint, "http://192.168.1.10/api");
+            assert_eq!(body.as_ref().unwrap()["devicetype"], "lumos#daemon");
+            // Local only: no cloud discovery, no SSDP/mDNS traffic.
+            assert!(!endpoint.contains("meethue"));
+            assert!(!endpoint.contains("discovery"));
+        }
+    }
+
+    #[tokio::test]
+    async fn hue_pairing_timeout_and_refusal_store_no_token() {
+        let transport = HueMockTransport::default();
+        for _ in 0..20 {
+            transport.queue(link_error());
+        }
+        let err = pair_hue_bridge(
+            &transport,
+            "192.168.1.10",
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            &Utc::now,
+        )
+        .await
+        .expect_err("unpressed link button times out");
+        assert!(err.message.contains("timed out"), "{err}");
+
+        let refused = HueMockTransport::default();
+        refused
+            .queue(serde_json::json!([{ "error": { "type": 7, "description": "invalid value" } }]));
+        let err = pair_hue_bridge(
+            &refused,
+            "192.168.1.10",
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            &Utc::now,
+        )
+        .await
+        .expect_err("bridge refusal surfaces immediately");
+        assert!(err.message.contains("invalid value"), "{err}");
+        assert_eq!(refused.calls().len(), 1);
+
+        // Public destinations never reach the wire.
+        let public = HueMockTransport::default();
+        assert!(
+            pair_hue_bridge(
+                &public,
+                "8.8.8.8",
+                Duration::from_secs(1),
+                Duration::from_millis(1),
+                &Utc::now,
+            )
+            .await
+            .is_err()
+        );
+        assert!(public.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hue_listing_captures_capabilities_and_delete_uses_whitelist() {
+        let transport = HueMockTransport::default();
+        transport.queue(serde_json::json!({
+            "1": { "name": "Desk", "type": "Extended color light", "modelid": "LCT001",
+                   "state": { "reachable": true },
+                   "capabilities": { "control": { "ct": { "min": 200, "max": 400 } } } },
+            "2": { "name": "Hall", "type": "Dimmable light", "modelid": "LWB004",
+                   "state": { "reachable": true } }
+        }));
+        let lights = list_hue_lights(&transport, "192.168.1.10", "tok-9")
+            .await
+            .expect("listing succeeds");
+        assert_eq!(lights["1"].name, "Desk");
+        assert_eq!(
+            lights["1"].capability,
+            SmartLightCapability::ColorTemperature {
+                mirek_min: 200,
+                mirek_max: 400
+            }
+        );
+        assert_eq!(lights["2"].capability, SmartLightCapability::BrightnessOnly);
+        assert_eq!(
+            transport.calls()[0].1,
+            "http://192.168.1.10/api/tok-9/lights"
+        );
+
+        transport.queue(serde_json::json!([{ "success": "/config/whitelist/tok-9 deleted" }]));
+        delete_hue_bridge_user(&transport, "192.168.1.10", "tok-9")
+            .await
+            .expect("bridge-side deletion succeeds");
+        let delete_call = &transport.calls()[1];
+        assert_eq!(delete_call.0, "DELETE");
+        assert_eq!(
+            delete_call.1,
+            "http://192.168.1.10/api/tok-9/config/whitelist/tok-9"
+        );
+    }
+
+    #[tokio::test]
+    async fn hue_send_is_capability_driven_and_skips_unselected() {
+        let transport = MockTransport::default();
+        let mut t = hue_target("192.168.1.10", "tok");
+        if let SmartTargetConfig::Hue(h) = &mut t {
+            // hue-2 is white-only; hue-3 is configured but not selected.
+            h.capabilities.get_mut("hue-2").unwrap().capability =
+                SmartLightCapability::BrightnessOnly;
+            h.lights[0].recalibration = SmartRecalibration {
+                min_percent: 10,
+                max_percent: 90,
+            };
+            h.lights.push(SmartLightConfig {
+                id: "hue-3".to_string(),
+                enabled: false,
+                dusk_to_dawn: false,
+                recalibration: SmartRecalibration::default(),
+            });
+        }
+        let cfg = config_with(vec![("bridge", t)]);
+        // 9000K: mirek 111 clamps to hue-1's reported 153 floor; the
+        // recalibrated 90% input reaches the top of its 10..=90 range.
+        let j = job("bridge", desired(true, 9000.0, 90));
+        send_target(&transport, &cfg, "bridge", &j).await.unwrap();
+
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 2, "unselected hue-3 must receive zero calls");
+        let b1 = reqs[0].body.as_ref().unwrap();
+        assert_eq!(b1["bri"], 254);
+        assert_eq!(b1["ct"], 153);
+        assert_eq!(b1["transitiontime"], 150);
+        let b2 = reqs[1].body.as_ref().unwrap();
+        assert_eq!(b2["on"], true);
+        assert!(
+            b2.get("ct").is_none(),
+            "white-only light never receives colour"
+        );
+        assert!(
+            reqs.iter().all(|r| !r.endpoint.contains("hue-3")),
+            "no call may address the unselected light"
+        );
     }
 
     // -- retry / timeout / failure isolation -------------------------------

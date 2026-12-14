@@ -17,16 +17,19 @@ use lumos_core::config::{
 };
 use lumos_core::ipc::{
     AlSStatus, ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
-    GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, LumosCommand, MonitorBounds,
-    MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError,
-    SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams, SetMonitorPauseParams,
-    SetOverrideParams, SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams,
-    UpdateConfigParams,
+    GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, ListHueLightsParams,
+    LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PairHueBridgeParams, PauseMode,
+    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RemoveHueBridgeParams, RpcError, SetContrastParams,
+    SetDiscreteVcpResponse, SetGenericVcpParams, SetMonitorPauseParams, SetOverrideParams,
+    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
-use lumos_core::smart_lighting::{SmartLightingPolicy, SmartSendDecision, sent_states_for_target};
+use lumos_core::smart_lighting::{
+    HueTargetConfig, SmartLightCapability, SmartLightingPolicy, SmartSendDecision,
+    SmartTargetConfig, is_local_endpoint_host, sent_states_for_target,
+};
 use lumos_core::state::{
     DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, PresenceFacts,
     ResolvedMonitorState, StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES,
@@ -53,8 +56,9 @@ use crate::hardware::{
 };
 use crate::patch::apply_config_patch;
 use crate::smart_light::{
-    HttpSmartTransport, SmartLightWorker, SmartSendJob, SmartTransport, SmartWorkerCommand,
-    SmartWorkerEvent, spawn_smart_light_worker,
+    HUE_PAIR_LINK_BUTTON_WINDOW, HUE_PAIR_POLL_INTERVAL, HttpSmartTransport, SmartLightWorker,
+    SmartSendJob, SmartTransport, SmartWorkerCommand, SmartWorkerEvent, delete_hue_bridge_user,
+    list_hue_lights, pair_hue_bridge, spawn_smart_light_worker,
 };
 
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
@@ -208,6 +212,9 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::GetColorPreset(_) => "get_color_preset",
         LumosCommand::SetColorPreset(_) => "set_color_preset",
         LumosCommand::SyncSmartLights => "sync_smart_lights",
+        LumosCommand::PairHueBridge(_) => "pair_hue_bridge",
+        LumosCommand::ListHueLights(_) => "list_hue_lights",
+        LumosCommand::RemoveHueBridge(_) => "remove_hue_bridge",
     }
 }
 
@@ -3114,7 +3121,7 @@ impl Coordinator {
             LumosCommand::SetTimedProfile(params) => self.rpc_set_timed_profile(params),
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
             LumosCommand::ResetOffset => self.rpc_reset_offset(),
-            LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
+            LumosCommand::UpdateConfig(params) => self.rpc_update_config(params).await,
             LumosCommand::SetSchedulePreview(params) => self.rpc_set_schedule_preview(params),
             LumosCommand::ClearSchedulePreview => self.rpc_clear_schedule_preview(),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
@@ -3153,6 +3160,9 @@ impl Coordinator {
                 self.rpc_get_diagnostics().await
             }
             LumosCommand::SyncSmartLights => self.rpc_sync_smart_lights(),
+            LumosCommand::PairHueBridge(params) => self.rpc_pair_hue_bridge(params).await,
+            LumosCommand::ListHueLights(params) => self.rpc_list_hue_lights(params).await,
+            LumosCommand::RemoveHueBridge(params) => self.rpc_remove_hue_bridge(params).await,
             LumosCommand::Shutdown => {
                 info!("IPC shutdown command received");
                 self.begin_shutdown();
@@ -3912,6 +3922,258 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
+    /// Transport for hue pairing/listing/removal (#90): the injected
+    /// factory in tests, production HTTP otherwise. Pairing may run
+    /// while smart lighting is disabled; the worker itself stays
+    /// structurally absent until enabled.
+    fn smart_transport(&self) -> Arc<dyn SmartTransport> {
+        self.options
+            .smart_light_transport_fn
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_else(|| Arc::new(HttpSmartTransport::new()))
+    }
+
+    fn hue_lights_json(target: &SmartTargetConfig) -> Value {
+        let mut out = Vec::new();
+        if let SmartTargetConfig::Hue(t) = target {
+            for (id, r) in &t.capabilities {
+                let (ct, lo, hi) = match r.capability {
+                    SmartLightCapability::ColorTemperature {
+                        mirek_min,
+                        mirek_max,
+                    } => (true, Some(mirek_min), Some(mirek_max)),
+                    SmartLightCapability::BrightnessOnly => (false, None, None),
+                };
+                out.push(serde_json::json!({
+                    "id": id,
+                    "name": r.name,
+                    "type": r.light_type,
+                    "modelid": r.modelid,
+                    "reachable": r.reachable,
+                    "selected": t.lights.iter().any(|l| l.enabled && &l.id == id),
+                    "color_temperature_capable": ct,
+                    "mirek_min": lo,
+                    "mirek_max": hi,
+                }));
+            }
+        }
+        Value::Array(out)
+    }
+
+    /// pair_hue_bridge IPC (#90): manual Bridge address, link-button
+    /// window polling, token persisted only in the local config.
+    /// Failure/timeout surfaces an error and stores no token.
+    async fn rpc_pair_hue_bridge(
+        &mut self,
+        params: PairHueBridgeParams,
+    ) -> Result<Value, RpcError> {
+        let target_name = params.target.trim().to_string();
+        let host = params.host.trim().to_string();
+        if target_name.is_empty() {
+            return Err(invalid_params(
+                "pair_hue_bridge target cannot be empty".to_string(),
+            ));
+        }
+        if !is_local_endpoint_host(&host) {
+            return Err(invalid_params(format!(
+                "pair_hue_bridge host '{host}' must be a local destination"
+            )));
+        }
+        if let Some(existing) = self.config.smart_lighting.targets.get(&target_name)
+            && !matches!(existing, SmartTargetConfig::Hue(_))
+        {
+            return Err(invalid_params(format!(
+                "smart-lighting target '{target_name}' already exists and is not a hue bridge"
+            )));
+        }
+        let transport = self.smart_transport();
+        let now_fn = Arc::clone(&self.options.smart_light_now_fn);
+        let token = pair_hue_bridge(
+            transport.as_ref(),
+            &host,
+            HUE_PAIR_LINK_BUTTON_WINDOW,
+            HUE_PAIR_POLL_INTERVAL,
+            now_fn.as_ref(),
+        )
+        .await
+        .map_err(|e| RpcError {
+            code: RPC_INTERNAL_ERROR,
+            message: e.message,
+            data: None,
+        })?;
+
+        let mut new_cfg = self.config.clone();
+        // Re-pairing keeps the existing inclusion selection/options; a
+        // first pairing starts with an empty selection (nothing is
+        // addressed until the user positively selects lights).
+        let entry = new_cfg
+            .smart_lighting
+            .targets
+            .entry(target_name.clone())
+            .or_insert_with(|| {
+                SmartTargetConfig::Hue(HueTargetConfig {
+                    name: target_name.clone(),
+                    host: host.clone(),
+                    api_user_token: String::new(),
+                    lights: Vec::new(),
+                    enabled: true,
+                    capabilities: BTreeMap::new(),
+                })
+            });
+        let mut list_error: Option<String> = None;
+        let SmartTargetConfig::Hue(t) = entry else {
+            unreachable!("non-hue target rejected above");
+        };
+        t.host = host.clone();
+        t.api_user_token = token.clone();
+        // Capture capability facts right after pairing (#90); a failed
+        // listing keeps the token and surfaces the error in the reply.
+        match list_hue_lights(transport.as_ref(), &host, &token).await {
+            Ok(lights) => t.capabilities = lights,
+            Err(err) => list_error = Some(err.message),
+        }
+        let lights_json = Self::hue_lights_json(entry);
+        new_cfg
+            .save_atomic(&self.options.config_path)
+            .map_err(|err| RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: format!(
+                    "failed saving config '{}': {err}",
+                    self.options.config_path.display()
+                ),
+                data: None,
+            })?;
+        self.config = new_cfg;
+        self.update_smart_light_worker();
+        self.sync_tray_and_events();
+        Ok(serde_json::json!({
+            "target": target_name,
+            "host": host,
+            "paired": true,
+            "lights": lights_json,
+            "list_error": list_error,
+        }))
+    }
+
+    /// list_hue_lights IPC (#90): refreshes runtime capability facts
+    /// for a paired Bridge and reports them (never persisted config).
+    async fn rpc_list_hue_lights(
+        &mut self,
+        params: ListHueLightsParams,
+    ) -> Result<Value, RpcError> {
+        let target_name = params.target.trim().to_string();
+        let (host, token) = match self.config.smart_lighting.targets.get(&target_name) {
+            Some(SmartTargetConfig::Hue(t)) => (t.host.clone(), t.api_user_token.clone()),
+            Some(_) => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' is not a hue bridge"
+                )));
+            }
+            None => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' not found"
+                )));
+            }
+        };
+        if token.trim().is_empty() {
+            return Err(invalid_params(format!(
+                "hue target '{target_name}' is not paired"
+            )));
+        }
+        let transport = self.smart_transport();
+        let lights = list_hue_lights(transport.as_ref(), &host, &token)
+            .await
+            .map_err(|e| RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: e.message,
+                data: None,
+            })?;
+        if let Some(SmartTargetConfig::Hue(t)) =
+            self.config.smart_lighting.targets.get_mut(&target_name)
+        {
+            t.capabilities = lights;
+        }
+        self.update_smart_light_worker();
+        let target = self
+            .config
+            .smart_lighting
+            .targets
+            .get(&target_name)
+            .cloned()
+            .unwrap_or_else(|| SmartTargetConfig::Hue(HueTargetConfig::default()));
+        Ok(serde_json::json!({
+            "target": target_name,
+            "lights": Self::hue_lights_json(&target),
+        }))
+    }
+
+    /// remove_hue_bridge IPC (#90): best-effort bridge-side user
+    /// deletion, then local token removal via config. Sends no light
+    /// off-state: lights are left exactly as they are.
+    async fn rpc_remove_hue_bridge(
+        &mut self,
+        params: RemoveHueBridgeParams,
+    ) -> Result<Value, RpcError> {
+        let target_name = params.target.trim().to_string();
+        let (host, token) = match self.config.smart_lighting.targets.get(&target_name) {
+            Some(SmartTargetConfig::Hue(t)) => (t.host.clone(), t.api_user_token.clone()),
+            Some(_) => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' is not a hue bridge"
+                )));
+            }
+            None => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' not found"
+                )));
+            }
+        };
+        let bridge_deleted = self.delete_hue_users(vec![(host, token)]).await;
+        let mut new_cfg = self.config.clone();
+        new_cfg.smart_lighting.targets.remove(&target_name);
+        new_cfg
+            .save_atomic(&self.options.config_path)
+            .map_err(|err| RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: format!(
+                    "failed saving config '{}': {err}",
+                    self.options.config_path.display()
+                ),
+                data: None,
+            })?;
+        self.config = new_cfg;
+        self.smart_policy = SmartLightingPolicy::new();
+        self.update_smart_light_worker();
+        self.sync_tray_and_events();
+        Ok(serde_json::json!({
+            "target": target_name,
+            "removed": true,
+            "bridge_user_deleted": bridge_deleted,
+        }))
+    }
+
+    /// Best-effort bridge-side user deletion for removed Hue targets
+    /// (#90). Returns true only when every deletion succeeded; errors
+    /// are logged (never surfaced as secrets) and never block removal.
+    async fn delete_hue_users(&self, removed: Vec<(String, String)>) -> bool {
+        if removed.is_empty() {
+            return true;
+        }
+        let transport = self.smart_transport();
+        let mut all_ok = true;
+        for (host, token) in &removed {
+            match delete_hue_bridge_user(transport.as_ref(), host, token).await {
+                Ok(()) => {}
+                Err(err) => {
+                    all_ok = false;
+                    warn!(host = %host, error = %err.message, "hue bridge user deletion failed (best-effort)");
+                }
+            }
+        }
+        all_ok
+    }
+
     /// Keeps the daemon-owned smart-lighting worker in step with config
     /// (#89): spawns it when `[smart_lighting] enabled` flips on or the
     /// section changes, shuts it down (sending nothing) when disabled or
@@ -4031,8 +4293,8 @@ impl Coordinator {
                     && let Some(t) = self.config.smart_lighting.targets.get(&target)
                 {
                     // Recompute sent states against the CURRENT config so
-                    // capability/dusk facts stay truthful.
-                    let caps = BTreeMap::new();
+                    // capability/dusk facts stay truthful (#90).
+                    let caps = t.hue_capabilities();
                     let states = sent_states_for_target(t, &desired, &caps);
                     self.smart_policy
                         .record_send(&target, &desired, states, chrono::Utc::now());
@@ -4044,7 +4306,7 @@ impl Coordinator {
         }
     }
 
-    fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
+    async fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
         // Editing settings exits any transient preview first (#59): the
         // edit then applies to the live target, never the synthetic one.
         // The helper's reconcile guarantees validation/save failures
@@ -4116,7 +4378,31 @@ impl Coordinator {
             self.state_machine.timed_profile = None;
         }
 
+        // Hue targets removed by this patch lose their local token with
+        // the config above; attempt best-effort bridge-side user
+        // deletion for each (#90). No light off-send is issued.
+        let removed_hue: Vec<(String, String)> = self
+            .config
+            .smart_lighting
+            .targets
+            .iter()
+            .filter_map(|(name, old)| match old {
+                SmartTargetConfig::Hue(t)
+                    if !t.api_user_token.trim().is_empty()
+                        && !matches!(
+                            new_cfg.smart_lighting.targets.get(name),
+                            Some(SmartTargetConfig::Hue(_))
+                        ) =>
+                {
+                    Some((t.host.clone(), t.api_user_token.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         self.config = new_cfg;
+        if !removed_hue.is_empty() {
+            self.delete_hue_users(removed_hue).await;
+        }
         // Brightness VCP remap (#67): re-push overrides so edited monitors
         // route brightness reads/writes through the new code immediately.
         Self::push_brightness_vcp_overrides(self.hw_runner.backend(), &self.config);
@@ -10320,6 +10606,22 @@ mod tests {
     #[derive(Default)]
     struct CoordMockTransport {
         requests: Mutex<Vec<crate::smart_light::SmartSendRequest>>,
+        hue_requests: Mutex<Vec<(String, String)>>,
+        pair_responses: Mutex<std::collections::VecDeque<Value>>,
+        lights_value: Mutex<Value>,
+    }
+
+    impl CoordMockTransport {
+        fn script_pair(&self, username: &str) {
+            self.pair_responses
+                .lock()
+                .unwrap()
+                .push_back(serde_json::json!([{ "success": { "username": username } }]));
+        }
+
+        fn hue_calls(&self) -> Vec<(String, String)> {
+            self.hue_requests.lock().unwrap().clone()
+        }
     }
 
     impl crate::smart_light::SmartTransport for CoordMockTransport {
@@ -10333,6 +10635,42 @@ mod tests {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(req.clone());
                 Ok(serde_json::json!({ "ok": true }))
+            })
+        }
+
+        fn hue_api<'a>(
+            &'a self,
+            method: &'a str,
+            endpoint: &'a str,
+            _body: Option<&'a Value>,
+        ) -> crate::smart_light::SmartTransportFuture<
+            'a,
+            Result<Value, crate::smart_light::HueApiError>,
+        > {
+            Box::pin(async move {
+                self.hue_requests
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), endpoint.to_string()));
+                if method == "POST" {
+                    return Ok(self
+                        .pair_responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            serde_json::json!([{ "success": { "username": "paired-token-123" } }])
+                        }));
+                }
+                if method == "GET" {
+                    let lights = self.lights_value.lock().unwrap().clone();
+                    return Ok(if lights.is_null() {
+                        serde_json::json!({})
+                    } else {
+                        lights
+                    });
+                }
+                Ok(serde_json::json!([{ "success": "/config/whitelist deleted" }]))
             })
         }
     }
@@ -10528,6 +10866,234 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(saw_send_at, "last_send_at never populated");
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // -- Hue pairing / selection / removal (#90) ----------------------------
+
+    fn hue_test_transport() -> Arc<CoordMockTransport> {
+        let transport = Arc::new(CoordMockTransport::default());
+        *transport.lights_value.lock().unwrap() = serde_json::json!({
+            "1": { "name": "Desk", "type": "Extended color light", "modelid": "LCT001",
+                   "state": { "reachable": true },
+                   "capabilities": { "control": { "ct": { "min": 200, "max": 400 } } } },
+            "2": { "name": "Hall", "type": "Dimmable light", "modelid": "LWB004",
+                   "state": { "reachable": true } }
+        });
+        transport.script_pair("paired-token-123");
+        transport
+    }
+
+    fn hue_enabled_config() -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.smart_lighting.enabled = true;
+        cfg
+    }
+
+    async fn pair_bridge(rpc_tx: &mpsc::Sender<IncomingRpc>) -> Value {
+        call_rpc(
+            rpc_tx,
+            LumosCommand::PairHueBridge(PairHueBridgeParams {
+                target: "bridge".to_string(),
+                host: "192.168.1.10".to_string(),
+            }),
+        )
+        .await
+        .expect("pairing succeeds")
+    }
+
+    async fn select_light_1(rpc_tx: &mpsc::Sender<IncomingRpc>) {
+        call_rpc(
+            rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "smart_lighting": { "targets": { "bridge": { "lights": [
+                        { "id": "1", "enabled": true }
+                    ] } } }
+                }),
+            }),
+        )
+        .await
+        .expect("selection patch applies");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hue_pairing_persists_token_selection_and_sends_only_selected() {
+        let transport = hue_test_transport();
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(hue_enabled_config(), transport.clone()).await;
+
+        let res = pair_bridge(&rpc_tx).await;
+        assert_eq!(res["paired"], true);
+        let lights = res["lights"].as_array().unwrap();
+        assert_eq!(lights.len(), 2);
+        assert_eq!(lights[0]["id"], "1");
+        assert_eq!(lights[0]["color_temperature_capable"], true);
+        assert_eq!(lights[0]["mirek_min"], 200);
+        assert_eq!(lights[0]["mirek_max"], 400);
+        assert_eq!(lights[1]["color_temperature_capable"], false);
+        // Token persists in the local config file after pairing.
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            cfg_text.contains("paired-token-123"),
+            "token must persist: {cfg_text}"
+        );
+
+        select_light_1(&rpc_tx).await;
+        // Token survives the config-patch path too.
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            cfg_text.contains("paired-token-123"),
+            "token lost via patch"
+        );
+        assert!(
+            cfg_text.contains("\"1\""),
+            "selection persisted: {cfg_text}"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        wait_until(|| {
+            transport
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "PUT" && r.endpoint.contains("/lights/1/state"))
+        })
+        .await;
+        let reqs = transport.requests.lock().unwrap().clone();
+        assert!(
+            reqs.iter().all(|r| !r.endpoint.contains("/lights/2/state")),
+            "unselected light 2 must receive zero calls: {reqs:?}"
+        );
+        // Local-only flow: every Hue call targets the Bridge LAN address.
+        for (method, endpoint) in transport.hue_calls() {
+            assert!(
+                endpoint.starts_with("http://192.168.1.10/"),
+                "{method} {endpoint}"
+            );
+            assert!(!endpoint.contains("meethue"));
+            assert!(!endpoint.contains("discovery"));
+        }
+        // Capability facts ride secret-free status.
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(
+            !json.contains("paired-token-123"),
+            "token leaked into status"
+        );
+        let targets = status["smart_lighting"]["targets"].as_array().unwrap();
+        let bridge = targets.iter().find(|t| t["name"] == "bridge");
+        if let Some(bridge) = bridge {
+            let hl = bridge["hue_lights"].as_array().unwrap();
+            assert!(hl.iter().any(|l| l["id"] == "1" && l["selected"] == true));
+        }
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hue_remove_deletes_token_attempts_bridge_delete_and_sends_no_off() {
+        let transport = hue_test_transport();
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(hue_enabled_config(), transport.clone()).await;
+        pair_bridge(&rpc_tx).await;
+        select_light_1(&rpc_tx).await;
+        call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        wait_until(|| {
+            transport
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "PUT")
+        })
+        .await;
+        let puts_before = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count();
+
+        let res = call_rpc(
+            &rpc_tx,
+            LumosCommand::RemoveHueBridge(RemoveHueBridgeParams {
+                target: "bridge".to_string(),
+            }),
+        )
+        .await
+        .expect("removal succeeds");
+        assert_eq!(res["removed"], true);
+        assert_eq!(res["bridge_user_deleted"], true);
+
+        // Local token gone; bridge-side deletion attempted via whitelist.
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            !cfg_text.contains("paired-token-123"),
+            "token must be deleted"
+        );
+        assert!(transport.hue_calls().iter().any(|(method, endpoint)| {
+            method == "DELETE" && endpoint.contains("/config/whitelist/paired-token-123")
+        }));
+
+        // No off-send on removal, and nothing further goes to the Bridge.
+        call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let puts_after = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count();
+        assert_eq!(puts_after, puts_before, "removal must issue no sends");
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hue_update_config_removal_attempts_bridge_delete() {
+        let transport = hue_test_transport();
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(hue_enabled_config(), transport.clone()).await;
+        pair_bridge(&rpc_tx).await;
+
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "smart_lighting": { "targets": { "bridge": null } }
+                }),
+            }),
+        )
+        .await
+        .expect("removal patch applies");
+
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            !cfg_text.contains("paired-token-123"),
+            "token must be deleted"
+        );
+        assert!(transport.hue_calls().iter().any(|(method, endpoint)| {
+            method == "DELETE" && endpoint.contains("/config/whitelist/")
+        }));
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
