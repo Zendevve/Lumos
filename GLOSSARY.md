@@ -98,6 +98,14 @@ _Avoid_: Whitelist, blacklist, exclusion
 The action clearing active user Pauses, Preset Profiles, and manual overrides so monitors resume the scheduled baseline or foreground App Rules.
 _Avoid_: Reset, unpause, clear state
 
+**Ambient-Light Reading**:
+The latest raw and smoothed illuminance (lux) fact published by the ambient light sensor, injected into the state machine as a plain timestamped value; non-finite or non-positive readings are absent facts, and readings older than the configured stale timeout expire back to the Scheduled baseline.
+_Avoid_: Brightness sensor, ALS frame, light poll
+
+**AmbientLight**:
+The Override Source tier below IdleDim and above Scheduled that drives a Monitor's Hardware Brightness from the smoothed Ambient-Light Reading mapped through the Monitor's lux endpoints (dark/bright lux, min/max brightness percent); lux moves brightness only, never Color Temperature.
+_Avoid_: Auto-brightness mode, lux override, adaptive brightness
+
 ### Hardware Protection & Hygiene
 
 **EEPROM Guard**:
