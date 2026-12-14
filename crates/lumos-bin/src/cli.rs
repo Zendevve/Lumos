@@ -11,7 +11,7 @@ use lumos_core::color_backend::{
     ColorBackendFacts, DdcCapabilities, RgbChannel, RgbGainPercent, select_color_backend,
 };
 use lumos_core::config::{
-    AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
+    AlsMode, AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
     MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET, MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET,
     MonitorConfig, ProfileConfig, canonical_builtin_profile_name, default_builtin_profile,
     normalize_executable_name,
@@ -115,6 +115,11 @@ pub(crate) enum CliAction {
     Monitor {
         #[command(subcommand)]
         action: MonitorAction,
+    },
+    /// Inspect or set Ambient Light Sensor (ALS) mode and durations (#87).
+    Als {
+        #[command(subcommand)]
+        action: AlsAction,
     },
     /// Inspect, bind, or clear global Hotkey Bindings and report live conflict errors.
     Hotkey {
@@ -291,6 +296,26 @@ pub(crate) enum MonitorAction {
         /// Reset Hardware RGB Gain to neutral (`100,100,100`).
         #[arg(long)]
         clear_rgb_gain: bool,
+        /// Enable/disable this Monitor's Ambient Light opt-in (#87).
+        #[arg(
+            long,
+            value_name = "true|false",
+            num_args = 1,
+            value_parser = clap::value_parser!(bool)
+        )]
+        als_enabled: Option<bool>,
+        /// ALS dark lux endpoint (maps to the min brightness percent).
+        #[arg(long, value_name = "LUX")]
+        als_dark_lux: Option<f32>,
+        /// ALS bright lux endpoint (maps to the max brightness percent).
+        #[arg(long, value_name = "LUX")]
+        als_bright_lux: Option<f32>,
+        /// ALS brightness percent at/below the dark lux endpoint (0..=100).
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+        als_min_brightness_percent: Option<u8>,
+        /// ALS brightness percent at/above the bright lux endpoint (0..=100).
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+        als_max_brightness_percent: Option<u8>,
         #[arg(long)]
         json: bool,
     },
@@ -332,6 +357,48 @@ pub(crate) enum MonitorAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AlsAction {
+    /// Show ALS mode, sensor availability, live lux, and per-Monitor endpoints.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set ALS mode and/or smoothing/stale durations (daemon-validated).
+    Set {
+        #[arg(long, value_enum)]
+        mode: Option<AlsModeArg>,
+        /// Smoothing time constant in seconds (1..=300).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=300))]
+        smoothing_secs: Option<u32>,
+        /// Sensor-fact expiry in seconds (10..=3600).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(10..=3600))]
+        stale_secs: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AlsModeArg {
+    #[value(name = "off")]
+    Off,
+    #[value(name = "display")]
+    Display,
+    #[value(name = "auto")]
+    Auto,
+}
+
+impl From<AlsModeArg> for AlsMode {
+    fn from(value: AlsModeArg) -> Self {
+        match value {
+            AlsModeArg::Off => Self::Off,
+            AlsModeArg::Display => Self::Display,
+            AlsModeArg::Auto => Self::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -615,6 +682,7 @@ pub(crate) fn handle_cli(action: CliAction) -> ExitCode {
         CliAction::Profiles { action } => handle_cli_profiles(action),
         CliAction::Rule { action } => handle_cli_rule(action),
         CliAction::Monitor { action } => handle_cli_monitor(action),
+        CliAction::Als { action } => handle_cli_als(action),
         CliAction::Hotkey { action } => handle_cli_hotkey(action),
         CliAction::Config { action } => handle_cli_config(action),
         CliAction::Events { json } => handle_cli_events(json),
@@ -1821,6 +1889,16 @@ struct MergedMonitorView {
     /// Seconds until this Monitor's own Pause expires (#75); `None` when
     /// not per-monitor paused or paused indefinitely.
     pause_remaining_secs: Option<u64>,
+    /// Per-Monitor ALS opt-in + endpoints from config (#87).
+    als_enabled: bool,
+    als_dark_lux: f32,
+    als_bright_lux: f32,
+    als_min_brightness_percent: u8,
+    als_max_brightness_percent: u8,
+    /// Live ALS mapping from daemon status (#87): active tier flag and
+    /// mapped percent (display-mode preview included).
+    als_active: bool,
+    als_mapped_percent: Option<f64>,
 }
 
 /// Builds the daemon-backed merged monitor view: live status merged with
@@ -1861,6 +1939,13 @@ fn build_merged_monitor_view(mon: &MonitorStatus, cfg: &LumosConfig) -> MergedMo
         input_source: mon.input_source,
         color_preset: mon.color_preset,
         pause_remaining_secs: mon.pause_remaining_secs,
+        als_enabled: mc.als_enabled,
+        als_dark_lux: mc.als_dark_lux,
+        als_bright_lux: mc.als_bright_lux,
+        als_min_brightness_percent: mc.als_min_brightness_percent,
+        als_max_brightness_percent: mc.als_max_brightness_percent,
+        als_active: mon.als_active,
+        als_mapped_percent: mon.als_mapped_percent,
     }
 }
 
@@ -1964,6 +2049,170 @@ fn monitor_mhc2_hint(
     None
 }
 
+fn handle_cli_als(action: AlsAction) -> ExitCode {
+    match action {
+        AlsAction::Show { json } => handle_cli_als_show(json),
+        AlsAction::Set {
+            mode,
+            smoothing_secs,
+            stale_secs,
+            json,
+        } => handle_cli_als_set(mode, smoothing_secs, stale_secs, json),
+    }
+}
+
+/// Builds the merged `als show` view: persisted `[als]` settings plus
+/// live sensor facts from status, with per-Monitor ALS endpoints (#87).
+fn build_als_show_view(cfg: &LumosConfig, status: &DaemonStatus) -> Value {
+    let als = status.als.as_ref();
+    let default_mc = MonitorConfig::default();
+    let monitors: Vec<Value> = status
+        .monitors
+        .iter()
+        .map(|mon| {
+            let mc = cfg.monitors.get(&mon.id).unwrap_or(&default_mc);
+            json!({
+                "id": mon.id,
+                "als_enabled": mc.als_enabled,
+                "als_dark_lux": mc.als_dark_lux,
+                "als_bright_lux": mc.als_bright_lux,
+                "als_min_brightness_percent": mc.als_min_brightness_percent,
+                "als_max_brightness_percent": mc.als_max_brightness_percent,
+                "als_active": mon.als_active,
+                "als_mapped_percent": mon.als_mapped_percent,
+            })
+        })
+        .collect();
+    json!({
+        "mode": cfg.als.mode.as_str(),
+        "smoothing_secs": cfg.als.smoothing_secs,
+        "stale_secs": cfg.als.stale_secs,
+        "sensor_available": als.map(|a| a.sensor_available).unwrap_or(false),
+        "sensor_source": als.and_then(|a| a.sensor_source.clone()),
+        "raw_lux": als.and_then(|a| a.raw_lux),
+        "smoothed_lux": als.and_then(|a| a.smoothed_lux),
+        "sample_age_secs": als.map(|a| a.sample_age_secs),
+        "monitors": monitors,
+    })
+}
+
+fn handle_cli_als_show(json: bool) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let status = match fetch_status(&mut session, &pipe_name, json) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let cfg = match fetch_config(&mut session, &pipe_name, json) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+
+    if json {
+        return print_json_pretty(&build_als_show_view(&cfg, &status));
+    }
+
+    let als = status.als.as_ref();
+    let sensor = match als {
+        Some(a) if a.sensor_available => "available",
+        Some(_) => "unavailable",
+        None => "unknown (older daemon)",
+    };
+    let source = als.and_then(|a| a.sensor_source.as_deref()).unwrap_or("-");
+    let lux = |v: Option<f64>| v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:.1}"));
+    let age = als
+        .map(|a| a.sample_age_secs)
+        .map_or_else(|| "n/a".to_owned(), |x| format!("{x}s"));
+    println!(
+        "ALS mode={} smoothing={}s stale={}s sensor={} source={} raw_lux={} smoothed_lux={} sample_age={}",
+        cfg.als.mode.as_str(),
+        cfg.als.smoothing_secs,
+        cfg.als.stale_secs,
+        sensor,
+        source,
+        lux(als.and_then(|a| a.raw_lux)),
+        lux(als.and_then(|a| a.smoothed_lux)),
+        age,
+    );
+    let default_mc = MonitorConfig::default();
+    for mon in &status.monitors {
+        let mc = cfg.monitors.get(&mon.id).unwrap_or(&default_mc);
+        let mapped = mon
+            .als_mapped_percent
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.0}%"));
+        println!(
+            "  - {}: als_enabled={} dark_lux={:.1} bright_lux={:.1} min_brightness={}% max_brightness={}% active={} mapped={}",
+            mon.id,
+            mc.als_enabled,
+            mc.als_dark_lux,
+            mc.als_bright_lux,
+            mc.als_min_brightness_percent,
+            mc.als_max_brightness_percent,
+            mon.als_active,
+            mapped,
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_als_set(
+    mode: Option<AlsModeArg>,
+    smoothing_secs: Option<u32>,
+    stale_secs: Option<u32>,
+    json: bool,
+) -> ExitCode {
+    if mode.is_none() && smoothing_secs.is_none() && stale_secs.is_none() {
+        return fail_cli_error(
+            "Specify at least one setting (--mode, --smoothing-secs, or --stale-secs).",
+            json,
+            ExitCode::from(2),
+        );
+    }
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let cfg = match fetch_config(&mut session, &pipe_name, json) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let patch = lumos_core::config_intent::build_als_config_patch(
+        &cfg.als,
+        mode.map(Into::into),
+        smoothing_secs,
+        stale_secs,
+    );
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        LumosCommand::UpdateConfig(UpdateConfigParams { patch }),
+        json,
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    let updated = result
+        .get("config")
+        .and_then(|v| serde_json::from_value::<LumosConfig>(v.clone()).ok());
+    match updated {
+        Some(c) => println!(
+            "ALS mode={} smoothing={}s stale={}s.",
+            c.als.mode.as_str(),
+            c.als.smoothing_secs,
+            c.als.stale_secs
+        ),
+        None => println!("ALS updated."),
+    }
+    ExitCode::SUCCESS
+}
+
 fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
     let pipe_name = resolve_ipc_pipe_name();
     match action {
@@ -2027,6 +2276,7 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         m.hidden.then_some("hidden"),
                         m.skip_auto_apply.then_some("skip_auto_apply"),
                         m.block_ddcci.then_some("block_ddcci"),
+                        m.als_enabled.then_some("als"),
                     ]
                     .into_iter()
                     .flatten()
@@ -2092,6 +2342,11 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             custom_tint,
             rgb_gain,
             clear_rgb_gain,
+            als_enabled,
+            als_dark_lux,
+            als_bright_lux,
+            als_min_brightness_percent,
+            als_max_brightness_percent,
             json,
         } => {
             let trimmed_id = monitor_id.trim();
@@ -2119,10 +2374,15 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 || custom_tint_enabled.is_some()
                 || parsed_tint.is_some()
                 || parsed_gain.is_some()
-                || clear_rgb_gain;
+                || clear_rgb_gain
+                || als_enabled.is_some()
+                || als_dark_lux.is_some()
+                || als_bright_lux.is_some()
+                || als_min_brightness_percent.is_some()
+                || als_max_brightness_percent.is_some();
             if !any_change {
                 return fail_cli_error(
-                    "Specify at least one setting (--sync-with-master, --kelvin-offset, --brightness-offset, --backend, --custom-tint-enabled, --custom-tint, --rgb-gain, or --clear-rgb-gain).",
+                    "Specify at least one setting (--sync-with-master, --kelvin-offset, --brightness-offset, --backend, --custom-tint-enabled, --custom-tint, --rgb-gain, --clear-rgb-gain, --als-enabled, --als-dark-lux, --als-bright-lux, --als-min-brightness-percent, or --als-max-brightness-percent).",
                     json,
                     ExitCode::from(2),
                 );
@@ -2184,6 +2444,21 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.hardware_rgb_gain = RgbGainPercent::NEUTRAL;
             } else if let Some(gain) = parsed_gain {
                 entry.hardware_rgb_gain = RgbGainPercent::new(gain);
+            }
+            if let Some(enabled) = als_enabled {
+                entry.als_enabled = enabled;
+            }
+            if let Some(lux) = als_dark_lux {
+                entry.als_dark_lux = lux;
+            }
+            if let Some(lux) = als_bright_lux {
+                entry.als_bright_lux = lux;
+            }
+            if let Some(pct) = als_min_brightness_percent {
+                entry.als_min_brightness_percent = pct;
+            }
+            if let Some(pct) = als_max_brightness_percent {
+                entry.als_max_brightness_percent = pct;
             }
 
             let patch = lumos_core::config_intent::build_monitor_entry_patch(trimmed_id, &entry);

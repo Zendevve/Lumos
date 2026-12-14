@@ -22,13 +22,14 @@ use gpui_kit::gpui::{
     point, px, quad, size,
 };
 use lumos_core::config::{
-    DashboardWindowBounds, HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode,
+    AlsMode, DashboardWindowBounds, HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode,
 };
 use lumos_core::config_intent::{
-    SchedulePreset, build_couple_warmth_to_backlight_patch, build_schedule_preset_patch,
+    SchedulePreset, build_als_config_patch, build_couple_warmth_to_backlight_patch,
+    build_schedule_preset_patch,
 };
 use lumos_core::coordinates::build_map_search_url;
-use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
+use lumos_core::ipc::{AlSStatus, DaemonStatus, PauseMode, UpdateConfigParams};
 use lumos_core::schedule::SolarPhase;
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::CustomMhc2Key;
@@ -183,6 +184,16 @@ pub(crate) struct LumosDashboardView {
     night_kelvin_input: Entity<InputState>,
     day_brightness_input: Entity<InputState>,
     night_brightness_input: Entity<InputState>,
+    /// ALS smoothing/stale seconds editors (#87) on the Schedule tab's
+    /// Ambient Light card; hydrated from `[als]` config, guarded
+    /// during the IPC round-trip like the transition offset slider.
+    als_smoothing_input: Entity<InputState>,
+    als_stale_input: Entity<InputState>,
+    als_smoothing_sync_suppressed_until: Option<Instant>,
+    als_stale_sync_suppressed_until: Option<Instant>,
+    /// ALS card parse error (#87), shown inline under the duration
+    /// fields and cleared on the next successful apply.
+    als_error: Option<String>,
     inputs_hydrated: bool,
     profiles: ProfilesTabState,
 
@@ -254,6 +265,9 @@ impl LumosDashboardView {
         let night_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("3400"));
         let day_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("80"));
         let night_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("35"));
+        let als_smoothing_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("15 (1–300)"));
+        let als_stale_input = cx.new(|cx| InputState::new(window, cx).placeholder("300 (10–3600)"));
 
         let mut subscriptions = Vec::new();
         let (profiles, profile_subs) = ProfilesTabState::new(window, cx);
@@ -359,6 +373,18 @@ impl LumosDashboardView {
             ));
         }
 
+        for als_duration_input in [&als_smoothing_input, &als_stale_input] {
+            subscriptions.push(cx.subscribe_in(
+                als_duration_input,
+                window,
+                |this, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.on_apply_als_durations(cx);
+                    }
+                },
+            ));
+        }
+
         subscriptions.push(cx.observe_in(&shared, window, |this, shared, window, cx| {
             this.on_shared_state_updated(shared, window, cx);
         }));
@@ -456,6 +482,11 @@ impl LumosDashboardView {
             night_kelvin_input,
             day_brightness_input,
             night_brightness_input,
+            als_smoothing_input,
+            als_stale_input,
+            als_smoothing_sync_suppressed_until: None,
+            als_stale_sync_suppressed_until: None,
+            als_error: None,
             inputs_hydrated: false,
             profiles,
             _subscriptions: subscriptions,
@@ -562,6 +593,8 @@ impl LumosDashboardView {
             &self.night_kelvin_input,
             &self.day_brightness_input,
             &self.night_brightness_input,
+            &self.als_smoothing_input,
+            &self.als_stale_input,
         ]
         .into_iter()
         .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
@@ -632,6 +665,29 @@ impl LumosDashboardView {
             .update(cx, |s, cx| s.set_value(day_brightness_text, window, cx));
         self.night_brightness_input
             .update(cx, |s, cx| s.set_value(night_brightness_text, window, cx));
+        // ALS durations (#87): hydrate unless a just-applied edit is
+        // still inside its IPC round-trip suppression window.
+        let now = Instant::now();
+        if self
+            .als_smoothing_sync_suppressed_until
+            .is_none_or(|until| now > until)
+        {
+            let text = config.als.smoothing_secs.to_string();
+            if self.als_smoothing_input.read(cx).value() != text {
+                self.als_smoothing_input
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
+        if self
+            .als_stale_sync_suppressed_until
+            .is_none_or(|until| now > until)
+        {
+            let text = config.als.stale_secs.to_string();
+            if self.als_stale_input.read(cx).value() != text {
+                self.als_stale_input
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
     }
 
     fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
@@ -853,6 +909,70 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_transition_minutes_patch(minutes), cx);
+    }
+
+    /// ALS mode selector (#87): optimistic `[als]` update + config
+    /// patch via `build_als_config_patch` (the daemon re-validates).
+    fn apply_als_mode(&mut self, mode: AlsMode, cx: &mut Context<Self>) {
+        self.als_error = None;
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.als.mode = mode;
+            }
+        });
+        let current = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.als.clone())
+            .unwrap_or_default();
+        self.send_config_patch(build_als_config_patch(&current, Some(mode), None, None), cx);
+    }
+
+    /// ALS smoothing/stale editors (#87): parses both duration fields,
+    /// reports the failing field inline, and patches via
+    /// `build_als_config_patch` (clamped to the daemon bounds).
+    fn on_apply_als_durations(&mut self, cx: &mut Context<Self>) {
+        let smoothing_raw = self.als_smoothing_input.read(cx).value().to_string();
+        let stale_raw = self.als_stale_input.read(cx).value().to_string();
+        let smoothing = match als_parse_secs("Smoothing seconds", &smoothing_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.als_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let stale = match als_parse_secs("Stale timeout seconds", &stale_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.als_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.als_error = None;
+        let suppressed_until = Instant::now() + Duration::from_secs(2);
+        self.als_smoothing_sync_suppressed_until = Some(suppressed_until);
+        self.als_stale_sync_suppressed_until = Some(suppressed_until);
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.als.smoothing_secs = smoothing;
+                cfg.als.stale_secs = stale;
+            }
+        });
+        let current = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.als.clone())
+            .unwrap_or_default();
+        self.send_config_patch(
+            build_als_config_patch(&current, None, Some(smoothing), Some(stale)),
+            cx,
+        );
     }
 
     fn apply_transition_seconds_value(&mut self, seconds: u32, cx: &mut Context<Self>) {
@@ -1534,6 +1654,7 @@ impl LumosDashboardView {
     fn render_schedule_tab(
         &self,
         config: Option<&LumosConfig>,
+        status: Option<&DaemonStatus>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let base_schedule = config.map(|c| c.schedule.clone()).unwrap_or_default();
@@ -1613,6 +1734,141 @@ impl LumosDashboardView {
                 ),
             },
         };
+
+        // Ambient Light (ALS) card values (#87): config mode drives the
+        // pills; daemon status drives availability + live lux.
+        let als_cfg = config.map(|c| c.als.clone()).unwrap_or_default();
+        let als_status = status.and_then(|s| s.als.as_ref());
+        let als_summary = als_status_line(als_status);
+        let als_mode = als_cfg.mode;
+        let (als_off_style, als_off_border) =
+            pill_button_variant(als_mode == AlsMode::Off, None, cx);
+        let (als_display_style, als_display_border) =
+            pill_button_variant(als_mode == AlsMode::Display, Some(theme::accent_cool()), cx);
+        let (als_auto_style, als_auto_border) =
+            pill_button_variant(als_mode == AlsMode::Auto, Some(theme::accent_warm()), cx);
+        let (als_apply_style, als_apply_border) = icon_surface_variant(false, cx);
+        let als_advisory = als_mode == AlsMode::Auto;
+        let als_card = div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme::text_primary())
+                            .child("Ambient Light"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(als_summary)),
+                    ),
+            )
+            .when(als_advisory, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Note: Windows adaptive brightness must be off for Lumos-driven Monitors — Windows and Lumos would otherwise fight over brightness. Lumos cannot detect this setting."),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("dash-als-off")
+                            .compact()
+                            .xsmall()
+                            .custom(als_off_style)
+                            .border_1()
+                            .border_color(als_off_border)
+                            .label("Off")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_als_mode(AlsMode::Off, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-als-display")
+                            .compact()
+                            .xsmall()
+                            .custom(als_display_style)
+                            .border_1()
+                            .border_color(als_display_border)
+                            .label("Display")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_als_mode(AlsMode::Display, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-als-auto")
+                            .compact()
+                            .xsmall()
+                            .custom(als_auto_style)
+                            .border_1()
+                            .border_color(als_auto_border)
+                            .label("Auto")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_als_mode(AlsMode::Auto, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(labeled_input_field(
+                        "Smoothing seconds (1–300)",
+                        &self.als_smoothing_input,
+                        None,
+                    ))
+                    .child(labeled_input_field(
+                        "Stale timeout seconds (10–3600)",
+                        &self.als_stale_input,
+                        None,
+                    ))
+                    .child(
+                        Button::new("dash-apply-als-durations")
+                            .compact()
+                            .small()
+                            .custom(als_apply_style)
+                            .border_1()
+                            .border_color(als_apply_border)
+                            .label("Apply ALS")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.on_apply_als_durations(cx);
+                            })),
+                    ),
+            )
+            .when(self.als_error.is_some(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(
+                            self.als_error.clone().unwrap_or_default(),
+                        )),
+                )
+            });
 
         let weak_view = cx.entity().downgrade();
         let curve_mode = preview_schedule.mode;
@@ -2506,6 +2762,8 @@ impl LumosDashboardView {
                         ),
                 )
             })
+            // 5. Ambient Light Card (#87, FR-18)
+            .child(als_card)
     }
 
     fn apply_hotkey_binding_patch(
@@ -3058,7 +3316,11 @@ impl Render for LumosDashboardView {
                                     .flex_col()
                                     .gap(px(12.0))
                                     .when(self.active_tab == DashboardTab::Schedule, |this| {
-                                        this.child(self.render_schedule_tab(config.as_ref(), cx))
+                                        this.child(self.render_schedule_tab(
+                                            config.as_ref(),
+                                            status.as_ref(),
+                                            cx,
+                                        ))
                                     })
                                     .when(self.active_tab == DashboardTab::Displays, |this| {
                                         this.child(self.displays.render(
@@ -3114,6 +3376,69 @@ impl Render for LumosDashboardView {
                 |this, delta| this.opacity(delta),
             )
     }
+}
+
+/// Formats a lux reading for the Ambient Light card (#87): one
+/// decimal, with the unit suffix.
+#[must_use]
+pub fn als_fmt_lux(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.1} lux")
+    } else {
+        "n/a".to_owned()
+    }
+}
+
+/// One-line ALS status summary for the Schedule tab card (#87):
+/// sensor availability/source, live raw + smoothed lux, and sample
+/// age. `None` status (older daemon) reads as unavailable.
+#[must_use]
+pub fn als_status_line(status: Option<&AlSStatus>) -> String {
+    let Some(status) = status else {
+        return "Ambient Light status unavailable (older daemon).".to_owned();
+    };
+    if !status.sensor_available {
+        return "No ambient light sensor detected on this machine.".to_owned();
+    }
+    let source = status
+        .sensor_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("sensor present");
+    let raw = status.raw_lux.map_or_else(|| "n/a".to_owned(), als_fmt_lux);
+    let smoothed = status
+        .smoothed_lux
+        .map_or_else(|| "n/a".to_owned(), als_fmt_lux);
+    format!(
+        "Sensor available ({source}) · Raw {raw} · Smoothed {smoothed} · sample {}s old",
+        status.sample_age_secs
+    )
+}
+
+/// Parses one ALS duration field (#87) (`smoothing_secs` `1..=300`,
+/// `stale_secs` `10..=3600`): trims, requires a whole number, and
+/// rejects out-of-range values with a field-labelled error instead
+/// of clamping silently (the config-intent builder clamps too).
+pub fn als_parse_secs(label: &str, raw: &str) -> Result<u32, String> {
+    let (min, max) = if label.starts_with("Smoothing") {
+        (
+            lumos_core::als::MIN_SMOOTHING_SECS,
+            lumos_core::als::MAX_SMOOTHING_SECS,
+        )
+    } else {
+        (
+            lumos_core::als::MIN_STALE_SECS,
+            lumos_core::als::MAX_STALE_SECS,
+        )
+    };
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number"))?;
+    if !(min..=max).contains(&value) {
+        return Err(format!("{label} must be between {min} and {max} seconds"));
+    }
+    Ok(value)
 }
 
 fn labeled_input_field(
@@ -3464,4 +3789,66 @@ fn render_schedule_curve_canvas(
         },
     )
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn als_status_line_reports_sensor_and_live_lux() {
+        assert!(als_status_line(None).contains("older daemon"));
+        assert!(als_status_line(Some(&AlSStatus::default())).contains("No ambient light sensor"));
+
+        let status = AlSStatus {
+            mode: AlsMode::Auto,
+            sensor_available: true,
+            sensor_source: Some("windows_light_sensor".to_owned()),
+            raw_lux: Some(212.34),
+            smoothed_lux: Some(198.0),
+            sample_age_secs: 3,
+        };
+        let line = als_status_line(Some(&status));
+        assert!(line.contains("windows_light_sensor"), "{line}");
+        assert!(line.contains("212.3 lux"), "{line}");
+        assert!(line.contains("198.0 lux"), "{line}");
+        assert!(line.contains("3s old"), "{line}");
+
+        // Sensor seen but no sample yet: n/a readings, never a fake 0.
+        let pending = AlSStatus {
+            sensor_available: true,
+            ..AlSStatus::default()
+        };
+        let line = als_status_line(Some(&pending));
+        assert!(line.contains("sensor present"), "{line}");
+        assert!(line.contains("Raw n/a"), "{line}");
+    }
+
+    #[test]
+    fn als_parse_secs_validates_ranges_per_field() {
+        assert_eq!(als_parse_secs("Smoothing seconds", "15").unwrap(), 15);
+        assert_eq!(als_parse_secs("Smoothing seconds", " 300 ").unwrap(), 300);
+        assert_eq!(als_parse_secs("Stale timeout seconds", "10").unwrap(), 10);
+        assert_eq!(
+            als_parse_secs("Stale timeout seconds", "3600").unwrap(),
+            3600
+        );
+
+        let err = als_parse_secs("Smoothing seconds", "0").unwrap_err();
+        assert!(err.contains("Smoothing seconds"), "{err}");
+        assert!(als_parse_secs("Smoothing seconds", "301").is_err());
+        assert!(als_parse_secs("Stale timeout seconds", "9").is_err());
+        assert!(als_parse_secs("Stale timeout seconds", "3601").is_err());
+        assert!(als_parse_secs("Smoothing seconds", "abc").is_err());
+        assert!(als_parse_secs("Smoothing seconds", "").is_err());
+        assert!(als_parse_secs("Smoothing seconds", "1.5").is_err());
+    }
+
+    #[test]
+    fn als_fmt_lux_formats_one_decimal_and_rejects_non_finite() {
+        assert_eq!(als_fmt_lux(212.34), "212.3 lux");
+        assert_eq!(als_fmt_lux(0.0), "0.0 lux");
+        assert_eq!(als_fmt_lux(f64::NAN), "n/a");
+        assert_eq!(als_fmt_lux(f64::INFINITY), "n/a");
+    }
 }
