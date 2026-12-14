@@ -4707,6 +4707,7 @@ mod tests {
             has_manual_offset: false,
             schedule_preview_active: false,
             grayscale_enabled: false,
+            smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
             als: Default::default(),
             monitors,
         }

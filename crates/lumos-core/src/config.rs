@@ -84,6 +84,8 @@ pub enum ConfigError {
     TomlParse(#[from] toml::de::Error),
     #[error("failed to serialize TOML config: {0}")]
     TomlSerialize(#[from] toml::ser::Error),
+    #[error("failed to edit serialized TOML config: {0}")]
+    TomlEdit(#[from] toml_edit::TomlError),
     #[error("unsupported config schema_version {found} (max supported: {supported})")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
     #[error("invalid configuration: {0}")]
@@ -1004,9 +1006,16 @@ impl LumosConfig {
     }
 
     /// Serializes this configuration to a pretty TOML string after validating.
+    ///
+    /// Smart-lighting secrets (Hue `api_user_token`, webhook
+    /// `bearer_secret`) are `serde(skip_serializing)` so JSON/IPC surfaces
+    /// never carry them, but the local TOML file is their persistence
+    /// home: they are re-injected into the serialized document below so a
+    /// save/load round-trip keeps them. `Debug` output stays redacted.
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
         self.validate()?;
-        Ok(toml::to_string_pretty(self)?)
+        let serialized = toml::to_string_pretty(self)?;
+        inject_smart_lighting_secrets(&serialized, &self.smart_lighting)
     }
 
     /// Loads and validates configuration from disk.
@@ -1507,6 +1516,55 @@ fn validate_rgb_array(field: &str, rgb: [f32; 3]) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// Re-injects smart-lighting secrets into the serialized TOML document.
+///
+/// `api_user_token`/`bearer_secret` are `serde(skip_serializing)` so JSON
+/// and IPC surfaces never carry them; the local TOML file is their only
+/// persistence home. This walks `[smart_lighting.targets.<key>]` tables
+/// and writes the secret fields back so `save_atomic` + `load_from_path`
+/// round-trip them. No-ops when there are no targets.
+fn inject_smart_lighting_secrets(
+    serialized: &str,
+    smart_lighting: &crate::smart_lighting::SmartLightingConfig,
+) -> Result<String, ConfigError> {
+    use crate::smart_lighting::SmartTargetConfig;
+
+    if smart_lighting.targets.is_empty() {
+        return Ok(serialized.to_string());
+    }
+    let mut doc = serialized.parse::<toml_edit::DocumentMut>()?;
+    let Some(targets_item) = doc
+        .get_mut("smart_lighting")
+        .and_then(|sl| sl.as_table_like_mut())
+        .and_then(|sl| sl.get_mut("targets"))
+    else {
+        // Should not happen: `to_toml_string` always emits the section.
+        return Ok(doc.to_string());
+    };
+    let Some(targets) = targets_item.as_table_like_mut() else {
+        return Ok(doc.to_string());
+    };
+    for (key, target) in &smart_lighting.targets {
+        let Some(table) = targets.get_mut(key).and_then(|t| t.as_table_like_mut()) else {
+            continue;
+        };
+        match target {
+            SmartTargetConfig::Hue(t) if !t.api_user_token.is_empty() => {
+                table
+                    .entry("api_user_token")
+                    .or_insert_with(|| toml_edit::value(t.api_user_token.as_str()));
+            }
+            SmartTargetConfig::Webhook(t) if !t.bearer_secret.is_empty() => {
+                table
+                    .entry("bearer_secret")
+                    .or_insert_with(|| toml_edit::value(t.bearer_secret.as_str()));
+            }
+            _ => {}
+        }
+    }
+    Ok(doc.to_string())
 }
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);

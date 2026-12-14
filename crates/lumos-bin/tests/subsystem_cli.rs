@@ -938,6 +938,7 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
         has_manual_offset: false,
         schedule_preview_active: false,
         grayscale_enabled: false,
+        smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
         als: Default::default(),
         monitors: vec![],
     };
@@ -1093,6 +1094,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         has_manual_offset: false,
         schedule_preview_active: false,
         grayscale_enabled: false,
+        smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
         als: Default::default(),
         monitors: vec![sample_mon.clone()],
     };

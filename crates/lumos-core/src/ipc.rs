@@ -322,6 +322,10 @@ pub enum LumosCommand {
     /// Write one caps-valid panel colour preset (`0x14`, #66). Panel
     /// internal only; Lumos Kelvin targets are untouched.
     SetColorPreset(SetColorPresetParams),
+    /// Explicit smart-lighting sync-now (#89): bypasses the send interval
+    /// and material gates on the next policy tick for every enabled
+    /// target. Runtime-only; sends nothing itself.
+    SyncSmartLights,
 }
 
 impl LumosCommand {
@@ -351,6 +355,7 @@ impl LumosCommand {
             Self::SetInputSource(p) => ("set_input_source", serde_json::to_value(p)?),
             Self::GetColorPreset(p) => ("get_color_preset", serde_json::to_value(p)?),
             Self::SetColorPreset(p) => ("set_color_preset", serde_json::to_value(p)?),
+            Self::SyncSmartLights => ("sync_smart_lights", serde_json::json!({})),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -432,6 +437,7 @@ impl LumosCommand {
             "set_color_preset" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::SetColorPreset)
                 .map_err(|e| invalid_params(e.to_string())),
+            "sync_smart_lights" => Ok(Self::SyncSmartLights),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
                 message: format!("unknown method '{other}'"),
@@ -675,6 +681,11 @@ pub struct DaemonStatus {
     /// `StateChanged` without a config round-trip.
     #[serde(default)]
     pub grayscale_enabled: bool,
+    /// Smart-lighting worker status (#89): additive, serde-defaulted, and
+    /// secret-free by construction (per-target kind/enabled/last-send/
+    /// last-error/backed-off only — never tokens or bearer secrets).
+    #[serde(default)]
+    pub smart_lighting: SmartLightingStatus,
     /// Additive ALS status block (#86): effective mode, sensor
     /// availability + source label, latest raw/smoothed lux, and the
     /// last-sample age. `None` only in payloads that predate the field —
@@ -682,6 +693,37 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub als: Option<AlSStatus>,
     pub monitors: Vec<MonitorStatus>,
+}
+
+/// Per-target smart-lighting status reported by the daemon worker (#89).
+/// Carries no secret material: kind/enabled/last-send/last-error/
+/// backed-off expiry only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SmartTargetStatus {
+    /// Target key (matches the `[smart_lighting.targets.<key>]` name).
+    pub name: String,
+    /// `"hue"`, `"wled"`, or `"webhook"`.
+    pub kind: String,
+    pub enabled: bool,
+    /// RFC3339 instant of the last successful send, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_send_at: Option<String>,
+    /// Last send error string (never contains secret material), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// RFC3339 instant the manual-change back-off expires, if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backed_off_until: Option<String>,
+}
+
+/// Additive smart-lighting block on [`DaemonStatus`] (#89).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SmartLightingStatus {
+    /// `true` while `[smart_lighting] enabled` is set (the worker exists).
+    pub enabled: bool,
+    /// Per-target status, sorted by target name.
+    #[serde(default)]
+    pub targets: Vec<SmartTargetStatus>,
 }
 
 /// Ambient Light Sensor status block carried on [`DaemonStatus`] (#86).
@@ -1266,6 +1308,65 @@ mod tests {
         let roundtrip: DaemonStatus =
             serde_json::from_value(serde_json::to_value(&with_errors).unwrap()).unwrap();
         assert_eq!(roundtrip.hotkey_errors, errors);
+    }
+
+    #[test]
+    fn sync_smart_lights_command_round_trips_over_json_rpc() {
+        let cmd = LumosCommand::SyncSmartLights;
+        let req = cmd.clone().into_request(Some(RpcId::Number(9))).unwrap();
+        assert_eq!(req.method, "sync_smart_lights");
+        let decoded: JsonRpcRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        // Bare notification form (no id) also decodes.
+        let bare: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"sync_smart_lights","params":{}}"#)
+                .unwrap();
+        assert_eq!(
+            LumosCommand::from_request(&bare).unwrap(),
+            LumosCommand::SyncSmartLights
+        );
+    }
+
+    #[test]
+    fn daemon_status_smart_lighting_block_is_additive_and_secret_free() {
+        // v1 payload without the block decodes with an empty default.
+        let prior_json = serde_json::json!({
+            "version": "0.8.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "hdr_profiles_installed": false,
+            "monitors": []
+        });
+        let decoded: DaemonStatus =
+            serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
+        assert!(!decoded.smart_lighting.enabled);
+        assert!(decoded.smart_lighting.targets.is_empty());
+
+        // Populated block round-trips and never carries secret fields.
+        let status = DaemonStatus {
+            smart_lighting: SmartLightingStatus {
+                enabled: true,
+                targets: vec![SmartTargetStatus {
+                    name: "bridge".to_string(),
+                    kind: "hue".to_string(),
+                    enabled: true,
+                    last_send_at: Some("2026-12-14T10:00:00Z".to_string()),
+                    last_error: Some("connect timeout".to_string()),
+                    backed_off_until: Some("2026-12-14T10:30:00Z".to_string()),
+                }],
+            },
+            ..decoded
+        };
+        let encoded = serde_json::to_string(&status).expect("encode status");
+        assert!(!encoded.contains("token"));
+        assert!(!encoded.contains("secret"));
+        let roundtrip: DaemonStatus =
+            serde_json::from_str(&encoded).expect("decode roundtrip status");
+        assert_eq!(roundtrip.smart_lighting, status.smart_lighting);
     }
 
     #[test]

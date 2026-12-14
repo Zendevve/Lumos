@@ -708,6 +708,7 @@ mod tests {
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
                                 grayscale_enabled: false,
+                                smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
                                 als: Default::default(),
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
@@ -877,6 +878,7 @@ mod tests {
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
                                 grayscale_enabled: false,
+                                smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
                                 als: Default::default(),
                                 monitors: vec![],
                             };
@@ -906,6 +908,7 @@ mod tests {
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
                                 grayscale_enabled: false,
+                                smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
                                 als: Default::default(),
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),

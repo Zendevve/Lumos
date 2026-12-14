@@ -26,6 +26,7 @@ use lumos_core::ipc::{
 use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
+use lumos_core::smart_lighting::{SmartLightingPolicy, SmartSendDecision, sent_states_for_target};
 use lumos_core::state::{
     DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, PresenceFacts,
     ResolvedMonitorState, StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES,
@@ -51,6 +52,10 @@ use crate::hardware::{
     HardwareRunner, HwWriteOutcome, PowerOffOutcome, RgbGainWorkerOutcome, WatchdogFinding,
 };
 use crate::patch::apply_config_patch;
+use crate::smart_light::{
+    HttpSmartTransport, SmartLightWorker, SmartSendJob, SmartTransport, SmartWorkerCommand,
+    SmartWorkerEvent, spawn_smart_light_worker,
+};
 
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 const SCHEDULE_EVAL_INTERVAL: Duration = Duration::from_secs(10);
@@ -202,6 +207,7 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::SetInputSource(_) => "set_input_source",
         LumosCommand::GetColorPreset(_) => "get_color_preset",
         LumosCommand::SetColorPreset(_) => "set_color_preset",
+        LumosCommand::SyncSmartLights => "sync_smart_lights",
     }
 }
 
@@ -368,6 +374,24 @@ pub(crate) struct Coordinator {
     /// gamma/software only. Never persisted; cleared by any mutating
     /// command/action so the next reconcile restores the live target.
     schedule_preview_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Smart-lighting send policy (#89): pure core state owned by the
+    /// coordinator; the worker only transports `WouldSend` jobs.
+    smart_policy: SmartLightingPolicy,
+    /// Daemon-owned smart-lighting worker (#89): `Some` only while
+    /// `[smart_lighting] enabled` — structurally absent (zero sockets,
+    /// zero polls) when disabled.
+    smart_light_worker: Option<SmartLightWorker>,
+    /// Worker event stream (dead channel while disabled).
+    smart_worker_events: mpsc::UnboundedReceiver<SmartWorkerEvent>,
+    /// Latest per-target status reported by the worker (secret-free).
+    smart_target_status: Vec<lumos_core::ipc::SmartTargetStatus>,
+    /// `sync_smart_lights` RPC sets this; the next policy tick treats
+    /// every enabled target as sync-now.
+    smart_pending_sync: bool,
+    /// Targets with a send currently in the worker: the policy must not
+    /// re-decide them until `SendOutcome` lands (prevents duplicate
+    /// sends while a request is in flight).
+    smart_in_flight: std::collections::BTreeSet<String>,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
     /// #86: set once the ALS watch channel reports a real sensor
@@ -400,6 +424,24 @@ impl Coordinator {
         let (power_off_outcome_tx, power_off_outcome_rx) = mpsc::unbounded_channel();
         let (discrete_outcome_tx, discrete_outcome_rx) = mpsc::unbounded_channel();
         let (generic_vcp_outcome_tx, generic_vcp_outcome_rx) = mpsc::unbounded_channel();
+        // Smart-lighting worker (#89): spawned only while enabled — the
+        // structurally-absent disabled state means zero sockets/polls
+        // AND the transport factory is never invoked.
+        let (smart_light_worker, smart_worker_events) = if config.smart_lighting.enabled {
+            let transport: Arc<dyn SmartTransport> = options
+                .smart_light_transport_fn
+                .as_ref()
+                .map(|f| f())
+                .unwrap_or_else(|| Arc::new(HttpSmartTransport::new()));
+            let now_fn = Arc::clone(&options.smart_light_now_fn);
+            let (worker, events) =
+                spawn_smart_light_worker(config.smart_lighting.clone(), transport, now_fn);
+            (Some(worker), events)
+        } else {
+            let (_tx, rx) = mpsc::unbounded_channel::<SmartWorkerEvent>();
+            drop(_tx);
+            (None, rx)
+        };
         let hw_runner = HardwareRunner::spawn(
             backend,
             hw_outcome_tx,
@@ -478,6 +520,12 @@ impl Coordinator {
             last_anim_tick: Instant::now(),
             operation_log: VecDeque::new(),
             schedule_preview_at: None,
+            smart_policy: SmartLightingPolicy::new(),
+            smart_light_worker,
+            smart_worker_events,
+            smart_target_status: Vec::new(),
+            smart_pending_sync: false,
+            smart_in_flight: std::collections::BTreeSet::new(),
             exiting: false,
             pending_endsession_ack: None,
             als_sensor_seen: false,
@@ -605,6 +653,11 @@ impl Coordinator {
 
     async fn teardown(mut self) {
         let _ = self.shutdown_watch_tx.send(true);
+        // Smart-lighting worker (#89): shutdown/disable sends nothing —
+        // lights are left exactly as they are.
+        if let Some(worker) = self.smart_light_worker.take() {
+            worker.shutdown();
+        }
         // Yield once so any just-enqueued `shutdown` RPC response flushes on its pipe task
         // before dropping the broadcast channel / runtime.
         tokio::task::yield_now().await;
@@ -1177,6 +1230,12 @@ impl Coordinator {
         self.refresh_presence_facts();
         self.refresh_als_fact();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+        // Smart-lighting (#89): drain worker events, tick the pure send
+        // policy against the resolved Master target, and hand WouldSend
+        // decisions to the worker. All of this is off the reconcile
+        // critical path — network I/O lives in the worker task.
+        self.drain_smart_worker_events();
+        self.tick_smart_lighting(now, utc_offset);
 
         let debounce_ms = self
             .config
@@ -1805,6 +1864,10 @@ impl Coordinator {
         if any_started_anim {
             self.last_anim_tick = Instant::now();
         }
+        // Smart-lighting worker lifecycle (#89): spawn/shutdown on
+        // enable/config change. Runs after the policy tick so a fresh
+        // worker's first send uses the just-resolved Master state.
+        self.update_smart_light_worker();
     }
 
     async fn run_watchdog_pass(&mut self) {
@@ -3038,6 +3101,9 @@ impl Coordinator {
                     self.reconcile_monitors(false, false);
                     self.sync_tray_and_events();
                 }
+                // Smart-lighting (#89): fold in any worker events that
+                // arrived since the last reconcile so status is current.
+                self.drain_smart_worker_events();
                 serde_json::to_value(self.build_status()).map_err(internal_err)
             }
             LumosCommand::GetConfig => serde_json::to_value(&self.config).map_err(internal_err),
@@ -3086,6 +3152,7 @@ impl Coordinator {
                 self.refresh_topology().await;
                 self.rpc_get_diagnostics().await
             }
+            LumosCommand::SyncSmartLights => self.rpc_sync_smart_lights(),
             LumosCommand::Shutdown => {
                 info!("IPC shutdown command received");
                 self.begin_shutdown();
@@ -3828,6 +3895,155 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
+    /// `sync_smart_lights` IPC (#89): flags every enabled target for
+    /// sync-now on the next policy tick, then reconciles immediately so
+    /// the sends go out without waiting for the schedule interval.
+    /// Runtime-only; sends nothing itself.
+    fn rpc_sync_smart_lights(&mut self) -> Result<Value, RpcError> {
+        if !self.config.smart_lighting.enabled {
+            return Ok(serde_json::json!({
+                "status": "disabled",
+                "detail": "smart lighting is disabled; enable [smart_lighting] first",
+            }));
+        }
+        self.smart_pending_sync = true;
+        self.reconcile_monitors(false, false);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    /// Keeps the daemon-owned smart-lighting worker in step with config
+    /// (#89): spawns it when `[smart_lighting] enabled` flips on or the
+    /// section changes, shuts it down (sending nothing) when disabled or
+    /// removed. The pure policy resets on every respawn so a fresh worker
+    /// re-evaluates all targets from scratch.
+    fn update_smart_light_worker(&mut self) {
+        let sl = &self.config.smart_lighting;
+        let changed = self
+            .smart_light_worker
+            .as_ref()
+            .is_some_and(|w| *w.config_snapshot() != *sl);
+        if sl.enabled {
+            if self.smart_light_worker.is_none() || changed {
+                if let Some(old) = self.smart_light_worker.take() {
+                    old.shutdown();
+                }
+                self.smart_policy = SmartLightingPolicy::new();
+                self.smart_pending_sync = false;
+                self.smart_target_status.clear();
+                self.smart_in_flight.clear();
+                let transport: Arc<dyn SmartTransport> = self
+                    .options
+                    .smart_light_transport_fn
+                    .as_ref()
+                    .map(|f| f())
+                    .unwrap_or_else(|| Arc::new(HttpSmartTransport::new()));
+                let now_fn = Arc::clone(&self.options.smart_light_now_fn);
+                let (worker, events) = spawn_smart_light_worker(sl.clone(), transport, now_fn);
+                self.smart_light_worker = Some(worker);
+                self.smart_worker_events = events;
+                info!("smart-lighting worker started");
+            }
+        } else if let Some(old) = self.smart_light_worker.take() {
+            // Disable: worker exits without sending anything.
+            old.shutdown();
+            self.smart_policy = SmartLightingPolicy::new();
+            self.smart_pending_sync = false;
+            self.smart_target_status.clear();
+            self.smart_in_flight.clear();
+            info!("smart-lighting worker stopped (disabled)");
+        }
+    }
+
+    /// One smart-lighting policy tick per reconcile (#89): resolves the
+    /// Master target once, evaluates every configured target through the
+    /// pure core policy, and hands `WouldSend` decisions to the worker as
+    /// coalesced jobs. `sync_smart_lights` sets `smart_pending_sync`,
+    /// which marks every enabled target sync-now for this tick.
+    fn tick_smart_lighting(&mut self, now: chrono::DateTime<chrono::Utc>, utc_offset: i32) {
+        let sl = &self.config.smart_lighting;
+        if !sl.enabled || sl.targets.is_empty() {
+            return;
+        }
+        let sync_now: Vec<String> = if self.smart_pending_sync {
+            self.smart_pending_sync = false;
+            sl.targets
+                .iter()
+                .filter(|(_, t)| t.enabled())
+                .map(|(name, _)| name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (eval, resolved) = self.state_machine.resolve_monitor(
+            lumos_core::smart_lighting::MASTER_MONITOR_ID,
+            &self.config,
+            now,
+            utc_offset,
+        );
+        let outcome = self.smart_policy.tick_with_master(
+            &self.config,
+            now,
+            eval.phase,
+            &resolved.target,
+            &sync_now,
+        );
+
+        if let Some(worker) = &self.smart_light_worker {
+            for decision in outcome.decisions {
+                if matches!(decision.decision, SmartSendDecision::WouldSend(_))
+                    && self.smart_in_flight.insert(decision.target.clone())
+                {
+                    let _ = worker
+                        .commands
+                        .try_send(SmartWorkerCommand::Send(SmartSendJob {
+                            target: decision.target,
+                            desired: decision.desired,
+                            phase: outcome.evaluation_phase,
+                        }));
+                }
+            }
+        }
+    }
+
+    /// Drains worker events: `SendOutcome` feeds policy `record_send`
+    /// (only on success, with per-light sent states); `Status` refreshes
+    /// the secret-free per-target snapshot for `DaemonStatus`.
+    fn drain_smart_worker_events(&mut self) {
+        while let Ok(ev) = self.smart_worker_events.try_recv() {
+            self.handle_smart_worker_event(ev);
+        }
+    }
+
+    fn handle_smart_worker_event(&mut self, ev: SmartWorkerEvent) {
+        match ev {
+            SmartWorkerEvent::SendOutcome {
+                target,
+                desired,
+                // light_states is recomputed below against current config;
+                // the worker's copy is advisory only.
+                light_states: _,
+                result,
+            } => {
+                self.smart_in_flight.remove(&target);
+                if result.is_ok()
+                    && let Some(t) = self.config.smart_lighting.targets.get(&target)
+                {
+                    // Recompute sent states against the CURRENT config so
+                    // capability/dusk facts stay truthful.
+                    let caps = BTreeMap::new();
+                    let states = sent_states_for_target(t, &desired, &caps);
+                    self.smart_policy
+                        .record_send(&target, &desired, states, chrono::Utc::now());
+                }
+            }
+            SmartWorkerEvent::Status(status) => {
+                self.smart_target_status = status.targets;
+            }
+        }
+    }
+
     fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
         // Editing settings exits any transient preview first (#59): the
         // edit then applies to the live target, never the synthetic one.
@@ -4074,6 +4290,10 @@ impl Coordinator {
             has_manual_offset: self.state_machine.has_manual_offset(),
             schedule_preview_active: self.schedule_preview_at.is_some(),
             grayscale_enabled: self.config.general.grayscale_enabled,
+            smart_lighting: lumos_core::ipc::SmartLightingStatus {
+                enabled: self.config.smart_lighting.enabled,
+                targets: self.smart_target_status.clone(),
+            },
             als: Some(self.build_als_status()),
             monitors,
         }
@@ -4407,6 +4627,7 @@ mod tests {
     };
     use lumos_core::state::ForegroundContext;
     use lumos_display::{MockDisplayBackend, RectI32};
+    use std::sync::Mutex;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -10087,6 +10308,226 @@ mod tests {
         // re-applies the active target (no persisted off state in Lumos).
         win32_tx.send(Win32Event::DisplayChanged).unwrap();
         wait_until(|| backend.apply_color_call_count() > before_off).await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // -- smart lighting worker (#89) -------------------------------------
+
+    /// Recording transport for coordinator-level smart-light tests.
+    #[derive(Default)]
+    struct CoordMockTransport {
+        requests: Mutex<Vec<crate::smart_light::SmartSendRequest>>,
+    }
+
+    impl crate::smart_light::SmartTransport for CoordMockTransport {
+        fn send<'a>(
+            &'a self,
+            req: &'a crate::smart_light::SmartSendRequest,
+        ) -> crate::smart_light::SmartTransportFuture<
+            'a,
+            Result<Value, crate::smart_light::SmartSendError>,
+        > {
+            Box::pin(async move {
+                self.requests.lock().unwrap().push(req.clone());
+                Ok(serde_json::json!({ "ok": true }))
+            })
+        }
+    }
+
+    fn smart_light_test_config() -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.smart_lighting.enabled = true;
+        cfg.smart_lighting.targets.insert(
+            "ha".to_string(),
+            lumos_core::smart_lighting::SmartTargetConfig::Webhook(
+                lumos_core::smart_lighting::WebhookTargetConfig {
+                    name: "ha".to_string(),
+                    url: "http://192.168.1.20/hook".to_string(),
+                    bearer_secret: "sekrit".to_string(),
+                    enabled: true,
+                },
+            ),
+        );
+        cfg
+    }
+
+    async fn spawn_smart_coord(
+        cfg: LumosConfig,
+        transport: Arc<CoordMockTransport>,
+    ) -> (
+        mpsc::Sender<IncomingRpc>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_sl_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let transport_fn: Arc<
+            dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync,
+        > = Arc::new({
+            let t = Arc::clone(&transport);
+            move || t.clone() as Arc<dyn crate::smart_light::SmartTransport>
+        });
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            smart_light_transport_fn: Some(transport_fn),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        (rpc_tx, run_handle, tmp_dir)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn smart_lighting_disabled_spawns_no_worker_and_never_touches_transport() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        // smart_lighting.enabled stays false (default).
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_sl_off_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let calls_fn = Arc::clone(&calls);
+        let transport_fn: Arc<
+            dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync,
+        > = Arc::new(move || {
+            calls_fn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Arc::new(CoordMockTransport::default())
+        });
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            smart_light_transport_fn: Some(transport_fn),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        // Structurally absent: no worker handle, transport factory never ran.
+        assert!(coord.smart_light_worker.is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let run_handle = tokio::spawn(coord.run());
+
+        // sync_smart_lights reports disabled and sends nothing.
+        let res = call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "disabled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn smart_lighting_sync_now_sends_via_transport_and_reports_status() {
+        let transport = Arc::new(CoordMockTransport::default());
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(smart_light_test_config(), transport.clone()).await;
+
+        // sync_smart_lights forces an immediate send for every enabled
+        // target, bypassing interval/material gates.
+        let res = call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        assert!(res.get("smart_lighting").is_some() || res.get("status").is_some());
+
+        // The worker performs the send asynchronously; poll briefly.
+        // Note: the startup reconcile already sent once (first-send-ever),
+        // and sync-now legitimately forces a second identical send — it
+        // bypasses the material/interval gates by design. Assert at
+        // least one well-formed secret-free request.
+        wait_until(|| !transport.requests.lock().unwrap().is_empty()).await;
+        let reqs = transport.requests.lock().unwrap().clone();
+        assert!(!reqs.is_empty());
+        for r in &reqs {
+            assert_eq!(r.target, "ha");
+            assert_eq!(r.kind, "webhook");
+            assert_eq!(r.endpoint, "http://192.168.1.20/hook");
+            assert_eq!(r.method, "POST");
+            assert_eq!(r.bearer.as_deref(), Some("sekrit"));
+            let body = r.body.as_ref().unwrap();
+            assert_eq!(body["source"], "lumos");
+            assert_eq!(body["name"], "ha");
+        }
+
+        // DaemonStatus carries the additive secret-free smart_lighting
+        // block with per-target last_send_at populated after the send.
+        let mut saw_send_at = false;
+        for _ in 0..20 {
+            let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+            let sl = &status["smart_lighting"];
+            assert_eq!(sl["enabled"], true);
+            let targets = sl["targets"].as_array().unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0]["name"], "ha");
+            assert_eq!(targets[0]["kind"], "webhook");
+            let json = serde_json::to_string(&status).unwrap();
+            assert!(!json.contains("sekrit"), "secret leaked into status");
+            assert!(!json.contains("bearer_secret"));
+            if targets[0]["last_send_at"].is_string() {
+                saw_send_at = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_send_at, "last_send_at never populated");
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

@@ -4,9 +4,10 @@
 //!
 //! Pure core rules apply: zero network/OS types, all time logic takes an
 //! injected [`DateTime<Utc>`], and secrets (Hue API user token, webhook
-//! bearer secret) live only in the local config file — they are skipped on
-//! serialization and redacted in `Debug`, and never appear on any status or
-//! IPC type (there are none here by construction).
+//! bearer secret) live only in the local config file — `serde(skip_serializing)`
+//! keeps them out of JSON/IPC surfaces while `to_toml_string` re-injects
+//! them into the local TOML file, `Debug` redacts them, and they never
+//! appear on any status type (there are none here by construction).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -151,8 +152,9 @@ impl Default for SmartLightConfig {
 pub struct HueTargetConfig {
     pub name: String,
     pub host: String,
-    /// Paired local API user token. `skip_serializing`: config writes never
-    /// echo the secret; load still reads it.
+    /// Paired local API user token. `skip_serializing` keeps it out of
+    /// JSON/IPC output; `to_toml_string` writes it back into the local
+    /// TOML file so save/load round-trips preserve it.
     #[serde(skip_serializing, default)]
     pub api_user_token: String,
     pub lights: Vec<SmartLightConfig>,
@@ -214,7 +216,9 @@ impl Default for WledTargetConfig {
 pub struct WebhookTargetConfig {
     pub name: String,
     pub url: String,
-    /// Optional `Authorization: Bearer` secret. `skip_serializing`.
+    /// Optional `Authorization: Bearer` secret. `skip_serializing` keeps
+    /// it out of JSON/IPC output; `to_toml_string` writes it back into
+    /// the local TOML file so save/load round-trips preserve it.
     #[serde(skip_serializing, default)]
     pub bearer_secret: String,
     pub enabled: bool,
@@ -623,15 +627,18 @@ pub fn is_night_phase(phase: SolarPhase) -> bool {
 /// What a send carries. `Full` = on + brightness + colour temperature;
 /// `BrightnessOnly` = on + brightness (white-only lights). An "off" send is
 /// `SmartDesiredState { on: false, .. }` — dusk-to-dawn day-side suppression
-/// and Pause-neutral states ride the same path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// and Pause-neutral states ride the same path. `Serialize`/`Deserialize`
+/// exist only for the daemon worker's in-process job channel (#89); no IPC
+/// or status surface carries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SmartSendKind {
     Full,
     BrightnessOnly,
 }
 
 /// The desired smart-light picture derived from the resolved Master target.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SmartDesiredState {
     pub on: bool,
     /// Master kelvin (only meaningful for `Full` sends).
@@ -986,11 +993,25 @@ impl SmartLightingPolicy {
         utc_offset_seconds: i32,
         sync_now_targets: &[String],
     ) -> SmartTickOutcome {
-        let sl = &config.smart_lighting;
         let (eval, resolved) =
             sm.resolve_monitor(MASTER_MONITOR_ID, config, now, utc_offset_seconds);
-        let master = resolved.target;
-        let brightness_percent = effective_brightness_percent(&master);
+        self.tick_with_master(config, now, eval.phase, &resolved.target, sync_now_targets)
+    }
+
+    /// Policy tick over an already-resolved Master target (#89): the
+    /// daemon coordinator resolves the synthetic master monitor once per
+    /// reconcile and hands the target + Solar Phase here, so the policy
+    /// stays pure and never touches the state machine itself.
+    pub fn tick_with_master(
+        &mut self,
+        config: &crate::config::LumosConfig,
+        now: DateTime<Utc>,
+        phase: SolarPhase,
+        master: &TargetDisplayState,
+        sync_now_targets: &[String],
+    ) -> SmartTickOutcome {
+        let sl = &config.smart_lighting;
+        let brightness_percent = effective_brightness_percent(master);
 
         // Prune runtimes for targets no longer configured.
         self.runtimes
@@ -1005,7 +1026,7 @@ impl SmartLightingPolicy {
             // at this phase (static counts as on); per-light on/off maps are
             // exposed via `per_light_on_states` for the transport. An
             // all-off resolution still sends once as a material change.
-            let on_states = per_light_on_states(target, eval.phase, true);
+            let on_states = per_light_on_states(target, phase, true);
             let any_on = if matches!(target, SmartTargetConfig::Webhook(_)) {
                 true
             } else {
@@ -1042,7 +1063,7 @@ impl SmartLightingPolicy {
         }
 
         SmartTickOutcome {
-            evaluation_phase: eval.phase,
+            evaluation_phase: phase,
             master_kelvin: master.kelvin,
             master_brightness_percent: brightness_percent,
             decisions,
@@ -1341,10 +1362,16 @@ bearer_secret = "hook-secret"
         assert_eq!(hue.api_user_token, "super-secret");
         assert_eq!(hue.lights.len(), 1);
         assert_eq!(hue.lights[0].id, "light-1");
-        let out = cfg.to_toml_string().expect("serialize");
+        // JSON/serde surfaces never carry secrets; the local TOML file does
+        // (secrets live only there — see the round-trip test below).
+        let out = serde_json::to_string(&cfg).expect("json serialize");
         assert!(!out.contains("super-secret"), "token must not serialize");
         assert!(!out.contains("hook-secret"), "bearer must not serialize");
-        assert!(out.contains("192.168.1.10"));
+        assert!(
+            cfg.to_toml_string()
+                .expect("serialize")
+                .contains("192.168.1.10")
+        );
         // Debug output redacts secrets too.
         let dbg = format!("{:?}", cfg.smart_lighting.targets["bridge"]);
         assert!(!dbg.contains("super-secret"));
@@ -2095,5 +2122,53 @@ bearer_secret = "hook-secret"
             decision_for(&out4, "bridge"),
             &SmartSendDecision::Suppressed
         );
+    }
+
+    #[test]
+    fn secrets_persist_through_toml_save_load_round_trip() {
+        let toml = r#"
+schema_version = 1
+[smart_lighting]
+enabled = true
+[smart_lighting.targets.bridge]
+kind = "hue"
+name = "bridge"
+host = "192.168.1.10"
+api_user_token = "super-secret"
+[[smart_lighting.targets.bridge.lights]]
+id = "light-1"
+enabled = true
+[smart_lighting.targets.ha]
+kind = "webhook"
+name = "ha"
+url = "http://192.168.1.20:8123/api/webhook/lumos"
+bearer_secret = "hook-secret"
+"#;
+        let cfg = LumosConfig::from_toml_str(toml).expect("config parses");
+
+        // TOML output carries the secrets (local file is their home);
+        // JSON/serde output still never does.
+        let toml_out = cfg.to_toml_string().expect("serialize");
+        assert!(toml_out.contains("super-secret"));
+        assert!(toml_out.contains("hook-secret"));
+        let json_out = serde_json::to_string(&cfg).expect("json serialize");
+        assert!(!json_out.contains("super-secret"));
+        assert!(!json_out.contains("hook-secret"));
+
+        // save_atomic -> load_from_path round-trips the secrets.
+        let dir = std::env::temp_dir().join(format!("lumos-sl-secret-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        cfg.save_atomic(&path).expect("save");
+        let loaded = LumosConfig::load_from_path(&path).expect("load");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let SmartTargetConfig::Hue(hue) = &loaded.smart_lighting.targets["bridge"] else {
+            panic!("expected hue target");
+        };
+        assert_eq!(hue.api_user_token, "super-secret");
+        let SmartTargetConfig::Webhook(hook) = &loaded.smart_lighting.targets["ha"] else {
+            panic!("expected webhook target");
+        };
+        assert_eq!(hook.bearer_secret, "hook-secret");
     }
 }
