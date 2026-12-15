@@ -1039,6 +1039,165 @@ pub fn build_monitor_als_endpoints_patch(
 
     build_monitor_entry_patch(monitor_id, &entry)
 }
+
+// Smart-lighting intents (#92, FR-19)
+// ---------------------------------------------------------------------------
+
+/// Serializes one smart-lighting target for a merge patch. Secret fields
+/// are `skip_serializing`, so neither a Hue token nor a webhook bearer
+/// ever rides a patch built from config: the daemon restores them via
+/// `preserve_secrets_and_capabilities` for surviving same-kind targets
+/// (#90). A newly supplied webhook bearer is inserted explicitly.
+fn smart_target_patch_value(
+    target: &crate::smart_lighting::SmartTargetConfig,
+    new_bearer_secret: Option<&str>,
+) -> Value {
+    let mut value = serde_json::to_value(target).unwrap_or(Value::Null);
+    if let Some(secret) = new_bearer_secret.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("bearer_secret".to_owned(), json!(secret));
+    }
+    value
+}
+
+/// Builds a patch toggling the master `[smart_lighting] enabled` flag
+/// (#92). Targets and timing ride along untouched via merge.
+#[must_use]
+pub fn build_smart_lighting_enabled_patch(enabled: bool) -> Value {
+    json!({ "smart_lighting": { "enabled": enabled } })
+}
+
+/// Builds a patch setting `[smart_lighting]` timing fields (#92); `None`
+/// keeps the current value and out-of-range values clamp to the
+/// validated ranges so the builder never emits a rejected patch (the
+/// daemon re-validates regardless).
+#[must_use]
+pub fn build_smart_lighting_timing_patch(
+    send_interval_secs: Option<u64>,
+    backoff_minutes: Option<u32>,
+    poll_interval_secs: Option<u64>,
+) -> Value {
+    use crate::smart_lighting::{
+        BACKOFF_MINUTES_RANGE, POLL_INTERVAL_SECS_RANGE, SEND_INTERVAL_SECS_RANGE,
+    };
+    let mut section = Map::new();
+    if let Some(v) = send_interval_secs {
+        section.insert(
+            "send_interval_secs".to_owned(),
+            json!(v.clamp(
+                *SEND_INTERVAL_SECS_RANGE.start(),
+                *SEND_INTERVAL_SECS_RANGE.end()
+            )),
+        );
+    }
+    if let Some(v) = backoff_minutes {
+        section.insert(
+            "backoff_minutes".to_owned(),
+            json!(v.clamp(*BACKOFF_MINUTES_RANGE.start(), *BACKOFF_MINUTES_RANGE.end())),
+        );
+    }
+    if let Some(v) = poll_interval_secs {
+        section.insert(
+            "poll_interval_secs".to_owned(),
+            json!(v.clamp(
+                *POLL_INTERVAL_SECS_RANGE.start(),
+                *POLL_INTERVAL_SECS_RANGE.end()
+            )),
+        );
+    }
+    json!({ "smart_lighting": section })
+}
+
+/// Builds a patch upserting one smart-lighting target (#92): webhook and
+/// WLED targets are created/edited here; Hue targets keep their paired
+/// token daemon-side (pairing owns it) and their capability facts.
+/// `new_bearer_secret` carries a freshly typed webhook secret; without
+/// one the stored secret is preserved by the daemon patch path.
+#[must_use]
+pub fn build_smart_target_patch(
+    target: &crate::smart_lighting::SmartTargetConfig,
+    new_bearer_secret: Option<&str>,
+) -> Value {
+    json!({
+        "smart_lighting": {
+            "targets": { target.name(): smart_target_patch_value(target, new_bearer_secret) }
+        }
+    })
+}
+
+/// Builds a patch removing one smart-lighting target (#92): the merge
+/// null deletes the key, so the daemon drops the target and its local
+/// secret with it (Hue removal additionally goes through the
+/// `remove_hue_bridge` RPC for bridge-side cleanup).
+#[must_use]
+pub fn build_smart_target_remove_patch(target_name: &str) -> Value {
+    json!({ "smart_lighting": { "targets": { target_name: Value::Null } } })
+}
+
+/// Builds a patch toggling one target's `enabled` flag (#92), cloned
+/// from current config so every other field survives. `None` when the
+/// target does not exist.
+#[must_use]
+pub fn build_smart_target_enabled_patch(
+    current: &crate::smart_lighting::SmartLightingConfig,
+    target_name: &str,
+    enabled: bool,
+) -> Option<Value> {
+    let mut target = current.targets.get(target_name)?.clone();
+    match &mut target {
+        crate::smart_lighting::SmartTargetConfig::Hue(t) => t.enabled = enabled,
+        crate::smart_lighting::SmartTargetConfig::Wled(t) => t.enabled = enabled,
+        crate::smart_lighting::SmartTargetConfig::Webhook(t) => t.enabled = enabled,
+    }
+    Some(build_smart_target_patch(&target, None))
+}
+
+/// Builds a patch replacing a Hue target's per-light inclusion list
+/// (#92): the supplied lights (selection + per-light options) become the
+/// target's `lights`; unlisted lights are never addressed. `None` when
+/// the target is missing or not a Hue bridge.
+#[must_use]
+pub fn build_hue_light_selection_patch(
+    current: &crate::smart_lighting::SmartLightingConfig,
+    target_name: &str,
+    lights: &[crate::smart_lighting::SmartLightConfig],
+) -> Option<Value> {
+    let mut target = current.targets.get(target_name)?.clone();
+    let crate::smart_lighting::SmartTargetConfig::Hue(t) = &mut target else {
+        return None;
+    };
+    t.lights = lights.to_vec();
+    Some(build_smart_target_patch(&target, None))
+}
+
+/// Builds a patch replacing one light's options (enable / dusk-to-dawn /
+/// recalibration) on a Hue or WLED target (#92). For Hue the light is
+/// matched by id (unknown ids are appended as a new included light);
+/// for WLED the single implicit device entry is replaced. `None` for
+/// webhook targets (fire-only, no per-light options) or unknown targets.
+#[must_use]
+pub fn build_smart_light_options_patch(
+    current: &crate::smart_lighting::SmartLightingConfig,
+    target_name: &str,
+    light: &crate::smart_lighting::SmartLightConfig,
+) -> Option<Value> {
+    let mut target = current.targets.get(target_name)?.clone();
+    match &mut target {
+        crate::smart_lighting::SmartTargetConfig::Hue(t) => {
+            if let Some(existing) = t.lights.iter_mut().find(|l| l.id == light.id) {
+                *existing = light.clone();
+            } else {
+                t.lights.push(light.clone());
+            }
+        }
+        crate::smart_lighting::SmartTargetConfig::Wled(t) => {
+            t.light = light.clone();
+        }
+        crate::smart_lighting::SmartTargetConfig::Webhook(_) => return None,
+    }
+    Some(build_smart_target_patch(&target, None))
+}
 // Preset Profile intents
 // ---------------------------------------------------------------------------
 
@@ -1974,5 +2133,149 @@ mod tests {
         );
         assert_eq!(patch["monitors"]["M1"]["als_dark_lux"], 5.0);
         assert_eq!(patch["monitors"]["M1"]["als_bright_lux"], 500.0);
+    }
+
+    fn smart_cfg_with_targets() -> crate::smart_lighting::SmartLightingConfig {
+        use crate::smart_lighting::{
+            HueTargetConfig, SmartLightConfig, SmartLightingConfig, SmartRecalibration,
+            SmartTargetConfig, WebhookTargetConfig, WledTargetConfig,
+        };
+        let mut cfg = SmartLightingConfig::default();
+        cfg.targets.insert(
+            "bridge".to_owned(),
+            SmartTargetConfig::Hue(HueTargetConfig {
+                name: "bridge".to_owned(),
+                host: "192.168.1.10".to_owned(),
+                api_user_token: "hue-token-secret".to_owned(),
+                lights: vec![SmartLightConfig {
+                    id: "1".to_owned(),
+                    enabled: true,
+                    dusk_to_dawn: true,
+                    recalibration: SmartRecalibration {
+                        min_percent: 20,
+                        max_percent: 90,
+                    },
+                }],
+                enabled: true,
+                capabilities: Default::default(),
+            }),
+        );
+        cfg.targets.insert(
+            "ha".to_owned(),
+            SmartTargetConfig::Webhook(WebhookTargetConfig {
+                name: "ha".to_owned(),
+                url: "http://192.168.1.20/hook".to_owned(),
+                bearer_secret: "bearer-secret".to_owned(),
+                enabled: true,
+            }),
+        );
+        cfg.targets.insert(
+            "strip".to_owned(),
+            SmartTargetConfig::Wled(WledTargetConfig {
+                name: "strip".to_owned(),
+                host: "192.168.1.30".to_owned(),
+                light: SmartLightConfig::default(),
+                enabled: false,
+            }),
+        );
+        cfg
+    }
+
+    #[test]
+    fn smart_lighting_master_and_timing_patches_clamp_to_validated_ranges() {
+        assert_eq!(
+            build_smart_lighting_enabled_patch(true)["smart_lighting"]["enabled"],
+            true
+        );
+        let patch = build_smart_lighting_timing_patch(Some(1), Some(0), Some(999_999));
+        assert_eq!(patch["smart_lighting"]["send_interval_secs"], 1);
+        assert_eq!(patch["smart_lighting"]["backoff_minutes"], 1);
+        assert_eq!(patch["smart_lighting"]["poll_interval_secs"], 86_400);
+        // Omitted fields stay out of the patch (merge keeps current).
+        let patch = build_smart_lighting_timing_patch(None, Some(45), None);
+        assert_eq!(patch["smart_lighting"]["backoff_minutes"], 45);
+        assert!(patch["smart_lighting"].get("send_interval_secs").is_none());
+    }
+
+    #[test]
+    fn smart_target_upsert_patch_never_carries_hue_token_and_only_new_webhook_secret() {
+        use crate::smart_lighting::SmartTargetConfig;
+        let cfg = smart_cfg_with_targets();
+        let bridge = cfg.targets["bridge"].clone();
+        let patch = build_smart_target_patch(&bridge, None);
+        let text = patch.to_string();
+        assert!(
+            !text.contains("hue-token-secret"),
+            "patch leaked token: {text}"
+        );
+        assert_eq!(
+            patch["smart_lighting"]["targets"]["bridge"]["host"],
+            "192.168.1.10"
+        );
+
+        // Existing webhook edit without a new secret: no secret in patch
+        // (daemon preserve_secrets restores it); with a new one: carried.
+        let ha = cfg.targets["ha"].clone();
+        assert!(
+            !build_smart_target_patch(&ha, None)
+                .to_string()
+                .contains("bearer-secret")
+        );
+        let rotated = build_smart_target_patch(&ha, Some("rotated-secret"));
+        assert_eq!(
+            rotated["smart_lighting"]["targets"]["ha"]["bearer_secret"],
+            "rotated-secret"
+        );
+        assert!(matches!(cfg.targets["ha"], SmartTargetConfig::Webhook(_)));
+    }
+
+    #[test]
+    fn smart_target_enabled_and_remove_patches_preserve_other_fields() {
+        let cfg = smart_cfg_with_targets();
+        let patch = build_smart_target_enabled_patch(&cfg, "strip", true).expect("known target");
+        assert_eq!(patch["smart_lighting"]["targets"]["strip"]["enabled"], true);
+        assert_eq!(
+            patch["smart_lighting"]["targets"]["strip"]["host"],
+            "192.168.1.30"
+        );
+        assert!(build_smart_target_enabled_patch(&cfg, "missing", true).is_none());
+
+        let remove = build_smart_target_remove_patch("bridge");
+        assert_eq!(remove["smart_lighting"]["targets"]["bridge"], Value::Null);
+    }
+
+    #[test]
+    fn hue_light_selection_patch_replaces_inclusion_list() {
+        use crate::smart_lighting::{SmartLightConfig, SmartRecalibration};
+        let cfg = smart_cfg_with_targets();
+        let lights = vec![
+            SmartLightConfig {
+                id: "2".to_owned(),
+                enabled: true,
+                dusk_to_dawn: false,
+                recalibration: SmartRecalibration::default(),
+            },
+            SmartLightConfig {
+                id: "1".to_owned(),
+                enabled: true,
+                dusk_to_dawn: true,
+                recalibration: SmartRecalibration {
+                    min_percent: 20,
+                    max_percent: 90,
+                },
+            },
+        ];
+        let patch =
+            build_hue_light_selection_patch(&cfg, "bridge", &lights).expect("hue target exists");
+        let arr = patch["smart_lighting"]["targets"]["bridge"]["lights"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "2");
+        assert_eq!(arr[1]["dusk_to_dawn"], true);
+        assert_eq!(arr[1]["recalibration"]["min_percent"], 20);
+        // Non-Hue / missing targets produce no patch.
+        assert!(build_hue_light_selection_patch(&cfg, "ha", &lights).is_none());
+        assert!(build_hue_light_selection_patch(&cfg, "missing", &lights).is_none());
     }
 }

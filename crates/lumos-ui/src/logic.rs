@@ -86,6 +86,115 @@ pub fn als_flyout_chip_label(status: &DaemonStatus) -> Option<String> {
     Some(format!("{lux:.0} lux"))
 }
 
+/// Dashboard Smart Lighting card summary (#92): master state plus the
+/// target count. Secret-free by construction — status carries none.
+#[must_use]
+pub fn smart_lighting_summary_line(status: &lumos_core::ipc::SmartLightingStatus) -> String {
+    let count = status.targets.len();
+    let noun = if count == 1 { "target" } else { "targets" };
+    if status.enabled {
+        format!("Smart lighting on · {count} {noun}")
+    } else {
+        format!("Smart lighting off · {count} {noun}")
+    }
+}
+
+/// One-line per-target status for the Smart Lighting card (#92):
+/// enabled state, last successful send, last error, and any active
+/// manual-change back-off (reason + expiry). Status carries no secrets.
+#[must_use]
+pub fn smart_target_status_line(target: &lumos_core::ipc::SmartTargetStatus) -> String {
+    let state = if target.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let mut parts = vec![format!("{} ({}, {state})", target.name, target.kind)];
+    if let Some(sent) = &target.last_send_at {
+        parts.push(format!("last send {sent}"));
+    }
+    if let Some(err) = &target.last_error {
+        parts.push(format!("error: {err}"));
+    }
+    match (&target.backed_off_reason, &target.backed_off_until) {
+        (Some(reason), Some(until)) => {
+            parts.push(format!("backed off: {reason} until {until}"));
+        }
+        (None, Some(until)) => parts.push(format!("backed off until {until}")),
+        (Some(reason), None) => parts.push(format!("backed off: {reason}")),
+        (None, None) => {}
+    }
+    parts.join(" · ")
+}
+
+/// Validates a Hue pairing draft (#92): trimmed non-empty target name and
+/// a local Bridge host (the daemon re-validates and rejects non-local
+/// destinations; surfacing it here explains the failure before the
+/// link-button window opens).
+pub fn validate_hue_pair_draft(target: &str, host: &str) -> Result<(String, String), String> {
+    let target = target.trim().to_owned();
+    let host = host.trim().to_owned();
+    if target.is_empty() {
+        return Err("Enter a name for the Hue Bridge target".to_owned());
+    }
+    if host.is_empty() {
+        return Err("Enter the Bridge address (local IP or LAN hostname)".to_owned());
+    }
+    if !lumos_core::smart_lighting::is_local_endpoint_host(&host) {
+        return Err(format!(
+            "Bridge address '{host}' must be a local destination (private/loopback/link-local IP or LAN hostname)"
+        ));
+    }
+    Ok((target, host))
+}
+
+/// Builds the Hue inclusion-selection draft (#92): exactly the selected
+/// ids that the Bridge actually reports, in Bridge order, preserving any
+/// existing per-light options (enable/dusk-to-dawn/recalibration) and
+/// defaulting newly included lights. Unselected lights are dropped —
+/// the config list is the positive inclusion list.
+#[must_use]
+pub fn merge_hue_light_selection(
+    available: &[lumos_core::ipc::HueLightStatus],
+    existing: &[lumos_core::smart_lighting::SmartLightConfig],
+    selected_ids: &std::collections::BTreeSet<String>,
+) -> Vec<lumos_core::smart_lighting::SmartLightConfig> {
+    available
+        .iter()
+        .filter(|light| selected_ids.contains(&light.id))
+        .map(|light| {
+            existing
+                .iter()
+                .find(|entry| entry.id == light.id)
+                .cloned()
+                .unwrap_or_else(|| lumos_core::smart_lighting::SmartLightConfig {
+                    id: light.id.clone(),
+                    ..Default::default()
+                })
+        })
+        .collect()
+}
+
+/// Parses one brightness recalibration endpoint field (#92): trims,
+/// requires a whole percent in `0..=100`, labelled errors.
+pub fn parse_smart_percent(label: &str, raw: &str) -> Result<u8, String> {
+    let trimmed = raw.trim();
+    let value: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number"))?;
+    if value > 100 {
+        return Err(format!("{label} must be between 0 and 100"));
+    }
+    Ok(value as u8)
+}
+
+/// Masked-secret label shared by the Dashboard card and CLI human
+/// output (#92): configured secrets render redacted, never their value.
+#[must_use]
+pub const fn smart_secret_label(configured: bool) -> &'static str {
+    if configured { "<redacted>" } else { "<none>" }
+}
+
 pub const HARDWARE_SYNC_SUPPRESS_MS: u64 = 650;
 pub const SLIDER_SYNC_SUPPRESS_MS: u64 = 450;
 
@@ -3172,5 +3281,124 @@ mod tests {
             dashboard_bounds_for_restore(Some(saved(100, 100, 100, 100)), &displays),
             Some(saved(100, 100, 720, 480))
         );
+    }
+
+    #[test]
+    fn smart_target_status_line_shows_last_send_error_and_backoff() {
+        use lumos_core::ipc::SmartTargetStatus;
+        let target = SmartTargetStatus {
+            credentials_configured: true,
+            name: "bridge".to_owned(),
+            kind: "hue".to_owned(),
+            enabled: true,
+            last_send_at: Some("2026-06-15T17:00:00Z".to_owned()),
+            last_error: Some("bridge unreachable".to_owned()),
+            backed_off_until: Some("2026-06-15T17:30:00Z".to_owned()),
+            backed_off_reason: Some("manual change detected".to_owned()),
+            hue_lights: Vec::new(),
+        };
+        let line = smart_target_status_line(&target);
+        assert!(line.contains("bridge"), "{line}");
+        assert!(line.contains("2026-06-15T17:00:00Z"), "{line}");
+        assert!(line.contains("bridge unreachable"), "{line}");
+        assert!(line.contains("manual change detected"), "{line}");
+        assert!(line.contains("2026-06-15T17:30:00Z"), "{line}");
+        let quiet = SmartTargetStatus {
+            name: "ha".to_owned(),
+            kind: "webhook".to_owned(),
+            enabled: false,
+            ..Default::default()
+        };
+        let line = smart_target_status_line(&quiet);
+        assert!(line.contains("ha"), "{line}");
+        assert!(line.contains("disabled"), "{line}");
+    }
+
+    #[test]
+    fn hue_pair_draft_validates_name_and_local_host() {
+        assert_eq!(
+            validate_hue_pair_draft(" bridge ", " 192.168.1.10 "),
+            Ok(("bridge".to_owned(), "192.168.1.10".to_owned()))
+        );
+        assert!(validate_hue_pair_draft("", "192.168.1.10").is_err());
+        assert!(validate_hue_pair_draft("bridge", "").is_err());
+        assert!(validate_hue_pair_draft("bridge", "8.8.8.8").is_err());
+        assert!(validate_hue_pair_draft("bridge", "example.com").is_err());
+        assert!(validate_hue_pair_draft("bridge", "my-bridge.local").is_ok());
+    }
+
+    #[test]
+    fn hue_selection_draft_keeps_only_selected_and_preserves_options() {
+        use lumos_core::ipc::HueLightStatus;
+        use lumos_core::smart_lighting::{SmartLightConfig, SmartRecalibration};
+        use std::collections::BTreeSet;
+        let available = vec![
+            HueLightStatus {
+                id: "1".to_owned(),
+                name: "Desk".to_owned(),
+                selected: true,
+                ..Default::default()
+            },
+            HueLightStatus {
+                id: "2".to_owned(),
+                name: "Porch".to_owned(),
+                selected: false,
+                ..Default::default()
+            },
+            HueLightStatus {
+                id: "3".to_owned(),
+                name: "Hall".to_owned(),
+                selected: false,
+                ..Default::default()
+            },
+        ];
+        let existing = vec![SmartLightConfig {
+            id: "1".to_owned(),
+            enabled: true,
+            dusk_to_dawn: true,
+            recalibration: SmartRecalibration {
+                min_percent: 30,
+                max_percent: 80,
+            },
+        }];
+        let selected: BTreeSet<String> = ["2".to_owned(), "99".to_owned()].into_iter().collect();
+        let draft = merge_hue_light_selection(&available, &existing, &selected);
+        assert_eq!(draft.len(), 1);
+        assert_eq!(draft[0].id, "2");
+        assert!(draft[0].enabled);
+        assert!(!draft[0].dusk_to_dawn);
+        let selected: BTreeSet<String> = ["1".to_owned(), "3".to_owned()].into_iter().collect();
+        let draft = merge_hue_light_selection(&available, &existing, &selected);
+        assert_eq!(draft.len(), 2);
+        assert_eq!(draft[0].id, "1");
+        assert!(draft[0].dusk_to_dawn);
+        assert_eq!(draft[0].recalibration.min_percent, 30);
+        assert_eq!(draft[1].id, "3");
+    }
+
+    #[test]
+    fn smart_percent_parse_bounds_and_summary_line() {
+        assert_eq!(
+            parse_smart_percent("Min brightness percent", " 25 "),
+            Ok(25)
+        );
+        assert!(parse_smart_percent("Min brightness percent", "101").is_err());
+        assert!(parse_smart_percent("Min brightness percent", "-1").is_err());
+        assert!(parse_smart_percent("Min brightness percent", "abc").is_err());
+        assert!(parse_smart_percent("Min brightness percent", "").is_err());
+        let status = lumos_core::ipc::SmartLightingStatus {
+            enabled: true,
+            targets: vec![lumos_core::ipc::SmartTargetStatus {
+                name: "ha".to_owned(),
+                kind: "webhook".to_owned(),
+                enabled: true,
+                ..Default::default()
+            }],
+        };
+        let line = smart_lighting_summary_line(&status);
+        assert!(line.contains("on"), "{line}");
+        assert!(line.contains("1 target"), "{line}");
+        let off = lumos_core::ipc::SmartLightingStatus::default();
+        assert!(smart_lighting_summary_line(&off).contains("off"));
     }
 }

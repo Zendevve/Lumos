@@ -778,6 +778,12 @@ pub struct SmartTargetStatus {
     /// RFC3339 instant the manual-change back-off expires, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backed_off_until: Option<String>,
+    /// Whether this target has a stored secret configured (Hue pairing
+    /// token / webhook bearer, #92): a boolean only — the secret value
+    /// itself never rides status. Lets surfaces render masked-state
+    /// truthfully without ever exposing the secret.
+    #[serde(default)]
+    pub credentials_configured: bool,
     /// Why the target is backed off (e.g. a manual change was detected
     /// while polling readback, #91); present only alongside
     /// `backed_off_until`.
@@ -1455,6 +1461,7 @@ mod tests {
             smart_lighting: SmartLightingStatus {
                 enabled: true,
                 targets: vec![SmartTargetStatus {
+                    credentials_configured: true,
                     name: "bridge".to_string(),
                     kind: "hue".to_string(),
                     enabled: true,
