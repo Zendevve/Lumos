@@ -18,6 +18,11 @@ pub const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 /// `WM_MOUSEWHEEL` message id.
 pub const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 
+/// Wakes the Win32 message-pump thread after wheel notches are
+/// published, so a stationary-cursor scroll is drained promptly
+/// instead of waiting for the next unrelated pump message.
+pub type WheelWakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Screen-space tray icon rectangle in physical pixels, Win32 `RECT`
 /// containment semantics: `left`/`top` inclusive, `right`/`bottom`
 /// exclusive.
@@ -106,17 +111,18 @@ pub struct TrayWheelHook {
 }
 
 impl TrayWheelHook {
-    /// Creates an unarmed hook publishing wheel notches on `tx`.
+    /// Creates an unarmed hook publishing wheel notches on `tx`;
+    /// `wake` runs after each publish to wake the message pump.
     #[cfg(windows)]
-    pub fn new(tx: std::sync::mpsc::Sender<i32>) -> Self {
+    pub fn new(tx: std::sync::mpsc::Sender<i32>, wake: WheelWakeFn) -> Self {
         Self {
-            inner: win::HookGuard::new(tx),
+            inner: win::HookGuard::new(tx, wake),
         }
     }
 
     /// Creates an unarmed hook (non-Windows stub: never fires).
     #[cfg(not(windows))]
-    pub fn new(_tx: std::sync::mpsc::Sender<i32>) -> Self {
+    pub fn new(_tx: std::sync::mpsc::Sender<i32>, _wake: WheelWakeFn) -> Self {
         Self { _unused: [] }
     }
 
@@ -154,6 +160,7 @@ mod win {
     struct SharedState {
         rect: Option<TrayWheelRect>,
         tx: Option<Sender<i32>>,
+        wake: Option<super::WheelWakeFn>,
         thread_id: u32,
         hhook: Option<usize>,
     }
@@ -201,6 +208,7 @@ mod win {
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let mut decision = WheelDecision::Ignore;
         let mut tx: Option<Sender<i32>> = None;
+        let mut wake: Option<super::WheelWakeFn> = None;
         let mut thread_id = 0u32;
         let mut hhook: Option<HHOOK> = None;
         if code == HC_ACTION as i32
@@ -221,6 +229,7 @@ mod win {
                     st.rect = None;
                 }
                 tx = st.tx.clone();
+                wake = st.wake.clone();
                 thread_id = st.thread_id;
                 hhook = st.hhook.map(|v| HHOOK(v as *mut core::ffi::c_void));
             }
@@ -230,6 +239,11 @@ mod win {
             WheelDecision::Forward(notches) => {
                 if let Some(tx) = tx {
                     let _ = tx.send(notches);
+                }
+                // Wake the host pump after publishing so the queued
+                // notch drains now, not on the next unrelated message.
+                if let Some(wake) = wake {
+                    wake();
                 }
             }
             WheelDecision::Disarm => {
@@ -303,11 +317,12 @@ mod win {
     }
 
     impl HookGuard {
-        pub fn new(tx: Sender<i32>) -> Self {
+        pub fn new(tx: Sender<i32>, wake: super::WheelWakeFn) -> Self {
             Self {
                 shared: Arc::new(Mutex::new(SharedState {
                     rect: None,
                     tx: Some(tx),
+                    wake: Some(wake),
                     thread_id: 0,
                     hhook: None,
                 })),
@@ -394,6 +409,7 @@ mod win {
             let state: Arc<Mutex<SharedState>> = Arc::new(Mutex::new(SharedState {
                 rect: None,
                 tx: None,
+                wake: None,
                 thread_id: 0,
                 hhook: None,
             }));
@@ -402,6 +418,47 @@ mod win {
             assert!(Arc::ptr_eq(&seen, &state));
             clear_shared(&state);
             assert!(shared().is_none());
+        }
+
+        #[test]
+        fn hook_proc_forward_publishes_notch_and_wakes_pump() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let wake_count = Arc::clone(&wakes);
+            let guard = HookGuard::new(
+                tx,
+                Arc::new(move || {
+                    wake_count.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            {
+                let mut st = lock_shared(&guard.shared);
+                st.rect = Some(TrayWheelRect {
+                    left: 10,
+                    top: 10,
+                    right: 20,
+                    bottom: 20,
+                });
+            }
+            publish_shared(&guard.shared);
+            let data = windows::Win32::UI::WindowsAndMessaging::MSLLHOOKSTRUCT {
+                pt: windows::Win32::Foundation::POINT { x: 15, y: 15 },
+                mouseData: 120 << 16,
+                ..Default::default()
+            };
+            // SAFETY: data outlives the call; hook_proc only reads it.
+            let _result = unsafe {
+                hook_proc(
+                    HC_ACTION as i32,
+                    WPARAM(super::super::WM_MOUSEWHEEL_MSG as usize),
+                    LPARAM(&data as *const _ as isize),
+                )
+            };
+            clear_shared(&guard.shared);
+            assert_eq!(rx.recv().expect("notch published"), 1);
+            assert_eq!(wakes.load(Ordering::SeqCst), 1, "pump woke after publish");
         }
     }
 }

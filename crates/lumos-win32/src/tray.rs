@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use muda::{
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::Win32Error;
-use crate::tray_wheel::{TrayWheelHook, TrayWheelRect};
+use crate::tray_wheel::{TrayWheelHook, TrayWheelRect, WheelWakeFn};
 use crate::ui_instance::UiWakeTarget;
 
 const OPEN_UI_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -483,6 +484,15 @@ pub struct LumosTray {
 impl LumosTray {
     /// Creates the tray icon and right-click context menu on the current Win32 message-pump thread.
     pub fn new(initial: &TrayStateUpdate) -> Result<Self, Win32Error> {
+        Self::new_with_wake(initial, None)
+    }
+
+    /// Creates the tray icon and menu, waking the pump via `wake`
+    /// after tray-wheel notches are published (`None` in tests).
+    pub fn new_with_wake(
+        initial: &TrayStateUpdate,
+        wake: Option<WheelWakeFn>,
+    ) -> Result<Self, Win32Error> {
         let menu = Menu::new();
         let open_item = MenuItem::with_id("lumos_open_ui", "Open Lumos", true, None);
         let dashboard_item =
@@ -588,7 +598,10 @@ impl LumosTray {
             last_open_ui: Cell::new(None),
             last_open_dashboard: Cell::new(None),
             tooltip_sync: RefCell::new(TooltipSyncState::new(initial_tooltip, taskbar_present)),
-            wheel_hook: RefCell::new(TrayWheelHook::new(wheel_tx)),
+            wheel_hook: RefCell::new(TrayWheelHook::new(
+                wheel_tx,
+                wake.unwrap_or_else(|| Arc::new(|| {})),
+            )),
             wheel_rx,
         };
         this.apply_menu_state(initial);
