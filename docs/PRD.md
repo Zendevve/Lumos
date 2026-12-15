@@ -19,7 +19,7 @@
 
 ### Privacy Statement
 
-The shipped binary paths (`--daemon`, `--ui`, and `cli`) require no accounts and perform no telemetry, analytics, cloud sync, or network activity: configuration is a local TOML file and daemon/UI/CLI communication is the local Named Pipe `\\.\pipe\lumos-ipc-v1` only. Any future LAN feature (FR-19 smart-lighting sync) must be explicitly opt-in and local-network-only, consistent with ADR-0009 and the Parity Bar's absolute-zero privacy dimension; no shipped feature depends on a network connection.
+The shipped binary paths (`--daemon`, `--ui`, and `cli`) require no accounts and perform no telemetry, analytics, cloud sync, or network activity by default: configuration is a local TOML file and daemon/UI/CLI communication is the local Named Pipe `\\.\pipe\lumos-ipc-v1` only. The sole networking exception is FR-19 smart-lighting sync (Phase 4.5): it is explicitly opt-in (disabled by default, with zero sockets, discovery, or polls while disabled), outbound-only to local-network destinations validated at config-save (private/loopback/link-local addresses or LAN hostnames — never the public internet, no inbound listener, no cloud account or discovery endpoint), and no shipped feature depends on a network connection. Pairing tokens and webhook secrets live only in the local config file, are masked in UI/CLI output, and never appear in status, diagnostics, or logs.
 
 ## 2. Objective & Success Metrics
 

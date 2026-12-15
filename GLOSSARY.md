@@ -106,6 +106,14 @@ _Avoid_: Brightness sensor, ALS frame, light poll
 The Override Source tier below IdleDim and above Scheduled that drives a Monitor's Hardware Brightness from the smoothed Ambient-Light Reading mapped through the Monitor's lux endpoints (dark/bright lux, min/max brightness percent); lux moves brightness only, never Color Temperature.
 _Avoid_: Auto-brightness mode, lux override, adaptive brightness
 
+**Smart-Light Target**:
+An opt-in, local-network-only destination — a Philips Hue Bridge light, a WLED device, or a generic LAN webhook endpoint — to which the daemon sends the resolved Master picture (on/off, Color Temperature, Hardware Brightness percent) when smart lighting is enabled. While smart lighting is disabled, targets receive nothing: no sockets, no discovery, no polls.
+_Avoid_: Smart device, cloud light, LAN API device
+
+**Back-off**:
+The per-light (Hue) or per-device (WLED) suppression of smart-light sends after readback diverges from the last state Lumos sent — a manual change made outside Lumos. Sends to a backed-off light or device stay suppressed until the configured back-off (default 30 minutes) expires; an explicit sync-now clears it. Webhook targets are fire-only and never back off.
+_Avoid_: Cooldown, throttle, pause-light
+
 ### Hardware Protection & Hygiene
 
 **EEPROM Guard**:
