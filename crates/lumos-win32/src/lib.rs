@@ -17,6 +17,7 @@ pub mod pipe;
 pub mod power_events;
 pub mod presence;
 pub mod tray;
+pub mod tray_wheel;
 pub mod ui_instance;
 pub mod window_watch;
 
