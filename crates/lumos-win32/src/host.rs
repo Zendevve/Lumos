@@ -140,6 +140,34 @@ mod win {
 
     use super::*;
 
+    /// Wake closure posting `WM_APP + 1` to the pump hidden window (or
+    /// thread queue when no hidden window), unblocking `GetMessageW`.
+    fn pump_wake_fn(thread_id: u32, hwnd_raw: isize) -> Arc<dyn Fn() + Send + Sync> {
+        Arc::new(move || {
+            if hwnd_raw != 0 {
+                // SAFETY: Posting custom `WM_APP + 1` to the hidden window created on the pump thread.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            } else {
+                // SAFETY: Fallback thread message to wake `GetMessageW` when hidden window disabled.
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        thread_id,
+                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        })
+    }
+
     pub fn spawn_host(
         options: Win32HostOptions,
         event_tx: UnboundedSender<Win32Event>,
@@ -164,31 +192,7 @@ mod win {
             )
         })??;
 
-        let wake_controls = Arc::clone(&controls);
-        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = &wake_controls;
-            if hwnd_raw != 0 {
-                // SAFETY: Posting custom `WM_APP + 1` to the hidden window created on the pump thread.
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
-                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                }
-            } else {
-                // SAFETY: Fallback thread message to wake `GetMessageW` when hidden window disabled.
-                unsafe {
-                    let _ = PostThreadMessageW(
-                        thread_id,
-                        windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                }
-            }
-        });
+        let wake_fn = pump_wake_fn(thread_id, hwnd_raw);
 
         let quit_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if hwnd_raw != 0 {
@@ -379,8 +383,15 @@ mod win {
             None
         };
 
+        let tray_wake = pump_wake_fn(
+            thread_id,
+            hidden_window
+                .as_ref()
+                .map_or(0isize, |w| w.hwnd().0 as isize),
+        );
+
         let tray = if options.enable_tray {
-            match LumosTray::new(&options.initial_tray_state) {
+            match LumosTray::new_with_wake(&options.initial_tray_state, Some(tray_wake)) {
                 Ok(t) => Some(t),
                 Err(err) => {
                     warn!(error = %err, "Failed to initialize tray icon; continuing without tray");

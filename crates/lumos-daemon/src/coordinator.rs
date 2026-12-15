@@ -2773,8 +2773,8 @@ impl Coordinator {
             TrayAction::Wheel(notches) => {
                 // 1% per notch through the same guarded MasterCommit path
                 // as the brightness hotkeys; `tray_wheel_invert` flips the
-                // sign (#79). No OS producer is wired yet — see the
-                // capture note on `TrayAction::Wheel` in lumos-win32.
+                // sign (#79). Produced by the hover-armed WH_MOUSE_LL
+                // hook in lumos-win32 (#83).
                 let delta = lumos_core::mapping::tray_wheel_percent_delta(
                     notches,
                     self.config.general.tray_wheel_invert,

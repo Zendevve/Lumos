@@ -2,6 +2,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use lumos_core::config::canonical_builtin_profile_name;
@@ -12,6 +14,7 @@ use muda::{
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::Win32Error;
+use crate::tray_wheel::{TrayWheelHook, TrayWheelRect, WheelWakeFn};
 use crate::ui_instance::UiWakeTarget;
 
 const OPEN_UI_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -187,15 +190,12 @@ pub enum TrayAction {
     /// brightness by 1% per notch through the guarded hotkey-step path,
     /// honouring `general.tray_wheel_invert`.
     ///
-    /// Capture is currently documented-blocked, not faked: Explorer never
-    /// forwards `WM_MOUSEWHEEL` to a notification icon's callback window
-    /// under any `NOTIFYICON_VERSION` (the callback encoding carries only
-    /// the mouse-message id in `lParam`, no wheel delta), and direct wheel
-    /// messages go to the focus window, which the hidden tray window is
-    /// not — so subclassing the `tray-icon` window would never fire. A
-    /// future producer needs a transient `WH_MOUSE_LL` hook armed while
-    /// the pointer hovers the icon (the PowerToys PowerDisplay approach);
-    /// [`tray_wheel_notches`] is the pure delta conversion it feeds.
+    /// Capture (#83): Explorer never forwards `WM_MOUSEWHEEL` to a
+    /// notification icon's callback window under any
+    /// `NOTIFYICON_VERSION`, so [`LumosTray`] arms a transient
+    /// `WH_MOUSE_LL` hook ([`crate::tray_wheel`]) while the pointer
+    /// hovers the icon and feeds this seam; the hook is observe-only
+    /// and uninstalled as soon as the pointer leaves the icon rect.
     Wheel(i32),
     Exit,
 }
@@ -477,11 +477,22 @@ pub struct LumosTray {
     last_open_ui: Cell<Option<Instant>>,
     last_open_dashboard: Cell<Option<Instant>>,
     tooltip_sync: RefCell<TooltipSyncState>,
+    wheel_hook: RefCell<TrayWheelHook>,
+    wheel_rx: Receiver<i32>,
 }
 
 impl LumosTray {
     /// Creates the tray icon and right-click context menu on the current Win32 message-pump thread.
     pub fn new(initial: &TrayStateUpdate) -> Result<Self, Win32Error> {
+        Self::new_with_wake(initial, None)
+    }
+
+    /// Creates the tray icon and menu, waking the pump via `wake`
+    /// after tray-wheel notches are published (`None` in tests).
+    pub fn new_with_wake(
+        initial: &TrayStateUpdate,
+        wake: Option<WheelWakeFn>,
+    ) -> Result<Self, Win32Error> {
         let menu = Menu::new();
         let open_item = MenuItem::with_id("lumos_open_ui", "Open Lumos", true, None);
         let dashboard_item =
@@ -572,6 +583,7 @@ impl LumosTray {
             .build()
             .map_err(|e| Win32Error::Platform(format!("failed to create tray icon: {e}")))?;
 
+        let (wheel_tx, wheel_rx) = channel();
         let this = Self {
             tray,
             open_id,
@@ -586,6 +598,11 @@ impl LumosTray {
             last_open_ui: Cell::new(None),
             last_open_dashboard: Cell::new(None),
             tooltip_sync: RefCell::new(TooltipSyncState::new(initial_tooltip, taskbar_present)),
+            wheel_hook: RefCell::new(TrayWheelHook::new(
+                wheel_tx,
+                wake.unwrap_or_else(|| Arc::new(|| {})),
+            )),
+            wheel_rx,
         };
         this.apply_menu_state(initial);
         Ok(this)
@@ -817,9 +834,21 @@ impl LumosTray {
                     } => {
                         self.record_open_ui(&mut actions);
                     }
+                    TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. } => {
+                        self.wheel_hook
+                            .borrow_mut()
+                            .arm(TrayWheelRect::from_tray_rect(&rect));
+                    }
+                    TrayIconEvent::Leave { .. } => {
+                        self.wheel_hook.borrow_mut().disarm();
+                    }
                     _ => {}
                 }
             }
+        }
+
+        while let Ok(notches) = self.wheel_rx.try_recv() {
+            actions.push(TrayAction::Wheel(notches));
         }
 
         while let Ok(evt) = MenuEvent::receiver().try_recv() {
