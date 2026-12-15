@@ -14,6 +14,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+# toml_edit re-parses the serialized document so smart-lighting secrets
+# (serde skip_serializing for JSON surfaces) can be written back into the
+# local TOML file only — already in the tree via toml 1.x.
+toml_edit = "0.25"
 
 [lints]
 workspace = true

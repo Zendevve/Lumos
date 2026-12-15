@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lumos_core::config::LumosConfig;
+use lumos_core::config::{AlsMode, LumosConfig};
 use lumos_core::ipc::LumosCommand;
 use lumos_core::state::OverrideSource;
 use lumos_daemon::{DaemonOptions, run_daemon_with_backend};
@@ -938,6 +938,8 @@ fn cli_hotkey_list_set_clear_and_live_hotkey_errors_work_end_to_end() {
         has_manual_offset: false,
         schedule_preview_active: false,
         grayscale_enabled: false,
+        smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+        als: Default::default(),
         monitors: vec![],
     };
     let mock_cfg = LumosConfig::default();
@@ -1075,6 +1077,8 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         generic_vcp_values: Vec::new(),
         brightness_vcp: None,
         pause_remaining_secs: None,
+        als_active: false,
+        als_mapped_percent: None,
     };
     let sample_status = DaemonStatus {
         version: "0.2.0".to_string(),
@@ -1090,6 +1094,8 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         has_manual_offset: false,
         schedule_preview_active: false,
         grayscale_enabled: false,
+        smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+        als: Default::default(),
         monitors: vec![sample_mon.clone()],
     };
 
@@ -1117,7 +1123,7 @@ fn cli_events_streams_live_ndjson_and_exits_cleanly_on_disconnect_and_interrupt(
         );
 
         events_tx
-            .send(DaemonEvent::StateChanged(sample_status.clone()))
+            .send(DaemonEvent::StateChanged(Box::new(sample_status.clone())))
             .unwrap();
         events_tx
             .send(DaemonEvent::TopologyChanged {
@@ -1236,4 +1242,301 @@ fn powershell_out_host_pipeline_receives_gui_subsystem_cli_json_cleanly() {
     let parsed: serde_json::Value = serde_json::from_slice(&ps.stdout)
         .expect("PowerShell | Out-Host must flush full JSON stdout from GUI-subsystem binary");
     assert_eq!(parsed["monitors"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cli_als_show_and_set_round_trip_with_real_daemon_pipe() {
+    let harness = DaemonHarness::start(sample_monitors(), LumosConfig::default());
+
+    // Initial show (JSON): default off mode, no sensor on the mock daemon.
+    let show = harness.run_cli(&["cli", "als", "show", "--json"]);
+    assert!(
+        show.status.success(),
+        "als show failed: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["mode"], "off");
+    assert_eq!(show_json["smoothing_secs"], 15);
+    assert_eq!(show_json["stale_secs"], 120);
+    assert_eq!(show_json["sensor_available"], false);
+    let mons = show_json["monitors"].as_array().unwrap();
+    assert_eq!(mons.len(), 2);
+    assert_eq!(mons[0]["id"], "MOCK_SDR_1");
+    assert_eq!(mons[0]["als_enabled"], false);
+    assert_eq!(mons[0]["als_dark_lux"].as_f64().unwrap(), 10.0);
+    assert_eq!(mons[0]["als_bright_lux"].as_f64().unwrap(), 1000.0);
+
+    // Human-readable show renders the same facts.
+    let show_human = harness.run_cli(&["cli", "als", "show"]);
+    assert!(show_human.status.success());
+    let human = String::from_utf8_lossy(&show_human.stdout);
+    assert!(
+        human.contains("ALS mode=off"),
+        "unexpected show output: {human}"
+    );
+    assert!(human.contains("sensor="), "unexpected show output: {human}");
+
+    // Set mode + durations through the config patch; daemon validates.
+    let set_out = harness.run_cli(&[
+        "cli",
+        "als",
+        "set",
+        "--mode",
+        "auto",
+        "--smoothing-secs",
+        "30",
+        "--stale-secs",
+        "240",
+        "--json",
+    ]);
+    assert!(
+        set_out.status.success(),
+        "als set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_json: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(set_json["config"]["als"]["mode"], "auto");
+    assert_eq!(set_json["config"]["als"]["smoothing_secs"], 30);
+    assert_eq!(set_json["config"]["als"]["stale_secs"], 240);
+
+    let show_after = harness.run_cli(&["cli", "als", "show", "--json"]);
+    assert!(show_after.status.success());
+    let after_json: serde_json::Value = serde_json::from_slice(&show_after.stdout).unwrap();
+    assert_eq!(after_json["mode"], "auto");
+    assert_eq!(after_json["smoothing_secs"], 30);
+    assert_eq!(after_json["stale_secs"], 240);
+
+    // Persisted TOML matches.
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    assert_eq!(persisted.als.mode, AlsMode::Auto);
+    assert_eq!(persisted.als.smoothing_secs, 30);
+    assert_eq!(persisted.als.stale_secs, 240);
+
+    // No settings and an unknown mode both fail cleanly.
+    let no_flags = harness.run_cli(&["cli", "als", "set"]);
+    assert!(!no_flags.status.success());
+    let bogus = harness.run_cli(&["cli", "als", "set", "--mode", "bogus"]);
+    assert!(!bogus.status.success());
+}
+
+#[test]
+fn cli_monitor_set_als_flags_round_trip_and_daemon_validation() {
+    let harness = DaemonHarness::start(sample_monitors(), LumosConfig::default());
+
+    let set_out = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--als-enabled",
+        "true",
+        "--als-dark-lux",
+        "20",
+        "--als-bright-lux",
+        "800",
+        "--als-min-brightness-percent",
+        "15",
+        "--als-max-brightness-percent",
+        "95",
+        "--json",
+    ]);
+    assert!(
+        set_out.status.success(),
+        "monitor set ALS failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_json: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(set_json["monitor"]["als_enabled"], true);
+    assert_eq!(set_json["monitor"]["als_dark_lux"].as_f64().unwrap(), 20.0);
+    assert_eq!(
+        set_json["monitor"]["als_bright_lux"].as_f64().unwrap(),
+        800.0
+    );
+    assert_eq!(set_json["monitor"]["als_min_brightness_percent"], 15);
+    assert_eq!(set_json["monitor"]["als_max_brightness_percent"], 95);
+
+    // Merged monitor list carries the ALS fields too.
+    let list = harness.run_cli(&["cli", "monitor", "list", "--json"]);
+    assert!(list.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let sdr = &list_json["monitors"][0];
+    assert_eq!(sdr["als_enabled"], true);
+    assert_eq!(sdr["als_dark_lux"].as_f64().unwrap(), 20.0);
+    assert_eq!(sdr["als_active"], false);
+
+    // Inverted lux endpoints are rejected daemon-side; config is unchanged.
+    let inverted = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--als-dark-lux",
+        "900",
+        "--als-bright-lux",
+        "100",
+    ]);
+    assert!(!inverted.status.success());
+
+    // Inverted brightness percents are likewise rejected daemon-side.
+    let inverted_pct = harness.run_cli(&[
+        "cli",
+        "monitor",
+        "set",
+        "MOCK_SDR_1",
+        "--als-min-brightness-percent",
+        "90",
+        "--als-max-brightness-percent",
+        "10",
+    ]);
+    assert!(!inverted_pct.status.success());
+
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    let mon_cfg = &persisted.monitors["MOCK_SDR_1"];
+    assert!(mon_cfg.als_enabled);
+    assert_eq!(mon_cfg.als_dark_lux, 20.0);
+    assert_eq!(mon_cfg.als_bright_lux, 800.0);
+    assert_eq!(mon_cfg.als_min_brightness_percent, 15);
+    assert_eq!(mon_cfg.als_max_brightness_percent, 95);
+}
+
+#[test]
+fn cli_lights_verbs_round_trip_and_never_leak_secrets() {
+    use lumos_core::smart_lighting::{
+        HueTargetConfig, SmartLightConfig, SmartTargetConfig, WebhookTargetConfig, WledTargetConfig,
+    };
+    let mut cfg = LumosConfig::default();
+    // Master stays off: the daemon worker never spawns (zero sockets),
+    // while config/status surfaces still exercise every verb.
+    cfg.smart_lighting.targets.insert(
+        "ha".to_owned(),
+        SmartTargetConfig::Webhook(WebhookTargetConfig {
+            name: "ha".to_owned(),
+            url: "http://192.168.1.20/hook".to_owned(),
+            bearer_secret: "bearer-secret".to_owned(),
+            dusk_to_dawn: false,
+            recalibration: lumos_core::smart_lighting::SmartRecalibration::default(),
+            enabled: true,
+        }),
+    );
+    cfg.smart_lighting.targets.insert(
+        "bridge".to_owned(),
+        SmartTargetConfig::Hue(HueTargetConfig {
+            name: "bridge".to_owned(),
+            host: "192.168.1.10".to_owned(),
+            api_user_token: "hue-token-secret".to_owned(),
+            lights: vec![SmartLightConfig {
+                id: "1".to_owned(),
+                enabled: true,
+                dusk_to_dawn: true,
+                recalibration: lumos_core::smart_lighting::SmartRecalibration {
+                    min_percent: 10,
+                    max_percent: 90,
+                },
+            }],
+            enabled: true,
+            capabilities: Default::default(),
+        }),
+    );
+    cfg.smart_lighting.targets.insert(
+        "strip".to_owned(),
+        SmartTargetConfig::Wled(WledTargetConfig {
+            name: "strip".to_owned(),
+            host: "192.168.1.30".to_owned(),
+            light: SmartLightConfig::default(),
+            enabled: true,
+        }),
+    );
+    let harness = DaemonHarness::start(sample_monitors(), cfg);
+
+    // list --json: secret-free, masked-configured flags present.
+    let list = harness.run_cli(&["cli", "lights", "list", "--json"]);
+    assert!(
+        list.status.success(),
+        "lights list failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list_text = String::from_utf8_lossy(&list.stdout).into_owned();
+    assert!(!list_text.contains("bearer-secret"), "{list_text}");
+    assert!(!list_text.contains("hue-token-secret"), "{list_text}");
+    let list_json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["enabled"], false);
+    let targets = list_json["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 3);
+    let ha = targets.iter().find(|t| t["name"] == "ha").unwrap();
+    assert_eq!(ha["kind"], "webhook");
+    // Master off => no worker status, and get_config strips the bearer:
+    // configured-ness is honestly unknown (null), never a false "none"
+    // and never the secret itself.
+    assert_eq!(ha["secret_configured"], serde_json::Value::Null);
+    let bridge = targets.iter().find(|t| t["name"] == "bridge").unwrap();
+    assert_eq!(bridge["token_configured"], true);
+    assert_eq!(bridge["lights"][0]["recalibration"]["min_percent"], 10);
+    assert_eq!(bridge["lights"][0]["dusk_to_dawn"], true);
+
+    // Human list masks secrets.
+    let human = harness.run_cli(&["cli", "lights", "list"]);
+    assert!(human.status.success());
+    let human_text = String::from_utf8_lossy(&human.stdout).into_owned();
+    assert!(!human_text.contains("bearer-secret"), "{human_text}");
+    assert!(!human_text.contains("hue-token-secret"), "{human_text}");
+    assert!(human_text.contains("<redacted>"), "{human_text}");
+
+    // status --json is secret-free too.
+    let status = harness.run_cli(&["cli", "lights", "status", "--json"]);
+    assert!(status.status.success());
+    let status_text = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(!status_text.contains("bearer-secret"), "{status_text}");
+    assert!(!status_text.contains("hue-token-secret"), "{status_text}");
+
+    // show one target; missing target fails cleanly.
+    let show = harness.run_cli(&["cli", "lights", "show", "ha", "--json"]);
+    assert!(show.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["endpoint"], "http://192.168.1.20/hook");
+    let missing = harness.run_cli(&["cli", "lights", "show", "nope"]);
+    assert!(!missing.status.success());
+
+    // disable/enable one target round-trips through the config patch.
+    let disable = harness.run_cli(&["cli", "lights", "disable", "strip"]);
+    assert!(
+        disable.status.success(),
+        "lights disable failed: {}",
+        String::from_utf8_lossy(&disable.stderr)
+    );
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    assert!(!persisted.smart_lighting.targets["strip"].enabled());
+    // The webhook patch above must not have disturbed stored secrets.
+    let SmartTargetConfig::Webhook(hook) = &persisted.smart_lighting.targets["ha"] else {
+        panic!("ha target changed kind");
+    };
+    assert_eq!(hook.bearer_secret, "bearer-secret");
+    let enable = harness.run_cli(&["cli", "lights", "enable", "strip", "--json"]);
+    assert!(enable.status.success());
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    assert!(persisted.smart_lighting.targets["strip"].enabled());
+
+    // sync against a disabled master reports disabled, sends nothing.
+    let sync = harness.run_cli(&["cli", "lights", "sync"]);
+    assert!(sync.status.success());
+    let sync_text = String::from_utf8_lossy(&sync.stdout).into_owned();
+    assert!(sync_text.contains("disabled"), "{sync_text}");
+
+    // Removing the webhook target deletes its local secret everywhere.
+    let remove = harness.run_cli(&["cli", "lights", "remove", "ha"]);
+    assert!(
+        remove.status.success(),
+        "lights remove failed: {}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    let persisted = LumosConfig::load_from_path(&harness.config_path).unwrap();
+    assert!(!persisted.smart_lighting.targets.contains_key("ha"));
+    let toml_text = std::fs::read_to_string(&harness.config_path).unwrap();
+    assert!(!toml_text.contains("bearer-secret"), "{toml_text}");
+    // The Hue token survives unrelated removals (only its own removal
+    // deletes it, via the remove_hue_bridge RPC covered daemon-side).
+    let SmartTargetConfig::Hue(hue) = &persisted.smart_lighting.targets["bridge"] else {
+        panic!("bridge target changed kind");
+    };
+    assert_eq!(hue.api_user_token, "hue-token-secret");
 }

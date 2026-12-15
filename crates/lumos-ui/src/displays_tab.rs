@@ -237,6 +237,17 @@ pub struct MonitorCalibrationDraft {
     pub hw_range_high: u8,
     /// Hardware-brightness calibration curve editor (#68).
     pub hw_curve: CurveEditorModel,
+    /// Ambient Light Sensor opt-in (#87): per-Monitor enable flag. The
+    /// section is only *shown* when a sensor is available; the draft
+    /// always carries the saved value so hiding never loses it.
+    pub als_enabled: bool,
+    /// ALS lux endpoints (#87): lux mapped to `als_min_brightness_percent`
+    /// (dark) and `als_max_brightness_percent` (bright).
+    pub als_dark_lux: f32,
+    pub als_bright_lux: f32,
+    /// ALS brightness percent bounds (#87), `min <= max <= 100`.
+    pub als_min_brightness_percent: u8,
+    pub als_max_brightness_percent: u8,
     kelvin_guard: SliderSyncGuard,
     brightness_guard: SliderSyncGuard,
     tint_guards: [SliderSyncGuard; 3],
@@ -247,6 +258,10 @@ pub struct MonitorCalibrationDraft {
     range_high_guard: SliderSyncGuard,
     curve_input_guards: [SliderSyncGuard; MAX_CURVE_POINTS],
     curve_output_guards: [SliderSyncGuard; MAX_CURVE_POINTS],
+    als_dark_guard: SliderSyncGuard,
+    als_bright_guard: SliderSyncGuard,
+    als_min_guard: SliderSyncGuard,
+    als_max_guard: SliderSyncGuard,
 }
 
 impl Default for MonitorCalibrationDraft {
@@ -264,6 +279,11 @@ impl Default for MonitorCalibrationDraft {
             hw_range_low: 0,
             hw_range_high: 100,
             hw_curve: CurveEditorModel::default(),
+            als_enabled: false,
+            als_dark_lux: lumos_core::als::DEFAULT_ALS_DARK_LUX,
+            als_bright_lux: lumos_core::als::DEFAULT_ALS_BRIGHT_LUX,
+            als_min_brightness_percent: lumos_core::als::DEFAULT_ALS_MIN_BRIGHTNESS_PERCENT,
+            als_max_brightness_percent: lumos_core::als::DEFAULT_ALS_MAX_BRIGHTNESS_PERCENT,
             kelvin_guard: SliderSyncGuard::default(),
             brightness_guard: SliderSyncGuard::default(),
             tint_guards: Default::default(),
@@ -274,6 +294,10 @@ impl Default for MonitorCalibrationDraft {
             range_high_guard: SliderSyncGuard::default(),
             curve_input_guards: Default::default(),
             curve_output_guards: Default::default(),
+            als_dark_guard: SliderSyncGuard::default(),
+            als_bright_guard: SliderSyncGuard::default(),
+            als_min_guard: SliderSyncGuard::default(),
+            als_max_guard: SliderSyncGuard::default(),
         }
     }
 }
@@ -311,6 +335,105 @@ fn snap_contrast_percent(raw: f32) -> u8 {
     raw.round().clamp(0.0, 100.0) as u8
 }
 
+/// ALS endpoint field identity (#87) for per-field commit routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlsEndpointField {
+    DarkLux,
+    BrightLux,
+    MinPercent,
+    MaxPercent,
+}
+
+impl AlsEndpointField {
+    /// Canonical label for captions/errors.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DarkLux => "Dark lux",
+            Self::BrightLux => "Bright lux",
+            Self::MinPercent => "Min brightness %",
+            Self::MaxPercent => "Max brightness %",
+        }
+    }
+}
+
+/// Parses one ALS lux endpoint (finite, greater than 0).
+pub fn parse_als_lux_field(label: &str, raw: &str) -> Result<f32, String> {
+    let value: f32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a number (greater than 0)"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("{label} must be finite and greater than 0"));
+    }
+    Ok(value)
+}
+
+/// Parses one ALS brightness percent bound (0..=100).
+pub fn parse_als_percent_field(label: &str, raw: &str) -> Result<u8, String> {
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number (0–100)"))?;
+    if value > 100 {
+        return Err(format!("{label} must be between 0 and 100"));
+    }
+    Ok(value as u8)
+}
+
+/// Formats an ALS lux value for an input field: trims a trailing `.0`
+/// so whole-lux endpoints read as plain integers; other values keep
+/// two decimals.
+#[must_use]
+pub fn format_als_lux(value: f32) -> String {
+    if !value.is_finite() {
+        return "0".to_owned();
+    }
+    if (value - value.round()).abs() < 1e-4 {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Validated ALS endpoint bundle (#87) from the four Displays inputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlsEndpointFields {
+    pub dark_lux: f32,
+    pub bright_lux: f32,
+    pub min_percent: u8,
+    pub max_percent: u8,
+}
+
+/// Parses the four Displays ALS endpoint inputs, attaching the
+/// failing field's label to the error.
+pub fn parse_als_endpoint_fields(
+    dark_raw: &str,
+    bright_raw: &str,
+    min_raw: &str,
+    max_raw: &str,
+) -> Result<AlsEndpointFields, String> {
+    let dark_lux = parse_als_lux_field(AlsEndpointField::DarkLux.label(), dark_raw)?;
+    let bright_lux = parse_als_lux_field(AlsEndpointField::BrightLux.label(), bright_raw)?;
+    let min_percent = parse_als_percent_field(AlsEndpointField::MinPercent.label(), min_raw)?;
+    let max_percent = parse_als_percent_field(AlsEndpointField::MaxPercent.label(), max_raw)?;
+    Ok(AlsEndpointFields {
+        dark_lux,
+        bright_lux,
+        min_percent,
+        max_percent,
+    })
+}
+
+/// Whether the ALS endpoint section is visible for `status` (#87):
+/// shown only when the daemon reports a sensor is available.
+/// Visibility gates rendering only — the draft keeps saved values
+/// while hidden (they are seeded from config on entry creation).
+#[must_use]
+pub fn als_controls_visible(status: Option<&DaemonStatus>) -> bool {
+    status.is_some_and(|s| s.als.as_ref().is_some_and(|a| a.sensor_available))
+}
+
 /// Whether `monitor`'s caps report DDC contrast (`0x12`) — the sole gate
 /// for showing the contrast slider (#65).
 #[must_use]
@@ -342,6 +465,33 @@ impl MonitorCalibrationDraft {
             draft.hw_range_low = low.min(high);
             draft.hw_range_high = low.max(high);
             draft.hw_curve = CurveEditorModel::new(c.hardware_brightness_curve.clone());
+            // ALS fields (#87): always seeded from config so values are
+            // preserved while the section is hidden (no sensor).
+            draft.als_enabled = c.als_enabled;
+            draft.als_dark_lux = if c.als_dark_lux.is_finite() && c.als_dark_lux > 0.0 {
+                c.als_dark_lux
+            } else {
+                lumos_core::als::DEFAULT_ALS_DARK_LUX
+            };
+            draft.als_bright_lux = if c.als_bright_lux.is_finite() && c.als_bright_lux > 0.0 {
+                c.als_bright_lux
+            } else {
+                lumos_core::als::DEFAULT_ALS_BRIGHT_LUX
+            };
+            if draft.als_bright_lux <= draft.als_dark_lux {
+                // Magnitude-scaled nudge: `f32::EPSILON` alone is a
+                // no-op once lux exceeds ~2^23-scaled ULP territory.
+                draft.als_bright_lux =
+                    draft.als_dark_lux + draft.als_dark_lux.abs().max(1.0) * f32::EPSILON;
+            }
+            draft.als_min_brightness_percent = c.als_min_brightness_percent.min(100);
+            draft.als_max_brightness_percent = c.als_max_brightness_percent.min(100);
+            if draft.als_min_brightness_percent > draft.als_max_brightness_percent {
+                std::mem::swap(
+                    &mut draft.als_min_brightness_percent,
+                    &mut draft.als_max_brightness_percent,
+                );
+            }
         }
         draft
     }
@@ -440,6 +590,65 @@ impl MonitorCalibrationDraft {
         );
         if !self.is_hw_curve_suppressed(now) && self.hw_curve != target_curve {
             self.hw_curve = target_curve;
+            changed = true;
+        }
+        // ALS (#87): guarded like the sliders so an in-flight edit is not
+        // reverted by a daemon echo, but config changes still flow in.
+        // Always synced (even while the section is hidden) so hidden
+        // values stay current and are preserved.
+        let target_als_enabled = cfg.is_some_and(|c| c.als_enabled);
+        if self.als_enabled != target_als_enabled {
+            self.als_enabled = target_als_enabled;
+            changed = true;
+        }
+        let target_dark = cfg.map_or(lumos_core::als::DEFAULT_ALS_DARK_LUX, |c| {
+            if c.als_dark_lux.is_finite() && c.als_dark_lux > 0.0 {
+                c.als_dark_lux
+            } else {
+                lumos_core::als::DEFAULT_ALS_DARK_LUX
+            }
+        });
+        if !self.als_dark_guard.should_suppress_external_sync(now)
+            && (self.als_dark_lux - target_dark).abs() > 1e-4
+        {
+            self.als_dark_lux = target_dark;
+            changed = true;
+        }
+        let target_bright_raw = cfg.map_or(lumos_core::als::DEFAULT_ALS_BRIGHT_LUX, |c| {
+            if c.als_bright_lux.is_finite() && c.als_bright_lux > 0.0 {
+                c.als_bright_lux
+            } else {
+                lumos_core::als::DEFAULT_ALS_BRIGHT_LUX
+            }
+        });
+        // Keep the draft pair valid even for not-yet-validated configs.
+        let target_bright = if target_bright_raw <= target_dark {
+            target_dark + target_dark.abs().max(1.0) * f32::EPSILON
+        } else {
+            target_bright_raw
+        };
+        if !self.als_bright_guard.should_suppress_external_sync(now)
+            && (self.als_bright_lux - target_bright).abs() > 1e-4
+        {
+            self.als_bright_lux = target_bright;
+            changed = true;
+        }
+        let target_min = cfg.map_or(lumos_core::als::DEFAULT_ALS_MIN_BRIGHTNESS_PERCENT, |c| {
+            c.als_min_brightness_percent.min(100)
+        });
+        if !self.als_min_guard.should_suppress_external_sync(now)
+            && self.als_min_brightness_percent != target_min
+        {
+            self.als_min_brightness_percent = target_min;
+            changed = true;
+        }
+        let target_max = cfg.map_or(lumos_core::als::DEFAULT_ALS_MAX_BRIGHTNESS_PERCENT, |c| {
+            c.als_max_brightness_percent.min(100)
+        });
+        if !self.als_max_guard.should_suppress_external_sync(now)
+            && self.als_max_brightness_percent != target_max
+        {
+            self.als_max_brightness_percent = target_max;
             changed = true;
         }
         changed
@@ -810,6 +1019,10 @@ impl MonitorCalibrationDraft {
         for g in &mut self.curve_output_guards {
             g.reset();
         }
+        self.als_dark_guard.reset();
+        self.als_bright_guard.reset();
+        self.als_min_guard.reset();
+        self.als_max_guard.reset();
     }
 
     fn set_tint_channel(&mut self, channel: usize, val: f32) {
@@ -1035,6 +1248,83 @@ pub fn needed_custom_mhc2_key(
     ))
 }
 
+/// Snapshot of the ALS draft fields (#87) taken before a
+/// `sync_from_config` pass so changed values can be pushed into the
+/// four endpoint inputs (subject to the per-field edit guards).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlsDraftSnapshot {
+    pub als_enabled: bool,
+    pub dark_lux: f32,
+    pub bright_lux: f32,
+    pub min_percent: u8,
+    pub max_percent: u8,
+}
+
+impl AlsDraftSnapshot {
+    #[must_use]
+    pub fn from_draft(draft: &MonitorCalibrationDraft) -> Self {
+        Self {
+            als_enabled: draft.als_enabled,
+            dark_lux: draft.als_dark_lux,
+            bright_lux: draft.als_bright_lux,
+            min_percent: draft.als_min_brightness_percent,
+            max_percent: draft.als_max_brightness_percent,
+        }
+    }
+}
+
+/// Pushes changed ALS draft values into the endpoint inputs after a
+/// sync pass; a field whose guard suppresses external sync (an
+/// in-flight edit) keeps the user's typed text. Visibility is
+/// render-only — syncing while hidden keeps the inputs current
+/// so values survive the sensor appearing/disappearing.
+fn sync_als_inputs(
+    entry: &mut MonitorControlEntry,
+    prev: &AlsDraftSnapshot,
+    window: &mut Window,
+    cx: &mut Context<LumosDashboardView>,
+) {
+    let now = Instant::now();
+    if (entry.draft.als_dark_lux - prev.dark_lux).abs() > 1e-4
+        && !entry
+            .draft
+            .als_dark_guard
+            .should_suppress_external_sync(now)
+    {
+        let text = format_als_lux(entry.draft.als_dark_lux);
+        entry
+            .als_dark_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+    if (entry.draft.als_bright_lux - prev.bright_lux).abs() > 1e-4
+        && !entry
+            .draft
+            .als_bright_guard
+            .should_suppress_external_sync(now)
+    {
+        let text = format_als_lux(entry.draft.als_bright_lux);
+        entry
+            .als_bright_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+    if entry.draft.als_min_brightness_percent != prev.min_percent
+        && !entry.draft.als_min_guard.should_suppress_external_sync(now)
+    {
+        let text = entry.draft.als_min_brightness_percent.to_string();
+        entry
+            .als_min_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+    if entry.draft.als_max_brightness_percent != prev.max_percent
+        && !entry.draft.als_max_guard.should_suppress_external_sync(now)
+    {
+        let text = entry.draft.als_max_brightness_percent.to_string();
+        entry
+            .als_max_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+}
+
 pub fn reconcile_monitor_drafts(
     drafts: &mut BTreeMap<String, MonitorCalibrationDraft>,
     status: Option<&DaemonStatus>,
@@ -1095,6 +1385,15 @@ struct MonitorControlEntry {
     hw_range_high_slider: Entity<SliderState>,
     hw_curve_input_sliders: [Entity<SliderState>; MAX_CURVE_POINTS],
     hw_curve_output_sliders: [Entity<SliderState>; MAX_CURVE_POINTS],
+    /// ALS endpoint inputs (#87), seeded from the draft on entry
+    /// creation and synced from it while the section is visible.
+    als_dark_input: Entity<InputState>,
+    als_bright_input: Entity<InputState>,
+    als_min_input: Entity<InputState>,
+    als_max_input: Entity<InputState>,
+    /// Last ALS commit/feedback marker (#87): validation messages from
+    /// the most recent Apply; cleared on the next commit.
+    als_feedback: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1150,6 +1449,7 @@ impl DisplaysTabState {
                 let prev_contrast_slider = entry.draft.contrast_slider_value();
                 let prev_range = (entry.draft.hw_range_low, entry.draft.hw_range_high);
                 let prev_curve = entry.draft.hw_curve.clone();
+                let prev_als = AlsDraftSnapshot::from_draft(&entry.draft);
                 let synced = entry.draft.sync_from_config(mon_cfg, now);
                 let generic_synced = entry.draft.sync_generic_from_status(mon, now);
                 let contrast_synced = entry.draft.sync_contrast_from_status(mon, now);
@@ -1271,6 +1571,7 @@ impl DisplaysTabState {
                     if entry.draft.hw_curve != prev_curve {
                         refresh_curve_sliders(entry, window, cx);
                     }
+                    sync_als_inputs(entry, &prev_als, window, cx);
                 }
             } else {
                 let initial_name = mon_cfg.map_or("", |c| c.display_name.trim());
@@ -1461,6 +1762,26 @@ impl DisplaysTabState {
                 .placeholder("0x10 = luminance (default)")
                 .default_value(brightness_vcp_text.clone())
         });
+        let als_dark_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Dark lux")
+                .default_value(format_als_lux(draft.als_dark_lux))
+        });
+        let als_bright_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Bright lux")
+                .default_value(format_als_lux(draft.als_bright_lux))
+        });
+        let als_min_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Min %")
+                .default_value(draft.als_min_brightness_percent.to_string())
+        });
+        let als_max_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Max %")
+                .default_value(draft.als_max_brightness_percent.to_string())
+        });
 
         let mut subscriptions = Vec::new();
 
@@ -1594,6 +1915,30 @@ impl DisplaysTabState {
             },
         ));
 
+        for field in [
+            AlsEndpointField::DarkLux,
+            AlsEndpointField::BrightLux,
+            AlsEndpointField::MinPercent,
+            AlsEndpointField::MaxPercent,
+        ] {
+            let als_input = match field {
+                AlsEndpointField::DarkLux => &als_dark_input,
+                AlsEndpointField::BrightLux => &als_bright_input,
+                AlsEndpointField::MinPercent => &als_min_input,
+                AlsEndpointField::MaxPercent => &als_max_input,
+            };
+            let id_als = monitor_id.to_owned();
+            subscriptions.push(cx.subscribe_in(
+                als_input,
+                window,
+                move |view, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        Self::on_commit_als_endpoint(view, &id_als, field, cx);
+                    }
+                },
+            ));
+        }
+
         let tint_sliders = [tint_r, tint_g, tint_b];
         for (channel, slider) in tint_sliders.iter().enumerate() {
             let id_t = monitor_id.to_owned();
@@ -1622,6 +1967,11 @@ impl DisplaysTabState {
             hw_range_high_slider,
             hw_curve_input_sliders,
             hw_curve_output_sliders,
+            als_dark_input,
+            als_bright_input,
+            als_min_input,
+            als_max_input,
+            als_feedback: None,
             _subscriptions: subscriptions,
         }
     }
@@ -2292,6 +2642,97 @@ impl DisplaysTabState {
         let patch = build_monitor_sync_patch(&cfg, monitor_id, &friendly_name, sync);
         let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
         updated.sync_with_master = sync;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    /// Per-Monitor ALS opt-in toggle (#87). The flag is stored
+    /// regardless of sensor visibility; the Ambient Light tier only
+    /// drives the Monitor while `[als].mode` is `auto`.
+    fn on_toggle_als_enabled(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        enabled: bool,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.draft.als_enabled = enabled;
+        }
+        let patch = lumos_core::config_intent::build_monitor_als_enabled_patch(
+            &cfg,
+            monitor_id,
+            &friendly_name,
+            enabled,
+        );
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.als_enabled = enabled;
+        Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
+    }
+
+    /// Commits the ALS endpoint inputs (#87): parses all four,
+    /// reports the failing field via the entry feedback line, and
+    /// routes the validated bundle through the config-intent patch
+    /// builder (which clamps/orders endpoints daemon-side style).
+    fn on_commit_als_endpoint(
+        view: &mut LumosDashboardView,
+        monitor_id: &str,
+        _field: AlsEndpointField,
+        cx: &mut Context<LumosDashboardView>,
+    ) {
+        let Some((cfg, friendly_name)) = Self::load_monitor_config_and_name(view, monitor_id, cx)
+        else {
+            return;
+        };
+        let raws = {
+            let Some(entry) = view.displays.monitors.get(monitor_id) else {
+                return;
+            };
+            (
+                entry.als_dark_input.read(cx).value().to_string(),
+                entry.als_bright_input.read(cx).value().to_string(),
+                entry.als_min_input.read(cx).value().to_string(),
+                entry.als_max_input.read(cx).value().to_string(),
+            )
+        };
+        let fields = match parse_als_endpoint_fields(&raws.0, &raws.1, &raws.2, &raws.3) {
+            Ok(fields) => fields,
+            Err(message) => {
+                if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+                    entry.als_feedback = Some(message);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let now = Instant::now();
+        if let Some(entry) = view.displays.monitors.get_mut(monitor_id) {
+            entry.als_feedback = None;
+            entry.draft.als_dark_lux = fields.dark_lux;
+            entry.draft.als_bright_lux = fields.bright_lux;
+            entry.draft.als_min_brightness_percent = fields.min_percent;
+            entry.draft.als_max_brightness_percent = fields.max_percent;
+            entry.draft.als_dark_guard.on_change(now);
+            entry.draft.als_bright_guard.on_change(now);
+            entry.draft.als_min_guard.on_change(now);
+            entry.draft.als_max_guard.on_change(now);
+        }
+        let patch = lumos_core::config_intent::build_monitor_als_endpoints_patch(
+            &cfg,
+            monitor_id,
+            &friendly_name,
+            Some(fields.dark_lux),
+            Some(fields.bright_lux),
+            Some(fields.min_percent),
+            Some(fields.max_percent),
+        );
+        let mut updated = monitor_config_base(&cfg, monitor_id, &friendly_name);
+        updated.als_dark_lux = fields.dark_lux;
+        updated.als_bright_lux = fields.bright_lux;
+        updated.als_min_brightness_percent = fields.min_percent;
+        updated.als_max_brightness_percent = fields.max_percent;
         Self::commit_optimistic_monitor_patch(view, monitor_id, updated, patch, cx);
     }
 
@@ -3271,6 +3712,251 @@ impl DisplaysTabState {
             generic_rows.push(row);
         }
         let generic_add_disabled = !online || block_ddcci_flag || generic_caps.is_none();
+        // ALS section (#87): shown only when a sensor is available
+        // (`als_controls_visible`); the draft and inputs keep holding
+        // the saved values while hidden, so nothing is lost.
+        let als_mapped_text = if mon.als_active {
+            match mon.als_mapped_percent {
+                Some(pct) => format!("Mapped {pct}%"),
+                None => "ALS active".to_owned(),
+            }
+        } else {
+            "ALS inactive".to_owned()
+        };
+        let als_endpoint_disabled = !online;
+        let mon_id_als = mon.id.clone();
+        let mon_id_als_dark = mon.id.clone();
+        let mon_id_als_bright = mon.id.clone();
+        let mon_id_als_min = mon.id.clone();
+        let mon_id_als_max = mon.id.clone();
+        let als_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child("Ambient Light Sensor"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(SharedString::from(als_mapped_text)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Enabled"),
+                            )
+                            .child(
+                                Switch::new(SharedString::from(format!("disp-als-{}", mon.id)))
+                                    .checked(entry.draft.als_enabled)
+                                    .disabled(als_endpoint_disabled)
+                                    .with_size(Size::Small)
+                                    .color(theme::accent_cool())
+                                    .on_change(cx.listener(
+                                        move |view, checked: &bool, _window, cx| {
+                                            Self::on_toggle_als_enabled(
+                                                view,
+                                                &mon_id_als,
+                                                *checked,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Dark lux"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&entry.als_dark_input).xsmall()),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "disp-als-dark-{}",
+                                    mon.id
+                                )))
+                                .compact()
+                                .xsmall()
+                                .custom(reset_tint_style)
+                                .border_1()
+                                .border_color(reset_tint_border)
+                                .label("Apply")
+                                .disabled(als_endpoint_disabled)
+                                .on_click(cx.listener(
+                                    move |view, _ev, _window, cx| {
+                                        Self::on_commit_als_endpoint(
+                                            view,
+                                            &mon_id_als_dark,
+                                            AlsEndpointField::DarkLux,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Bright lux"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&entry.als_bright_input).xsmall()),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "disp-als-bright-{}",
+                                    mon.id
+                                )))
+                                .compact()
+                                .xsmall()
+                                .custom(reset_tint_style)
+                                .border_1()
+                                .border_color(reset_tint_border)
+                                .label("Apply")
+                                .disabled(als_endpoint_disabled)
+                                .on_click(cx.listener(
+                                    move |view, _ev, _window, cx| {
+                                        Self::on_commit_als_endpoint(
+                                            view,
+                                            &mon_id_als_bright,
+                                            AlsEndpointField::BrightLux,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Min %"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&entry.als_min_input).xsmall()),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("disp-als-min-{}", mon.id)))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_tint_style)
+                                    .border_1()
+                                    .border_color(reset_tint_border)
+                                    .label("Apply")
+                                    .disabled(als_endpoint_disabled)
+                                    .on_click(cx.listener(move |view, _ev, _window, cx| {
+                                        Self::on_commit_als_endpoint(
+                                            view,
+                                            &mon_id_als_min,
+                                            AlsEndpointField::MinPercent,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Max %"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&entry.als_max_input).xsmall()),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("disp-als-max-{}", mon.id)))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_tint_style)
+                                    .border_1()
+                                    .border_color(reset_tint_border)
+                                    .label("Apply")
+                                    .disabled(als_endpoint_disabled)
+                                    .on_click(cx.listener(move |view, _ev, _window, cx| {
+                                        Self::on_commit_als_endpoint(
+                                            view,
+                                            &mon_id_als_max,
+                                            AlsEndpointField::MaxPercent,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .when(entry.als_feedback.is_some(), |this| {
+                this.child(div().text_xs().text_color(theme::text_muted()).child(
+                    SharedString::from(entry.als_feedback.clone().unwrap_or_default()),
+                ))
+            });
         let generic_section = div()
             .flex()
             .flex_col()
@@ -4229,6 +4915,8 @@ impl DisplaysTabState {
                 ))
             })
             .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
+            // 7. Ambient Light Sensor (#87), only when a sensor is available.
+            .when(als_controls_visible(status), |this| this.child(als_section))
             // 6. Hardware Brightness Output Mapping (#68)
             .child(
                 div()
@@ -4687,6 +5375,8 @@ mod tests {
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
             pause_remaining_secs: None,
+            als_active: false,
+            als_mapped_percent: None,
         }
     }
 
@@ -4705,6 +5395,8 @@ mod tests {
             has_manual_offset: false,
             schedule_preview_active: false,
             grayscale_enabled: false,
+            smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+            als: Default::default(),
             monitors,
         }
     }
@@ -5286,5 +5978,150 @@ mod tests {
         assert!(!drafts.contains_key("M1"));
         assert!(drafts.contains_key("M2"));
         assert!(drafts.contains_key("M3"));
+    }
+    #[test]
+    fn als_endpoint_parsers_validate_ranges_and_labels() {
+        assert_eq!(parse_als_lux_field("Dark lux", "10").unwrap(), 10.0);
+        assert_eq!(
+            parse_als_lux_field("Bright lux", " 1000.5 ").unwrap(),
+            1000.5
+        );
+        assert!(parse_als_lux_field("Dark lux", "0").is_err());
+        assert!(parse_als_lux_field("Dark lux", "-5").is_err());
+        assert!(parse_als_lux_field("Dark lux", "abc").is_err());
+        assert!(parse_als_lux_field("Dark lux", "").is_err());
+        assert!(parse_als_lux_field("Dark lux", "NaN").is_err());
+        let err = parse_als_lux_field("Dark lux", "0").unwrap_err();
+        assert!(err.contains("Dark lux"), "{err}");
+
+        assert_eq!(parse_als_percent_field("Min brightness %", "0").unwrap(), 0);
+        assert_eq!(
+            parse_als_percent_field("Max brightness %", "100").unwrap(),
+            100
+        );
+        assert!(parse_als_percent_field("Min brightness %", "101").is_err());
+        assert!(parse_als_percent_field("Min brightness %", "-1").is_err());
+        assert!(parse_als_percent_field("Min brightness %", "1.5").is_err());
+
+        let fields = parse_als_endpoint_fields("10", "1000", "10", "100").unwrap();
+        assert_eq!(fields.dark_lux, 10.0);
+        assert_eq!(fields.bright_lux, 1000.0);
+        assert_eq!(fields.min_percent, 10);
+        assert_eq!(fields.max_percent, 100);
+        // The failing field surfaces in the error.
+        let err = parse_als_endpoint_fields("10", "1000", "10", "999").unwrap_err();
+        assert!(err.contains("Max brightness %"), "{err}");
+        let err = parse_als_endpoint_fields("x", "1000", "10", "100").unwrap_err();
+        assert!(err.contains("Dark lux"), "{err}");
+
+        assert_eq!(format_als_lux(10.0), "10");
+        assert_eq!(format_als_lux(1000.0), "1000");
+        assert_eq!(format_als_lux(10.25), "10.25");
+        assert_eq!(format_als_lux(f32::NAN), "0");
+
+        assert_eq!(AlsEndpointField::DarkLux.label(), "Dark lux");
+        assert_eq!(AlsEndpointField::MinPercent.label(), "Min brightness %");
+    }
+
+    #[test]
+    fn als_controls_visible_only_when_sensor_available() {
+        assert!(!als_controls_visible(None));
+        let m1 = mk_monitor("M1", false, false, true, false);
+        let mut status = mk_status(vec![m1], false);
+        assert!(!als_controls_visible(Some(&status)));
+
+        status.als = Some(lumos_core::ipc::AlsStatus {
+            sensor_available: true,
+            ..Default::default()
+        });
+        assert!(als_controls_visible(Some(&status)));
+
+        status.als.as_mut().unwrap().sensor_available = false;
+        assert!(!als_controls_visible(Some(&status)));
+    }
+
+    #[test]
+    fn als_draft_seeds_from_config_and_preserves_hidden_values() {
+        let cfg = MonitorConfig {
+            friendly_name: "Primary".to_owned(),
+            als_enabled: true,
+            als_dark_lux: 25.0,
+            als_bright_lux: 750.0,
+            als_min_brightness_percent: 15,
+            als_max_brightness_percent: 85,
+            ..MonitorConfig::default()
+        };
+        let draft = MonitorCalibrationDraft::from_config(Some(&cfg));
+        assert!(draft.als_enabled);
+        assert_eq!(draft.als_dark_lux, 25.0);
+        assert_eq!(draft.als_bright_lux, 750.0);
+        assert_eq!(draft.als_min_brightness_percent, 15);
+        assert_eq!(draft.als_max_brightness_percent, 85);
+
+        // Invalid stored values fall back to defaults, ordered.
+        let bad = MonitorConfig {
+            als_dark_lux: -3.0,
+            als_bright_lux: f32::NAN,
+            als_min_brightness_percent: 90,
+            als_max_brightness_percent: 20,
+            ..MonitorConfig::default()
+        };
+        let draft = MonitorCalibrationDraft::from_config(Some(&bad));
+        assert_eq!(draft.als_dark_lux, lumos_core::als::DEFAULT_ALS_DARK_LUX);
+        assert_eq!(
+            draft.als_bright_lux,
+            lumos_core::als::DEFAULT_ALS_BRIGHT_LUX
+        );
+        assert_eq!(draft.als_min_brightness_percent, 20);
+        assert_eq!(draft.als_max_brightness_percent, 90);
+
+        // bright below dark is nudged apart on seeding, never invalid.
+        let inverted = MonitorConfig {
+            als_dark_lux: 500.0,
+            als_bright_lux: 100.0,
+            ..MonitorConfig::default()
+        };
+        let draft = MonitorCalibrationDraft::from_config(Some(&inverted));
+        assert!(draft.als_bright_lux > draft.als_dark_lux);
+
+        // No config: defaults, disabled.
+        let draft = MonitorCalibrationDraft::from_config(None);
+        assert!(!draft.als_enabled);
+        assert_eq!(draft.als_dark_lux, lumos_core::als::DEFAULT_ALS_DARK_LUX);
+    }
+
+    #[test]
+    fn als_draft_sync_respects_guards_and_snapshot() {
+        let now = Instant::now();
+        let cfg = MonitorConfig {
+            friendly_name: "Primary".to_owned(),
+            als_enabled: true,
+            als_dark_lux: 25.0,
+            als_bright_lux: 750.0,
+            als_min_brightness_percent: 15,
+            als_max_brightness_percent: 85,
+            ..MonitorConfig::default()
+        };
+        let mut draft = MonitorCalibrationDraft::from_config(None);
+        draft.als_dark_lux = 42.0;
+        draft.als_dark_guard.on_change(now);
+        let prev = AlsDraftSnapshot::from_draft(&draft);
+        assert!(!prev.als_enabled);
+        assert_eq!(prev.dark_lux, 42.0);
+
+        // Guarded dark lux keeps the in-flight edit; the rest syncs.
+        let synced = draft.sync_from_config(Some(&cfg), now);
+        assert!(synced);
+        assert_eq!(draft.als_dark_lux, 42.0);
+        assert!(draft.als_enabled);
+        assert_eq!(draft.als_bright_lux, 750.0);
+        assert_eq!(draft.als_min_brightness_percent, 15);
+        assert_eq!(draft.als_max_brightness_percent, 85);
+
+        // reset_guards releases the suppression; next sync converges.
+        draft.reset_guards();
+        let later = now + Duration::from_millis(600);
+        draft.sync_from_config(Some(&cfg), later);
+        assert_eq!(draft.als_dark_lux, 25.0);
     }
 }

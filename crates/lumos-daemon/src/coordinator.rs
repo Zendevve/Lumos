@@ -12,20 +12,25 @@ use lumos_core::color_backend::{
     skipped_color_backend,
 };
 use lumos_core::config::{
-    BackendOverride, LumosConfig, MonitorConfig, OsdStyle, ProfileConfig, TurnOffMonitorFacts,
-    build_turn_off_intent,
+    AlsMode, BackendOverride, LumosConfig, MonitorConfig, OsdStyle, ProfileConfig,
+    TurnOffMonitorFacts, build_turn_off_intent,
 };
 use lumos_core::ipc::{
-    ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
-    GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, LumosCommand, MonitorBounds,
-    MonitorDiagnostics, MonitorStatus, PauseMode, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcError,
-    SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams, SetMonitorPauseParams,
-    SetOverrideParams, SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams,
-    UpdateConfigParams,
+    AlsStatus, ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
+    GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, ListHueLightsParams,
+    LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PairHueBridgeParams, PauseMode,
+    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RemoveHueBridgeParams, RpcError, SetContrastParams,
+    SetDiscreteVcpResponse, SetGenericVcpParams, SetMonitorPauseParams, SetOverrideParams,
+    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::mapping::HwBrightnessMapping;
 use lumos_core::osd::{HotkeyOsdOutcome, format_hotkey_osd_text};
 use lumos_core::schedule::{ScheduleEvaluation, evaluate_schedule};
+use lumos_core::smart_lighting::{
+    HueTargetConfig, SmartLightCapability, SmartLightingPolicy, SmartPollOutcome,
+    SmartSendDecision, SmartTargetConfig, apply_poll_outcome, is_local_endpoint_host,
+    sent_states_for_target,
+};
 use lumos_core::state::{
     DisplayTransitionState, EEPROM_SLIDER_DEBOUNCE_MS_FLOOR, OverrideSource, PresenceFacts,
     ResolvedMonitorState, StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES,
@@ -51,6 +56,11 @@ use crate::hardware::{
     HardwareRunner, HwWriteOutcome, PowerOffOutcome, RgbGainWorkerOutcome, WatchdogFinding,
 };
 use crate::patch::apply_config_patch;
+use crate::smart_light::{
+    HUE_PAIR_LINK_BUTTON_WINDOW, HUE_PAIR_POLL_INTERVAL, HttpSmartTransport, SmartLightWorker,
+    SmartSendJob, SmartTransport, SmartWorkerCommand, SmartWorkerEvent, delete_hue_bridge_user,
+    list_hue_lights, pair_hue_bridge, spawn_smart_light_worker,
+};
 
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 const SCHEDULE_EVAL_INTERVAL: Duration = Duration::from_secs(10);
@@ -122,12 +132,24 @@ fn apply_grayscale_if_enabled(
 /// Queues a WCS restore for `mon` when an MHC2 profile is active and clears its
 /// active/target bookkeeping. Single home for the queue+clear triple used at every
 /// restore site (backend switch, pause/exit source, missing target, topology change).
-/// Assembles the read-only diagnostics probe report (#48) from backend
-/// queries only. Never issues hardware writes: the only backend calls are
+fn restore_mhc2_runtime(runner: &HardwareRunner, mon: &mut MonitorRuntime) {
+    if mon.mhc2_active {
+        runner.queue_mhc2_restore(mon.info.clone());
+        mon.mhc2_active = false;
+        mon.last_mhc2_target = None;
+    }
+}
+
+/// Assembles the read-only diagnostics probe report (#48, #86) from
+/// backend queries and status snapshots only. Never issues hardware
+/// writes: the only backend calls are
 /// [`DisplayBackend::capabilities_string`] and
-/// [`DisplayBackend::connection_type`].
+/// [`DisplayBackend::connection_type`]. `monitor_statuses` carries the
+/// per-monitor ALS fields; `als` is the daemon-wide sensor block.
 fn assemble_diagnostics_report(
     monitors: &[(MonitorInfo, ColorBackendKind)],
+    monitor_statuses: &[MonitorStatus],
+    als: &AlsStatus,
     backend: &dyn DisplayBackend,
     operation_log: &[String],
     config: &LumosConfig,
@@ -135,24 +157,31 @@ fn assemble_diagnostics_report(
     DiagnosticsReport {
         monitors: monitors
             .iter()
-            .map(|(info, active_backend)| MonitorDiagnostics {
-                monitor_id: info.id.0.clone(),
-                // Rename precedence (#49): user display_name > live friendly
-                // name > saved label > Monitor ID.
-                friendly_name: config.monitors.get(&info.id.0).map_or_else(
-                    || {
-                        MonitorConfig::default()
-                            .effective_display_name(&info.friendly_name, &info.id.0)
-                    },
-                    |c| c.effective_display_name(&info.friendly_name, &info.id.0),
-                ),
-                connection_type: backend.connection_type(info),
-                capabilities_string: backend.capabilities_string(info),
-                ddc_capabilities: info.ddc_capabilities.clone(),
-                active_backend: *active_backend,
+            .enumerate()
+            .map(|(i, (info, active_backend))| {
+                let status = monitor_statuses.get(i);
+                MonitorDiagnostics {
+                    monitor_id: info.id.0.clone(),
+                    // Rename precedence (#49): user display_name > live friendly
+                    // name > saved label > Monitor ID.
+                    friendly_name: config.monitors.get(&info.id.0).map_or_else(
+                        || {
+                            MonitorConfig::default()
+                                .effective_display_name(&info.friendly_name, &info.id.0)
+                        },
+                        |c| c.effective_display_name(&info.friendly_name, &info.id.0),
+                    ),
+                    connection_type: backend.connection_type(info),
+                    capabilities_string: backend.capabilities_string(info),
+                    ddc_capabilities: info.ddc_capabilities.clone(),
+                    active_backend: *active_backend,
+                    als_active: status.is_some_and(|s| s.als_active),
+                    als_mapped_percent: status.and_then(|s| s.als_mapped_percent),
+                }
             })
             .collect(),
         operation_log: operation_log.to_vec(),
+        als: Some(als.clone()),
     }
 }
 
@@ -183,14 +212,10 @@ fn command_operation_label(command: &LumosCommand) -> &'static str {
         LumosCommand::SetInputSource(_) => "set_input_source",
         LumosCommand::GetColorPreset(_) => "get_color_preset",
         LumosCommand::SetColorPreset(_) => "set_color_preset",
-    }
-}
-
-fn restore_mhc2_runtime(runner: &HardwareRunner, mon: &mut MonitorRuntime) {
-    if mon.mhc2_active {
-        runner.queue_mhc2_restore(mon.info.clone());
-        mon.mhc2_active = false;
-        mon.last_mhc2_target = None;
+        LumosCommand::SyncSmartLights => "sync_smart_lights",
+        LumosCommand::PairHueBridge(_) => "pair_hue_bridge",
+        LumosCommand::ListHueLights(_) => "list_hue_lights",
+        LumosCommand::RemoveHueBridge(_) => "remove_hue_bridge",
     }
 }
 
@@ -357,8 +382,66 @@ pub(crate) struct Coordinator {
     /// gamma/software only. Never persisted; cleared by any mutating
     /// command/action so the next reconcile restores the live target.
     schedule_preview_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Smart-lighting send policy (#89): pure core state owned by the
+    /// coordinator; the worker only transports `WouldSend` jobs.
+    smart_policy: SmartLightingPolicy,
+    /// Daemon-owned smart-lighting worker (#89): `Some` only while
+    /// `[smart_lighting] enabled` — structurally absent (zero sockets,
+    /// zero polls) when disabled.
+    smart_light_worker: Option<SmartLightWorker>,
+    /// Worker event stream (dead channel while disabled).
+    smart_worker_events: mpsc::UnboundedReceiver<SmartWorkerEvent>,
+    /// Latest per-target status reported by the worker (secret-free).
+    smart_target_status: Vec<lumos_core::ipc::SmartTargetStatus>,
+    /// `sync_smart_lights` RPC sets this; the next policy tick treats
+    /// every enabled target as sync-now.
+    smart_pending_sync: bool,
+    /// Targets with a send currently in the worker: the policy must not
+    /// re-decide them until `SendOutcome` lands (prevents duplicate
+    /// sends while a request is in flight).
+    smart_in_flight: std::collections::BTreeSet<String>,
     exiting: bool,
     pending_endsession_ack: Option<std::sync::mpsc::SyncSender<()>>,
+    /// #86: set once the ALS watch channel reports a real sensor
+    /// reading; drives `sensor_available`/`sensor_source` in status.
+    als_sensor_seen: bool,
+    /// #86: producer sequence of the last sample fed into the state
+    /// machine. The watch channel retains its newest value, so
+    /// `borrow_and_update` returns it on EVERY reconcile — freshness is
+    /// keyed on the producer sequence instead: each genuinely new sample
+    /// (even at identical lux in a steady room) re-stamps `sampled_at`,
+    /// while a silent producer stops advancing the sequence and the
+    /// fact goes stale after `als.stale_secs`.
+    last_als_seq: Option<u64>,
+}
+
+/// Resolves the production smart-lighting transport (#89): the injected
+/// factory in tests, otherwise the reqwest HTTP transport. A builder
+/// failure degrades to "no transport" with a structured warning — the
+/// caller then leaves the worker absent (failure isolation, matching
+/// how optional subsystems degrade) instead of ever falling back to a
+/// redirect-following client.
+fn production_smart_transport(
+    factory: &Option<Arc<dyn Fn() -> Arc<dyn SmartTransport> + Send + Sync>>,
+) -> Option<Arc<dyn SmartTransport>> {
+    if let Some(f) = factory {
+        return Some(f());
+    }
+    match HttpSmartTransport::new() {
+        Ok(t) => Some(Arc::new(t)),
+        Err(err) => {
+            warn!(error = %err, "smart-lighting HTTP transport unavailable; worker disabled");
+            None
+        }
+    }
+}
+
+/// Dead event receiver for the structurally-absent worker state: the
+/// sender is dropped at creation so `try_recv` always yields closed.
+fn dead_smart_events() -> mpsc::UnboundedReceiver<SmartWorkerEvent> {
+    let (tx, rx) = mpsc::unbounded_channel::<SmartWorkerEvent>();
+    drop(tx);
+    rx
 }
 
 impl Coordinator {
@@ -380,6 +463,22 @@ impl Coordinator {
         let (power_off_outcome_tx, power_off_outcome_rx) = mpsc::unbounded_channel();
         let (discrete_outcome_tx, discrete_outcome_rx) = mpsc::unbounded_channel();
         let (generic_vcp_outcome_tx, generic_vcp_outcome_rx) = mpsc::unbounded_channel();
+        // Smart-lighting worker (#89): spawned only while enabled — the
+        // structurally-absent disabled state means zero sockets/polls
+        // AND the transport factory is never invoked.
+        let (smart_light_worker, smart_worker_events) = if config.smart_lighting.enabled {
+            match production_smart_transport(&options.smart_light_transport_fn) {
+                Some(transport) => {
+                    let now_fn = Arc::clone(&options.smart_light_now_fn);
+                    let (worker, events) =
+                        spawn_smart_light_worker(config.smart_lighting.clone(), transport, now_fn);
+                    (Some(worker), events)
+                }
+                None => (None, dead_smart_events()),
+            }
+        } else {
+            (None, dead_smart_events())
+        };
         let hw_runner = HardwareRunner::spawn(
             backend,
             hw_outcome_tx,
@@ -458,8 +557,16 @@ impl Coordinator {
             last_anim_tick: Instant::now(),
             operation_log: VecDeque::new(),
             schedule_preview_at: None,
+            smart_policy: SmartLightingPolicy::new(),
+            smart_light_worker,
+            smart_worker_events,
+            smart_target_status: Vec::new(),
+            smart_pending_sync: false,
+            smart_in_flight: std::collections::BTreeSet::new(),
             exiting: false,
             pending_endsession_ack: None,
+            als_sensor_seen: false,
+            last_als_seq: None,
         };
 
         coord.reconcile_monitors(true, true);
@@ -583,6 +690,11 @@ impl Coordinator {
 
     async fn teardown(mut self) {
         let _ = self.shutdown_watch_tx.send(true);
+        // Smart-lighting worker (#89): shutdown/disable sends nothing —
+        // lights are left exactly as they are.
+        if let Some(worker) = self.smart_light_worker.take() {
+            worker.shutdown();
+        }
         // Yield once so any just-enqueued `shutdown` RPC response flushes on its pipe task
         // before dropping the broadcast channel / runtime.
         tokio::task::yield_now().await;
@@ -1043,6 +1155,94 @@ impl Coordinator {
         };
     }
 
+    /// #86: pulls the newest raw-lux sample from the Win32 light-sensor
+    /// producer channel and feeds the core ALS fact. `None` (sensorless
+    /// machine, producer disabled, or no reading yet) clears the fact so
+    /// resolution falls back to Scheduled — the sensorless path is
+    /// byte-identical to pre-#86 behaviour. Smoothing, staleness, and
+    /// lux→percent mapping all stay in `lumos-core`; this is the only
+    /// place the watch channel is consumed.
+    fn refresh_als_fact(&mut self) {
+        let mut rx = self.options.als_lux_rx.clone();
+        match *rx.borrow_and_update() {
+            Some(sample) => {
+                self.als_sensor_seen = true;
+                // Freshness keys on the producer sequence, stamped at
+                // receive time through the injected clock seam: repeated
+                // identical-lux samples in a steady room re-stamp
+                // `sampled_at`, while a truly silent producer leaves the
+                // fact to expire after `stale_secs`.
+                if self.last_als_seq != Some(sample.seq) {
+                    self.last_als_seq = Some(sample.seq);
+                    self.state_machine.set_als_reading(
+                        sample.lux,
+                        utc_now(),
+                        self.config.als.smoothing_secs,
+                    );
+                }
+            }
+            None => {
+                self.last_als_seq = None;
+                self.state_machine.clear_als_fact();
+            }
+        }
+    }
+
+    /// Builds the daemon-wide ALS status block (#86) from the state
+    /// machine's current fact plus the producer-availability flag.
+    fn build_als_status(&self) -> AlsStatus {
+        let fact = self.state_machine.als_fact();
+        AlsStatus {
+            mode: self.config.als.mode,
+            sensor_available: self.als_sensor_seen,
+            sensor_source: self
+                .als_sensor_seen
+                .then(|| lumos_win32::light_sensor::ALS_SENSOR_SOURCE.to_string()),
+            raw_lux: fact.map(|f| f.raw_lux),
+            smoothed_lux: fact.map(|f| f.smoothed_lux),
+            sample_age_secs: fact.map_or(0, |f| {
+                let age = utc_now() - f.sampled_at;
+                u64::try_from(age.num_seconds().max(0)).unwrap_or(0)
+            }),
+        }
+    }
+
+    /// Per-monitor ALS mapped percent for status (#86): the
+    /// backend-space percent while the AmbientLight tier is driving the
+    /// Monitor, else the `display`-mode preview percent for opted-in
+    /// Monitors while the fact is fresh. `None` when no mapping applies.
+    fn als_mapped_percent_for(&self, m: &MonitorRuntime) -> Option<f64> {
+        // `m.resolved` is the pre-substitution snapshot, so
+        // `hw_brightness` still carries the ALS-mapped percent even when
+        // the no-hardware-route substitution folded it onto the software
+        // path for this tick — the reported percent stays truthful.
+        if m.resolved.source == OverrideSource::AmbientLight
+            && let Some(hw) = m.resolved.target.hw_brightness
+        {
+            return Some(f64::from(self.mapped_hw_percent(&m.info.id.0, hw)));
+        }
+        // Substituted panels: `hw_brightness` was cleared above, so
+        // recover the ALS percent from the software brightness the fold
+        // wrote (`sw = pct/100`, floored at 10%).
+        if m.resolved.source == OverrideSource::AmbientLight
+            && m.resolved.target.hw_brightness.is_none()
+            && !self.config.monitor_block_ddcci(&m.info.id.0)
+            && !self.hw_route_capable(&m.info)
+        {
+            let sw = f64::from(m.resolved.target.sw_brightness);
+            return Some((sw * 100.0).round().clamp(10.0, 100.0));
+        }
+        // The preview fallback only applies in `display` mode: in `auto`
+        // a non-AmbientLight source means the tier lost (higher tier or
+        // stale fact), so reporting a mapped percent would be a lie.
+        if self.config.als.mode != AlsMode::Display {
+            return None;
+        }
+        self.state_machine
+            .als_preview(&self.config, utc_now())
+            .and_then(|p| p.mapped_percents.get(&m.info.id.0).copied())
+    }
+
     fn reconcile_monitors(&mut self, force_reapply_color: bool, allow_scheduled_hw: bool) {
         self.reconcile_monitors_inner(
             force_reapply_color,
@@ -1067,7 +1267,14 @@ impl Coordinator {
         // Always expire timed pauses/overrides even if `self.monitors` is temporarily empty.
         self.state_machine.expire_timers(now);
         self.refresh_presence_facts();
+        self.refresh_als_fact();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
+        // Smart-lighting (#89): drain worker events, tick the pure send
+        // policy against the resolved Master target, and hand WouldSend
+        // decisions to the worker. All of this is off the reconcile
+        // critical path — network I/O lives in the worker task.
+        self.drain_smart_worker_events();
+        self.tick_smart_lighting(now, utc_offset);
 
         let debounce_ms = self
             .config
@@ -1081,7 +1288,7 @@ impl Coordinator {
         let mut any_started_anim = false;
 
         for idx in 0..self.monitors.len() {
-            let (sched_eval, resolved) = self.state_machine.resolve_monitor(
+            let (sched_eval, mut resolved) = self.state_machine.resolve_monitor(
                 &self.monitors[idx].info.id.0,
                 &self.config,
                 now,
@@ -1278,6 +1485,39 @@ impl Coordinator {
                 self.monitors[idx].pending_mhc2 = None;
                 self.monitors[idx].active_backend = ColorBackendKind::Disabled;
                 continue;
+            }
+
+            // ALS software substitution (#86, carry-forward from #85):
+            // when the AmbientLight tier won but this panel has NO
+            // hardware-brightness route at all (no DDC/CI luminance, no
+            // WMI backlight, no SDR-white path — `hw_route_capable`
+            // false), the core's ALS-mapped percent would otherwise be
+            // silently dropped because every hardware queue is gated on
+            // `hw_capable`. Fold it onto the software path exactly like
+            // the unmanaged-hardware route in core and the Block-DDC
+            // fold: `sw_brightness = percent/100` (the core already
+            // applied the brightness Calibration Offset to `hw`), and
+            // `hw_brightness` clears so no stale hardware target lingers
+            // in status. Higher tiers (IdleDim/Pause/Excluded/SkipAutoApply)
+            // never reach this branch — their sources are not
+            // AmbientLight.
+            let als_substituted = resolved.source == OverrideSource::AmbientLight
+                && resolved.target.hw_brightness.is_some()
+                && !self
+                    .config
+                    .monitor_block_ddcci(&self.monitors[idx].info.id.0)
+                && !self.hw_route_capable(&self.monitors[idx].info);
+            if als_substituted {
+                let pct = f32::from(resolved.target.hw_brightness.unwrap_or(0)) / 100.0;
+                resolved.target.sw_brightness = pct.clamp(0.10, 1.0);
+                resolved.target.hw_brightness = None;
+                // Keep the status snapshot truthful: no hardware route
+                // exists, so `hardware_brightness` must report null rather
+                // than the ALS percent that was folded onto software, and
+                // `als_mapped_percent_for` recovers the percent from the
+                // substituted software brightness.
+                self.monitors[idx].resolved.target.hw_brightness = None;
+                self.monitors[idx].resolved.target.sw_brightness = resolved.target.sw_brightness;
             }
 
             if use_gdi {
@@ -1663,6 +1903,10 @@ impl Coordinator {
         if any_started_anim {
             self.last_anim_tick = Instant::now();
         }
+        // Smart-lighting worker lifecycle (#89): spawn/shutdown on
+        // enable/config change. Runs after the policy tick so a fresh
+        // worker's first send uses the just-resolved Master state.
+        self.update_smart_light_worker();
     }
 
     async fn run_watchdog_pass(&mut self) {
@@ -2896,6 +3140,9 @@ impl Coordinator {
                     self.reconcile_monitors(false, false);
                     self.sync_tray_and_events();
                 }
+                // Smart-lighting (#89): fold in any worker events that
+                // arrived since the last reconcile so status is current.
+                self.drain_smart_worker_events();
                 serde_json::to_value(self.build_status()).map_err(internal_err)
             }
             LumosCommand::GetConfig => serde_json::to_value(&self.config).map_err(internal_err),
@@ -2906,7 +3153,7 @@ impl Coordinator {
             LumosCommand::SetTimedProfile(params) => self.rpc_set_timed_profile(params),
             LumosCommand::ReturnToAuto => self.rpc_return_to_auto(),
             LumosCommand::ResetOffset => self.rpc_reset_offset(),
-            LumosCommand::UpdateConfig(params) => self.rpc_update_config(params),
+            LumosCommand::UpdateConfig(params) => self.rpc_update_config(params).await,
             LumosCommand::SetSchedulePreview(params) => self.rpc_set_schedule_preview(params),
             LumosCommand::ClearSchedulePreview => self.rpc_clear_schedule_preview(),
             LumosCommand::SubscribeEvents => Ok(serde_json::json!({ "subscribed": true })),
@@ -2944,6 +3191,10 @@ impl Coordinator {
                 self.refresh_topology().await;
                 self.rpc_get_diagnostics().await
             }
+            LumosCommand::SyncSmartLights => self.rpc_sync_smart_lights(),
+            LumosCommand::PairHueBridge(params) => self.rpc_pair_hue_bridge(params).await,
+            LumosCommand::ListHueLights(params) => self.rpc_list_hue_lights(params).await,
+            LumosCommand::RemoveHueBridge(params) => self.rpc_remove_hue_bridge(params).await,
             LumosCommand::Shutdown => {
                 info!("IPC shutdown command received");
                 self.begin_shutdown();
@@ -2975,8 +3226,19 @@ impl Coordinator {
         let operation_log: Vec<String> = self.operation_log.iter().cloned().collect();
         let backend = Arc::clone(self.hw_runner.backend());
         let config = self.config.clone();
+        // Status snapshots are cheap clones; building them here keeps the
+        // probe's ALS fields identical to what `get_status` reports.
+        let monitor_statuses = self.build_monitor_statuses();
+        let als = self.build_als_status();
         let report = tokio::task::spawn_blocking(move || {
-            assemble_diagnostics_report(&snapshot, &*backend, &operation_log, &config)
+            assemble_diagnostics_report(
+                &snapshot,
+                &monitor_statuses,
+                &als,
+                &*backend,
+                &operation_log,
+                &config,
+            )
         })
         .await
         .map_err(|err| RpcError {
@@ -3675,7 +3937,441 @@ impl Coordinator {
         serde_json::to_value(self.build_status()).map_err(internal_err)
     }
 
-    fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
+    /// `sync_smart_lights` IPC (#89): flags every enabled target for
+    /// sync-now on the next policy tick, then reconciles immediately so
+    /// the sends go out without waiting for the schedule interval.
+    /// Runtime-only; sends nothing itself.
+    fn rpc_sync_smart_lights(&mut self) -> Result<Value, RpcError> {
+        if !self.config.smart_lighting.enabled {
+            return Ok(serde_json::json!({
+                "status": "disabled",
+                "detail": "smart lighting is disabled; enable [smart_lighting] first",
+            }));
+        }
+        self.smart_pending_sync = true;
+        self.reconcile_monitors(false, false);
+        self.sync_tray_and_events();
+        serde_json::to_value(self.build_status()).map_err(internal_err)
+    }
+
+    /// Transport for hue pairing/listing/removal (#90): the injected
+    /// factory in tests, production HTTP otherwise. Pairing may run
+    /// while smart lighting is disabled; the worker itself stays
+    /// structurally absent until enabled.
+    fn smart_transport(&self) -> Result<Arc<dyn SmartTransport>, RpcError> {
+        production_smart_transport(&self.options.smart_light_transport_fn)
+            .ok_or_else(|| internal_err("smart-lighting HTTP transport unavailable"))
+    }
+
+    fn hue_lights_json(target: &SmartTargetConfig) -> Value {
+        let mut out = Vec::new();
+        if let SmartTargetConfig::Hue(t) = target {
+            for (id, r) in &t.capabilities {
+                let (ct, lo, hi) = match r.capability {
+                    SmartLightCapability::ColorTemperature {
+                        mirek_min,
+                        mirek_max,
+                    } => (true, Some(mirek_min), Some(mirek_max)),
+                    SmartLightCapability::BrightnessOnly => (false, None, None),
+                };
+                out.push(serde_json::json!({
+                    "id": id,
+                    "name": r.name,
+                    "type": r.light_type,
+                    "modelid": r.modelid,
+                    "reachable": r.reachable,
+                    "selected": t.lights.iter().any(|l| l.enabled && &l.id == id),
+                    "color_temperature_capable": ct,
+                    "mirek_min": lo,
+                    "mirek_max": hi,
+                }));
+            }
+        }
+        Value::Array(out)
+    }
+
+    /// pair_hue_bridge IPC (#90): manual Bridge address, link-button
+    /// window polling, token persisted only in the local config.
+    /// Failure/timeout surfaces an error and stores no token.
+    async fn rpc_pair_hue_bridge(
+        &mut self,
+        params: PairHueBridgeParams,
+    ) -> Result<Value, RpcError> {
+        let target_name = params.target.trim().to_string();
+        let host = params.host.trim().to_string();
+        if target_name.is_empty() {
+            return Err(invalid_params(
+                "pair_hue_bridge target cannot be empty".to_string(),
+            ));
+        }
+        if !is_local_endpoint_host(&host) {
+            return Err(invalid_params(format!(
+                "pair_hue_bridge host '{host}' must be a local destination"
+            )));
+        }
+        if let Some(existing) = self.config.smart_lighting.targets.get(&target_name)
+            && !matches!(existing, SmartTargetConfig::Hue(_))
+        {
+            return Err(invalid_params(format!(
+                "smart-lighting target '{target_name}' already exists and is not a hue bridge"
+            )));
+        }
+        let transport = self.smart_transport()?;
+        let now_fn = Arc::clone(&self.options.smart_light_now_fn);
+        let token = pair_hue_bridge(
+            transport.as_ref(),
+            &host,
+            HUE_PAIR_LINK_BUTTON_WINDOW,
+            HUE_PAIR_POLL_INTERVAL,
+            now_fn.as_ref(),
+        )
+        .await
+        .map_err(|e| RpcError {
+            code: RPC_INTERNAL_ERROR,
+            message: e.message,
+            data: None,
+        })?;
+
+        let mut new_cfg = self.config.clone();
+        // Re-pairing keeps the existing inclusion selection/options; a
+        // first pairing starts with an empty selection (nothing is
+        // addressed until the user positively selects lights).
+        let entry = new_cfg
+            .smart_lighting
+            .targets
+            .entry(target_name.clone())
+            .or_insert_with(|| {
+                SmartTargetConfig::Hue(HueTargetConfig {
+                    name: target_name.clone(),
+                    host: host.clone(),
+                    api_user_token: String::new(),
+                    lights: Vec::new(),
+                    enabled: true,
+                    capabilities: BTreeMap::new(),
+                })
+            });
+        let mut list_error: Option<String> = None;
+        let SmartTargetConfig::Hue(t) = entry else {
+            unreachable!("non-hue target rejected above");
+        };
+        t.host = host.clone();
+        t.api_user_token = token.clone();
+        // Capture capability facts right after pairing (#90); a failed
+        // listing keeps the token and surfaces the error in the reply.
+        match list_hue_lights(transport.as_ref(), &host, &token).await {
+            Ok(lights) => t.capabilities = lights,
+            Err(err) => list_error = Some(err.message),
+        }
+        let lights_json = Self::hue_lights_json(entry);
+        new_cfg
+            .save_atomic(&self.options.config_path)
+            .map_err(|err| RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: format!(
+                    "failed saving config '{}': {err}",
+                    self.options.config_path.display()
+                ),
+                data: None,
+            })?;
+        self.config = new_cfg;
+        self.update_smart_light_worker();
+        self.sync_tray_and_events();
+        Ok(serde_json::json!({
+            "target": target_name,
+            "host": host,
+            "paired": true,
+            "lights": lights_json,
+            "list_error": list_error,
+        }))
+    }
+
+    /// list_hue_lights IPC (#90): refreshes runtime capability facts
+    /// for a paired Bridge and reports them (never persisted config).
+    async fn rpc_list_hue_lights(
+        &mut self,
+        params: ListHueLightsParams,
+    ) -> Result<Value, RpcError> {
+        let target_name = params.target.trim().to_string();
+        let (host, token) = match self.config.smart_lighting.targets.get(&target_name) {
+            Some(SmartTargetConfig::Hue(t)) => (t.host.clone(), t.api_user_token.clone()),
+            Some(_) => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' is not a hue bridge"
+                )));
+            }
+            None => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' not found"
+                )));
+            }
+        };
+        if token.trim().is_empty() {
+            return Err(invalid_params(format!(
+                "hue target '{target_name}' is not paired"
+            )));
+        }
+        let transport = self.smart_transport()?;
+        let lights = list_hue_lights(transport.as_ref(), &host, &token)
+            .await
+            .map_err(|e| RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: e.message,
+                data: None,
+            })?;
+        if let Some(SmartTargetConfig::Hue(t)) =
+            self.config.smart_lighting.targets.get_mut(&target_name)
+        {
+            t.capabilities = lights;
+        }
+        self.update_smart_light_worker();
+        let target = self
+            .config
+            .smart_lighting
+            .targets
+            .get(&target_name)
+            .cloned()
+            .unwrap_or_else(|| SmartTargetConfig::Hue(HueTargetConfig::default()));
+        Ok(serde_json::json!({
+            "target": target_name,
+            "lights": Self::hue_lights_json(&target),
+        }))
+    }
+
+    /// remove_hue_bridge IPC (#90): best-effort bridge-side user
+    /// deletion, then local token removal via config. Sends no light
+    /// off-state: lights are left exactly as they are.
+    async fn rpc_remove_hue_bridge(
+        &mut self,
+        params: RemoveHueBridgeParams,
+    ) -> Result<Value, RpcError> {
+        let target_name = params.target.trim().to_string();
+        let (host, token) = match self.config.smart_lighting.targets.get(&target_name) {
+            Some(SmartTargetConfig::Hue(t)) => (t.host.clone(), t.api_user_token.clone()),
+            Some(_) => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' is not a hue bridge"
+                )));
+            }
+            None => {
+                return Err(invalid_params(format!(
+                    "smart-lighting target '{target_name}' not found"
+                )));
+            }
+        };
+        let bridge_deleted = self.delete_hue_users(vec![(host, token)]).await;
+        let mut new_cfg = self.config.clone();
+        new_cfg.smart_lighting.targets.remove(&target_name);
+        new_cfg
+            .save_atomic(&self.options.config_path)
+            .map_err(|err| RpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: format!(
+                    "failed saving config '{}': {err}",
+                    self.options.config_path.display()
+                ),
+                data: None,
+            })?;
+        self.config = new_cfg;
+        self.smart_policy = SmartLightingPolicy::new();
+        self.update_smart_light_worker();
+        self.sync_tray_and_events();
+        Ok(serde_json::json!({
+            "target": target_name,
+            "removed": true,
+            "bridge_user_deleted": bridge_deleted,
+        }))
+    }
+
+    /// Best-effort bridge-side user deletion for removed Hue targets
+    /// (#90). Returns true only when every deletion succeeded; errors
+    /// are logged (never surfaced as secrets) and never block removal.
+    async fn delete_hue_users(&self, removed: Vec<(String, String)>) -> bool {
+        if removed.is_empty() {
+            return true;
+        }
+        let transport = match self.smart_transport() {
+            Ok(t) => t,
+            Err(err) => {
+                warn!(error = %err.message, "hue bridge user deletion skipped: no transport");
+                return false;
+            }
+        };
+        let mut all_ok = true;
+        for (host, token) in &removed {
+            match delete_hue_bridge_user(transport.as_ref(), host, token).await {
+                Ok(()) => {}
+                Err(err) => {
+                    all_ok = false;
+                    warn!(host = %host, error = %err.message, "hue bridge user deletion failed (best-effort)");
+                }
+            }
+        }
+        all_ok
+    }
+
+    /// Keeps the daemon-owned smart-lighting worker in step with config
+    /// (#89): spawns it when `[smart_lighting] enabled` flips on or the
+    /// section changes, shuts it down (sending nothing) when disabled or
+    /// removed. The pure policy resets on every respawn so a fresh worker
+    /// re-evaluates all targets from scratch.
+    fn update_smart_light_worker(&mut self) {
+        let sl = &self.config.smart_lighting;
+        let changed = self
+            .smart_light_worker
+            .as_ref()
+            .is_some_and(|w| *w.config_snapshot() != *sl);
+        if sl.enabled {
+            if self.smart_light_worker.is_none() || changed {
+                if let Some(old) = self.smart_light_worker.take() {
+                    old.shutdown();
+                }
+                self.smart_policy = SmartLightingPolicy::new();
+                self.smart_pending_sync = false;
+                self.smart_target_status.clear();
+                self.smart_in_flight.clear();
+                match production_smart_transport(&self.options.smart_light_transport_fn) {
+                    Some(transport) => {
+                        let now_fn = Arc::clone(&self.options.smart_light_now_fn);
+                        let (worker, events) =
+                            spawn_smart_light_worker(sl.clone(), transport, now_fn);
+                        self.smart_light_worker = Some(worker);
+                        self.smart_worker_events = events;
+                        info!("smart-lighting worker started");
+                    }
+                    None => {
+                        // Transport builder failed: worker stays absent
+                        // (structured warn already logged); the next
+                        // config change retries.
+                        self.smart_worker_events = dead_smart_events();
+                    }
+                }
+            }
+        } else if let Some(old) = self.smart_light_worker.take() {
+            // Disable: worker exits without sending anything.
+            old.shutdown();
+            self.smart_policy = SmartLightingPolicy::new();
+            self.smart_pending_sync = false;
+            self.smart_target_status.clear();
+            self.smart_in_flight.clear();
+            info!("smart-lighting worker stopped (disabled)");
+        }
+    }
+
+    /// One smart-lighting policy tick per reconcile (#89): resolves the
+    /// Master target once, evaluates every configured target through the
+    /// pure core policy, and hands `WouldSend` decisions to the worker as
+    /// coalesced jobs. `sync_smart_lights` sets `smart_pending_sync`,
+    /// which marks every enabled target sync-now for this tick.
+    fn tick_smart_lighting(&mut self, now: chrono::DateTime<chrono::Utc>, utc_offset: i32) {
+        let sl = &self.config.smart_lighting;
+        if !sl.enabled || sl.targets.is_empty() {
+            return;
+        }
+        let sync_now: Vec<String> = if self.smart_pending_sync {
+            self.smart_pending_sync = false;
+            sl.targets
+                .iter()
+                .filter(|(_, t)| t.enabled())
+                .map(|(name, _)| name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (eval, resolved) = self.state_machine.resolve_monitor(
+            lumos_core::smart_lighting::MASTER_MONITOR_ID,
+            &self.config,
+            now,
+            utc_offset,
+        );
+        let outcome = self.smart_policy.tick_with_master(
+            &self.config,
+            now,
+            eval.phase,
+            &resolved.target,
+            &sync_now,
+        );
+
+        if let Some(worker) = &self.smart_light_worker {
+            for decision in outcome.decisions {
+                if matches!(decision.decision, SmartSendDecision::WouldSend(_))
+                    && self.smart_in_flight.insert(decision.target.clone())
+                {
+                    let _ = worker
+                        .commands
+                        .try_send(SmartWorkerCommand::Send(SmartSendJob {
+                            target: decision.target,
+                            desired: decision.desired,
+                            phase: outcome.evaluation_phase,
+                            skip_lights: decision.backed_off_lights,
+                        }));
+                }
+            }
+        }
+    }
+
+    /// Drains worker events: `SendOutcome` feeds policy `record_send`
+    /// (only on success, with per-light sent states); `Status` refreshes
+    /// the secret-free per-target snapshot for `DaemonStatus`;
+    /// `ManualChangeBackoff` (#91) stamps the diverged light's policy
+    /// back-off so subsequent ticks suppress its sends.
+    fn drain_smart_worker_events(&mut self) {
+        while let Ok(ev) = self.smart_worker_events.try_recv() {
+            self.handle_smart_worker_event(ev);
+        }
+    }
+
+    fn handle_smart_worker_event(&mut self, ev: SmartWorkerEvent) {
+        match ev {
+            SmartWorkerEvent::SendOutcome {
+                target,
+                desired,
+                // light_states is recomputed below against current config;
+                // the worker's copy is advisory only.
+                light_states: _,
+                skip_lights,
+                result,
+            } => {
+                self.smart_in_flight.remove(&target);
+                if result.is_ok()
+                    && let Some(t) = self.config.smart_lighting.targets.get(&target)
+                {
+                    // Recompute sent states against the CURRENT config so
+                    // capability/dusk facts stay truthful (#90), excluding
+                    // lights skipped for back-off (#91) so their standing
+                    // back-off survives a sibling's send. The send instant
+                    // comes from the injected smart-light clock seam (#89).
+                    let caps = t.hue_capabilities();
+                    let mut states = sent_states_for_target(t, &desired, &caps);
+                    states.retain(|id, _| !skip_lights.contains(id));
+                    let now = (self.options.smart_light_now_fn)();
+                    self.smart_policy
+                        .record_send(&target, &desired, states, now);
+                }
+            }
+            SmartWorkerEvent::Status(status) => {
+                self.smart_target_status = status.targets;
+            }
+            SmartWorkerEvent::ManualChangeBackoff {
+                target,
+                light_id,
+                until,
+                ..
+            } => {
+                // Record the manual-change back-off into the pure policy
+                // runtime (#91): subsequent ticks suppress sends to this
+                // light until expiry, sync-now, or a recalibrating send.
+                // Status/reason already ride the worker's Status event.
+                if let Some(runtime) = self.smart_policy.runtime_mut(&target)
+                    && let Some(state) = runtime.lights.get_mut(&light_id)
+                {
+                    apply_poll_outcome(state, SmartPollOutcome::Diverged { until });
+                }
+            }
+        }
+    }
+
+    async fn rpc_update_config(&mut self, params: UpdateConfigParams) -> Result<Value, RpcError> {
         // Editing settings exits any transient preview first (#59): the
         // edit then applies to the live target, never the synthetic one.
         // The helper's reconcile guarantees validation/save failures
@@ -3747,7 +4443,31 @@ impl Coordinator {
             self.state_machine.timed_profile = None;
         }
 
+        // Hue targets removed by this patch lose their local token with
+        // the config above; attempt best-effort bridge-side user
+        // deletion for each (#90). No light off-send is issued.
+        let removed_hue: Vec<(String, String)> = self
+            .config
+            .smart_lighting
+            .targets
+            .iter()
+            .filter_map(|(name, old)| match old {
+                SmartTargetConfig::Hue(t)
+                    if !t.api_user_token.trim().is_empty()
+                        && !matches!(
+                            new_cfg.smart_lighting.targets.get(name),
+                            Some(SmartTargetConfig::Hue(_))
+                        ) =>
+                {
+                    Some((t.host.clone(), t.api_user_token.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         self.config = new_cfg;
+        if !removed_hue.is_empty() {
+            self.delete_hue_users(removed_hue).await;
+        }
         // Brightness VCP remap (#67): re-push overrides so edited monitors
         // route brightness reads/writes through the new code immediately.
         Self::push_brightness_vcp_overrides(self.hw_runner.backend(), &self.config);
@@ -3860,6 +4580,8 @@ impl Coordinator {
                     pause_remaining_secs: self
                         .state_machine
                         .monitor_pause_remaining_secs(&m.info.id.0, now),
+                    als_active: m.resolved.source == OverrideSource::AmbientLight,
+                    als_mapped_percent: self.als_mapped_percent_for(m),
                 }
             })
             .collect()
@@ -3919,6 +4641,11 @@ impl Coordinator {
             has_manual_offset: self.state_machine.has_manual_offset(),
             schedule_preview_active: self.schedule_preview_at.is_some(),
             grayscale_enabled: self.config.general.grayscale_enabled,
+            smart_lighting: lumos_core::ipc::SmartLightingStatus {
+                enabled: self.config.smart_lighting.enabled,
+                targets: self.smart_target_status.clone(),
+            },
+            als: Some(self.build_als_status()),
             monitors,
         }
     }
@@ -3982,7 +4709,9 @@ impl Coordinator {
         let status = self.build_status();
         if self.last_broadcast_status.as_ref() != Some(&status) {
             self.last_broadcast_status = Some(status.clone());
-            let _ = self.events_tx.send(DaemonEvent::StateChanged(status));
+            let _ = self
+                .events_tx
+                .send(DaemonEvent::StateChanged(Box::new(status)));
         }
     }
 }
@@ -4249,6 +4978,7 @@ mod tests {
     };
     use lumos_core::state::ForegroundContext;
     use lumos_display::{MockDisplayBackend, RectI32};
+    use std::sync::Mutex;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -5487,6 +6217,8 @@ mod tests {
         );
         let report = assemble_diagnostics_report(
             &[(mon.clone(), ColorBackendKind::Gdi)],
+            &[],
+            &AlsStatus::default(),
             &backend,
             &["2026-12-09T00:00:00Z rescan".to_owned()],
             &cfg,
@@ -5508,6 +6240,624 @@ mod tests {
         assert_eq!(backend.set_rgb_gain_call_count(), 0);
         assert_eq!(backend.apply_mhc2_call_count(), 0);
         assert_eq!(backend.restore_mhc2_call_count(), 0);
+    }
+
+    /// ALS config helper (#86): global `auto`/`display` mode plus the
+    /// per-Monitor opt-in with explicit endpoints (dark 10 / bright
+    /// 1000 lux -> 10%..100%).
+    fn als_test_config(mode: AlsMode) -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.als.mode = mode;
+        let mon = cfg.monitors.entry("TEST_MON_1".to_string()).or_default();
+        mon.als_enabled = true;
+        mon.als_dark_lux = 10.0;
+        mon.als_bright_lux = 1000.0;
+        mon.als_min_brightness_percent = 10;
+        mon.als_max_brightness_percent = 100;
+        cfg
+    }
+
+    /// DaemonOptions with an injected ALS channel; the returned sender
+    /// stands in for the Win32 light-sensor producer.
+    fn als_test_options(
+        tmp_dir: &std::path::Path,
+    ) -> (
+        DaemonOptions,
+        tokio::sync::watch::Sender<Option<lumos_win32::light_sensor::AlsLuxSample>>,
+    ) {
+        let (als_tx, als_rx) = tokio::sync::watch::channel(None);
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            als_lux_rx: als_rx,
+            ..DaemonOptions::default()
+        };
+        (opts, als_tx)
+    }
+
+    /// Polls `GetStatus` until `active_source` matches `expected`.
+    async fn als_wait_for_source(rpc_tx: &mpsc::Sender<IncomingRpc>, expected: &str) -> Value {
+        let mut last = serde_json::Value::Null;
+        for _ in 0..100 {
+            let status = call_rpc(rpc_tx, LumosCommand::GetStatus).await.unwrap();
+            if status["active_source"] == serde_json::json!(expected) {
+                return status;
+            }
+            last = status;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("source never became {expected}; last={last}");
+    }
+
+    /// Forces a reconcile through a foreground-change Win32 event.
+    async fn als_trigger(win32_tx: &mpsc::UnboundedSender<Win32Event>, proc: &str) {
+        win32_tx
+            .send(Win32Event::ForegroundChanged(ForegroundContext {
+                process_name: Some(proc.to_string()),
+                is_fullscreen: false,
+            }))
+            .unwrap();
+    }
+
+    /// Polls the mock backend until the panel reports `percent`.
+    async fn wait_for_hw_percent(
+        backend: &Arc<MockDisplayBackend>,
+        mon: &MonitorInfo,
+        percent: u8,
+    ) -> bool {
+        for _ in 0..100 {
+            if backend.read_hardware_brightness(mon).ok() == Some(percent) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_auto_consumes_sensor_fact_and_writes_hardware_brightness() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_auto_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        // Mid-range reading BEFORE initialize: the first reconcile sees
+        // the fact (500 lux -> ~86.5% on the log10 10..1000 lux map).
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 500.0,
+                seq: 0,
+            }))
+            .unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        let status = als_wait_for_source(&rpc_tx, "ambient_light").await;
+        let mon_status = &status["monitors"][0];
+        assert_eq!(mon_status["override_source"], "ambient_light");
+        assert_eq!(mon_status["als_active"], true);
+        let mapped = mon_status["als_mapped_percent"]
+            .as_f64()
+            .expect("als mapped percent");
+        assert!((mapped - 86.5).abs() < 3.0, "mapped={mapped}");
+        assert!(
+            wait_for_hw_percent(&backend, &mon, mapped.round() as u8).await,
+            "ALS-mapped hardware write never landed"
+        );
+        assert_eq!(status["als"]["sensor_available"], true);
+        assert_eq!(status["als"]["sensor_source"], "windows_light_sensor");
+        assert_eq!(status["als"]["raw_lux"], 500.0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_stale_fact_falls_back_to_scheduled_with_zero_als_writes() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.als.stale_secs = 1; // sub-minute staleness for the test
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_stale_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 500.0,
+                seq: 0,
+            }))
+            .unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        // Let the fact age past stale_secs, then force a reconcile: the
+        // tier must fall back to Scheduled with zero further ALS writes.
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        als_trigger(&win32_tx, "TrigStale.exe").await;
+        als_wait_for_source(&rpc_tx, "scheduled").await;
+        // Give the queue a beat, then prove no ALS hardware write ever ran:
+        // the only scheduled write is the initial 80->scheduled-target one.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        assert_eq!(
+            status["monitors"][0]["als_mapped_percent"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["als"]["raw_lux"], 500.0);
+        assert!(
+            backend.read_hardware_brightness(&mon).unwrap() > 0,
+            "scheduled write should still have landed"
+        );
+        // No write targeted the ALS-mapped percent (~55% for 500 lux).
+        assert!(
+            !wait_for_hw_percent(&backend, &mon, 55).await,
+            "stale ALS fact must never produce a hardware write"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// F1 regression: a steady room republishes the SAME lux with fresh
+    /// producer sequences. Each one must re-stamp the fact (stays
+    /// `ambient_light` well past `stale_secs` from the first sample);
+    /// once the producer goes silent the fact still expires to Scheduled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_repeated_identical_lux_stays_fresh_until_producer_silence() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.als.stale_secs = 2;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_als_steady_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let sample = |seq: u64| Some(lumos_win32::light_sensor::AlsLuxSample { lux: 500.0, seq });
+        als_tx.send(sample(0)).unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        // ~1.4s in, republish the identical lux with the next sequence;
+        // ~1.4s later the fact is ~2.8s old from seq 0 (past the 2s
+        // stale bound) but only ~1.4s from seq 1, so it must still be
+        // fresh. The old lux-dedup expired it to Scheduled here.
+        tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+        als_tx.send(sample(1)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+        als_trigger(&win32_tx, "TrigSteady.exe").await;
+        let status = als_wait_for_source(&rpc_tx, "ambient_light").await;
+        assert_eq!(
+            status["als"]["raw_lux"], 500.0,
+            "steady-room resample must keep the fact fresh"
+        );
+
+        // Producer silence: no new sequence for past stale_secs -> the
+        // fact expires to Scheduled even though the channel still holds
+        // the last value.
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        als_trigger(&win32_tx, "TrigSilent.exe").await;
+        als_wait_for_source(&rpc_tx, "scheduled").await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_sensor_absent_keeps_scheduled_and_reports_unavailable() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_als_absent_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        // Channel stays None forever: sensorless machine behaviour.
+        let (opts, _als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "scheduled").await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        assert_eq!(
+            status["monitors"][0]["als_mapped_percent"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["als"]["sensor_available"], false);
+        assert_eq!(status["als"]["mode"], "auto");
+        assert_eq!(status["als"]["raw_lux"], serde_json::Value::Null);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_higher_tiers_win_and_produce_zero_als_writes() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_tiers_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 10.0,
+                seq: 0,
+            }))
+            .unwrap(); // would map to 10%
+        als_trigger(&win32_tx, "TrigTiers.exe").await;
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        let hw_after_als = backend.set_hardware_call_count();
+
+        // Global pause: ALS fact stays fresh but ManualPause outranks it.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::Indefinite,
+            }),
+        )
+        .await
+        .unwrap();
+        let status = als_wait_for_source(&rpc_tx, "manual_pause").await;
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(backend.set_hardware_call_count(), hw_after_als);
+
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetPause(SetPauseParams {
+                mode: PauseMode::None,
+            }),
+        )
+        .await
+        .unwrap();
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+
+        // Manual override outranks ALS too.
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::SetOverride(SetOverrideParams {
+                monitor_id: None,
+                kelvin: Some(3200),
+                sw_brightness: None,
+                hw_brightness: None,
+                commit_hardware: false,
+            }),
+        )
+        .await
+        .unwrap();
+        als_wait_for_source(&rpc_tx, "manual_interactive").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(backend.set_hardware_call_count(), hw_after_als);
+
+        call_rpc(&rpc_tx, LumosCommand::ResetOffset).await.unwrap();
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_display_mode_reports_preview_with_zero_writes() {
+        let mut cfg = als_test_config(AlsMode::Display);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_disp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 120.0,
+                seq: 0,
+            }))
+            .unwrap(); // ~11% on the 10..1000 lux map
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        // Display mode never takes control: source stays scheduled, no
+        // ALS write, but the preview percent is reported.
+        als_wait_for_source(&rpc_tx, "scheduled").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let hw_calls = backend.set_hardware_call_count();
+        als_trigger(&win32_tx, "TrigDisplay.exe").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        assert_eq!(status["active_source"], "scheduled");
+        assert_eq!(status["monitors"][0]["als_active"], false);
+        let mapped = status["monitors"][0]["als_mapped_percent"]
+            .as_f64()
+            .expect("display-mode preview percent");
+        assert!((mapped - 58.6).abs() < 3.0, "mapped={mapped}");
+        assert_eq!(backend.set_hardware_call_count(), hw_calls);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_no_hw_route_substitutes_software_brightness() {
+        // Carry-forward deviation from #85: a panel with NO hardware
+        // brightness route at all (no DDC/CI, no WMI, no SDR-white) folds
+        // the ALS percent onto the software path instead of dropping it.
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, false); // supports_ddcci=false, wmi=false
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_sub_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 10.0,
+                seq: 0,
+            }))
+            .unwrap(); // -> 10% floor -> sw 0.10
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let mon_status = &status["monitors"][0];
+        assert_eq!(mon_status["override_source"], "ambient_light");
+        assert_eq!(mon_status["als_active"], true);
+        assert_eq!(mon_status["als_mapped_percent"], 10.0);
+        let sw = mon_status["software_brightness"]
+            .as_f64()
+            .expect("sw brightness");
+        assert!((sw - 0.10).abs() < 1e-6, "substituted sw={sw}");
+        assert_eq!(mon_status["hardware_brightness"], serde_json::Value::Null);
+        assert_eq!(backend.set_hardware_call_count(), 0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_diagnostics_reports_sensor_block_with_zero_writes() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_test_als_diag_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 500.0,
+                seq: 0,
+            }))
+            .unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+
+        let report = call_rpc(&rpc_tx, LumosCommand::GetDiagnostics)
+            .await
+            .unwrap();
+        let als = &report["als"];
+        assert_eq!(als["mode"], "auto");
+        assert_eq!(als["sensor_available"], true);
+        assert_eq!(als["sensor_source"], "windows_light_sensor");
+        assert_eq!(als["raw_lux"], 500.0);
+        assert!(als["sample_age_secs"].as_u64().unwrap() < 60);
+        assert_eq!(report["monitors"][0]["als_active"], true);
+        assert!(
+            report["monitors"][0]["als_mapped_percent"]
+                .as_f64()
+                .is_some()
+        );
+        // Diagnostics is a read-only probe: it must not add writes.
+        let hw_after_probe = backend.set_hardware_call_count();
+        let _ = call_rpc(&rpc_tx, LumosCommand::GetDiagnostics)
+            .await
+            .unwrap();
+        assert_eq!(backend.set_hardware_call_count(), hw_after_probe);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9412,6 +10762,622 @@ mod tests {
         // re-applies the active target (no persisted off state in Lumos).
         win32_tx.send(Win32Event::DisplayChanged).unwrap();
         wait_until(|| backend.apply_color_call_count() > before_off).await;
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // -- smart lighting worker (#89) -------------------------------------
+
+    /// Recording transport for coordinator-level smart-light tests.
+    #[derive(Default)]
+    struct CoordMockTransport {
+        requests: Mutex<Vec<crate::smart_light::SmartSendRequest>>,
+        hue_requests: Mutex<Vec<(String, String)>>,
+        pair_responses: Mutex<std::collections::VecDeque<Value>>,
+        lights_value: Mutex<Value>,
+    }
+
+    impl CoordMockTransport {
+        fn script_pair(&self, username: &str) {
+            self.pair_responses
+                .lock()
+                .unwrap()
+                .push_back(serde_json::json!([{ "success": { "username": username } }]));
+        }
+
+        fn hue_calls(&self) -> Vec<(String, String)> {
+            self.hue_requests.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::smart_light::SmartTransport for CoordMockTransport {
+        fn send<'a>(
+            &'a self,
+            req: &'a crate::smart_light::SmartSendRequest,
+        ) -> crate::smart_light::SmartTransportFuture<
+            'a,
+            Result<Value, crate::smart_light::SmartSendError>,
+        > {
+            Box::pin(async move {
+                self.requests.lock().unwrap().push(req.clone());
+                Ok(serde_json::json!({ "ok": true }))
+            })
+        }
+
+        fn hue_api<'a>(
+            &'a self,
+            method: &'a str,
+            endpoint: &'a str,
+            _body: Option<&'a Value>,
+        ) -> crate::smart_light::SmartTransportFuture<
+            'a,
+            Result<Value, crate::smart_light::HueApiError>,
+        > {
+            Box::pin(async move {
+                self.hue_requests
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), endpoint.to_string()));
+                if method == "POST" {
+                    return Ok(self
+                        .pair_responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            serde_json::json!([{ "success": { "username": "paired-token-123" } }])
+                        }));
+                }
+                if method == "GET" {
+                    let lights = self.lights_value.lock().unwrap().clone();
+                    return Ok(if lights.is_null() {
+                        serde_json::json!({})
+                    } else {
+                        lights
+                    });
+                }
+                Ok(serde_json::json!([{ "success": "/config/whitelist deleted" }]))
+            })
+        }
+    }
+
+    fn smart_light_test_config() -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.smart_lighting.enabled = true;
+        cfg.smart_lighting.targets.insert(
+            "ha".to_string(),
+            lumos_core::smart_lighting::SmartTargetConfig::Webhook(
+                lumos_core::smart_lighting::WebhookTargetConfig {
+                    name: "ha".to_string(),
+                    url: "http://192.168.1.20/hook".to_string(),
+                    bearer_secret: "sekrit".to_string(),
+                    dusk_to_dawn: false,
+                    recalibration: lumos_core::smart_lighting::SmartRecalibration::default(),
+                    enabled: true,
+                },
+            ),
+        );
+        cfg
+    }
+
+    async fn spawn_smart_coord(
+        cfg: LumosConfig,
+        transport: Arc<CoordMockTransport>,
+    ) -> (
+        mpsc::Sender<IncomingRpc>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_sl_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let transport_fn: Arc<
+            dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync,
+        > = Arc::new({
+            let t = Arc::clone(&transport);
+            move || t.clone() as Arc<dyn crate::smart_light::SmartTransport>
+        });
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            smart_light_transport_fn: Some(transport_fn),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        let run_handle = tokio::spawn(coord.run());
+        (rpc_tx, run_handle, tmp_dir)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn smart_lighting_disabled_spawns_no_worker_and_never_touches_transport() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        // smart_lighting.enabled stays false (default).
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_sl_off_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let calls_fn = Arc::clone(&calls);
+        let transport_fn: Arc<
+            dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync,
+        > = Arc::new(move || {
+            calls_fn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Arc::new(CoordMockTransport::default())
+        });
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            smart_light_transport_fn: Some(transport_fn),
+            ..DaemonOptions::default()
+        };
+        let coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        // Structurally absent: no worker handle, transport factory never ran.
+        assert!(coord.smart_light_worker.is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let run_handle = tokio::spawn(coord.run());
+
+        // sync_smart_lights reports disabled and sends nothing.
+        let res = call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "disabled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn smart_lighting_sync_now_sends_via_transport_and_reports_status() {
+        let transport = Arc::new(CoordMockTransport::default());
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(smart_light_test_config(), transport.clone()).await;
+
+        // sync_smart_lights forces an immediate send for every enabled
+        // target, bypassing interval/material gates.
+        let res = call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        assert!(res.get("smart_lighting").is_some() || res.get("status").is_some());
+
+        // The worker performs the send asynchronously; poll briefly.
+        // Note: the startup reconcile already sent once (first-send-ever),
+        // and sync-now legitimately forces a second identical send — it
+        // bypasses the material/interval gates by design. Assert at
+        // least one well-formed secret-free request.
+        wait_until(|| !transport.requests.lock().unwrap().is_empty()).await;
+        let reqs = transport.requests.lock().unwrap().clone();
+        assert!(!reqs.is_empty());
+        for r in &reqs {
+            assert_eq!(r.target, "ha");
+            assert_eq!(r.kind, "webhook");
+            assert_eq!(r.endpoint, "http://192.168.1.20/hook");
+            assert_eq!(r.method, "POST");
+            assert_eq!(r.bearer.as_deref(), Some("sekrit"));
+            let body = r.body.as_ref().unwrap();
+            assert_eq!(body["source"], "lumos");
+            assert_eq!(body["name"], "ha");
+        }
+
+        // DaemonStatus carries the additive secret-free smart_lighting
+        // block with per-target last_send_at populated after the send.
+        let mut saw_send_at = false;
+        for _ in 0..20 {
+            let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+            let sl = &status["smart_lighting"];
+            assert_eq!(sl["enabled"], true);
+            let targets = sl["targets"].as_array().unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0]["name"], "ha");
+            assert_eq!(targets[0]["kind"], "webhook");
+            let json = serde_json::to_string(&status).unwrap();
+            assert!(!json.contains("sekrit"), "secret leaked into status");
+            assert!(!json.contains("bearer_secret"));
+            if targets[0]["last_send_at"].is_string() {
+                saw_send_at = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_send_at, "last_send_at never populated");
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn smart_backoff_event_suppresses_sends_and_sync_now_clears_it() {
+        // Direct coordinator (no run loop): drive ticks and worker
+        // events by hand so suppression/clearing are deterministic.
+        let transport = Arc::new(CoordMockTransport::default());
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.smart_lighting.enabled = true;
+        cfg.smart_lighting.targets.insert(
+            "strip".to_string(),
+            lumos_core::smart_lighting::SmartTargetConfig::Wled(
+                lumos_core::smart_lighting::WledTargetConfig {
+                    name: "strip".to_string(),
+                    host: "192.168.1.30".to_string(),
+                    light: lumos_core::smart_lighting::SmartLightConfig::default(),
+                    enabled: true,
+                },
+            ),
+        );
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon]));
+        let (_win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (_rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_watch_tx, _) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lumos_coord_sl_backoff_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let transport_fn: Arc<
+            dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync,
+        > = Arc::new({
+            let t = Arc::clone(&transport);
+            move || t.clone() as Arc<dyn crate::smart_light::SmartTransport>
+        });
+        let opts = DaemonOptions {
+            config_path: tmp_dir.join("config.toml"),
+            sync_autostart: false,
+            install_panic_hook: false,
+            enable_console_ctrl: false,
+            utc_offset_fn: Arc::new(|| 0),
+            smart_light_transport_fn: Some(transport_fn),
+            ..DaemonOptions::default()
+        };
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend,
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify,
+        )
+        .await;
+        assert!(coord.smart_light_worker.is_some());
+
+        let t0 = chrono::Utc::now();
+        coord.tick_smart_lighting(t0, 0);
+        wait_until(|| !transport.requests.lock().unwrap().is_empty()).await;
+        coord.drain_smart_worker_events();
+        let runtime = coord.smart_policy.runtime("strip").expect("policy runtime");
+        assert_eq!(runtime.lights.len(), 1, "WLED sent state recorded");
+
+        // A manual-change poll backs the device off for 30 minutes.
+        let until = chrono::Utc::now() + chrono::Duration::minutes(30);
+        coord.handle_smart_worker_event(SmartWorkerEvent::ManualChangeBackoff {
+            target: "strip".to_string(),
+            light_id: "main".to_string(),
+            until,
+            reason: "manual change detected (on/off differs)".to_string(),
+        });
+        let runtime = coord.smart_policy.runtime("strip").unwrap();
+        assert_eq!(runtime.lights["main"].backoff_until, Some(until));
+
+        // Make the next tick material + past the send interval by
+        // perturbing the recorded last-sent picture: only the back-off
+        // can suppress it now.
+        let tick_now = chrono::Utc::now() + chrono::Duration::seconds(16);
+        coord
+            .smart_policy
+            .runtime_mut("strip")
+            .unwrap()
+            .last_sent
+            .as_mut()
+            .unwrap()
+            .kelvin -= 1000.0;
+        coord.tick_smart_lighting(tick_now, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            transport.requests.lock().unwrap().len(),
+            1,
+            "backed-off target must receive no sends"
+        );
+
+        // Sync-now is explicit user intent: it clears the back-off
+        // (never the enable flags) and sends again.
+        coord.smart_pending_sync = true;
+        coord.tick_smart_lighting(tick_now, 0);
+        let runtime = coord.smart_policy.runtime("strip").unwrap();
+        assert!(
+            runtime.lights.values().all(|l| l.backoff_until.is_none()),
+            "sync-now must clear policy back-off before the send"
+        );
+        wait_until(|| transport.requests.lock().unwrap().len() >= 2).await;
+
+        if let Some(worker) = coord.smart_light_worker.take() {
+            worker.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // -- Hue pairing / selection / removal (#90) ----------------------------
+
+    fn hue_test_transport() -> Arc<CoordMockTransport> {
+        let transport = Arc::new(CoordMockTransport::default());
+        *transport.lights_value.lock().unwrap() = serde_json::json!({
+            "1": { "name": "Desk", "type": "Extended color light", "modelid": "LCT001",
+                   "state": { "reachable": true },
+                   "capabilities": { "control": { "ct": { "min": 200, "max": 400 } } } },
+            "2": { "name": "Hall", "type": "Dimmable light", "modelid": "LWB004",
+                   "state": { "reachable": true } }
+        });
+        transport.script_pair("paired-token-123");
+        transport
+    }
+
+    fn hue_enabled_config() -> LumosConfig {
+        let mut cfg = LumosConfig::default();
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.automation.transition_on_pause_ms = 0;
+        cfg.smart_lighting.enabled = true;
+        cfg
+    }
+
+    async fn pair_bridge(rpc_tx: &mpsc::Sender<IncomingRpc>) -> Value {
+        call_rpc(
+            rpc_tx,
+            LumosCommand::PairHueBridge(PairHueBridgeParams {
+                target: "bridge".to_string(),
+                host: "192.168.1.10".to_string(),
+            }),
+        )
+        .await
+        .expect("pairing succeeds")
+    }
+
+    async fn select_light_1(rpc_tx: &mpsc::Sender<IncomingRpc>) {
+        call_rpc(
+            rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "smart_lighting": { "targets": { "bridge": { "lights": [
+                        { "id": "1", "enabled": true }
+                    ] } } }
+                }),
+            }),
+        )
+        .await
+        .expect("selection patch applies");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hue_pairing_persists_token_selection_and_sends_only_selected() {
+        let transport = hue_test_transport();
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(hue_enabled_config(), transport.clone()).await;
+
+        let res = pair_bridge(&rpc_tx).await;
+        assert_eq!(res["paired"], true);
+        let lights = res["lights"].as_array().unwrap();
+        assert_eq!(lights.len(), 2);
+        assert_eq!(lights[0]["id"], "1");
+        assert_eq!(lights[0]["color_temperature_capable"], true);
+        assert_eq!(lights[0]["mirek_min"], 200);
+        assert_eq!(lights[0]["mirek_max"], 400);
+        assert_eq!(lights[1]["color_temperature_capable"], false);
+        // Token persists in the local config file after pairing.
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            cfg_text.contains("paired-token-123"),
+            "token must persist: {cfg_text}"
+        );
+
+        select_light_1(&rpc_tx).await;
+        // Token survives the config-patch path too.
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            cfg_text.contains("paired-token-123"),
+            "token lost via patch"
+        );
+        assert!(
+            cfg_text.contains("\"1\""),
+            "selection persisted: {cfg_text}"
+        );
+
+        call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        wait_until(|| {
+            transport
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "PUT" && r.endpoint.contains("/lights/1/state"))
+        })
+        .await;
+        let reqs = transport.requests.lock().unwrap().clone();
+        assert!(
+            reqs.iter().all(|r| !r.endpoint.contains("/lights/2/state")),
+            "unselected light 2 must receive zero calls: {reqs:?}"
+        );
+        // Local-only flow: every Hue call targets the Bridge LAN address.
+        for (method, endpoint) in transport.hue_calls() {
+            assert!(
+                endpoint.starts_with("http://192.168.1.10/"),
+                "{method} {endpoint}"
+            );
+            assert!(!endpoint.contains("meethue"));
+            assert!(!endpoint.contains("discovery"));
+        }
+        // Capability facts ride secret-free status.
+        let status = call_rpc(&rpc_tx, LumosCommand::GetStatus).await.unwrap();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(
+            !json.contains("paired-token-123"),
+            "token leaked into status"
+        );
+        let targets = status["smart_lighting"]["targets"].as_array().unwrap();
+        let bridge = targets.iter().find(|t| t["name"] == "bridge");
+        if let Some(bridge) = bridge {
+            let hl = bridge["hue_lights"].as_array().unwrap();
+            assert!(hl.iter().any(|l| l["id"] == "1" && l["selected"] == true));
+        }
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hue_remove_deletes_token_attempts_bridge_delete_and_sends_no_off() {
+        let transport = hue_test_transport();
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(hue_enabled_config(), transport.clone()).await;
+        pair_bridge(&rpc_tx).await;
+        select_light_1(&rpc_tx).await;
+        call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        wait_until(|| {
+            transport
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "PUT")
+        })
+        .await;
+        let puts_before = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count();
+
+        let res = call_rpc(
+            &rpc_tx,
+            LumosCommand::RemoveHueBridge(RemoveHueBridgeParams {
+                target: "bridge".to_string(),
+            }),
+        )
+        .await
+        .expect("removal succeeds");
+        assert_eq!(res["removed"], true);
+        assert_eq!(res["bridge_user_deleted"], true);
+
+        // Local token gone; bridge-side deletion attempted via whitelist.
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            !cfg_text.contains("paired-token-123"),
+            "token must be deleted"
+        );
+        assert!(transport.hue_calls().iter().any(|(method, endpoint)| {
+            method == "DELETE" && endpoint.contains("/config/whitelist/paired-token-123")
+        }));
+
+        // No off-send on removal, and nothing further goes to the Bridge.
+        call_rpc(&rpc_tx, LumosCommand::SyncSmartLights)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let puts_after = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count();
+        assert_eq!(puts_after, puts_before, "removal must issue no sends");
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hue_update_config_removal_attempts_bridge_delete() {
+        let transport = hue_test_transport();
+        let (rpc_tx, run_handle, tmp_dir) =
+            spawn_smart_coord(hue_enabled_config(), transport.clone()).await;
+        pair_bridge(&rpc_tx).await;
+
+        call_rpc(
+            &rpc_tx,
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: serde_json::json!({
+                    "smart_lighting": { "targets": { "bridge": null } }
+                }),
+            }),
+        )
+        .await
+        .expect("removal patch applies");
+
+        let cfg_text = std::fs::read_to_string(tmp_dir.join("config.toml")).unwrap();
+        assert!(
+            !cfg_text.contains("paired-token-123"),
+            "token must be deleted"
+        );
+        assert!(transport.hue_calls().iter().any(|(method, endpoint)| {
+            method == "DELETE" && endpoint.contains("/config/whitelist/")
+        }));
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();

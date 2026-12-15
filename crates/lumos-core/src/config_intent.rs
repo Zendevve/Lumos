@@ -8,10 +8,15 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::als::{
+    DEFAULT_ALS_BRIGHT_LUX, DEFAULT_ALS_DARK_LUX, MAX_SMOOTHING_SECS, MAX_STALE_SECS,
+    MIN_SMOOTHING_SECS, MIN_STALE_SECS,
+};
 use crate::config::{
-    AppRule, AppRuleAction, BackendOverride, CustomTintConfig, GenericVcpFeatureConfig,
-    HotkeysConfig, LumosConfig, MonitorConfig, ProfileConfig, ScheduleConfig, ScheduleMode,
-    canonical_builtin_profile_name, clamp_brightness_offset, clamp_kelvin_offset,
+    AlsConfig, AlsMode, AppRule, AppRuleAction, BackendOverride, CustomTintConfig,
+    GenericVcpFeatureConfig, HotkeysConfig, LumosConfig, MonitorConfig, ProfileConfig,
+    ScheduleConfig, ScheduleMode, canonical_builtin_profile_name, clamp_brightness_offset,
+    clamp_kelvin_offset,
 };
 use crate::state::{EEPROM_MIN_DELTA_PERCENT_FLOOR, EEPROM_MIN_INTERVAL_SECS_FLOOR};
 
@@ -936,6 +941,263 @@ pub fn build_monitor_hw_curve_patch(
 }
 
 // ---------------------------------------------------------------------------
+// Ambient Light Sensor intents (#87, FR-18)
+// ---------------------------------------------------------------------------
+
+/// Clamps a parsed lux endpoint to the finite-positive domain the daemon
+/// `validate()` requires (`als_dark_lux` positive, `als_bright_lux` finite);
+/// non-finite input falls back to the Monitor's current endpoint.
+/// (Signature probe: fn probe(a: f32) -> f32)
+fn als_lux_or(current: f32, parsed: f32, fallback: f32) -> f32 {
+    if parsed.is_finite() && parsed > 0.0 {
+        parsed
+    } else if current.is_finite() && current > 0.0 {
+        current
+    } else {
+        fallback
+    }
+}
+
+/// Builds a patch setting the global `[als]` section fields. `None`
+/// fields keep their current values; out-of-range smoothing/stale values
+/// are clamped to the validated `1..=300` / `10..=3600` bounds so the
+/// builder never emits a config the daemon validation would reject.
+#[must_use]
+pub fn build_als_config_patch(
+    current: &AlsConfig,
+    mode: Option<AlsMode>,
+    smoothing_secs: Option<u32>,
+    stale_secs: Option<u32>,
+) -> Value {
+    let mut next = current.clone();
+    if let Some(mode) = mode {
+        next.mode = mode;
+    }
+    if let Some(secs) = smoothing_secs {
+        next.smoothing_secs = secs.clamp(MIN_SMOOTHING_SECS, MAX_SMOOTHING_SECS);
+    }
+    if let Some(secs) = stale_secs {
+        next.stale_secs = secs.clamp(MIN_STALE_SECS, MAX_STALE_SECS);
+    }
+    json!({ "als": next })
+}
+
+/// Builds a patch toggling a Monitor's `als_enabled` opt-in flag (#87).
+/// The flag only takes effect while `[als].mode` is `auto`, but it is
+/// stored regardless so pre-configuring before enabling `auto` works.
+#[must_use]
+pub fn build_monitor_als_enabled_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    enabled: bool,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+    entry.als_enabled = enabled;
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+/// Builds a patch setting a Monitor's ALS lux endpoints
+/// (`als_dark_lux`/`als_bright_lux`) and brightness percent bounds
+/// (`als_min_brightness_percent`/`als_max_brightness_percent`).
+///
+/// `None` arguments keep the current value. Clamps: lux endpoints must be
+/// finite and positive with `bright` above `dark` (the builder nudges
+/// `bright` above `dark` rather than emitting a rejected patch); percent
+/// bounds are clamped to `0..=100` and ordered min first.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_monitor_als_endpoints_patch(
+    config: &LumosConfig,
+    monitor_id: &str,
+    friendly_name: &str,
+    dark_lux: Option<f32>,
+    bright_lux: Option<f32>,
+    min_percent: Option<u8>,
+    max_percent: Option<u8>,
+) -> Value {
+    let mut entry = monitor_config_base(config, monitor_id, friendly_name);
+
+    let dark = dark_lux.unwrap_or(entry.als_dark_lux);
+    let bright = bright_lux.unwrap_or(entry.als_bright_lux);
+    entry.als_dark_lux = als_lux_or(entry.als_dark_lux, dark, DEFAULT_ALS_DARK_LUX);
+    entry.als_bright_lux = als_lux_or(entry.als_bright_lux, bright, DEFAULT_ALS_BRIGHT_LUX);
+    if entry.als_bright_lux <= entry.als_dark_lux {
+        // `validate()` requires bright above dark; nudge bright just above
+        // dark instead of emitting a patch the daemon would reject. The
+        // nudge scales with magnitude: `f32::EPSILON` alone is a no-op
+        // at large lux values (ULP there exceeds it).
+        entry.als_bright_lux =
+            entry.als_dark_lux + entry.als_dark_lux.abs().max(1.0) * f32::EPSILON;
+    }
+
+    let min = min_percent.unwrap_or(entry.als_min_brightness_percent);
+    let max = max_percent.unwrap_or(entry.als_max_brightness_percent);
+    let (lo, hi) = (min.min(100), max.min(100));
+    entry.als_min_brightness_percent = lo.min(hi);
+    entry.als_max_brightness_percent = lo.max(hi);
+
+    build_monitor_entry_patch(monitor_id, &entry)
+}
+
+// Smart-lighting intents (#92, FR-19)
+// ---------------------------------------------------------------------------
+
+/// Serializes one smart-lighting target for a merge patch. Secret fields
+/// are `skip_serializing`, so neither a Hue token nor a webhook bearer
+/// ever rides a patch built from config: the daemon restores them via
+/// `preserve_secrets_and_capabilities` for surviving same-kind targets
+/// (#90). A newly supplied webhook bearer is inserted explicitly.
+fn smart_target_patch_value(
+    target: &crate::smart_lighting::SmartTargetConfig,
+    new_bearer_secret: Option<&str>,
+) -> Value {
+    let mut value = serde_json::to_value(target).unwrap_or(Value::Null);
+    if let Some(secret) = new_bearer_secret.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("bearer_secret".to_owned(), json!(secret));
+    }
+    value
+}
+
+/// Builds a patch toggling the master `[smart_lighting] enabled` flag
+/// (#92). Targets and timing ride along untouched via merge.
+#[must_use]
+pub fn build_smart_lighting_enabled_patch(enabled: bool) -> Value {
+    json!({ "smart_lighting": { "enabled": enabled } })
+}
+
+/// Builds a patch setting `[smart_lighting]` timing fields (#92); `None`
+/// keeps the current value and out-of-range values clamp to the
+/// validated ranges so the builder never emits a rejected patch (the
+/// daemon re-validates regardless).
+#[must_use]
+pub fn build_smart_lighting_timing_patch(
+    send_interval_secs: Option<u64>,
+    backoff_minutes: Option<u32>,
+    poll_interval_secs: Option<u64>,
+) -> Value {
+    use crate::smart_lighting::{
+        BACKOFF_MINUTES_RANGE, POLL_INTERVAL_SECS_RANGE, SEND_INTERVAL_SECS_RANGE,
+    };
+    let mut section = Map::new();
+    if let Some(v) = send_interval_secs {
+        section.insert(
+            "send_interval_secs".to_owned(),
+            json!(v.clamp(
+                *SEND_INTERVAL_SECS_RANGE.start(),
+                *SEND_INTERVAL_SECS_RANGE.end()
+            )),
+        );
+    }
+    if let Some(v) = backoff_minutes {
+        section.insert(
+            "backoff_minutes".to_owned(),
+            json!(v.clamp(*BACKOFF_MINUTES_RANGE.start(), *BACKOFF_MINUTES_RANGE.end())),
+        );
+    }
+    if let Some(v) = poll_interval_secs {
+        section.insert(
+            "poll_interval_secs".to_owned(),
+            json!(v.clamp(
+                *POLL_INTERVAL_SECS_RANGE.start(),
+                *POLL_INTERVAL_SECS_RANGE.end()
+            )),
+        );
+    }
+    json!({ "smart_lighting": section })
+}
+
+/// Builds a patch upserting one smart-lighting target (#92): webhook and
+/// WLED targets are created/edited here; Hue targets keep their paired
+/// token daemon-side (pairing owns it) and their capability facts.
+/// `new_bearer_secret` carries a freshly typed webhook secret; without
+/// one the stored secret is preserved by the daemon patch path.
+#[must_use]
+pub fn build_smart_target_patch(
+    target: &crate::smart_lighting::SmartTargetConfig,
+    new_bearer_secret: Option<&str>,
+) -> Value {
+    json!({
+        "smart_lighting": {
+            "targets": { target.name(): smart_target_patch_value(target, new_bearer_secret) }
+        }
+    })
+}
+
+/// Builds a patch removing one smart-lighting target (#92): the merge
+/// null deletes the key, so the daemon drops the target and its local
+/// secret with it (Hue removal additionally goes through the
+/// `remove_hue_bridge` RPC for bridge-side cleanup).
+#[must_use]
+pub fn build_smart_target_remove_patch(target_name: &str) -> Value {
+    json!({ "smart_lighting": { "targets": { target_name: Value::Null } } })
+}
+
+/// Builds a patch toggling one target's `enabled` flag (#92), cloned
+/// from current config so every other field survives. `None` when the
+/// target does not exist.
+#[must_use]
+pub fn build_smart_target_enabled_patch(
+    current: &crate::smart_lighting::SmartLightingConfig,
+    target_name: &str,
+    enabled: bool,
+) -> Option<Value> {
+    let mut target = current.targets.get(target_name)?.clone();
+    match &mut target {
+        crate::smart_lighting::SmartTargetConfig::Hue(t) => t.enabled = enabled,
+        crate::smart_lighting::SmartTargetConfig::Wled(t) => t.enabled = enabled,
+        crate::smart_lighting::SmartTargetConfig::Webhook(t) => t.enabled = enabled,
+    }
+    Some(build_smart_target_patch(&target, None))
+}
+
+/// Builds a patch replacing a Hue target's per-light inclusion list
+/// (#92): the supplied lights (selection + per-light options) become the
+/// target's `lights`; unlisted lights are never addressed. `None` when
+/// the target is missing or not a Hue bridge.
+#[must_use]
+pub fn build_hue_light_selection_patch(
+    current: &crate::smart_lighting::SmartLightingConfig,
+    target_name: &str,
+    lights: &[crate::smart_lighting::SmartLightConfig],
+) -> Option<Value> {
+    let mut target = current.targets.get(target_name)?.clone();
+    let crate::smart_lighting::SmartTargetConfig::Hue(t) = &mut target else {
+        return None;
+    };
+    t.lights = lights.to_vec();
+    Some(build_smart_target_patch(&target, None))
+}
+
+/// Builds a patch replacing one light's options (enable / dusk-to-dawn /
+/// recalibration) on a Hue or WLED target (#92). For Hue the light is
+/// matched by id (unknown ids are appended as a new included light);
+/// for WLED the single implicit device entry is replaced. `None` for
+/// webhook targets (fire-only, no per-light options) or unknown targets.
+#[must_use]
+pub fn build_smart_light_options_patch(
+    current: &crate::smart_lighting::SmartLightingConfig,
+    target_name: &str,
+    light: &crate::smart_lighting::SmartLightConfig,
+) -> Option<Value> {
+    let mut target = current.targets.get(target_name)?.clone();
+    match &mut target {
+        crate::smart_lighting::SmartTargetConfig::Hue(t) => {
+            if let Some(existing) = t.lights.iter_mut().find(|l| l.id == light.id) {
+                *existing = light.clone();
+            } else {
+                t.lights.push(light.clone());
+            }
+        }
+        crate::smart_lighting::SmartTargetConfig::Wled(t) => {
+            t.light = light.clone();
+        }
+        crate::smart_lighting::SmartTargetConfig::Webhook(_) => return None,
+    }
+    Some(build_smart_target_patch(&target, None))
+}
 // Preset Profile intents
 // ---------------------------------------------------------------------------
 
@@ -1754,5 +2016,268 @@ mod tests {
             build_hotkey_activate_profile_name_patch(" reading ")["hotkeys"]["activate_profile_name"],
             "reading"
         );
+    }
+
+    #[test]
+    fn als_config_patch_clamps_ranges_and_keeps_untouched_fields() {
+        let current = AlsConfig {
+            mode: AlsMode::Display,
+            smoothing_secs: 20,
+            stale_secs: 200,
+        };
+
+        // No-op intent keeps every field.
+        let patch = build_als_config_patch(&current, None, None, None);
+        assert_eq!(patch["als"]["mode"], "display");
+        assert_eq!(patch["als"]["smoothing_secs"], 20);
+        assert_eq!(patch["als"]["stale_secs"], 200);
+
+        // Mode only; the rest stay.
+        let patch = build_als_config_patch(&current, Some(AlsMode::Auto), None, None);
+        assert_eq!(patch["als"]["mode"], "auto");
+        assert_eq!(patch["als"]["smoothing_secs"], 20);
+
+        // Out-of-range values clamp to the validated daemon bounds.
+        let patch = build_als_config_patch(&current, None, Some(0), Some(99_999));
+        assert_eq!(patch["als"]["smoothing_secs"], MIN_SMOOTHING_SECS);
+        assert_eq!(patch["als"]["stale_secs"], MAX_STALE_SECS);
+        let patch = build_als_config_patch(&current, None, Some(9_999), Some(0));
+        assert_eq!(patch["als"]["smoothing_secs"], MAX_SMOOTHING_SECS);
+        assert_eq!(patch["als"]["stale_secs"], MIN_STALE_SECS);
+
+        // In-range values pass through untouched.
+        let patch = build_als_config_patch(&current, None, Some(45), Some(300));
+        assert_eq!(patch["als"]["smoothing_secs"], 45);
+        assert_eq!(patch["als"]["stale_secs"], 300);
+    }
+
+    #[test]
+    fn als_monitor_patches_preserve_existing_fields_and_order_endpoints() {
+        let mut cfg = LumosConfig::default();
+        cfg.monitors.insert(
+            "M1".to_owned(),
+            MonitorConfig {
+                friendly_name: "Primary".to_owned(),
+                kelvin_offset: 123,
+                als_enabled: true,
+                als_dark_lux: 5.0,
+                als_bright_lux: 500.0,
+                als_min_brightness_percent: 20,
+                als_max_brightness_percent: 90,
+                ..MonitorConfig::default()
+            },
+        );
+
+        // Enabled toggle preserves the whole saved entry (incl. ALS
+        // endpoints and unrelated fields).
+        let patch = build_monitor_als_enabled_patch(&cfg, "M1", "Primary", false);
+        assert_eq!(patch["monitors"]["M1"]["als_enabled"], false);
+        assert_eq!(patch["monitors"]["M1"]["als_dark_lux"], 5.0);
+        assert_eq!(patch["monitors"]["M1"]["als_bright_lux"], 500.0);
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 20);
+        assert_eq!(patch["monitors"]["M1"]["als_max_brightness_percent"], 90);
+        assert_eq!(patch["monitors"]["M1"]["kelvin_offset"], 123);
+
+        // Endpoint patch with only dark_lux set keeps the rest, and the
+        // builder nudges bright above dark rather than emitting an
+        // invalid pair.
+        let patch =
+            build_monitor_als_endpoints_patch(&cfg, "M1", "Primary", Some(600.0), None, None, None);
+        assert_eq!(patch["monitors"]["M1"]["als_dark_lux"], 600.0);
+        assert!(patch["monitors"]["M1"]["als_bright_lux"].as_f64().unwrap() > 600.0);
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 20);
+        assert_eq!(patch["monitors"]["M1"]["als_enabled"], true);
+
+        // Percent bounds clamp to 0..=100 and order min first.
+        let patch = build_monitor_als_endpoints_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            None,
+            None,
+            Some(80),
+            Some(120),
+        );
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 80);
+        assert_eq!(patch["monitors"]["M1"]["als_max_brightness_percent"], 100);
+        let patch = build_monitor_als_endpoints_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            None,
+            None,
+            Some(95),
+            Some(10),
+        );
+        assert_eq!(patch["monitors"]["M1"]["als_min_brightness_percent"], 10);
+        assert_eq!(patch["monitors"]["M1"]["als_max_brightness_percent"], 95);
+
+        // A fresh monitor entry seeds defaults rather than zeros.
+        let patch =
+            build_monitor_als_endpoints_patch(&cfg, "NEW", "New Panel", None, None, None, None);
+        assert_eq!(patch["monitors"]["NEW"]["friendly_name"], "New Panel");
+        assert_eq!(patch["monitors"]["NEW"]["als_dark_lux"], 10.0);
+        assert_eq!(patch["monitors"]["NEW"]["als_bright_lux"], 1000.0);
+        assert_eq!(patch["monitors"]["NEW"]["als_min_brightness_percent"], 10);
+        assert_eq!(patch["monitors"]["NEW"]["als_max_brightness_percent"], 100);
+
+        // Non-finite / non-positive lux input falls back to the entry.
+        let patch = build_monitor_als_endpoints_patch(
+            &cfg,
+            "M1",
+            "Primary",
+            Some(f32::NAN),
+            Some(-1.0),
+            None,
+            None,
+        );
+        assert_eq!(patch["monitors"]["M1"]["als_dark_lux"], 5.0);
+        assert_eq!(patch["monitors"]["M1"]["als_bright_lux"], 500.0);
+    }
+
+    fn smart_cfg_with_targets() -> crate::smart_lighting::SmartLightingConfig {
+        use crate::smart_lighting::{
+            HueTargetConfig, SmartLightConfig, SmartLightingConfig, SmartRecalibration,
+            SmartTargetConfig, WebhookTargetConfig, WledTargetConfig,
+        };
+        let mut cfg = SmartLightingConfig::default();
+        cfg.targets.insert(
+            "bridge".to_owned(),
+            SmartTargetConfig::Hue(HueTargetConfig {
+                name: "bridge".to_owned(),
+                host: "192.168.1.10".to_owned(),
+                api_user_token: "hue-token-secret".to_owned(),
+                lights: vec![SmartLightConfig {
+                    id: "1".to_owned(),
+                    enabled: true,
+                    dusk_to_dawn: true,
+                    recalibration: SmartRecalibration {
+                        min_percent: 20,
+                        max_percent: 90,
+                    },
+                }],
+                enabled: true,
+                capabilities: Default::default(),
+            }),
+        );
+        cfg.targets.insert(
+            "ha".to_owned(),
+            SmartTargetConfig::Webhook(WebhookTargetConfig {
+                name: "ha".to_owned(),
+                url: "http://192.168.1.20/hook".to_owned(),
+                bearer_secret: "bearer-secret".to_owned(),
+                dusk_to_dawn: false,
+                recalibration: SmartRecalibration::default(),
+                enabled: true,
+            }),
+        );
+        cfg.targets.insert(
+            "strip".to_owned(),
+            SmartTargetConfig::Wled(WledTargetConfig {
+                name: "strip".to_owned(),
+                host: "192.168.1.30".to_owned(),
+                light: SmartLightConfig::default(),
+                enabled: false,
+            }),
+        );
+        cfg
+    }
+
+    #[test]
+    fn smart_lighting_master_and_timing_patches_clamp_to_validated_ranges() {
+        assert_eq!(
+            build_smart_lighting_enabled_patch(true)["smart_lighting"]["enabled"],
+            true
+        );
+        let patch = build_smart_lighting_timing_patch(Some(1), Some(0), Some(999_999));
+        assert_eq!(patch["smart_lighting"]["send_interval_secs"], 1);
+        assert_eq!(patch["smart_lighting"]["backoff_minutes"], 1);
+        assert_eq!(patch["smart_lighting"]["poll_interval_secs"], 86_400);
+        // Omitted fields stay out of the patch (merge keeps current).
+        let patch = build_smart_lighting_timing_patch(None, Some(45), None);
+        assert_eq!(patch["smart_lighting"]["backoff_minutes"], 45);
+        assert!(patch["smart_lighting"].get("send_interval_secs").is_none());
+    }
+
+    #[test]
+    fn smart_target_upsert_patch_never_carries_hue_token_and_only_new_webhook_secret() {
+        use crate::smart_lighting::SmartTargetConfig;
+        let cfg = smart_cfg_with_targets();
+        let bridge = cfg.targets["bridge"].clone();
+        let patch = build_smart_target_patch(&bridge, None);
+        let text = patch.to_string();
+        assert!(
+            !text.contains("hue-token-secret"),
+            "patch leaked token: {text}"
+        );
+        assert_eq!(
+            patch["smart_lighting"]["targets"]["bridge"]["host"],
+            "192.168.1.10"
+        );
+
+        // Existing webhook edit without a new secret: no secret in patch
+        // (daemon preserve_secrets restores it); with a new one: carried.
+        let ha = cfg.targets["ha"].clone();
+        assert!(
+            !build_smart_target_patch(&ha, None)
+                .to_string()
+                .contains("bearer-secret")
+        );
+        let rotated = build_smart_target_patch(&ha, Some("rotated-secret"));
+        assert_eq!(
+            rotated["smart_lighting"]["targets"]["ha"]["bearer_secret"],
+            "rotated-secret"
+        );
+        assert!(matches!(cfg.targets["ha"], SmartTargetConfig::Webhook(_)));
+    }
+
+    #[test]
+    fn smart_target_enabled_and_remove_patches_preserve_other_fields() {
+        let cfg = smart_cfg_with_targets();
+        let patch = build_smart_target_enabled_patch(&cfg, "strip", true).expect("known target");
+        assert_eq!(patch["smart_lighting"]["targets"]["strip"]["enabled"], true);
+        assert_eq!(
+            patch["smart_lighting"]["targets"]["strip"]["host"],
+            "192.168.1.30"
+        );
+        assert!(build_smart_target_enabled_patch(&cfg, "missing", true).is_none());
+
+        let remove = build_smart_target_remove_patch("bridge");
+        assert_eq!(remove["smart_lighting"]["targets"]["bridge"], Value::Null);
+    }
+
+    #[test]
+    fn hue_light_selection_patch_replaces_inclusion_list() {
+        use crate::smart_lighting::{SmartLightConfig, SmartRecalibration};
+        let cfg = smart_cfg_with_targets();
+        let lights = vec![
+            SmartLightConfig {
+                id: "2".to_owned(),
+                enabled: true,
+                dusk_to_dawn: false,
+                recalibration: SmartRecalibration::default(),
+            },
+            SmartLightConfig {
+                id: "1".to_owned(),
+                enabled: true,
+                dusk_to_dawn: true,
+                recalibration: SmartRecalibration {
+                    min_percent: 20,
+                    max_percent: 90,
+                },
+            },
+        ];
+        let patch =
+            build_hue_light_selection_patch(&cfg, "bridge", &lights).expect("hue target exists");
+        let arr = patch["smart_lighting"]["targets"]["bridge"]["lights"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "2");
+        assert_eq!(arr[1]["dusk_to_dawn"], true);
+        assert_eq!(arr[1]["recalibration"]["min_percent"], 20);
+        // Non-Hue / missing targets produce no patch.
+        assert!(build_hue_light_selection_patch(&cfg, "ha", &lights).is_none());
+        assert!(build_hue_light_selection_patch(&cfg, "missing", &lights).is_none());
     }
 }

@@ -25,6 +25,9 @@ lumos-daemon = { path = "crates/lumos-daemon" }
 lumos-ui = { path = "crates/lumos-ui" }
 
 # Pure core & serialization
+# No `clock` feature at the workspace level: lumos-core is pure and must
+# not pull the OS clock (ADR-0004). Consumers that call `Utc::now`
+# (lumos-daemon, lumos-ui) opt in per-crate; workspace builds unify.
 chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -32,7 +35,7 @@ toml = "1.2.3"
 thiserror = "2.0.21"
 
 # Async, logging, CLI
-tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net", "io-util", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net", "io-util", "macros", "test-util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 clap = { version = "4.6.10", features = ["derive"] }

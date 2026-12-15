@@ -43,6 +43,45 @@ pause_on_fullscreen = true
 fullscreen_ignore_list = ["explorer.exe", "SearchHost.exe"]
 transition_on_pause_ms = 1200
 
+[als]                               # ambient light sensor (#85); "off" default
+mode = "off"                        # "off" | "display" | "auto"
+smoothing_secs = 15                 # 1..=300
+stale_secs = 120                    # 10..=3600
+
+[smart_lighting]                    # FR-19 smart lighting (#88); disabled = zero sockets
+enabled = false                     # opt-in; while false no worker, sockets, discovery, or polls exist
+send_interval_secs = 15             # 1..=86400 validated; floored at 5 at point of use
+backoff_minutes = 30                # 1..=1440; manual-change back-off duration
+poll_interval_secs = 60             # 5..=86400; readback divergence poll (Hue/WLED only)
+# Targets are keyed by name; the `name` field must match its key. Endpoint
+# hosts/URLs are validated local at config-save (private/loopback/link-local
+# IPs or LAN hostnames; public destinations rejected). Secrets
+# (api_user_token, bearer_secret) live only in this local TOML file: they are
+# never serialized to JSON/IPC, are redacted in Debug, and are masked in UI/CLI.
+[smart_lighting.targets.bridge]
+kind = "hue"                        # "hue" | "wled" | "webhook"
+name = "bridge"
+host = "192.168.1.10"               # local Bridge address (paired by link-button press)
+api_user_token = ""                 # paired local API user (secret)
+enabled = true
+[[smart_lighting.targets.bridge.lights]]
+id = "1"                            # Hue light id; only listed+enabled lights are sent to
+enabled = true
+dusk_to_dawn = false
+recalibration = { min_percent = 0, max_percent = 100 }
+[smart_lighting.targets.strip]
+kind = "wled"
+name = "strip"
+host = "192.168.1.20"
+enabled = true
+light = { id = "main", enabled = true, dusk_to_dawn = false, recalibration = { min_percent = 0, max_percent = 100 } }
+[smart_lighting.targets.ha]
+kind = "webhook"
+name = "ha"
+url = "http://192.168.1.30:8123/api/webhook/lumos"  # local HTTP(S) URL
+bearer_secret = ""                  # optional bearer secret
+enabled = true
+
 [[app_rules]]
 process_name = "Photoshop.exe"
 action = "pause"
@@ -59,6 +98,11 @@ kelvin_offset = 200
 brightness_offset = 0
 backend_override = "auto"          # "auto" | "gdi" | "mhc2" | "disabled" ("overlay" accepted as alias)
 custom_tint = { enabled = false, r = 1.0, g = 0.95, b = 0.85 }
+als_enabled = false                 # per-Monitor ALS opt-in (mode "auto" only)
+als_dark_lux = 10.0                 # lux -> als_min_brightness_percent
+als_bright_lux = 1000.0             # must exceed als_dark_lux
+als_min_brightness_percent = 10
+als_max_brightness_percent = 100
 
 [profiles.darkroom]
 kelvin = 1900
@@ -78,6 +122,8 @@ quick_profile_cycle = ""           # step to next Preset Profile; unbound by def
 activate_profile = ""              # activate activate_profile_name; unbound by default
 activate_profile_name = ""         # profile for activate_profile ("" = none)
 ```
+
+Schema stays version 1: the `[als]`, per-Monitor `als_*`, and `[smart_lighting]` fields above are all additive with defaults preserving pre-4.5 behaviour (`als.mode = "off"`, per-Monitor `als_enabled = false`, `smart_lighting.enabled = false` with no targets), so a v0.8.0 `config.toml` loads untouched. The `AmbientLight` Override Source tier sits below IdleDim and above Scheduled; smart lighting tracks the resolved Master target and sends nothing while disabled.
 
 ## 2. State Machine & Override Priority Stack
 

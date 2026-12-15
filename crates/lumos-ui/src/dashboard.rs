@@ -22,14 +22,26 @@ use gpui_kit::gpui::{
     point, px, quad, size,
 };
 use lumos_core::config::{
-    DashboardWindowBounds, HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode,
+    AlsMode, DashboardWindowBounds, HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode,
 };
 use lumos_core::config_intent::{
-    SchedulePreset, build_couple_warmth_to_backlight_patch, build_schedule_preset_patch,
+    SchedulePreset, build_als_config_patch, build_couple_warmth_to_backlight_patch,
+    build_schedule_preset_patch,
+};
+use lumos_core::config_intent::{
+    build_hue_light_selection_patch, build_smart_light_options_patch,
+    build_smart_lighting_enabled_patch, build_smart_target_enabled_patch, build_smart_target_patch,
+    build_smart_target_remove_patch,
 };
 use lumos_core::coordinates::build_map_search_url;
-use lumos_core::ipc::{DaemonStatus, PauseMode, UpdateConfigParams};
+use lumos_core::ipc::{
+    AlsStatus, DaemonStatus, ListHueLightsParams, PairHueBridgeParams, PauseMode,
+    RemoveHueBridgeParams, UpdateConfigParams,
+};
 use lumos_core::schedule::SolarPhase;
+use lumos_core::smart_lighting::{
+    SmartLightConfig, SmartRecalibration, SmartTargetConfig, WebhookTargetConfig, WledTargetConfig,
+};
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::CustomMhc2Key;
 use lumos_display::registry::GammaRangeStatus;
@@ -48,8 +60,10 @@ use crate::logic::{
     StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
     build_pause_on_fullscreen_patch, build_schedule_mode_patch, dashboard_tab_crossfade_duration,
     dashboard_window_fade_in_duration, format_solar_countdown_at, format_solar_phase_label,
-    format_solar_time_at, format_status_pill, is_status_paused, normalize_hhmm,
-    parse_latitude_field, parse_longitude_field, should_show_hdr_setup_banner,
+    format_solar_time_at, format_status_pill, is_status_paused, merge_hue_light_selection,
+    normalize_hhmm, parse_latitude_field, parse_longitude_field, parse_smart_percent,
+    should_show_hdr_setup_banner, smart_lighting_summary_line, smart_secret_label,
+    smart_target_status_line, validate_hue_pair_draft,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
@@ -183,6 +197,41 @@ pub(crate) struct LumosDashboardView {
     night_kelvin_input: Entity<InputState>,
     day_brightness_input: Entity<InputState>,
     night_brightness_input: Entity<InputState>,
+    /// ALS smoothing/stale seconds editors (#87) on the Schedule tab's
+    /// Ambient Light card; hydrated from `[als]` config, guarded
+    /// during the IPC round-trip like the transition offset slider.
+    als_smoothing_input: Entity<InputState>,
+    als_stale_input: Entity<InputState>,
+    als_smoothing_sync_suppressed_until: Option<Instant>,
+    als_stale_sync_suppressed_until: Option<Instant>,
+    /// ALS card parse error (#87), shown inline under the duration
+    /// fields and cleared on the next successful apply.
+    als_error: Option<String>,
+    /// Smart Lighting card (#92): add-target draft inputs (name,
+    /// endpoint, webhook bearer secret — blank keeps the stored secret).
+    sl_name_input: Entity<InputState>,
+    sl_endpoint_input: Entity<InputState>,
+    sl_secret_input: Entity<InputState>,
+    /// Add-target kind draft: `true` = webhook, `false` = WLED (Hue is
+    /// created only through the pairing flow).
+    sl_kind_webhook: bool,
+    /// Hue pairing draft + flow state (#92).
+    sl_pair_name_input: Entity<InputState>,
+    sl_pair_host_input: Entity<InputState>,
+    sl_pair_pending: Option<String>,
+    sl_pair_feedback: Option<String>,
+    /// Per-target/light editor selection (#92): target name + light id
+    /// (`""` = the WLED implicit device).
+    sl_editor_target: Option<String>,
+    sl_editor_light: Option<String>,
+    sl_recal_min_input: Entity<InputState>,
+    sl_recal_max_input: Entity<InputState>,
+    /// Endpoint editor for the selected webhook/WLED target (#92):
+    /// hydrated on selection; the secret input is masked-entry only
+    /// (blank = keep the stored secret, never prefilled).
+    sl_edit_endpoint_input: Entity<InputState>,
+    sl_edit_secret_input: Entity<InputState>,
+    sl_error: Option<String>,
     inputs_hydrated: bool,
     profiles: ProfilesTabState,
 
@@ -254,6 +303,26 @@ impl LumosDashboardView {
         let night_kelvin_input = cx.new(|cx| InputState::new(window, cx).placeholder("3400"));
         let day_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("80"));
         let night_brightness_input = cx.new(|cx| InputState::new(window, cx).placeholder("35"));
+        let als_smoothing_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("15 (1–300)"));
+        let als_stale_input = cx.new(|cx| InputState::new(window, cx).placeholder("300 (10–3600)"));
+        let sl_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. home-assistant"));
+        let sl_endpoint_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("http://192.168.1.20/hook or 192.168.1.30")
+        });
+        let sl_secret_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Bearer secret (blank = keep)"));
+        let sl_pair_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. bridge"));
+        let sl_pair_host_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.10"));
+        let sl_recal_min_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let sl_recal_max_input = cx.new(|cx| InputState::new(window, cx).placeholder("100"));
+        let sl_edit_endpoint_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Endpoint"));
+        let sl_edit_secret_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("New bearer secret (blank = keep)"));
 
         let mut subscriptions = Vec::new();
         let (profiles, profile_subs) = ProfilesTabState::new(window, cx);
@@ -359,6 +428,18 @@ impl LumosDashboardView {
             ));
         }
 
+        for als_duration_input in [&als_smoothing_input, &als_stale_input] {
+            subscriptions.push(cx.subscribe_in(
+                als_duration_input,
+                window,
+                |this, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.on_apply_als_durations(cx);
+                    }
+                },
+            ));
+        }
+
         subscriptions.push(cx.observe_in(&shared, window, |this, shared, window, cx| {
             this.on_shared_state_updated(shared, window, cx);
         }));
@@ -456,6 +537,26 @@ impl LumosDashboardView {
             night_kelvin_input,
             day_brightness_input,
             night_brightness_input,
+            als_smoothing_input,
+            als_stale_input,
+            als_smoothing_sync_suppressed_until: None,
+            als_stale_sync_suppressed_until: None,
+            als_error: None,
+            sl_name_input,
+            sl_endpoint_input,
+            sl_secret_input,
+            sl_kind_webhook: true,
+            sl_pair_name_input,
+            sl_pair_host_input,
+            sl_pair_pending: None,
+            sl_pair_feedback: None,
+            sl_editor_target: None,
+            sl_editor_light: None,
+            sl_recal_min_input,
+            sl_recal_max_input,
+            sl_edit_endpoint_input,
+            sl_edit_secret_input,
+            sl_error: None,
             inputs_hydrated: false,
             profiles,
             _subscriptions: subscriptions,
@@ -515,6 +616,13 @@ impl LumosDashboardView {
                 DashboardTab::HotkeysAndSystem => {}
             }
         } else if let Some((msg, true)) = rpc_feedback {
+            if self.sl_pair_pending.is_some() {
+                // Pairing failure (#92): the RPC error explains it
+                // (e.g. link button not pressed); stop the prompt.
+                self.sl_pair_pending = None;
+                self.sl_pair_feedback = Some(msg.clone());
+                self.sl_error = Some(msg.clone());
+            }
             match self.active_tab {
                 DashboardTab::ProfilesAndApps => {
                     self.profiles.set_feedback(msg, true);
@@ -533,6 +641,25 @@ impl LumosDashboardView {
         }
 
         if let Some(cfg) = &cfg {
+            // Pairing success (#92): the paired target landing in config
+            // completes the link-button flow; select it for light editing.
+            if let Some(pending) = self.sl_pair_pending.clone()
+                && cfg.smart_lighting.targets.contains_key(&pending)
+            {
+                self.sl_pair_pending = None;
+                self.sl_pair_feedback = Some(
+                    "Bridge paired — token stored locally (masked). Select lights to include."
+                        .to_owned(),
+                );
+                self.sl_editor_target = Some(pending);
+                self.sl_editor_light = None;
+            }
+            if let Some(editor) = &self.sl_editor_target
+                && !cfg.smart_lighting.targets.contains_key(editor)
+            {
+                self.sl_editor_target = None;
+                self.sl_editor_light = None;
+            }
             self.profiles.reconcile_with_config(cfg);
             let any_focused = self.any_schedule_input_focused(window, cx)
                 || self.profiles.any_input_focused(window, cx);
@@ -562,6 +689,8 @@ impl LumosDashboardView {
             &self.night_kelvin_input,
             &self.day_brightness_input,
             &self.night_brightness_input,
+            &self.als_smoothing_input,
+            &self.als_stale_input,
         ]
         .into_iter()
         .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
@@ -632,6 +761,29 @@ impl LumosDashboardView {
             .update(cx, |s, cx| s.set_value(day_brightness_text, window, cx));
         self.night_brightness_input
             .update(cx, |s, cx| s.set_value(night_brightness_text, window, cx));
+        // ALS durations (#87): hydrate unless a just-applied edit is
+        // still inside its IPC round-trip suppression window.
+        let now = Instant::now();
+        if self
+            .als_smoothing_sync_suppressed_until
+            .is_none_or(|until| now > until)
+        {
+            let text = config.als.smoothing_secs.to_string();
+            if self.als_smoothing_input.read(cx).value() != text {
+                self.als_smoothing_input
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
+        if self
+            .als_stale_sync_suppressed_until
+            .is_none_or(|until| now > until)
+        {
+            let text = config.als.stale_secs.to_string();
+            if self.als_stale_input.read(cx).value() != text {
+                self.als_stale_input
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
     }
 
     fn select_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
@@ -853,6 +1005,424 @@ impl LumosDashboardView {
             }
         });
         self.send_config_patch(build_transition_minutes_patch(minutes), cx);
+    }
+
+    /// ALS mode selector (#87): optimistic `[als]` update + config
+    /// patch via `build_als_config_patch` (the daemon re-validates).
+    fn apply_als_mode(&mut self, mode: AlsMode, cx: &mut Context<Self>) {
+        self.als_error = None;
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.als.mode = mode;
+            }
+        });
+        let current = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.als.clone())
+            .unwrap_or_default();
+        self.send_config_patch(build_als_config_patch(&current, Some(mode), None, None), cx);
+    }
+
+    /// ALS smoothing/stale editors (#87): parses both duration fields,
+    /// reports the failing field inline, and patches via
+    /// `build_als_config_patch` (clamped to the daemon bounds).
+    fn on_apply_als_durations(&mut self, cx: &mut Context<Self>) {
+        let smoothing_raw = self.als_smoothing_input.read(cx).value().to_string();
+        let stale_raw = self.als_stale_input.read(cx).value().to_string();
+        let smoothing = match als_parse_secs("Smoothing seconds", &smoothing_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.als_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let stale = match als_parse_secs("Stale timeout seconds", &stale_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.als_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.als_error = None;
+        let suppressed_until = Instant::now() + Duration::from_secs(2);
+        self.als_smoothing_sync_suppressed_until = Some(suppressed_until);
+        self.als_stale_sync_suppressed_until = Some(suppressed_until);
+        self.shared.update(cx, |s, _| {
+            if let Some(cfg) = s.config.as_mut() {
+                cfg.als.smoothing_secs = smoothing;
+                cfg.als.stale_secs = stale;
+            }
+        });
+        let current = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .map(|c| c.als.clone())
+            .unwrap_or_default();
+        self.send_config_patch(
+            build_als_config_patch(&current, None, Some(smoothing), Some(stale)),
+            cx,
+        );
+    }
+
+    /// Smart Lighting master toggle (#92): config patch; the daemon
+    /// spawns/stops the worker (zero sockets while off).
+    fn apply_sl_master_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.sl_error = None;
+        self.send_config_patch(build_smart_lighting_enabled_patch(enabled), cx);
+    }
+
+    fn on_sl_sync(&mut self, cx: &mut Context<Self>) {
+        self.sl_error = None;
+        self.shared
+            .update(cx, |s, _| s.send_ipc(UiCommand::SyncSmartLights));
+        cx.notify();
+    }
+
+    /// Add-target draft (#92): webhook/WLED through the shared
+    /// config-patch path; the daemon validates endpoint locality. A
+    /// blank bearer input preserves the stored secret on edits.
+    fn on_sl_add_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.sl_name_input.read(cx).value().trim().to_owned();
+        let endpoint = self.sl_endpoint_input.read(cx).value().trim().to_owned();
+        let secret = self.sl_secret_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.sl_error = Some("Enter a target name".to_owned());
+            cx.notify();
+            return;
+        }
+        if endpoint.is_empty() {
+            self.sl_error = Some("Enter the target endpoint (LAN only)".to_owned());
+            cx.notify();
+            return;
+        }
+        let (target, new_secret) = if self.sl_kind_webhook {
+            (
+                SmartTargetConfig::Webhook(WebhookTargetConfig {
+                    name: name.clone(),
+                    url: endpoint,
+                    bearer_secret: String::new(),
+                    dusk_to_dawn: false,
+                    recalibration: SmartRecalibration::default(),
+                    enabled: true,
+                }),
+                Some(secret.as_str()),
+            )
+        } else {
+            (
+                SmartTargetConfig::Wled(WledTargetConfig {
+                    name: name.clone(),
+                    host: endpoint,
+                    light: SmartLightConfig::default(),
+                    enabled: true,
+                }),
+                None,
+            )
+        };
+        self.sl_error = None;
+        // Clear the secret field so a typed bearer never lingers in the UI.
+        self.sl_secret_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.send_config_patch(build_smart_target_patch(&target, new_secret), cx);
+    }
+
+    /// Hue pairing (#92): validates the draft locally, then drives the
+    /// daemon link-button flow; pending state explains the prompt until
+    /// the paired target lands in config (see `on_shared_state_updated`).
+    /// Failures surface inline (daemon RPC errors also feed the shared
+    /// settings feedback via the IPC bridge).
+    fn on_sl_pair(&mut self, cx: &mut Context<Self>) {
+        let raw_name = self.sl_pair_name_input.read(cx).value().to_string();
+        let raw_host = self.sl_pair_host_input.read(cx).value().to_string();
+        match validate_hue_pair_draft(&raw_name, &raw_host) {
+            Ok((target, host)) => {
+                self.sl_error = None;
+                self.sl_pair_pending = Some(target.clone());
+                self.sl_pair_feedback =
+                    Some("Press the link button on your Hue Bridge now…".to_owned());
+                self.shared.update(cx, |s, _| {
+                    s.send_ipc(UiCommand::PairHueBridge(PairHueBridgeParams {
+                        target,
+                        host,
+                    }));
+                });
+            }
+            Err(e) => self.sl_error = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn on_sl_refresh_lights(&mut self, target: &str, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            s.send_ipc(UiCommand::ListHueLights(ListHueLightsParams {
+                target: target.to_owned(),
+            }));
+        });
+        cx.notify();
+    }
+
+    /// Remove a target (#92): Hue goes through `remove_hue_bridge` so
+    /// the local token is deleted and the bridge user removed
+    /// best-effort; webhook/WLED removal is a merge-patch null (the
+    /// local secret is deleted with the target).
+    fn on_sl_remove_target(&mut self, target: &str, cx: &mut Context<Self>) {
+        let is_hue = matches!(
+            self.shared
+                .read(cx)
+                .config
+                .as_ref()
+                .and_then(|c| c.smart_lighting.targets.get(target)),
+            Some(SmartTargetConfig::Hue(_))
+        );
+        if self.sl_editor_target.as_deref() == Some(target) {
+            self.sl_editor_target = None;
+            self.sl_editor_light = None;
+        }
+        if is_hue {
+            self.shared.update(cx, |s, _| {
+                s.send_ipc(UiCommand::RemoveHueBridge(RemoveHueBridgeParams {
+                    target: target.to_owned(),
+                }));
+            });
+            cx.notify();
+        } else {
+            self.send_config_patch(build_smart_target_remove_patch(target), cx);
+        }
+    }
+
+    fn on_sl_toggle_target(&mut self, target: &str, cx: &mut Context<Self>) {
+        let Some(cfg) = self.shared.read(cx).config.clone() else {
+            return;
+        };
+        let current = cfg
+            .smart_lighting
+            .targets
+            .get(target)
+            .is_some_and(SmartTargetConfig::enabled);
+        if let Some(patch) = build_smart_target_enabled_patch(&cfg.smart_lighting, target, !current)
+        {
+            self.send_config_patch(patch, cx);
+        }
+    }
+
+    /// Selects the editor target/light and hydrates the recalibration
+    /// inputs from the stored per-light options (#92).
+    fn on_sl_select_editor(
+        &mut self,
+        target: &str,
+        light_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sl_editor_target = Some(target.to_owned());
+        self.sl_editor_light = Some(light_id.to_owned());
+        let entry = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .and_then(|c| c.smart_lighting.targets.get(target));
+        let light = match entry {
+            Some(SmartTargetConfig::Hue(t)) => t.lights.iter().find(|l| l.id == light_id).cloned(),
+            Some(SmartTargetConfig::Wled(t)) => Some(t.light.clone()),
+            _ => None,
+        };
+        let (min, max) = light.as_ref().map_or((0, 100), |l| {
+            (l.recalibration.min_percent, l.recalibration.max_percent)
+        });
+        let endpoint = match entry {
+            Some(SmartTargetConfig::Webhook(t)) => t.url.clone(),
+            Some(SmartTargetConfig::Wled(t)) => t.host.clone(),
+            _ => String::new(),
+        };
+        drop(light);
+        self.sl_recal_min_input
+            .update(cx, |s, cx| s.set_value(min.to_string(), window, cx));
+        self.sl_recal_max_input
+            .update(cx, |s, cx| s.set_value(max.to_string(), window, cx));
+        self.sl_edit_endpoint_input
+            .update(cx, |s, cx| s.set_value(endpoint, window, cx));
+        self.sl_edit_secret_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    /// Current editor light config (Hue by id, WLED implicit device).
+    fn sl_editor_light_config(&self, cx: &App) -> Option<SmartLightConfig> {
+        let target = self.sl_editor_target.as_ref()?;
+        let light_id = self.sl_editor_light.as_ref()?;
+        let entry = self
+            .shared
+            .read(cx)
+            .config
+            .as_ref()
+            .and_then(|c| c.smart_lighting.targets.get(target))?;
+        match entry {
+            SmartTargetConfig::Hue(t) => t
+                .lights
+                .iter()
+                .find(|l| l.id == light_id.as_str())
+                .cloned()
+                .or_else(|| {
+                    Some(SmartLightConfig {
+                        id: light_id.clone(),
+                        ..Default::default()
+                    })
+                }),
+            SmartTargetConfig::Wled(t) => Some(t.light.clone()),
+            SmartTargetConfig::Webhook(_) => None,
+        }
+    }
+
+    /// Applies enable/dusk-to-dawn/recalibration edits for the editor
+    /// light (#92) through the per-light options patch.
+    fn on_sl_apply_light_options(
+        &mut self,
+        mutate: impl Fn(&mut SmartLightConfig),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.sl_editor_target.clone() else {
+            return;
+        };
+        let Some(mut light) = self.sl_editor_light_config(cx) else {
+            return;
+        };
+        mutate(&mut light);
+        let Some(cfg) = self.shared.read(cx).config.clone() else {
+            return;
+        };
+        if let Some(patch) = build_smart_light_options_patch(&cfg.smart_lighting, &target, &light) {
+            self.sl_error = None;
+            self.send_config_patch(patch, cx);
+        }
+    }
+
+    fn on_sl_apply_recalibration(&mut self, cx: &mut Context<Self>) {
+        let min_raw = self.sl_recal_min_input.read(cx).value().to_string();
+        let max_raw = self.sl_recal_max_input.read(cx).value().to_string();
+        let min = match parse_smart_percent("Min brightness percent", &min_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.sl_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let max = match parse_smart_percent("Max brightness percent", &max_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.sl_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.on_sl_apply_light_options(
+            |light| {
+                light.recalibration.min_percent = min;
+                light.recalibration.max_percent = max;
+            },
+            cx,
+        );
+    }
+
+    /// Endpoint edit for the selected webhook/WLED target (#92): the
+    /// cloned target rides the shared patch path (daemon validates
+    /// locality + preserves the stored bearer unless a new one was
+    /// typed; the secret field is cleared after send so it never
+    /// lingers in the UI).
+    fn on_sl_apply_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.sl_editor_target.clone() else {
+            return;
+        };
+        let endpoint = self
+            .sl_edit_endpoint_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let secret = self.sl_edit_secret_input.read(cx).value().trim().to_owned();
+        if endpoint.is_empty() {
+            self.sl_error = Some("Enter the target endpoint (LAN only)".to_owned());
+            cx.notify();
+            return;
+        }
+        let current = {
+            self.shared
+                .read(cx)
+                .config
+                .as_ref()
+                .and_then(|c| c.smart_lighting.targets.get(&name).cloned())
+        };
+        let Some(current) = current else {
+            return;
+        };
+        let (target, new_secret) = match current {
+            SmartTargetConfig::Webhook(mut t) => {
+                t.url = endpoint;
+                (SmartTargetConfig::Webhook(t), Some(secret.as_str()))
+            }
+            SmartTargetConfig::Wled(mut t) => {
+                t.host = endpoint;
+                (SmartTargetConfig::Wled(t), None)
+            }
+            SmartTargetConfig::Hue(_) => return,
+        };
+        self.sl_error = None;
+        self.sl_edit_secret_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.send_config_patch(build_smart_target_patch(&target, new_secret), cx);
+    }
+
+    /// Toggles a Hue light's inclusion (#92): rebuilds the selection
+    /// draft from reported lights + stored options and patches it.
+    fn on_sl_toggle_light_inclusion(
+        &mut self,
+        target: &str,
+        light_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let shared = self.shared.read(cx);
+        let (Some(cfg), Some(status)) = (&shared.config, &shared.status) else {
+            return;
+        };
+        let Some(SmartTargetConfig::Hue(t)) = cfg.smart_lighting.targets.get(target) else {
+            return;
+        };
+        let available: Vec<lumos_core::ipc::HueLightStatus> = status
+            .smart_lighting
+            .targets
+            .iter()
+            .find(|s| s.name == target)
+            .map(|s| s.hue_lights.clone())
+            .filter(|lights| !lights.is_empty())
+            .unwrap_or_else(|| {
+                t.lights
+                    .iter()
+                    .map(|l| lumos_core::ipc::HueLightStatus {
+                        id: l.id.clone(),
+                        selected: l.enabled,
+                        ..Default::default()
+                    })
+                    .collect()
+            });
+        let mut selected: std::collections::BTreeSet<String> = available
+            .iter()
+            .filter(|l| l.selected)
+            .map(|l| l.id.clone())
+            .collect();
+        if !selected.remove(light_id) {
+            selected.insert(light_id.to_owned());
+        }
+        let draft = merge_hue_light_selection(&available, &t.lights.clone(), &selected);
+        if let Some(patch) = build_hue_light_selection_patch(&cfg.smart_lighting, target, &draft) {
+            self.send_config_patch(patch, cx);
+        }
     }
 
     fn apply_transition_seconds_value(&mut self, seconds: u32, cx: &mut Context<Self>) {
@@ -1534,6 +2104,7 @@ impl LumosDashboardView {
     fn render_schedule_tab(
         &self,
         config: Option<&LumosConfig>,
+        status: Option<&DaemonStatus>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let base_schedule = config.map(|c| c.schedule.clone()).unwrap_or_default();
@@ -1613,6 +2184,745 @@ impl LumosDashboardView {
                 ),
             },
         };
+
+        // Ambient Light (ALS) card values (#87): config mode drives the
+        // pills; daemon status drives availability + live lux.
+        let als_cfg = config.map(|c| c.als.clone()).unwrap_or_default();
+        let als_status = status.and_then(|s| s.als.as_ref());
+        let als_summary = als_status_line(als_status);
+        let als_mode = als_cfg.mode;
+        let (als_off_style, als_off_border) =
+            pill_button_variant(als_mode == AlsMode::Off, None, cx);
+        let (als_display_style, als_display_border) =
+            pill_button_variant(als_mode == AlsMode::Display, Some(theme::accent_cool()), cx);
+        let (als_auto_style, als_auto_border) =
+            pill_button_variant(als_mode == AlsMode::Auto, Some(theme::accent_warm()), cx);
+        let (als_apply_style, als_apply_border) = icon_surface_variant(false, cx);
+        let als_advisory = als_mode == AlsMode::Auto;
+        let als_card = div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme::text_primary())
+                            .child("Ambient Light"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(als_summary)),
+                    ),
+            )
+            .when(als_advisory, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Note: Windows adaptive brightness must be off for Lumos-driven Monitors — Windows and Lumos would otherwise fight over brightness. Lumos cannot detect this setting."),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("dash-als-off")
+                            .compact()
+                            .xsmall()
+                            .custom(als_off_style)
+                            .border_1()
+                            .border_color(als_off_border)
+                            .label("Off")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_als_mode(AlsMode::Off, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-als-display")
+                            .compact()
+                            .xsmall()
+                            .custom(als_display_style)
+                            .border_1()
+                            .border_color(als_display_border)
+                            .label("Display")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_als_mode(AlsMode::Display, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-als-auto")
+                            .compact()
+                            .xsmall()
+                            .custom(als_auto_style)
+                            .border_1()
+                            .border_color(als_auto_border)
+                            .label("Auto")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_als_mode(AlsMode::Auto, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(labeled_input_field(
+                        "Smoothing seconds (1–300)",
+                        &self.als_smoothing_input,
+                        None,
+                    ))
+                    .child(labeled_input_field(
+                        "Stale timeout seconds (10–3600)",
+                        &self.als_stale_input,
+                        None,
+                    ))
+                    .child(
+                        Button::new("dash-apply-als-durations")
+                            .compact()
+                            .small()
+                            .custom(als_apply_style)
+                            .border_1()
+                            .border_color(als_apply_border)
+                            .label("Apply ALS")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.on_apply_als_durations(cx);
+                            })),
+                    ),
+            )
+            .when(self.als_error.is_some(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(
+                            self.als_error.clone().unwrap_or_default(),
+                        )),
+                )
+            });
+
+        // Smart Lighting card (#92, FR-19): master enable, target rows
+        // (enable/remove/edit + live status), add-target draft, Hue
+        // pairing flow, and the per-light editor. Secrets are never
+        // rendered: Hue tokens read as <redacted> (the UI config never
+        // carries them), webhook secrets show only as "blank = keep".
+        let sl_cfg = config.map(|c| c.smart_lighting.clone()).unwrap_or_default();
+        let sl_status = status.map(|s| s.smart_lighting.clone()).unwrap_or_default();
+        let sl_summary = smart_lighting_summary_line(&sl_status);
+        let sl_on = sl_cfg.enabled;
+        let (sl_on_style, sl_on_border) =
+            pill_button_variant(sl_on, Some(theme::accent_warm()), cx);
+        let (sl_off_style, sl_off_border) = pill_button_variant(!sl_on, None, cx);
+        let (sl_btn_style, sl_btn_border) = icon_surface_variant(false, cx);
+        let mut sl_card = div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme::text_primary())
+                            .child("Smart Lighting"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(sl_summary)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("dash-sl-on")
+                            .compact()
+                            .xsmall()
+                            .custom(sl_on_style)
+                            .border_1()
+                            .border_color(sl_on_border)
+                            .label("On")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_sl_master_enabled(true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-sl-off")
+                            .compact()
+                            .xsmall()
+                            .custom(sl_off_style)
+                            .border_1()
+                            .border_color(sl_off_border)
+                            .label("Off")
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.apply_sl_master_enabled(false, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-sl-sync")
+                            .compact()
+                            .xsmall()
+                            .custom(sl_btn_style)
+                            .border_1()
+                            .border_color(sl_btn_border)
+                            .label("Sync now")
+                            .disabled(config.is_none() || !sl_on)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.on_sl_sync(cx);
+                            })),
+                    ),
+            );
+        // Per-target rows from config (status augments when the worker
+        // is running; while off, config state is the whole picture).
+        for (idx, (name, target)) in sl_cfg.targets.iter().enumerate() {
+            let kind = match target {
+                SmartTargetConfig::Hue(_) => "hue",
+                SmartTargetConfig::Wled(_) => "wled",
+                SmartTargetConfig::Webhook(_) => "webhook",
+            };
+            let enabled = target.enabled();
+            let secret_note = match target {
+                SmartTargetConfig::Hue(_) => format!("token {}", smart_secret_label(true)),
+                SmartTargetConfig::Webhook(_) => "secret: blank on edit = keep".to_owned(),
+                SmartTargetConfig::Wled(_) => "no secret".to_owned(),
+            };
+            let status_line = sl_status
+                .targets
+                .iter()
+                .find(|t| &t.name == name)
+                .map_or_else(
+                    || format!("{name} ({kind}) · no live status (worker off or idle)"),
+                    smart_target_status_line,
+                );
+            let (name_r, name_t) = (name.clone(), name.clone());
+            let (name_x, name_ed) = (name.clone(), name.clone());
+            let is_hue = matches!(target, SmartTargetConfig::Hue(_));
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(status_line)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(secret_note),
+                );
+            let mut buttons = div().flex().items_center().gap(px(6.0));
+            buttons = buttons.child(
+                Button::new(("dash-sl-toggle", idx))
+                    .compact()
+                    .xsmall()
+                    .custom(icon_surface_variant(false, cx).0)
+                    .border_1()
+                    .border_color(sl_btn_border)
+                    .label(if enabled { "Disable" } else { "Enable" })
+                    .disabled(config.is_none())
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.on_sl_toggle_target(&name_t, cx);
+                    })),
+            );
+            if !matches!(target, SmartTargetConfig::Webhook(_)) {
+                let light_id = match target {
+                    SmartTargetConfig::Hue(t) => t.lights.first().map(|l| l.id.clone()),
+                    SmartTargetConfig::Wled(t) => Some(t.light.id.clone()),
+                    SmartTargetConfig::Webhook(_) => None,
+                };
+                buttons = buttons.child(
+                    Button::new(("dash-sl-edit", idx))
+                        .compact()
+                        .xsmall()
+                        .custom(icon_surface_variant(false, cx).0)
+                        .border_1()
+                        .border_color(sl_btn_border)
+                        .label("Edit lights")
+                        .disabled(config.is_none())
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.on_sl_select_editor(
+                                &name_ed,
+                                light_id.as_deref().unwrap_or_default(),
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
+            if is_hue {
+                buttons = buttons.child(
+                    Button::new(("dash-sl-refresh", idx))
+                        .compact()
+                        .xsmall()
+                        .custom(icon_surface_variant(false, cx).0)
+                        .border_1()
+                        .border_color(sl_btn_border)
+                        .label("Refresh lights")
+                        .disabled(config.is_none())
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.on_sl_refresh_lights(&name_r, cx);
+                        })),
+                );
+            }
+            buttons = buttons.child(
+                Button::new(("dash-sl-remove", idx))
+                    .compact()
+                    .xsmall()
+                    .custom(icon_surface_variant(false, cx).0)
+                    .border_1()
+                    .border_color(sl_btn_border)
+                    .label("Remove")
+                    .disabled(config.is_none())
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.on_sl_remove_target(&name_x, cx);
+                    })),
+            );
+            row = row.child(buttons);
+            sl_card = sl_card.child(row);
+        }
+        if sl_cfg.targets.is_empty() {
+            sl_card = sl_card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("No smart-lighting targets yet. Add a webhook/WLED target below or pair a Hue Bridge."),
+            );
+        }
+        // Per-light editor for the selected target (#92).
+        if let Some(editor_name) = self.sl_editor_target.clone()
+            && let Some(editor_target) = sl_cfg.targets.get(&editor_name).cloned()
+        {
+            let editor_light_id = self.sl_editor_light.clone().unwrap_or_default();
+            let current_light: Option<SmartLightConfig> = match &editor_target {
+                SmartTargetConfig::Hue(t) => t
+                    .lights
+                    .iter()
+                    .find(|l| l.id == editor_light_id)
+                    .cloned()
+                    .or_else(|| {
+                        Some(SmartLightConfig {
+                            id: editor_light_id.clone(),
+                            ..Default::default()
+                        })
+                    }),
+                SmartTargetConfig::Wled(t) => Some(t.light.clone()),
+                SmartTargetConfig::Webhook(_) => None,
+            };
+            let mut editor = div().flex().flex_col().gap(px(6.0)).child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme::text_primary())
+                    .child(SharedString::from(format!("Editing {editor_name} lights"))),
+            );
+            // Light selector buttons (Hue: reported lights when known,
+            // else configured selection; WLED: the implicit device).
+            let mut selector = div().flex().items_center().gap(px(6.0));
+            match &editor_target {
+                SmartTargetConfig::Hue(t) => {
+                    let reported = sl_status
+                        .targets
+                        .iter()
+                        .find(|s| s.name == editor_name)
+                        .map(|s| s.hue_lights.clone())
+                        .filter(|lights| !lights.is_empty());
+                    let ids: Vec<(String, String, bool)> = match reported {
+                        Some(lights) => lights
+                            .iter()
+                            .map(|l| {
+                                (
+                                    l.id.clone(),
+                                    if l.name.trim().is_empty() {
+                                        l.id.clone()
+                                    } else {
+                                        l.name.clone()
+                                    },
+                                    l.selected,
+                                )
+                            })
+                            .collect(),
+                        None => t
+                            .lights
+                            .iter()
+                            .map(|l| (l.id.clone(), l.id.clone(), l.enabled))
+                            .collect(),
+                    };
+                    if ids.is_empty() {
+                        selector = selector
+                            .child(div().text_xs().text_color(theme::text_muted()).child(
+                            "No lights reported yet — enable Smart Lighting, then Refresh lights.",
+                        ));
+                    }
+                    for (lidx, (id, label, selected)) in ids.into_iter().enumerate() {
+                        let (n_e, id_b) = (editor_name.clone(), id.clone());
+                        let (style, border) = pill_button_variant(editor_light_id == id, None, cx);
+                        selector = selector.child(
+                            Button::new(("dash-sl-light", lidx))
+                                .compact()
+                                .xsmall()
+                                .custom(style)
+                                .border_1()
+                                .border_color(border)
+                                .label(if selected {
+                                    format!("{label} ✓")
+                                } else {
+                                    label
+                                })
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.on_sl_select_editor(&n_e, &id_b, window, cx);
+                                })),
+                        );
+                    }
+                }
+                SmartTargetConfig::Wled(_) => {
+                    selector = selector.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Device"),
+                    );
+                }
+                SmartTargetConfig::Webhook(_) => {}
+            }
+            editor = editor.child(selector);
+            if matches!(
+                editor_target,
+                SmartTargetConfig::Webhook(_) | SmartTargetConfig::Wled(_)
+            ) {
+                let is_webhook = matches!(editor_target, SmartTargetConfig::Webhook(_));
+                let mut endpoint_row =
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap(px(8.0))
+                        .child(labeled_input_field(
+                            if is_webhook {
+                                "Webhook URL"
+                            } else {
+                                "WLED host"
+                            },
+                            &self.sl_edit_endpoint_input,
+                            None,
+                        ));
+                if is_webhook {
+                    endpoint_row = endpoint_row.child(labeled_input_field(
+                        "Bearer secret (blank = keep)",
+                        &self.sl_edit_secret_input,
+                        None,
+                    ));
+                }
+                endpoint_row = endpoint_row.child(
+                    Button::new("dash-sl-apply-endpoint")
+                        .compact()
+                        .small()
+                        .custom(icon_surface_variant(false, cx).0)
+                        .border_1()
+                        .border_color(sl_btn_border)
+                        .label("Apply endpoint")
+                        .disabled(config.is_none())
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.on_sl_apply_endpoint(window, cx);
+                        })),
+                );
+                editor = editor.child(endpoint_row);
+            }
+            if let Some(light) = current_light {
+                let (n_inc, lid_inc) = (editor_name.clone(), editor_light_id.clone());
+                let included = match &editor_target {
+                    SmartTargetConfig::Hue(t) => t
+                        .lights
+                        .iter()
+                        .any(|l| l.id == editor_light_id && l.enabled),
+                    _ => light.enabled,
+                };
+                let mut toggles = div().flex().items_center().gap(px(6.0));
+                if matches!(editor_target, SmartTargetConfig::Hue(_)) {
+                    toggles = toggles.child(
+                        Button::new("dash-sl-light-include")
+                            .compact()
+                            .xsmall()
+                            .custom(icon_surface_variant(false, cx).0)
+                            .border_1()
+                            .border_color(sl_btn_border)
+                            .label(if included {
+                                "Included — click to exclude"
+                            } else {
+                                "Excluded — click to include"
+                            })
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.on_sl_toggle_light_inclusion(&n_inc, &lid_inc, cx);
+                            })),
+                    );
+                }
+                toggles = toggles
+                    .child(
+                        Button::new("dash-sl-light-enabled")
+                            .compact()
+                            .xsmall()
+                            .custom(icon_surface_variant(false, cx).0)
+                            .border_1()
+                            .border_color(sl_btn_border)
+                            .label(if light.enabled {
+                                "Light on — click to disable"
+                            } else {
+                                "Light off — click to enable"
+                            })
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.on_sl_apply_light_options(|l| l.enabled = !l.enabled, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-sl-light-dusk")
+                            .compact()
+                            .xsmall()
+                            .custom(icon_surface_variant(false, cx).0)
+                            .border_1()
+                            .border_color(sl_btn_border)
+                            .label(if light.dusk_to_dawn {
+                                "Dusk-to-dawn on"
+                            } else {
+                                "Dusk-to-dawn off"
+                            })
+                            .disabled(config.is_none())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.on_sl_apply_light_options(
+                                    |l| l.dusk_to_dawn = !l.dusk_to_dawn,
+                                    cx,
+                                );
+                            })),
+                    );
+                editor = editor.child(toggles);
+                editor = editor.child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap(px(8.0))
+                        .child(labeled_input_field(
+                            "Recalibration min % (0–100)",
+                            &self.sl_recal_min_input,
+                            None,
+                        ))
+                        .child(labeled_input_field(
+                            "Recalibration max % (0–100)",
+                            &self.sl_recal_max_input,
+                            None,
+                        ))
+                        .child(
+                            Button::new("dash-sl-apply-recal")
+                                .compact()
+                                .small()
+                                .custom(icon_surface_variant(false, cx).0)
+                                .border_1()
+                                .border_color(sl_btn_border)
+                                .label("Apply recalibration")
+                                .disabled(config.is_none())
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.on_sl_apply_recalibration(cx);
+                                })),
+                        ),
+                );
+            }
+            sl_card = sl_card.child(editor);
+        }
+        // Add-target draft (#92).
+        let (sl_wh_style, sl_wh_border) = pill_button_variant(self.sl_kind_webhook, None, cx);
+        let (sl_wl_style, sl_wl_border) = pill_button_variant(!self.sl_kind_webhook, None, cx);
+        let mut add_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme::text_primary())
+                    .child("Add webhook / WLED target"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("dash-sl-kind-webhook")
+                            .compact()
+                            .xsmall()
+                            .custom(sl_wh_style)
+                            .border_1()
+                            .border_color(sl_wh_border)
+                            .label("Webhook")
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.sl_kind_webhook = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-sl-kind-wled")
+                            .compact()
+                            .xsmall()
+                            .custom(sl_wl_style)
+                            .border_1()
+                            .border_color(sl_wl_border)
+                            .label("WLED")
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.sl_kind_webhook = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(labeled_input_field(
+                        "Target name",
+                        &self.sl_name_input,
+                        None,
+                    ))
+                    .child(labeled_input_field(
+                        "Endpoint (LAN URL or host)",
+                        &self.sl_endpoint_input,
+                        None,
+                    )),
+            );
+        if self.sl_kind_webhook {
+            add_section = add_section.child(labeled_input_field(
+                "Bearer secret (optional; never shown back)",
+                &self.sl_secret_input,
+                None,
+            ));
+        }
+        add_section = add_section.child(
+            Button::new("dash-sl-add")
+                .compact()
+                .small()
+                .custom(icon_surface_variant(false, cx).0)
+                .border_1()
+                .border_color(sl_btn_border)
+                .label("Add target")
+                .disabled(config.is_none())
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.on_sl_add_target(window, cx);
+                })),
+        );
+        sl_card = sl_card.child(add_section);
+        // Hue pairing flow (#92).
+        let pair_note = if self.sl_pair_pending.is_some() {
+            self.sl_pair_feedback
+                .clone()
+                .unwrap_or_else(|| "Press the link button on your Hue Bridge now…".to_owned())
+        } else {
+            "Enter the Bridge address, click Pair, then press the Bridge link button within 30 seconds.".to_owned()
+        };
+        sl_card = sl_card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme::text_primary())
+                        .child("Pair Hue Bridge"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap(px(8.0))
+                        .child(labeled_input_field(
+                            "Bridge target name",
+                            &self.sl_pair_name_input,
+                            None,
+                        ))
+                        .child(labeled_input_field(
+                            "Bridge address (LAN)",
+                            &self.sl_pair_host_input,
+                            None,
+                        ))
+                        .child(
+                            Button::new("dash-sl-pair")
+                                .compact()
+                                .small()
+                                .custom(icon_surface_variant(false, cx).0)
+                                .border_1()
+                                .border_color(sl_btn_border)
+                                .label(if self.sl_pair_pending.is_some() {
+                                    "Waiting for link button…"
+                                } else {
+                                    "Pair"
+                                })
+                                .disabled(config.is_none() || self.sl_pair_pending.is_some())
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.on_sl_pair(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(pair_note)),
+                ),
+        );
+        if let Some(err) = &self.sl_error {
+            sl_card = sl_card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::status_alert())
+                    .child(SharedString::from(err.clone())),
+            );
+        } else if let Some(fb) = &self.sl_pair_feedback
+            && self.sl_pair_pending.is_none()
+        {
+            sl_card = sl_card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(SharedString::from(fb.clone())),
+            );
+        }
 
         let weak_view = cx.entity().downgrade();
         let curve_mode = preview_schedule.mode;
@@ -2506,6 +3816,10 @@ impl LumosDashboardView {
                         ),
                 )
             })
+            // 5. Ambient Light Card (#87, FR-18)
+            .child(als_card)
+            // 6. Smart Lighting Card (#92, FR-19)
+            .child(sl_card)
     }
 
     fn apply_hotkey_binding_patch(
@@ -3058,7 +4372,11 @@ impl Render for LumosDashboardView {
                                     .flex_col()
                                     .gap(px(12.0))
                                     .when(self.active_tab == DashboardTab::Schedule, |this| {
-                                        this.child(self.render_schedule_tab(config.as_ref(), cx))
+                                        this.child(self.render_schedule_tab(
+                                            config.as_ref(),
+                                            status.as_ref(),
+                                            cx,
+                                        ))
                                     })
                                     .when(self.active_tab == DashboardTab::Displays, |this| {
                                         this.child(self.displays.render(
@@ -3114,6 +4432,69 @@ impl Render for LumosDashboardView {
                 |this, delta| this.opacity(delta),
             )
     }
+}
+
+/// Formats a lux reading for the Ambient Light card (#87): one
+/// decimal, with the unit suffix.
+#[must_use]
+pub fn als_fmt_lux(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.1} lux")
+    } else {
+        "n/a".to_owned()
+    }
+}
+
+/// One-line ALS status summary for the Schedule tab card (#87):
+/// sensor availability/source, live raw + smoothed lux, and sample
+/// age. `None` status (older daemon) reads as unavailable.
+#[must_use]
+pub fn als_status_line(status: Option<&AlsStatus>) -> String {
+    let Some(status) = status else {
+        return "Ambient Light status unavailable (older daemon).".to_owned();
+    };
+    if !status.sensor_available {
+        return "No ambient light sensor detected on this machine.".to_owned();
+    }
+    let source = status
+        .sensor_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("sensor present");
+    let raw = status.raw_lux.map_or_else(|| "n/a".to_owned(), als_fmt_lux);
+    let smoothed = status
+        .smoothed_lux
+        .map_or_else(|| "n/a".to_owned(), als_fmt_lux);
+    format!(
+        "Sensor available ({source}) · Raw {raw} · Smoothed {smoothed} · sample {}s old",
+        status.sample_age_secs
+    )
+}
+
+/// Parses one ALS duration field (#87) (`smoothing_secs` `1..=300`,
+/// `stale_secs` `10..=3600`): trims, requires a whole number, and
+/// rejects out-of-range values with a field-labelled error instead
+/// of clamping silently (the config-intent builder clamps too).
+pub fn als_parse_secs(label: &str, raw: &str) -> Result<u32, String> {
+    let (min, max) = if label.starts_with("Smoothing") {
+        (
+            lumos_core::als::MIN_SMOOTHING_SECS,
+            lumos_core::als::MAX_SMOOTHING_SECS,
+        )
+    } else {
+        (
+            lumos_core::als::MIN_STALE_SECS,
+            lumos_core::als::MAX_STALE_SECS,
+        )
+    };
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number"))?;
+    if !(min..=max).contains(&value) {
+        return Err(format!("{label} must be between {min} and {max} seconds"));
+    }
+    Ok(value)
 }
 
 fn labeled_input_field(
@@ -3464,4 +4845,66 @@ fn render_schedule_curve_canvas(
         },
     )
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn als_status_line_reports_sensor_and_live_lux() {
+        assert!(als_status_line(None).contains("older daemon"));
+        assert!(als_status_line(Some(&AlsStatus::default())).contains("No ambient light sensor"));
+
+        let status = AlsStatus {
+            mode: AlsMode::Auto,
+            sensor_available: true,
+            sensor_source: Some("windows_light_sensor".to_owned()),
+            raw_lux: Some(212.34),
+            smoothed_lux: Some(198.0),
+            sample_age_secs: 3,
+        };
+        let line = als_status_line(Some(&status));
+        assert!(line.contains("windows_light_sensor"), "{line}");
+        assert!(line.contains("212.3 lux"), "{line}");
+        assert!(line.contains("198.0 lux"), "{line}");
+        assert!(line.contains("3s old"), "{line}");
+
+        // Sensor seen but no sample yet: n/a readings, never a fake 0.
+        let pending = AlsStatus {
+            sensor_available: true,
+            ..AlsStatus::default()
+        };
+        let line = als_status_line(Some(&pending));
+        assert!(line.contains("sensor present"), "{line}");
+        assert!(line.contains("Raw n/a"), "{line}");
+    }
+
+    #[test]
+    fn als_parse_secs_validates_ranges_per_field() {
+        assert_eq!(als_parse_secs("Smoothing seconds", "15").unwrap(), 15);
+        assert_eq!(als_parse_secs("Smoothing seconds", " 300 ").unwrap(), 300);
+        assert_eq!(als_parse_secs("Stale timeout seconds", "10").unwrap(), 10);
+        assert_eq!(
+            als_parse_secs("Stale timeout seconds", "3600").unwrap(),
+            3600
+        );
+
+        let err = als_parse_secs("Smoothing seconds", "0").unwrap_err();
+        assert!(err.contains("Smoothing seconds"), "{err}");
+        assert!(als_parse_secs("Smoothing seconds", "301").is_err());
+        assert!(als_parse_secs("Stale timeout seconds", "9").is_err());
+        assert!(als_parse_secs("Stale timeout seconds", "3601").is_err());
+        assert!(als_parse_secs("Smoothing seconds", "abc").is_err());
+        assert!(als_parse_secs("Smoothing seconds", "").is_err());
+        assert!(als_parse_secs("Smoothing seconds", "1.5").is_err());
+    }
+
+    #[test]
+    fn als_fmt_lux_formats_one_decimal_and_rejects_non_finite() {
+        assert_eq!(als_fmt_lux(212.34), "212.3 lux");
+        assert_eq!(als_fmt_lux(0.0), "0.0 lux");
+        assert_eq!(als_fmt_lux(f64::NAN), "n/a");
+        assert_eq!(als_fmt_lux(f64::INFINITY), "n/a");
+    }
 }

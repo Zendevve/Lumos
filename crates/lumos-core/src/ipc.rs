@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::config::AlsMode;
 use crate::schedule::{NextSolarEvent, SolarPhase};
 use crate::state::OverrideSource;
 
@@ -239,6 +240,50 @@ pub struct GetColorPresetParams {
     pub monitor_id: String,
 }
 
+/// Pairs a Hue Bridge by manual address (#90): the user presses the
+/// physical link button, the daemon creates a local API user and stores
+/// its token only in the local config. No discovery, no cloud endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairHueBridgeParams {
+    /// Smart-lighting target key to create/update.
+    pub target: String,
+    /// Manually entered Bridge address (LAN host/IP; validated local).
+    pub host: String,
+}
+
+/// Lists a paired Bridge's lights with capability facts (#90): runtime
+/// status only, never persisted as config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListHueLightsParams {
+    pub target: String,
+}
+
+/// Removes a Hue target (#90): deletes the local token, best-effort
+/// bridge-side user deletion, and issues no light off-send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveHueBridgeParams {
+    pub target: String,
+}
+
+/// One Hue light in smart-lighting status (#90): identity, selection,
+/// and reported capability facts. Carries no secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HueLightStatus {
+    pub id: String,
+    pub name: String,
+    pub light_type: String,
+    pub modelid: String,
+    pub reachable: bool,
+    /// True when this light is in the positive inclusion selection
+    /// (configured and enabled); unselected lights are never addressed.
+    pub selected: bool,
+    pub color_temperature_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirek_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirek_max: Option<u32>,
+}
+
 /// Write one caps-enumerated discrete DDC/CI value (#66). One-shot
 /// panel verbs: never persisted and never re-applied by reconcile, so
 /// they cannot fight the panel OSD state or Lumos's Kelvin path.
@@ -321,6 +366,18 @@ pub enum LumosCommand {
     /// Write one caps-valid panel colour preset (`0x14`, #66). Panel
     /// internal only; Lumos Kelvin targets are untouched.
     SetColorPreset(SetColorPresetParams),
+    /// Explicit smart-lighting sync-now (#89): bypasses the send interval
+    /// and material gates on the next policy tick for every enabled
+    /// target. Runtime-only; sends nothing itself.
+    SyncSmartLights,
+    /// Hue pairing (#90): manual Bridge address + link-button window;
+    /// creates a local API user, token stored only in local config.
+    PairHueBridge(PairHueBridgeParams),
+    /// Lists a paired Bridge's lights + capability facts (#90).
+    ListHueLights(ListHueLightsParams),
+    /// Removes a Hue target (#90): local token deleted, best-effort
+    /// bridge-side user deletion, no off-send.
+    RemoveHueBridge(RemoveHueBridgeParams),
 }
 
 impl LumosCommand {
@@ -350,6 +407,10 @@ impl LumosCommand {
             Self::SetInputSource(p) => ("set_input_source", serde_json::to_value(p)?),
             Self::GetColorPreset(p) => ("get_color_preset", serde_json::to_value(p)?),
             Self::SetColorPreset(p) => ("set_color_preset", serde_json::to_value(p)?),
+            Self::SyncSmartLights => ("sync_smart_lights", serde_json::json!({})),
+            Self::PairHueBridge(p) => ("pair_hue_bridge", serde_json::to_value(p)?),
+            Self::ListHueLights(p) => ("list_hue_lights", serde_json::to_value(p)?),
+            Self::RemoveHueBridge(p) => ("remove_hue_bridge", serde_json::to_value(p)?),
         };
         Ok(JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -430,6 +491,16 @@ impl LumosCommand {
                 .map_err(|e| invalid_params(e.to_string())),
             "set_color_preset" => serde_json::from_value(parse_params(&req.params))
                 .map(Self::SetColorPreset)
+                .map_err(|e| invalid_params(e.to_string())),
+            "sync_smart_lights" => Ok(Self::SyncSmartLights),
+            "pair_hue_bridge" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::PairHueBridge)
+                .map_err(|e| invalid_params(e.to_string())),
+            "list_hue_lights" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::ListHueLights)
+                .map_err(|e| invalid_params(e.to_string())),
+            "remove_hue_bridge" => serde_json::from_value(parse_params(&req.params))
+                .map(Self::RemoveHueBridge)
                 .map_err(|e| invalid_params(e.to_string())),
             other => Err(RpcError {
                 code: RPC_METHOD_NOT_FOUND,
@@ -622,6 +693,17 @@ pub struct MonitorStatus {
     /// `override_source == MonitorPause`, mirroring the global field).
     #[serde(default)]
     pub pause_remaining_secs: Option<u64>,
+    /// `true` while the AmbientLight Override Source tier (#86) drives
+    /// this Monitor's resolved target — i.e. `override_source ==
+    /// "ambient_light"`. Always `false` in `display`/`off` ALS modes.
+    #[serde(default)]
+    pub als_active: bool,
+    /// ALS-mapped brightness percent (0..=100) for this Monitor (#86):
+    /// the backend-space percent when `als_active` is true, else the
+    /// `display`-mode preview percent for `als_enabled` Monitors while
+    /// the sensor fact is fresh. `None` when no mapping applies.
+    #[serde(default)]
+    pub als_mapped_percent: Option<f64>,
 }
 
 impl MonitorStatus {
@@ -663,7 +745,97 @@ pub struct DaemonStatus {
     /// `StateChanged` without a config round-trip.
     #[serde(default)]
     pub grayscale_enabled: bool,
+    /// Smart-lighting worker status (#89): additive, serde-defaulted, and
+    /// secret-free by construction (per-target kind/enabled/last-send/
+    /// last-error/backed-off only — never tokens or bearer secrets).
+    #[serde(default)]
+    pub smart_lighting: SmartLightingStatus,
+    /// Additive ALS status block (#86): effective mode, sensor
+    /// availability + source label, latest raw/smoothed lux, and the
+    /// last-sample age. `None` only in payloads that predate the field —
+    /// current daemons always populate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub als: Option<AlsStatus>,
     pub monitors: Vec<MonitorStatus>,
+}
+
+/// Per-target smart-lighting status reported by the daemon worker (#89).
+/// Carries no secret material: kind/enabled/last-send/last-error/
+/// backed-off expiry only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SmartTargetStatus {
+    /// Target key (matches the `[smart_lighting.targets.<key>]` name).
+    pub name: String,
+    /// `"hue"`, `"wled"`, or `"webhook"`.
+    pub kind: String,
+    pub enabled: bool,
+    /// RFC3339 instant of the last successful send, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_send_at: Option<String>,
+    /// Last send error string (never contains secret material), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// RFC3339 instant the manual-change back-off expires, if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backed_off_until: Option<String>,
+    /// Whether this target has a stored secret configured (Hue pairing
+    /// token / webhook bearer, #92): a boolean only — the secret value
+    /// itself never rides status. Lets surfaces render masked-state
+    /// truthfully without ever exposing the secret.
+    #[serde(default)]
+    pub credentials_configured: bool,
+    /// Why the target is backed off (e.g. a manual change was detected
+    /// while polling readback, #91); present only alongside
+    /// `backed_off_until`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backed_off_reason: Option<String>,
+    /// Hue lights with capability facts (#90); empty for non-Hue
+    /// targets and before the first listing. Runtime status only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hue_lights: Vec<HueLightStatus>,
+}
+
+/// Additive smart-lighting block on [`DaemonStatus`] (#89).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SmartLightingStatus {
+    /// `true` while `[smart_lighting] enabled` is set (the worker exists).
+    pub enabled: bool,
+    /// Per-target status, sorted by target name.
+    #[serde(default)]
+    pub targets: Vec<SmartTargetStatus>,
+}
+
+/// Ambient Light Sensor status block carried on [`DaemonStatus`] (#86).
+///
+/// `mode` is the configured `[als].mode` verbatim (`off` / `display` /
+/// `auto`); `sensor_available` reports whether the Win32 producer has
+/// seen a light sensor at all (independent of whether a fresh reading
+/// exists right now); `sensor_source` names the producer when a reading
+/// has been published; `raw_lux`/`smoothed_lux`/`sample_age_secs` mirror
+/// the latest accepted fact and are `None`/`0` before the first sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AlsStatus {
+    /// Configured `[als].mode` (`off` default).
+    #[serde(default)]
+    pub mode: AlsMode,
+    /// Whether the sensor producer has ever reported a light sensor.
+    #[serde(default)]
+    pub sensor_available: bool,
+    /// Sensor source label (e.g. `"windows_light_sensor"`) once a
+    /// reading has been published; `None` while no sensor has reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_source: Option<String>,
+    /// Newest accepted raw lux reading; `None` before the first sample.
+    #[serde(default)]
+    pub raw_lux: Option<f64>,
+    /// Exponentially smoothed lux estimate; `None` before the first
+    /// sample.
+    #[serde(default)]
+    pub smoothed_lux: Option<f64>,
+    /// Age of the latest accepted sample in whole seconds at status
+    /// build time; `0` when no sample exists yet.
+    #[serde(default)]
+    pub sample_age_secs: u64,
 }
 
 /// Read-only per-monitor diagnostics probe entry (#48).
@@ -684,6 +856,14 @@ pub struct MonitorDiagnostics {
     pub ddc_capabilities: Option<crate::color_backend::DdcCapabilities>,
     #[serde(default)]
     pub active_backend: ColorBackendKind,
+    /// Whether the AmbientLight Override Source tier (#86) drives this
+    /// Monitor at report assembly time (snapshot of `als_active`).
+    #[serde(default)]
+    pub als_active: bool,
+    /// ALS-mapped brightness percent for this Monitor at assembly time,
+    /// mirroring [`MonitorStatus::als_mapped_percent`].
+    #[serde(default)]
+    pub als_mapped_percent: Option<f64>,
 }
 
 /// Read-only diagnostics report served over the existing IPC request/response (#48).
@@ -693,6 +873,11 @@ pub struct DiagnosticsReport {
     /// Bounded recent daemon operation entries (newest last).
     #[serde(default)]
     pub operation_log: Vec<String>,
+    /// ALS sensor snapshot carried into the report (#86): assembled from
+    /// the already-published latest fact — zero sensor subscriptions and
+    /// zero hardware writes. `None` when the daemon predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub als: Option<AlsStatus>,
 }
 
 impl DiagnosticsReport {
@@ -731,6 +916,35 @@ impl DiagnosticsReport {
                     hex(&ddc.vcp_codes),
                 ));
             }
+            if mon.als_active || mon.als_mapped_percent.is_some() {
+                out.push_str(&format!(
+                    "  ALS: {} mapped {}%\n",
+                    if mon.als_active { "active" } else { "inactive" },
+                    mon.als_mapped_percent
+                        .map_or_else(|| "n/a".to_string(), |p| format!("{p:.0}")),
+                ));
+            }
+        }
+        if let Some(als) = &self.als
+            && (als.mode != AlsMode::Off || als.sensor_available)
+        {
+            out.push_str(&format!(
+                "ALS sensor: mode {}, {}{}, raw {}, smoothed {}, sample age {}s\n",
+                als.mode.as_str(),
+                if als.sensor_available {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                als.sensor_source
+                    .as_deref()
+                    .map_or(String::new(), |s| format!(" ({s})")),
+                als.raw_lux
+                    .map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}")),
+                als.smoothed_lux
+                    .map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}")),
+                als.sample_age_secs,
+            ));
         }
         out
     }
@@ -745,7 +959,10 @@ impl DiagnosticsReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum DaemonEvent {
-    StateChanged(DaemonStatus),
+    // Boxed: `DaemonStatus` grew past clippy's `large_enum_variant`
+    // threshold with the #86 ALS block; the wire format is unchanged
+    // (serde serializes `Box<T>` transparently).
+    StateChanged(Box<DaemonStatus>),
     TopologyChanged {
         monitors: Vec<MonitorStatus>,
     },
@@ -990,8 +1207,11 @@ mod tests {
                     }],
                 }),
                 active_backend: ColorBackendKind::Gdi,
+                als_active: false,
+                als_mapped_percent: None,
             }],
             operation_log: vec!["2026-12-09T00:00:00Z rescan".to_owned()],
+            als: None,
         };
 
         let text = report.render_text();
@@ -1024,6 +1244,7 @@ mod tests {
                 ..report.monitors[0].clone()
             }],
             operation_log: Vec::new(),
+            als: None,
         };
         let text = no_caps.render_text();
         assert!(text.contains("Unknown"));
@@ -1169,6 +1390,99 @@ mod tests {
     }
 
     #[test]
+    fn sync_smart_lights_command_round_trips_over_json_rpc() {
+        let cmd = LumosCommand::SyncSmartLights;
+        let req = cmd.clone().into_request(Some(RpcId::Number(9))).unwrap();
+        assert_eq!(req.method, "sync_smart_lights");
+        let decoded: JsonRpcRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        // Bare notification form (no id) also decodes.
+        let bare: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"sync_smart_lights","params":{}}"#)
+                .unwrap();
+        assert_eq!(
+            LumosCommand::from_request(&bare).unwrap(),
+            LumosCommand::SyncSmartLights
+        );
+    }
+
+    #[test]
+    fn hue_pairing_commands_round_trip_over_json_rpc() {
+        for (cmd, method) in [
+            (
+                LumosCommand::PairHueBridge(PairHueBridgeParams {
+                    target: "bridge".to_string(),
+                    host: "192.168.1.10".to_string(),
+                }),
+                "pair_hue_bridge",
+            ),
+            (
+                LumosCommand::ListHueLights(ListHueLightsParams {
+                    target: "bridge".to_string(),
+                }),
+                "list_hue_lights",
+            ),
+            (
+                LumosCommand::RemoveHueBridge(RemoveHueBridgeParams {
+                    target: "bridge".to_string(),
+                }),
+                "remove_hue_bridge",
+            ),
+        ] {
+            let req = cmd.clone().into_request(Some(RpcId::Number(7))).unwrap();
+            assert_eq!(req.method, method);
+            let decoded: JsonRpcRequest =
+                serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+            assert_eq!(LumosCommand::from_request(&decoded).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn daemon_status_smart_lighting_block_is_additive_and_secret_free() {
+        // v1 payload without the block decodes with an empty default.
+        let prior_json = serde_json::json!({
+            "version": "0.8.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "hdr_profiles_installed": false,
+            "monitors": []
+        });
+        let decoded: DaemonStatus =
+            serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
+        assert!(!decoded.smart_lighting.enabled);
+        assert!(decoded.smart_lighting.targets.is_empty());
+
+        // Populated block round-trips and never carries secret fields.
+        let status = DaemonStatus {
+            smart_lighting: SmartLightingStatus {
+                enabled: true,
+                targets: vec![SmartTargetStatus {
+                    credentials_configured: true,
+                    name: "bridge".to_string(),
+                    kind: "hue".to_string(),
+                    enabled: true,
+                    last_send_at: Some("2026-12-14T10:00:00Z".to_string()),
+                    last_error: Some("connect timeout".to_string()),
+                    backed_off_until: Some("2026-12-14T10:30:00Z".to_string()),
+                    backed_off_reason: Some("manual change detected".to_string()),
+                    hue_lights: Vec::new(),
+                }],
+            },
+            ..decoded
+        };
+        let encoded = serde_json::to_string(&status).expect("encode status");
+        assert!(!encoded.contains("token"));
+        assert!(!encoded.contains("secret"));
+        let roundtrip: DaemonStatus =
+            serde_json::from_str(&encoded).expect("decode roundtrip status");
+        assert_eq!(roundtrip.smart_lighting, status.smart_lighting);
+    }
+
+    #[test]
     fn set_monitor_pause_round_trips_over_json_rpc_with_global_pause_modes() {
         for mode in [
             PauseMode::None,
@@ -1274,5 +1588,143 @@ mod tests {
             let roundtrip: MonitorStatus = serde_json::from_value(val).expect("roundtrip monitor");
             assert_eq!(roundtrip.active_backend, kind);
         }
+    }
+
+    /// v1 `MonitorStatus` JSON predates `als_active`/`als_mapped_percent`
+    /// (#86): they must decode with safe defaults, and populated values
+    /// must round-trip.
+    #[test]
+    fn monitor_status_als_fields_default_from_old_json_and_round_trip() {
+        let v1_json = serde_json::json!({
+            "id": "MON_1",
+            "friendly_name": "Test Display",
+            "is_primary": true,
+            "hdr_active": false,
+            "supports_ddcci": true,
+            "supports_wmi_brightness": false,
+            "current_kelvin": 6500,
+            "software_brightness": 1.0,
+            "hardware_brightness": null,
+            "override_source": "ambient_light"
+        });
+        let decoded: MonitorStatus = serde_json::from_value(v1_json).expect("decode v1 monitor");
+        assert!(!decoded.als_active);
+        assert_eq!(decoded.als_mapped_percent, None);
+
+        let mut als_mon = decoded.clone();
+        als_mon.als_active = true;
+        als_mon.als_mapped_percent = Some(42.5);
+        let val = serde_json::to_value(&als_mon).unwrap();
+        assert_eq!(val["als_active"], true);
+        assert_eq!(val["als_mapped_percent"], 42.5);
+        let roundtrip: MonitorStatus = serde_json::from_value(val).unwrap();
+        assert!(roundtrip.als_active);
+        assert_eq!(roundtrip.als_mapped_percent, Some(42.5));
+    }
+
+    /// v1 `DaemonStatus` JSON predates the additive `als` block (#86):
+    /// it must decode as `None`, and a populated block must round-trip
+    /// with every field serde-defaulted.
+    #[test]
+    fn daemon_status_als_block_defaults_from_old_json_and_round_trips() {
+        let prior_json = serde_json::json!({
+            "version": "0.8.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "hdr_profiles_installed": false,
+            "monitors": []
+        });
+        let decoded: DaemonStatus =
+            serde_json::from_value(prior_json).expect("decode prior DaemonStatus");
+        assert_eq!(decoded.als, None);
+
+        let with_als = DaemonStatus {
+            als: Some(AlsStatus {
+                mode: AlsMode::Auto,
+                sensor_available: true,
+                sensor_source: Some("windows_light_sensor".to_string()),
+                raw_lux: Some(350.0),
+                smoothed_lux: Some(342.5),
+                sample_age_secs: 3,
+            }),
+            ..decoded
+        };
+        let val = serde_json::to_value(&with_als).unwrap();
+        assert_eq!(val["als"]["mode"], "auto");
+        assert_eq!(val["als"]["sensor_available"], true);
+        assert_eq!(val["als"]["sensor_source"], "windows_light_sensor");
+        assert_eq!(val["als"]["raw_lux"], 350.0);
+        assert_eq!(val["als"]["smoothed_lux"], 342.5);
+        assert_eq!(val["als"]["sample_age_secs"], 3);
+        let roundtrip: DaemonStatus = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, with_als);
+
+        // A partial `als` object still decodes: every field defaults.
+        let partial: DaemonStatus = serde_json::from_value(serde_json::json!({
+            "version": "0.9.0",
+            "active_source": "scheduled",
+            "solar_phase": "day",
+            "next_event": null,
+            "pause_remaining_secs": null,
+            "extended_gamma_unlocked": false,
+            "monitors": [],
+            "als": { "mode": "display" }
+        }))
+        .expect("decode partial als block");
+        let als = partial.als.expect("als block present");
+        assert_eq!(als.mode, AlsMode::Display);
+        assert!(!als.sensor_available);
+        assert_eq!(als.sensor_source, None);
+        assert_eq!(als.raw_lux, None);
+        assert_eq!(als.smoothed_lux, None);
+        assert_eq!(als.sample_age_secs, 0);
+    }
+
+    /// v1 `DiagnosticsReport` JSON predates the `als` block and the
+    /// per-monitor ALS fields (#86): they decode with safe defaults, and
+    /// a populated report round-trips.
+    #[test]
+    fn diagnostics_report_als_fields_default_from_old_json_and_round_trip() {
+        let v1_json = serde_json::json!({
+            "monitors": [{
+                "monitor_id": "MON_1",
+                "friendly_name": "Test Display",
+                "active_backend": "gdi"
+            }],
+            "operation_log": ["2026-12-14T00:00:00Z get_diagnostics"]
+        });
+        let decoded: DiagnosticsReport =
+            serde_json::from_value(v1_json).expect("decode v1 diagnostics");
+        assert_eq!(decoded.als, None);
+        assert!(!decoded.monitors[0].als_active);
+        assert_eq!(decoded.monitors[0].als_mapped_percent, None);
+
+        let populated = DiagnosticsReport {
+            als: Some(AlsStatus {
+                mode: AlsMode::Display,
+                sensor_available: true,
+                sensor_source: Some("windows_light_sensor".to_string()),
+                raw_lux: Some(120.0),
+                smoothed_lux: Some(118.0),
+                sample_age_secs: 1,
+            }),
+            monitors: vec![MonitorDiagnostics {
+                als_active: true,
+                als_mapped_percent: Some(55.0),
+                ..decoded.monitors[0].clone()
+            }],
+            ..decoded
+        };
+        let val = serde_json::to_value(&populated).unwrap();
+        assert_eq!(val["als"]["mode"], "display");
+        assert_eq!(val["monitors"][0]["als_active"], true);
+        assert_eq!(val["monitors"][0]["als_mapped_percent"], 55.0);
+        let roundtrip: DiagnosticsReport = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, populated);
+        assert!(roundtrip.render_text().contains("ALS sensor"));
+        assert!(roundtrip.render_text().contains("ALS: active mapped 55%"));
     }
 }

@@ -11,7 +11,7 @@ use lumos_core::color_backend::{
     ColorBackendFacts, DdcCapabilities, RgbChannel, RgbGainPercent, select_color_backend,
 };
 use lumos_core::config::{
-    AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
+    AlsMode, AppRuleAction, BUILTIN_PROFILE_NAMES, BackendOverride, CustomTintConfig, LumosConfig,
     MAX_BRIGHTNESS_OFFSET, MAX_KELVIN_OFFSET, MIN_BRIGHTNESS_OFFSET, MIN_KELVIN_OFFSET,
     MonitorConfig, ProfileConfig, canonical_builtin_profile_name, default_builtin_profile,
     normalize_executable_name,
@@ -19,10 +19,11 @@ use lumos_core::config::{
 use lumos_core::ipc::{
     ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, GetColorPresetParams,
     GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, GetInputSourceParams,
-    IPC_PIPE_NAME, LumosCommand, MonitorBounds, MonitorColorMode, MonitorStatus, PauseMode,
-    RPC_INVALID_PARAMS, RpcError, SetColorPresetParams, SetContrastParams, SetDiscreteVcpResponse,
-    SetGenericVcpParams, SetInputSourceParams, SetMonitorPauseParams, SetOverrideParams,
-    SetPauseParams, SetTimedProfileParams, UpdateConfigParams,
+    IPC_PIPE_NAME, LumosCommand, MonitorBounds, MonitorColorMode, MonitorStatus,
+    PairHueBridgeParams, PauseMode, RPC_INVALID_PARAMS, RemoveHueBridgeParams, RpcError,
+    SetColorPresetParams, SetContrastParams, SetDiscreteVcpResponse, SetGenericVcpParams,
+    SetInputSourceParams, SetMonitorPauseParams, SetOverrideParams, SetPauseParams,
+    SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::{CustomMhc2Key, is_mhc2_profile_installed};
@@ -115,6 +116,18 @@ pub(crate) enum CliAction {
     Monitor {
         #[command(subcommand)]
         action: MonitorAction,
+    },
+    /// Inspect or set Ambient Light Sensor (ALS) mode and durations (#87).
+    Als {
+        #[command(subcommand)]
+        action: AlsAction,
+    },
+    /// Manage smart-lighting targets: list/show/status, enable/disable,
+    /// sync, Hue pairing, and target removal (#92). Secrets are masked
+    /// in human output and absent from JSON.
+    Lights {
+        #[command(subcommand)]
+        action: LightsAction,
     },
     /// Inspect, bind, or clear global Hotkey Bindings and report live conflict errors.
     Hotkey {
@@ -291,6 +304,26 @@ pub(crate) enum MonitorAction {
         /// Reset Hardware RGB Gain to neutral (`100,100,100`).
         #[arg(long)]
         clear_rgb_gain: bool,
+        /// Enable/disable this Monitor's Ambient Light opt-in (#87).
+        #[arg(
+            long,
+            value_name = "true|false",
+            num_args = 1,
+            value_parser = clap::value_parser!(bool)
+        )]
+        als_enabled: Option<bool>,
+        /// ALS dark lux endpoint (maps to the min brightness percent).
+        #[arg(long, value_name = "LUX")]
+        als_dark_lux: Option<f32>,
+        /// ALS bright lux endpoint (maps to the max brightness percent).
+        #[arg(long, value_name = "LUX")]
+        als_bright_lux: Option<f32>,
+        /// ALS brightness percent at/below the dark lux endpoint (0..=100).
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+        als_min_brightness_percent: Option<u8>,
+        /// ALS brightness percent at/above the bright lux endpoint (0..=100).
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+        als_max_brightness_percent: Option<u8>,
         #[arg(long)]
         json: bool,
     },
@@ -332,6 +365,108 @@ pub(crate) enum MonitorAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AlsAction {
+    /// Show ALS mode, sensor availability, live lux, and per-Monitor endpoints.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set ALS mode and/or smoothing/stale durations (daemon-validated).
+    Set {
+        #[arg(long, value_enum)]
+        mode: Option<AlsModeArg>,
+        /// Smoothing time constant in seconds (1..=300).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=300))]
+        smoothing_secs: Option<u32>,
+        /// Sensor-fact expiry in seconds (10..=3600).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(10..=3600))]
+        stale_secs: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AlsModeArg {
+    #[value(name = "off")]
+    Off,
+    #[value(name = "display")]
+    Display,
+    #[value(name = "auto")]
+    Auto,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum LightsAction {
+    /// List all smart-lighting targets (config merged with live status).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one smart-lighting target in detail.
+    Show {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show master state and per-target status (last-send, last-error,
+    /// back-off reason/expiry). Secret-free.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the smart lighting master (`--master`) or one target.
+    Enable {
+        /// Target name (omit with `--master`).
+        target: Option<String>,
+        #[arg(long, conflicts_with = "target")]
+        master: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable the smart lighting master (`--master`) or one target.
+    Disable {
+        target: Option<String>,
+        #[arg(long, conflicts_with = "target")]
+        master: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Force an immediate sync to every enabled target (daemon RPC).
+    Sync {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pair a Hue Bridge by manual address: press the link button when
+    /// prompted; the token is stored only in the local config.
+    Pair {
+        /// Smart-lighting target name to create/update.
+        target: String,
+        /// Bridge address (LAN IP or hostname).
+        host: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a target: deletes its local secret (Hue bridges also get
+    /// a best-effort bridge-side user deletion). Lights are left as-is.
+    Remove {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl From<AlsModeArg> for AlsMode {
+    fn from(value: AlsModeArg) -> Self {
+        match value {
+            AlsModeArg::Off => Self::Off,
+            AlsModeArg::Display => Self::Display,
+            AlsModeArg::Auto => Self::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -615,6 +750,8 @@ pub(crate) fn handle_cli(action: CliAction) -> ExitCode {
         CliAction::Profiles { action } => handle_cli_profiles(action),
         CliAction::Rule { action } => handle_cli_rule(action),
         CliAction::Monitor { action } => handle_cli_monitor(action),
+        CliAction::Als { action } => handle_cli_als(action),
+        CliAction::Lights { action } => handle_cli_lights(action),
         CliAction::Hotkey { action } => handle_cli_hotkey(action),
         CliAction::Config { action } => handle_cli_config(action),
         CliAction::Events { json } => handle_cli_events(json),
@@ -1821,6 +1958,16 @@ struct MergedMonitorView {
     /// Seconds until this Monitor's own Pause expires (#75); `None` when
     /// not per-monitor paused or paused indefinitely.
     pause_remaining_secs: Option<u64>,
+    /// Per-Monitor ALS opt-in + endpoints from config (#87).
+    als_enabled: bool,
+    als_dark_lux: f32,
+    als_bright_lux: f32,
+    als_min_brightness_percent: u8,
+    als_max_brightness_percent: u8,
+    /// Live ALS mapping from daemon status (#87): active tier flag and
+    /// mapped percent (display-mode preview included).
+    als_active: bool,
+    als_mapped_percent: Option<f64>,
 }
 
 /// Builds the daemon-backed merged monitor view: live status merged with
@@ -1861,6 +2008,13 @@ fn build_merged_monitor_view(mon: &MonitorStatus, cfg: &LumosConfig) -> MergedMo
         input_source: mon.input_source,
         color_preset: mon.color_preset,
         pause_remaining_secs: mon.pause_remaining_secs,
+        als_enabled: mc.als_enabled,
+        als_dark_lux: mc.als_dark_lux,
+        als_bright_lux: mc.als_bright_lux,
+        als_min_brightness_percent: mc.als_min_brightness_percent,
+        als_max_brightness_percent: mc.als_max_brightness_percent,
+        als_active: mon.als_active,
+        als_mapped_percent: mon.als_mapped_percent,
     }
 }
 
@@ -1909,6 +2063,8 @@ fn backend_direct_merged_view(
         generic_vcp_values: Vec::new(),
         brightness_vcp: cfg.monitors.get(&info.id.0).and_then(|c| c.brightness_vcp),
         pause_remaining_secs: None,
+        als_active: false,
+        als_mapped_percent: None,
     };
     build_merged_monitor_view(&synthetic, cfg)
 }
@@ -1960,6 +2116,683 @@ fn monitor_mhc2_hint(
         );
     }
     None
+}
+
+fn handle_cli_als(action: AlsAction) -> ExitCode {
+    match action {
+        AlsAction::Show { json } => handle_cli_als_show(json),
+        AlsAction::Set {
+            mode,
+            smoothing_secs,
+            stale_secs,
+            json,
+        } => handle_cli_als_set(mode, smoothing_secs, stale_secs, json),
+    }
+}
+
+/// Builds the merged `als show` view: persisted `[als]` settings plus
+/// live sensor facts from status, with per-Monitor ALS endpoints (#87).
+fn build_als_show_view(cfg: &LumosConfig, status: &DaemonStatus) -> Value {
+    let als = status.als.as_ref();
+    let default_mc = MonitorConfig::default();
+    let monitors: Vec<Value> = status
+        .monitors
+        .iter()
+        .map(|mon| {
+            let mc = cfg.monitors.get(&mon.id).unwrap_or(&default_mc);
+            json!({
+                "id": mon.id,
+                "als_enabled": mc.als_enabled,
+                "als_dark_lux": mc.als_dark_lux,
+                "als_bright_lux": mc.als_bright_lux,
+                "als_min_brightness_percent": mc.als_min_brightness_percent,
+                "als_max_brightness_percent": mc.als_max_brightness_percent,
+                "als_active": mon.als_active,
+                "als_mapped_percent": mon.als_mapped_percent,
+            })
+        })
+        .collect();
+    json!({
+        "mode": cfg.als.mode.as_str(),
+        "smoothing_secs": cfg.als.smoothing_secs,
+        "stale_secs": cfg.als.stale_secs,
+        "sensor_available": als.map(|a| a.sensor_available).unwrap_or(false),
+        "sensor_source": als.and_then(|a| a.sensor_source.clone()),
+        "raw_lux": als.and_then(|a| a.raw_lux),
+        "smoothed_lux": als.and_then(|a| a.smoothed_lux),
+        "sample_age_secs": als.map(|a| a.sample_age_secs),
+        "monitors": monitors,
+    })
+}
+
+fn handle_cli_als_show(json: bool) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let status = match fetch_status(&mut session, &pipe_name, json) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let cfg = match fetch_config(&mut session, &pipe_name, json) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+
+    if json {
+        return print_json_pretty(&build_als_show_view(&cfg, &status));
+    }
+
+    let als = status.als.as_ref();
+    let sensor = match als {
+        Some(a) if a.sensor_available => "available",
+        Some(_) => "unavailable",
+        None => "unknown (older daemon)",
+    };
+    let source = als.and_then(|a| a.sensor_source.as_deref()).unwrap_or("-");
+    let lux = |v: Option<f64>| v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:.1}"));
+    let age = als
+        .map(|a| a.sample_age_secs)
+        .map_or_else(|| "n/a".to_owned(), |x| format!("{x}s"));
+    println!(
+        "ALS mode={} smoothing={}s stale={}s sensor={} source={} raw_lux={} smoothed_lux={} sample_age={}",
+        cfg.als.mode.as_str(),
+        cfg.als.smoothing_secs,
+        cfg.als.stale_secs,
+        sensor,
+        source,
+        lux(als.and_then(|a| a.raw_lux)),
+        lux(als.and_then(|a| a.smoothed_lux)),
+        age,
+    );
+    let default_mc = MonitorConfig::default();
+    for mon in &status.monitors {
+        let mc = cfg.monitors.get(&mon.id).unwrap_or(&default_mc);
+        let mapped = mon
+            .als_mapped_percent
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.0}%"));
+        println!(
+            "  - {}: als_enabled={} dark_lux={:.1} bright_lux={:.1} min_brightness={}% max_brightness={}% active={} mapped={}",
+            mon.id,
+            mc.als_enabled,
+            mc.als_dark_lux,
+            mc.als_bright_lux,
+            mc.als_min_brightness_percent,
+            mc.als_max_brightness_percent,
+            mon.als_active,
+            mapped,
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_als_set(
+    mode: Option<AlsModeArg>,
+    smoothing_secs: Option<u32>,
+    stale_secs: Option<u32>,
+    json: bool,
+) -> ExitCode {
+    if mode.is_none() && smoothing_secs.is_none() && stale_secs.is_none() {
+        return fail_cli_error(
+            "Specify at least one setting (--mode, --smoothing-secs, or --stale-secs).",
+            json,
+            ExitCode::from(2),
+        );
+    }
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let cfg = match fetch_config(&mut session, &pipe_name, json) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let patch = lumos_core::config_intent::build_als_config_patch(
+        &cfg.als,
+        mode.map(Into::into),
+        smoothing_secs,
+        stale_secs,
+    );
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        LumosCommand::UpdateConfig(UpdateConfigParams { patch }),
+        json,
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    let updated = result
+        .get("config")
+        .and_then(|v| serde_json::from_value::<LumosConfig>(v.clone()).ok());
+    match updated {
+        Some(c) => println!(
+            "ALS mode={} smoothing={}s stale={}s.",
+            c.als.mode.as_str(),
+            c.als.smoothing_secs,
+            c.als.stale_secs
+        ),
+        None => println!("ALS updated."),
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_lights(action: LightsAction) -> ExitCode {
+    match action {
+        LightsAction::List { json } => handle_cli_lights_view(json, LightsViewKind::List),
+        LightsAction::Status { json } => handle_cli_lights_view(json, LightsViewKind::Status),
+        LightsAction::Show { target, json } => handle_cli_lights_show(target, json),
+        LightsAction::Enable {
+            target,
+            master,
+            json,
+        } => handle_cli_lights_set_enabled(target, master, true, json),
+        LightsAction::Disable {
+            target,
+            master,
+            json,
+        } => handle_cli_lights_set_enabled(target, master, false, json),
+        LightsAction::Sync { json } => handle_cli_lights_sync(json),
+        LightsAction::Pair { target, host, json } => handle_cli_lights_pair(target, host, json),
+        LightsAction::Remove { target, json } => handle_cli_lights_remove(target, json),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightsViewKind {
+    List,
+    Status,
+}
+
+/// Builds the secret-free per-target view (#92): config shape (endpoint,
+/// per-light options) merged with live worker status. Secret fields are
+/// exposed only as `token_configured` / `secret_configured` booleans.
+fn build_lights_target_view(cfg: &LumosConfig, status: &DaemonStatus, name: &str) -> Option<Value> {
+    use lumos_core::smart_lighting::SmartTargetConfig;
+    let target = cfg.smart_lighting.targets.get(name)?;
+    let live = status
+        .smart_lighting
+        .targets
+        .iter()
+        .find(|t| t.name == name);
+    // Secret-configured truth (#92): a Hue target in validated config
+    // necessarily holds a token (daemon validation + pairing RPC), so
+    // `token_configured` is true by invariant. Webhook secrets are
+    // stripped from `get_config`, so configured-ness is known only from
+    // a non-empty bearer in a local config or the daemon's
+    // `secret_configured` status flag; otherwise it is `null` (unknown,
+    // never rendered) rather than a false "none".
+    let (kind, endpoint, token_configured, secret_configured, lights): (
+        &str,
+        String,
+        bool,
+        Value,
+        Vec<Value>,
+    ) = match target {
+        SmartTargetConfig::Hue(t) => {
+            let lights = t
+                .lights
+                .iter()
+                .map(|l| {
+                    let runtime = live.and_then(|s| s.hue_lights.iter().find(|h| h.id == l.id));
+                    json!({
+                        "id": l.id,
+                        "name": runtime.map(|r| r.name.clone()),
+                        "enabled": l.enabled,
+                        "dusk_to_dawn": l.dusk_to_dawn,
+                        "recalibration": {
+                            "min_percent": l.recalibration.min_percent,
+                            "max_percent": l.recalibration.max_percent,
+                        },
+                        "reachable": runtime.map(|r| r.reachable),
+                        "color_temperature_capable": runtime.map(|r| r.color_temperature_capable),
+                    })
+                })
+                .collect();
+            ("hue", t.host.clone(), true, json!(true), lights)
+        }
+        SmartTargetConfig::Wled(t) => (
+            "wled",
+            t.host.clone(),
+            false,
+            json!(false),
+            vec![json!({
+                "id": t.light.id,
+                "enabled": t.light.enabled,
+                "dusk_to_dawn": t.light.dusk_to_dawn,
+                "recalibration": {
+                    "min_percent": t.light.recalibration.min_percent,
+                    "max_percent": t.light.recalibration.max_percent,
+                },
+            })],
+        ),
+        SmartTargetConfig::Webhook(t) => (
+            "webhook",
+            t.url.clone(),
+            false,
+            match live {
+                Some(l) => json!(l.credentials_configured),
+                None if !t.bearer_secret.trim().is_empty() => json!(true),
+                None => Value::Null,
+            },
+            Vec::new(),
+        ),
+    };
+    Some(json!({
+        "name": name,
+        "kind": kind,
+        "enabled": target.enabled(),
+        "endpoint": endpoint,
+        "token_configured": token_configured,
+        "secret_configured": secret_configured,
+        "lights": lights,
+        "last_send_at": live.and_then(|t| t.last_send_at.clone()),
+        "last_error": live.and_then(|t| t.last_error.clone()),
+        "backed_off_until": live.and_then(|t| t.backed_off_until.clone()),
+        "backed_off_reason": live.and_then(|t| t.backed_off_reason.clone()),
+        "hue_lights": live.map(|t| serde_json::to_value(&t.hue_lights).unwrap_or(Value::Null)).unwrap_or_else(|| json!([])),
+    }))
+}
+
+/// `lights list|--json` view: every configured target, secret-free (#92).
+fn build_lights_view(cfg: &LumosConfig, status: &DaemonStatus) -> Value {
+    let targets: Vec<Value> = cfg
+        .smart_lighting
+        .targets
+        .keys()
+        .filter_map(|name| build_lights_target_view(cfg, status, name))
+        .collect();
+    lights_root_view(cfg, status, targets)
+}
+
+/// `lights status --json` view (#92): master/timing plus per-target live
+/// status only — built from `DaemonStatus`, secret-free by construction
+/// (asserted in tests).
+fn build_lights_status_view(cfg: &LumosConfig, status: &DaemonStatus) -> Value {
+    let targets: Vec<Value> = status
+        .smart_lighting
+        .targets
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "kind": t.kind,
+                "enabled": t.enabled,
+                "secret_configured": t.credentials_configured,
+                "last_send_at": t.last_send_at,
+                "last_error": t.last_error,
+                "backed_off_until": t.backed_off_until,
+                "backed_off_reason": t.backed_off_reason,
+            })
+        })
+        .collect();
+    lights_root_view(cfg, status, targets)
+}
+
+fn lights_root_view(cfg: &LumosConfig, status: &DaemonStatus, targets: Vec<Value>) -> Value {
+    json!({
+        "enabled": cfg.smart_lighting.enabled,
+        "worker_enabled": status.smart_lighting.enabled,
+        "send_interval_secs": cfg.smart_lighting.send_interval_secs,
+        "backoff_minutes": cfg.smart_lighting.backoff_minutes,
+        "poll_interval_secs": cfg.smart_lighting.poll_interval_secs,
+        "targets": targets,
+    })
+}
+
+/// `lights show <target> --json` view: the single-target object, or JSON
+/// null when the target does not exist (callers surface the error).
+fn build_lights_show_view(cfg: &LumosConfig, status: &DaemonStatus, name: &str) -> Value {
+    build_lights_target_view(cfg, status, name).unwrap_or(Value::Null)
+}
+
+/// Human rendering of a lights view (#92): secrets masked as
+/// `<redacted>`/`<none>`, back-off reason+expiry and errors visible.
+fn format_lights_human(view: &Value) -> String {
+    let mut out = String::new();
+    let enabled = view["enabled"].as_bool().unwrap_or(false);
+    out.push_str(&format!(
+        "Smart lighting: {} (send_interval={}s backoff={}m poll={}s)\n",
+        if enabled { "on" } else { "off" },
+        view["send_interval_secs"],
+        view["backoff_minutes"],
+        view["poll_interval_secs"],
+    ));
+    let targets: Vec<Value> = if let Some(arr) = view["targets"].as_array() {
+        arr.clone()
+    } else if view.get("name").is_some() {
+        vec![view.clone()]
+    } else {
+        Vec::new()
+    };
+    if targets.is_empty() {
+        out.push_str("  (no targets configured)\n");
+        return out;
+    }
+    for t in &targets {
+        let secret = if t["token_configured"].as_bool() == Some(true) {
+            "token=<redacted>"
+        } else if t["secret_configured"].as_bool() == Some(true) {
+            "secret=<redacted>"
+        } else if t["kind"] == "hue" {
+            "token=<none>"
+        } else if t["kind"] == "webhook" {
+            // Unknown via IPC (daemon never sends the secret): masked,
+            // never claimed absent.
+            "secret=<masked>"
+        } else {
+            "secret=n/a"
+        };
+        out.push_str(&format!(
+            "  - {} ({}) enabled={} endpoint={} {}\n",
+            t["name"].as_str().unwrap_or("?"),
+            t["kind"].as_str().unwrap_or("?"),
+            t["enabled"].as_bool().unwrap_or(false),
+            t["endpoint"].as_str().unwrap_or("-"),
+            secret,
+        ));
+        if let Some(v) = t["last_send_at"].as_str() {
+            out.push_str(&format!("      last_send={v}\n"));
+        }
+        if let Some(v) = t["last_error"].as_str() {
+            out.push_str(&format!("      last_error={v}\n"));
+        }
+        match (
+            t["backed_off_reason"].as_str(),
+            t["backed_off_until"].as_str(),
+        ) {
+            (Some(reason), Some(until)) => {
+                out.push_str(&format!("      backed_off: {reason} until {until}\n"));
+            }
+            (None, Some(until)) => out.push_str(&format!("      backed_off until {until}\n")),
+            (Some(reason), None) => out.push_str(&format!("      backed_off: {reason}\n")),
+            (None, None) => {}
+        }
+        if let Some(lights) = t["lights"].as_array() {
+            for l in lights {
+                out.push_str(&format!(
+                    "      light {} enabled={} dusk_to_dawn={} recalibration={}..={}%\n",
+                    l["id"].as_str().unwrap_or("main"),
+                    l["enabled"].as_bool().unwrap_or(false),
+                    l["dusk_to_dawn"].as_bool().unwrap_or(false),
+                    l["recalibration"]["min_percent"],
+                    l["recalibration"]["max_percent"],
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn fetch_lights_cfg_status(
+    session: &mut SyncPipeClient,
+    pipe_name: &str,
+    json: bool,
+) -> Result<(LumosConfig, DaemonStatus), ExitCode> {
+    let status = fetch_status(session, pipe_name, json)?;
+    let cfg = fetch_config(session, pipe_name, json)?;
+    Ok((cfg, status))
+}
+
+fn handle_cli_lights_view(json: bool, kind: LightsViewKind) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let (cfg, status) = match fetch_lights_cfg_status(&mut session, &pipe_name, json) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let view = match kind {
+        LightsViewKind::List => build_lights_view(&cfg, &status),
+        LightsViewKind::Status => build_lights_status_view(&cfg, &status),
+    };
+    if json {
+        return print_json_pretty(&view);
+    }
+    print!("{}", format_lights_human(&view));
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_lights_show(target: String, json: bool) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let (cfg, status) = match fetch_lights_cfg_status(&mut session, &pipe_name, json) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let view = build_lights_show_view(&cfg, &status, target.trim());
+    if view.is_null() {
+        return fail_cli_error(
+            format!("smart-lighting target '{target}' not found"),
+            json,
+            ExitCode::from(2),
+        );
+    }
+    if json {
+        return print_json_pretty(&view);
+    }
+    // Show renders inside a root-shaped view so the header stays uniform.
+    let root = json!({
+        "enabled": cfg.smart_lighting.enabled,
+        "send_interval_secs": cfg.smart_lighting.send_interval_secs,
+        "backoff_minutes": cfg.smart_lighting.backoff_minutes,
+        "poll_interval_secs": cfg.smart_lighting.poll_interval_secs,
+        "targets": [view],
+    });
+    print!("{}", format_lights_human(&root));
+    ExitCode::SUCCESS
+}
+
+/// Maps `lights enable|disable [--master|<target>]` to its config patch
+/// (#92): a deep-merge partial patch, so only the flag changes and the
+/// daemon re-validates the merged config (incl. local endpoints).
+fn lights_set_enabled_command(master: bool, target: Option<&str>, enabled: bool) -> LumosCommand {
+    let patch = if master {
+        json!({ "smart_lighting": { "enabled": enabled } })
+    } else {
+        let name = target.unwrap_or_default();
+        json!({ "smart_lighting": { "targets": { name: { "enabled": enabled } } } })
+    };
+    LumosCommand::UpdateConfig(UpdateConfigParams { patch })
+}
+
+fn handle_cli_lights_set_enabled(
+    target: Option<String>,
+    master: bool,
+    enabled: bool,
+    json: bool,
+) -> ExitCode {
+    if !master
+        && target
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return fail_cli_error(
+            "Specify a target name or --master.",
+            json,
+            ExitCode::from(2),
+        );
+    }
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    if !master {
+        let cfg = match fetch_config(&mut session, &pipe_name, json) {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let name = target.as_deref().unwrap_or_default().trim();
+        if !cfg.smart_lighting.targets.contains_key(name) {
+            return fail_cli_error(
+                format!("smart-lighting target '{name}' not found"),
+                json,
+                ExitCode::from(2),
+            );
+        }
+    }
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        lights_set_enabled_command(master, target.as_deref().map(str::trim), enabled),
+        json,
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    if master {
+        println!("Smart lighting {}", if enabled { "on" } else { "off" });
+    } else {
+        println!(
+            "Smart-lighting target '{}' {}",
+            target.as_deref().unwrap_or_default().trim(),
+            if enabled { "enabled" } else { "disabled" }
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_lights_sync(json: bool) -> ExitCode {
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        LumosCommand::SyncSmartLights,
+        json,
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    if result["status"] == "disabled" {
+        println!(
+            "Smart lighting is disabled; enable it first ({})",
+            result["detail"].as_str().unwrap_or("disabled")
+        );
+    } else {
+        println!("Smart lights sync queued.");
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_lights_pair(target: String, host: String, json: bool) -> ExitCode {
+    let target = target.trim().to_owned();
+    let host = host.trim().to_owned();
+    if target.is_empty() || host.is_empty() {
+        return fail_cli_error(
+            "Pair requires a target name and a Bridge host.",
+            json,
+            ExitCode::from(2),
+        );
+    }
+    if !lumos_core::smart_lighting::is_local_endpoint_host(&host) {
+        return fail_cli_error(
+            format!("Bridge host '{host}' must be a local destination"),
+            json,
+            ExitCode::from(2),
+        );
+    }
+    if !json {
+        println!("Press the link button on your Hue Bridge now (waiting for pairing)...");
+    }
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let result = match session_call(
+        &mut session,
+        &pipe_name,
+        LumosCommand::PairHueBridge(PairHueBridgeParams {
+            target: target.clone(),
+            host,
+        }),
+        json,
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    let count = result["lights"].as_array().map_or(0, Vec::len);
+    println!(
+        "Hue Bridge '{target}' paired (token stored locally, masked as <redacted>); {count} light(s) reported."
+    );
+    if let Some(err) = result["list_error"].as_str() {
+        println!("Note: listing lights after pairing failed: {err}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_lights_remove(target: String, json: bool) -> ExitCode {
+    let name = target.trim().to_owned();
+    if name.is_empty() {
+        return fail_cli_error("Remove requires a target name.", json, ExitCode::from(2));
+    }
+    let pipe_name = resolve_ipc_pipe_name();
+    let mut session = match connect_session(&pipe_name) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let cfg = match fetch_config(&mut session, &pipe_name, json) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let Some(existing) = cfg.smart_lighting.targets.get(&name) else {
+        return fail_cli_error(
+            format!("smart-lighting target '{name}' not found"),
+            json,
+            ExitCode::from(2),
+        );
+    };
+    let is_hue = matches!(
+        existing,
+        lumos_core::smart_lighting::SmartTargetConfig::Hue(_)
+    );
+    // Hue removal goes through the daemon RPC so the bridge-side user is
+    // deleted best-effort and the local token with it (#90/#92); other
+    // kinds are removed by merge-patch null, deleting the local secret.
+    let command = if is_hue {
+        LumosCommand::RemoveHueBridge(RemoveHueBridgeParams {
+            target: name.clone(),
+        })
+    } else {
+        LumosCommand::UpdateConfig(UpdateConfigParams {
+            patch: lumos_core::config_intent::build_smart_target_remove_patch(&name),
+        })
+    };
+    let result = match session_call(&mut session, &pipe_name, command, json) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if json {
+        return print_json_pretty(&result);
+    }
+    println!("Removed smart-lighting target '{name}' (local secret deleted).");
+    ExitCode::SUCCESS
 }
 
 fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
@@ -2025,6 +2858,7 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                         m.hidden.then_some("hidden"),
                         m.skip_auto_apply.then_some("skip_auto_apply"),
                         m.block_ddcci.then_some("block_ddcci"),
+                        m.als_enabled.then_some("als"),
                     ]
                     .into_iter()
                     .flatten()
@@ -2090,6 +2924,11 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
             custom_tint,
             rgb_gain,
             clear_rgb_gain,
+            als_enabled,
+            als_dark_lux,
+            als_bright_lux,
+            als_min_brightness_percent,
+            als_max_brightness_percent,
             json,
         } => {
             let trimmed_id = monitor_id.trim();
@@ -2117,10 +2956,15 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 || custom_tint_enabled.is_some()
                 || parsed_tint.is_some()
                 || parsed_gain.is_some()
-                || clear_rgb_gain;
+                || clear_rgb_gain
+                || als_enabled.is_some()
+                || als_dark_lux.is_some()
+                || als_bright_lux.is_some()
+                || als_min_brightness_percent.is_some()
+                || als_max_brightness_percent.is_some();
             if !any_change {
                 return fail_cli_error(
-                    "Specify at least one setting (--sync-with-master, --kelvin-offset, --brightness-offset, --backend, --custom-tint-enabled, --custom-tint, --rgb-gain, or --clear-rgb-gain).",
+                    "Specify at least one setting (--sync-with-master, --kelvin-offset, --brightness-offset, --backend, --custom-tint-enabled, --custom-tint, --rgb-gain, --clear-rgb-gain, --als-enabled, --als-dark-lux, --als-bright-lux, --als-min-brightness-percent, or --als-max-brightness-percent).",
                     json,
                     ExitCode::from(2),
                 );
@@ -2182,6 +3026,21 @@ fn handle_cli_monitor(action: MonitorAction) -> ExitCode {
                 entry.hardware_rgb_gain = RgbGainPercent::NEUTRAL;
             } else if let Some(gain) = parsed_gain {
                 entry.hardware_rgb_gain = RgbGainPercent::new(gain);
+            }
+            if let Some(enabled) = als_enabled {
+                entry.als_enabled = enabled;
+            }
+            if let Some(lux) = als_dark_lux {
+                entry.als_dark_lux = lux;
+            }
+            if let Some(lux) = als_bright_lux {
+                entry.als_bright_lux = lux;
+            }
+            if let Some(pct) = als_min_brightness_percent {
+                entry.als_min_brightness_percent = pct;
+            }
+            if let Some(pct) = als_max_brightness_percent {
+                entry.als_max_brightness_percent = pct;
             }
 
             let patch = lumos_core::config_intent::build_monitor_entry_patch(trimmed_id, &entry);
@@ -3115,6 +3974,8 @@ mod tests {
             generic_vcp_values: Vec::new(),
             brightness_vcp: None,
             pause_remaining_secs: None,
+            als_active: false,
+            als_mapped_percent: None,
         }
     }
 
@@ -3210,6 +4071,8 @@ mod tests {
             has_manual_offset: false,
             schedule_preview_active: false,
             grayscale_enabled: false,
+            smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+            als: Default::default(),
             monitors: vec![mon],
         };
         let mut cfg = plan_test_config(CustomTintConfig {
@@ -3276,8 +4139,150 @@ mod tests {
         assert_eq!(view.connection_type, "HDMI");
 
         let bare = backend_direct_merged_view(&info, None, None, &LumosConfig::default());
+        let _ = ();
         assert_eq!(bare.friendly_name, "Live Friendly");
         assert_eq!(bare.connection_type, "");
         assert!(!bare.hidden && !bare.skip_auto_apply && !bare.block_ddcci);
+    }
+
+    fn lights_test_config_and_status() -> (LumosConfig, DaemonStatus) {
+        use lumos_core::ipc::{SmartLightingStatus, SmartTargetStatus};
+        use lumos_core::smart_lighting::{
+            HueTargetConfig, SmartLightConfig, SmartTargetConfig, WebhookTargetConfig,
+            WledTargetConfig,
+        };
+        let mut cfg = LumosConfig::default();
+        cfg.smart_lighting.enabled = true;
+        cfg.smart_lighting.targets.insert(
+            "bridge".to_owned(),
+            SmartTargetConfig::Hue(HueTargetConfig {
+                name: "bridge".to_owned(),
+                host: "192.168.1.10".to_owned(),
+                api_user_token: "hue-token-secret".to_owned(),
+                lights: vec![SmartLightConfig {
+                    id: "1".to_owned(),
+                    enabled: true,
+                    dusk_to_dawn: true,
+                    recalibration: lumos_core::smart_lighting::SmartRecalibration {
+                        min_percent: 10,
+                        max_percent: 90,
+                    },
+                }],
+                enabled: true,
+                capabilities: Default::default(),
+            }),
+        );
+        cfg.smart_lighting.targets.insert(
+            "ha".to_owned(),
+            SmartTargetConfig::Webhook(WebhookTargetConfig {
+                name: "ha".to_owned(),
+                url: "http://192.168.1.20/hook".to_owned(),
+                bearer_secret: "bearer-secret".to_owned(),
+                dusk_to_dawn: false,
+                recalibration: lumos_core::smart_lighting::SmartRecalibration::default(),
+                enabled: true,
+            }),
+        );
+        cfg.smart_lighting.targets.insert(
+            "strip".to_owned(),
+            SmartTargetConfig::Wled(WledTargetConfig {
+                name: "strip".to_owned(),
+                host: "192.168.1.30".to_owned(),
+                light: SmartLightConfig::default(),
+                enabled: false,
+            }),
+        );
+        let mut status = DaemonStatus {
+            version: "test".to_owned(),
+            active_source: OverrideSource::Scheduled,
+            solar_phase: lumos_core::schedule::SolarPhase::Day,
+            next_event: None,
+            pause_remaining_secs: None,
+            timed_profile_name: None,
+            timed_profile_remaining_secs: None,
+            extended_gamma_unlocked: false,
+            hdr_profiles_installed: false,
+            hotkey_errors: Default::default(),
+            has_manual_offset: false,
+            schedule_preview_active: false,
+            grayscale_enabled: false,
+            smart_lighting: SmartLightingStatus {
+                enabled: true,
+                targets: vec![SmartTargetStatus {
+                    credentials_configured: true,
+                    name: "bridge".to_owned(),
+                    kind: "hue".to_owned(),
+                    enabled: true,
+                    last_send_at: Some("2026-06-15T17:00:00Z".to_owned()),
+                    last_error: Some("boom".to_owned()),
+                    backed_off_until: Some("2026-06-15T17:30:00Z".to_owned()),
+                    backed_off_reason: Some("manual change detected".to_owned()),
+                    hue_lights: Vec::new(),
+                }],
+            },
+            als: None,
+            monitors: Vec::new(),
+        };
+        status.smart_lighting.targets.push(SmartTargetStatus {
+            name: "ha".to_owned(),
+            kind: "webhook".to_owned(),
+            enabled: true,
+            credentials_configured: true,
+            ..Default::default()
+        });
+        status.smart_lighting.targets.push(SmartTargetStatus {
+            name: "strip".to_owned(),
+            kind: "wled".to_owned(),
+            enabled: false,
+            ..Default::default()
+        });
+        (cfg, status)
+    }
+
+    #[test]
+    fn lights_views_are_secret_free_in_json_and_human_output() {
+        let (cfg, status) = lights_test_config_and_status();
+        for view in [
+            build_lights_view(&cfg, &status),
+            build_lights_status_view(&cfg, &status),
+            build_lights_show_view(&cfg, &status, "bridge"),
+            build_lights_show_view(&cfg, &status, "ha"),
+        ] {
+            let text = serde_json::to_string(&view).unwrap();
+            assert!(!text.contains("hue-token-secret"), "leaked token: {text}");
+            assert!(!text.contains("bearer-secret"), "leaked bearer: {text}");
+        }
+        let human = format_lights_human(&build_lights_view(&cfg, &status));
+        assert!(!human.contains("hue-token-secret"), "{human}");
+        assert!(!human.contains("bearer-secret"), "{human}");
+        assert!(human.contains("<redacted>"), "{human}");
+        assert!(human.contains("manual change detected"), "{human}");
+        assert!(human.contains("2026-06-15T17:30:00Z"), "{human}");
+        let show = build_lights_show_view(&cfg, &status, "bridge");
+        assert_eq!(show["name"], "bridge");
+        assert_eq!(show["kind"], "hue");
+        assert_eq!(show["token_configured"], true);
+        assert_eq!(show["lights"][0]["recalibration"]["min_percent"], 10);
+        assert!(build_lights_show_view(&cfg, &status, "missing").is_null());
+    }
+
+    #[test]
+    fn lights_enable_command_maps_master_and_target() {
+        assert_eq!(
+            lights_set_enabled_command(true, None, true),
+            LumosCommand::UpdateConfig(UpdateConfigParams {
+                patch: json!({ "smart_lighting": { "enabled": true } })
+            })
+        );
+        let (cfg, _status) = lights_test_config_and_status();
+        let cmd = lights_set_enabled_command(false, Some("strip"), true);
+        let LumosCommand::UpdateConfig(p) = cmd else {
+            panic!("expected update_config");
+        };
+        assert_eq!(
+            p.patch["smart_lighting"]["targets"]["strip"]["enabled"],
+            true
+        );
+        let _ = cfg;
     }
 }

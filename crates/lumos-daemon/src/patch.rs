@@ -23,11 +23,18 @@ pub fn apply_config_patch(current: &LumosConfig, patch: &Value) -> Result<LumosC
 
     merge_json_patch(&mut base, patch);
 
-    let next: LumosConfig = serde_json::from_value(base).map_err(|e| RpcError {
+    let mut next: LumosConfig = serde_json::from_value(base).map_err(|e| RpcError {
         code: RPC_INVALID_PARAMS,
         message: format!("invalid config patch fields: {e}"),
         data: None,
     })?;
+
+    // Secrets (skip_serializing) and Hue capability facts (runtime-only)
+    // cannot ride the JSON merge patch; restore them from the current
+    // config for surviving same-kind targets so selection patches never
+    // drop a paired token (#90). Removed targets lose their token here.
+    next.smart_lighting
+        .preserve_secrets_and_capabilities(&current.smart_lighting);
 
     next.validate().map_err(|e| RpcError {
         code: RPC_INVALID_PARAMS,
@@ -63,6 +70,72 @@ fn merge_json_patch(target: &mut Value, patch: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hue_selection_patch_preserves_paired_token_and_capabilities() {
+        let mut base: LumosConfig = LumosConfig::from_toml_str(
+            r#"
+schema_version = 1
+[smart_lighting]
+enabled = true
+[smart_lighting.targets.bridge]
+kind = "hue"
+name = "bridge"
+host = "192.168.1.10"
+api_user_token = "paired-token"
+"#,
+        )
+        .expect("base config parses");
+        if let lumos_core::smart_lighting::SmartTargetConfig::Hue(t) =
+            base.smart_lighting.targets.get_mut("bridge").unwrap()
+        {
+            t.capabilities.insert(
+                "1".to_string(),
+                lumos_core::smart_lighting::HueLightRuntime {
+                    name: "Desk".to_string(),
+                    light_type: "Extended color light".to_string(),
+                    modelid: "LCT001".to_string(),
+                    reachable: true,
+                    capability:
+                        lumos_core::smart_lighting::SmartLightCapability::ColorTemperature {
+                            mirek_min: 200,
+                            mirek_max: 400,
+                        },
+                },
+            );
+        }
+
+        let patched = apply_config_patch(
+            &base,
+            &serde_json::json!({
+                "smart_lighting": {
+                    "targets": {
+                        "bridge": {
+                            "lights": [{ "id": "1", "enabled": true }]
+                        }
+                    }
+                }
+            }),
+        )
+        .expect("selection patch applies");
+
+        let lumos_core::smart_lighting::SmartTargetConfig::Hue(t) =
+            &patched.smart_lighting.targets["bridge"]
+        else {
+            panic!("expected hue target");
+        };
+        assert_eq!(
+            t.api_user_token, "paired-token",
+            "token survives the patch path"
+        );
+        assert_eq!(t.lights.len(), 1, "positive inclusion selection persisted");
+        assert_eq!(t.lights[0].id, "1");
+        assert!(t.lights[0].enabled);
+        assert_eq!(t.capabilities.len(), 1, "runtime facts survive the patch");
+        // And the patched config still round-trips the token to disk.
+        let toml = patched.to_toml_string().expect("serialize");
+        assert!(toml.contains("paired-token"));
+    }
 
     #[test]
     fn merge_patch_updates_nested_fields_and_clears_optional_keys() {

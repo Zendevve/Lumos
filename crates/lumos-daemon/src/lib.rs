@@ -8,12 +8,13 @@
 pub mod coordinator;
 pub mod hardware;
 pub mod patch;
+pub mod smart_light;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use lumos_core::config::{ConfigError, LumosConfig};
+use lumos_core::config::{AlsMode, ConfigError, LumosConfig};
 use lumos_core::ipc::{DaemonEvent, IPC_PIPE_NAME};
 use lumos_display::{DisplayBackend, create_system_backend_with_config};
 use lumos_win32::host::{Win32HostHandle, Win32HostOptions};
@@ -68,6 +69,24 @@ pub struct DaemonOptions {
     /// Media-playback blocker fact (#77). Production v1 passes `false`
     /// (fullscreen-only detection; see `lumos_win32::presence`).
     pub media_playing_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Smart-lighting transport factory (#89): `None` in production uses
+    /// the reqwest HTTP transport; tests inject a mock. The worker is
+    /// spawned only while `[smart_lighting] enabled` is true.
+    pub smart_light_transport_fn:
+        Option<Arc<dyn Fn() -> Arc<dyn crate::smart_light::SmartTransport> + Send + Sync>>,
+    /// Smart-lighting wall clock (#89): production is `Utc::now`; tests
+    /// inject a fixed/advancing clock for deterministic status stamps.
+    pub smart_light_now_fn: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
+    /// Latest raw lux fact published by the ALS producer (#86): `Some`
+    /// sample = sensor reading, `None` = no sensor. The default is an
+    /// empty, sender-less channel: the production run path spawns the
+    /// real `lumos_win32::light_sensor` producer lazily, only when the
+    /// loaded config enables `als.mode = display/auto` (see
+    /// `production_als_rx`); tests inject their own live channel. The
+    /// coordinator copies each new sample into the state machine on its
+    /// reconcile cadence — no sensor/COM/WinRT types leak past the
+    /// plain sample fact.
+    pub als_lux_rx: lumos_win32::light_sensor::AlsLuxChannel,
 }
 
 impl Default for DaemonOptions {
@@ -88,6 +107,13 @@ impl Default for DaemonOptions {
             last_input_fn: Arc::new(lumos_win32::presence::last_input_idle),
             remote_session_fn: Arc::new(lumos_win32::presence::is_remote_session),
             media_playing_fn: Arc::new(|| false),
+            smart_light_transport_fn: None,
+            smart_light_now_fn: Arc::new(chrono::Utc::now),
+            // Sender-less empty channel: constructing default options
+            // (every test, every `als.mode = off` run) spawns no sensor
+            // thread. The production run path replaces this lazily via
+            // `production_als_rx` when the loaded mode asks for it.
+            als_lux_rx: watch::channel(None).1,
         }
     }
 }
@@ -180,12 +206,45 @@ fn load_and_bootstrap_config(options: &DaemonOptions) -> Result<LumosConfig, Dae
     Ok(config)
 }
 
+/// Production ALS wiring (#86): the Win32 sensor producer spawns
+/// lazily in the production run path — only when the loaded config
+/// mode is `display`/`auto` AND the caller left the default empty
+/// channel. `has_changed` errs exactly when every sender has been
+/// dropped (the sender-less default); an injected test channel with
+/// a live sender resolves Ok and is kept untouched, and `off` never
+/// spawns a thread.
+fn production_als_rx(
+    rx: lumos_win32::light_sensor::AlsLuxChannel,
+    mode: AlsMode,
+) -> lumos_win32::light_sensor::AlsLuxChannel {
+    production_als_rx_with(rx, mode, lumos_win32::light_sensor::spawn_light_sensor)
+}
+
+/// `production_als_rx` with the spawn step as a seam for tests.
+fn production_als_rx_with(
+    rx: lumos_win32::light_sensor::AlsLuxChannel,
+    mode: AlsMode,
+    spawn: fn() -> lumos_win32::light_sensor::AlsLuxChannel,
+) -> lumos_win32::light_sensor::AlsLuxChannel {
+    if mode == AlsMode::Off {
+        return rx;
+    }
+    // `has_changed` errs exactly when every sender has been dropped:
+    // the sender-less default. A live injected sender resolves Ok.
+    if rx.has_changed().is_err() {
+        spawn()
+    } else {
+        rx
+    }
+}
+
 fn run_daemon_with_loaded(
-    options: DaemonOptions,
+    mut options: DaemonOptions,
     config: LumosConfig,
     backend: Arc<dyn DisplayBackend>,
     _instance_mutex: Option<SingleInstanceMutex>,
 ) -> Result<(), DaemonError> {
+    options.als_lux_rx = production_als_rx(options.als_lux_rx.clone(), config.als.mode);
     let _panic_guard = if options.install_panic_hook {
         Some(PanicResetGuard::install(Arc::downgrade(&backend)))
     } else {
@@ -289,6 +348,10 @@ fn run_daemon_with_loaded(
 
         coordinator.run().await;
         let _ = pipe_handle.await;
+        // ALS producer (#86): release the sensor subscription and COM
+        // apartment before the runtime tears down (no-op off Windows or
+        // when the producer never started).
+        lumos_win32::light_sensor::shutdown_light_sensor();
 
         Ok::<(), DaemonError>(())
     });
@@ -439,6 +502,82 @@ mod tests {
             monitor_power_off_signal: None,
             ..DaemonOptions::default()
         }
+    }
+
+    /// S2 regression: default options carry a sender-less empty ALS
+    /// channel — constructing them (every test default, every
+    /// `als.mode = off` run) spawns no sensor thread. A sender-less
+    /// watch receiver resolves `changed()` with an error immediately;
+    /// a live producer would leave it pending.
+    #[test]
+    fn default_options_als_channel_is_senderless_and_empty() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rx = DaemonOptions::default().als_lux_rx;
+            assert!(rx.borrow().is_none(), "default ALS channel must be empty");
+            let changed = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+            assert!(
+                matches!(changed, Ok(Err(_))),
+                "default ALS channel must be sender-less (changed() errors), got pending/other"
+            );
+        });
+    }
+
+    /// S2: the production wiring spawns the sensor producer only for
+    /// display/auto modes over the default empty channel; `off` keeps
+    /// the sender-less channel and an injected live test channel is
+    /// never replaced. The spawn step is a test seam returning a marker
+    /// channel, so the assertions are machine-independent (a real
+    /// producer on a sensorless machine also ends sender-less).
+    #[test]
+    fn production_als_rx_gates_on_mode_and_injected_sender() {
+        use lumos_core::config::AlsMode;
+        use lumos_win32::light_sensor::AlsLuxSample;
+
+        fn marker_spawn() -> lumos_win32::light_sensor::AlsLuxChannel {
+            let (tx, rx) = watch::channel(Some(AlsLuxSample { lux: 777.0, seq: 7 }));
+            std::mem::forget(tx);
+            rx
+        }
+        fn empty_channel() -> lumos_win32::light_sensor::AlsLuxChannel {
+            let (_tx, rx) = watch::channel(None);
+            rx
+        }
+        let is_marker = |rx: &lumos_win32::light_sensor::AlsLuxChannel| {
+            rx.borrow().is_some_and(|s| s.lux == 777.0 && s.seq == 7)
+        };
+
+        // off: no spawn, sender-less default kept.
+        let off_rx = production_als_rx_with(empty_channel(), AlsMode::Off, marker_spawn);
+        assert!(!is_marker(&off_rx), "off must not spawn a producer");
+        assert!(
+            off_rx.has_changed().is_err(),
+            "off keeps the sender-less default"
+        );
+
+        // display/auto over the default empty channel: spawned.
+        for mode in [AlsMode::Display, AlsMode::Auto] {
+            let rx = production_als_rx_with(empty_channel(), mode, marker_spawn);
+            assert!(is_marker(&rx), "{mode:?} over the empty default must spawn");
+        }
+
+        // auto over an injected live channel: kept, never replaced.
+        let (tx, injected_rx) = watch::channel(None::<AlsLuxSample>);
+        let kept = production_als_rx_with(injected_rx, AlsMode::Auto, marker_spawn);
+        assert!(!is_marker(&kept), "injected channel must not be replaced");
+        tx.send(Some(AlsLuxSample {
+            lux: 4242.0,
+            seq: 99,
+        }))
+        .unwrap();
+        assert_eq!(
+            kept.borrow().map(|s| s.lux),
+            Some(4242.0),
+            "injected ALS channel must be kept, not replaced by the producer"
+        );
     }
 
     #[test]

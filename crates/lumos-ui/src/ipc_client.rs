@@ -14,9 +14,10 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use lumos_core::config::LumosConfig;
 use lumos_core::ipc::{
     ApplyProfileParams, DaemonEvent, DaemonStatus, DiagnosticsReport, GetColorPresetParams,
-    GetInputSourceParams, IPC_PIPE_NAME, LumosCommand, MonitorStatus, SetColorPresetParams,
-    SetGenericVcpParams, SetInputSourceParams, SetMonitorPauseParams, SetOverrideParams,
-    SetPauseParams, SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
+    GetInputSourceParams, IPC_PIPE_NAME, ListHueLightsParams, LumosCommand, MonitorStatus,
+    PairHueBridgeParams, RemoveHueBridgeParams, SetColorPresetParams, SetGenericVcpParams,
+    SetInputSourceParams, SetMonitorPauseParams, SetOverrideParams, SetPauseParams,
+    SetSchedulePreviewParams, SetTimedProfileParams, UpdateConfigParams,
 };
 use lumos_win32::pipe::{PipeClient, PipeMessage};
 use serde::Deserialize;
@@ -66,6 +67,13 @@ pub enum UiCommand {
     SetColorPreset(SetColorPresetParams),
     /// Guarded generic VCP write (#67), sent on slider release.
     SetGenericVcp(SetGenericVcpParams),
+    /// Smart-lighting verbs (#92): sync-now, Hue pairing (link-button
+    /// window), light listing, and Hue removal (local token deletion +
+    /// best-effort bridge-side cleanup). Replies refresh the snapshot.
+    SyncSmartLights,
+    PairHueBridge(PairHueBridgeParams),
+    ListHueLights(ListHueLightsParams),
+    RemoveHueBridge(RemoveHueBridgeParams),
 }
 
 /// Events pushed from the background Named Pipe worker into GPUI's async task loop.
@@ -488,6 +496,18 @@ async fn dispatch_command(
         UiCommand::SetColorPreset(params) => {
             call_discrete_rpc(rpc_client, LumosCommand::SetColorPreset(params), event_tx).await
         }
+        UiCommand::SyncSmartLights => {
+            call_discrete_rpc(rpc_client, LumosCommand::SyncSmartLights, event_tx).await
+        }
+        UiCommand::PairHueBridge(params) => {
+            call_discrete_rpc(rpc_client, LumosCommand::PairHueBridge(params), event_tx).await
+        }
+        UiCommand::ListHueLights(params) => {
+            call_discrete_rpc(rpc_client, LumosCommand::ListHueLights(params), event_tx).await
+        }
+        UiCommand::RemoveHueBridge(params) => {
+            call_discrete_rpc(rpc_client, LumosCommand::RemoveHueBridge(params), event_tx).await
+        }
         UiCommand::SetGenericVcp(params) => {
             match call_rpc(rpc_client, LumosCommand::SetGenericVcp(params)).await {
                 Ok(_) => Ok(()),
@@ -593,7 +613,8 @@ async fn call_rpc(rpc_client: &mut PipeClient, cmd: LumosCommand) -> Result<Valu
 fn forward_daemon_event(event: DaemonEvent, event_tx: &UnboundedSender<UiBridgeEvent>) {
     match event {
         DaemonEvent::StateChanged(status) => {
-            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(Box::new(status)));
+            // `status` is already `Box<DaemonStatus>` inside the event.
+            let _ = event_tx.unbounded_send(UiBridgeEvent::Status(status));
         }
         DaemonEvent::TopologyChanged { monitors } => {
             let _ = event_tx.unbounded_send(UiBridgeEvent::TopologyChanged { monitors });
@@ -707,6 +728,8 @@ mod tests {
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
                                 grayscale_enabled: false,
+                                smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+                                als: Default::default(),
                                 monitors: vec![MonitorStatus {
                                     id: "mon-1".to_owned(),
                                     friendly_name: "Test Display".to_owned(),
@@ -732,6 +755,8 @@ mod tests {
                                     generic_vcp_values: Vec::new(),
                                     brightness_vcp: None,
                                     pause_remaining_secs: None,
+                                    als_active: false,
+                                    als_mapped_percent: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -873,6 +898,8 @@ mod tests {
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
                                 grayscale_enabled: false,
+                                smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+                                als: Default::default(),
                                 monitors: vec![],
                             };
                             Ok(serde_json::to_value(status).unwrap())
@@ -901,6 +928,8 @@ mod tests {
                                 has_manual_offset: false,
                                 schedule_preview_active: false,
                                 grayscale_enabled: false,
+                                smart_lighting: lumos_core::ipc::SmartLightingStatus::default(),
+                                als: Default::default(),
                                 monitors: vec![MonitorStatus {
                                     id: "m1".to_owned(),
                                     friendly_name: "Disp".to_owned(),
@@ -926,6 +955,8 @@ mod tests {
                                     generic_vcp_values: Vec::new(),
                                     brightness_vcp: None,
                                     pause_remaining_secs: None,
+                                    als_active: false,
+                                    als_mapped_percent: None,
                                 }],
                             };
                             Ok(serde_json::to_value(status).unwrap())

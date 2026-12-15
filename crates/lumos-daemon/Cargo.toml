@@ -9,14 +9,24 @@ repository.workspace = true
 description = "Background coordinator daemon uniting scheduler, Win32 hooks, display HAL, and Named Pipe IPC."
 
 [dependencies]
-chrono.workspace = true
+# `clock` for Utc::now production/test stamps; core stays clock-free.
+chrono = { workspace = true, features = ["clock"] }
 lumos-core.workspace = true
 lumos-display.workspace = true
 lumos-win32.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# First network dependency in the tree (#89): pinned reqwest 0.12 with
+# rustls TLS for HTTPS LAN endpoints, per-request timeouts, and redirects
+# disabled (no redirect may leave the local network).
+reqwest = { version = "=0.12.15", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "charset",
+] }
 
 [lints]
 workspace = true
