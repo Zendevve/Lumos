@@ -93,6 +93,278 @@ pub fn decide_wheel_event(rect: TrayWheelRect, event: &LlMouseEvent) -> WheelDec
     WheelDecision::Ignore
 }
 
+/// RAII owner of the transient `WH_MOUSE_LL` hook thread. Armed on tray
+/// hover with the icon rect; the hook uninstalls itself when the cursor
+/// leaves the rect (pure [`WheelDecision::Disarm`]) or on
+/// [`TrayWheelHook::disarm`]/drop (tray rebuild, daemon exit). Wheel
+/// notches are published on the channel given at construction.
+pub struct TrayWheelHook {
+    #[cfg(windows)]
+    inner: win::HookGuard,
+    #[cfg(not(windows))]
+    _unused: [u8; 0],
+}
+
+impl TrayWheelHook {
+    /// Creates an unarmed hook publishing wheel notches on `tx`.
+    #[cfg(windows)]
+    pub fn new(tx: std::sync::mpsc::Sender<i32>) -> Self {
+        Self {
+            inner: win::HookGuard::new(tx),
+        }
+    }
+
+    /// Creates an unarmed hook (non-Windows stub: never fires).
+    #[cfg(not(windows))]
+    pub fn new(_tx: std::sync::mpsc::Sender<i32>) -> Self {
+        Self { _unused: [] }
+    }
+
+    /// Arms (or updates the rect of) the hook: installs the transient
+    /// WH_MOUSE_LL hook on first arm.
+    pub fn arm(&mut self, rect: TrayWheelRect) {
+        #[cfg(windows)]
+        self.inner.arm(rect);
+        #[cfg(not(windows))]
+        let _ = rect;
+    }
+
+    /// Disarms and uninstalls the hook, joining its thread.
+    pub fn disarm(&mut self) {
+        #[cfg(windows)]
+        self.inner.disarm();
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{LlMouseEvent, TrayWheelRect, WheelDecision, decide_wheel_event};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread::{self, JoinHandle};
+    use tracing::warn;
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, MSG, MSLLHOOKSTRUCT,
+        PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WH_MOUSE_LL, WM_QUIT,
+    };
+
+    struct SharedState {
+        rect: Option<TrayWheelRect>,
+        tx: Option<Sender<i32>>,
+        thread_id: u32,
+        hhook: Option<usize>,
+    }
+
+    /// The installed hook proc reaches its state through this slot (set
+    /// at spawn, cleared at thread exit; one tray hook exists at a time).
+    static SHARED: OnceLock<Mutex<Option<Arc<Mutex<SharedState>>>>> = OnceLock::new();
+
+    fn shared() -> Option<Arc<Mutex<SharedState>>> {
+        SHARED
+            .get()
+            .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()))
+    }
+
+    fn lock_shared(shared: &Arc<Mutex<SharedState>>) -> std::sync::MutexGuard<'_, SharedState> {
+        shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_shared(shared: &Arc<Mutex<SharedState>>) {
+        if let Some(slot) = SHARED.get()
+            && let Ok(mut g) = slot.lock()
+            && g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, shared))
+        {
+            *g = None;
+        }
+    }
+
+    /// Low-level mouse hook proc. Observe-only: compute the pure
+    /// decision under a brief lock, always chain via CallNextHookEx
+    /// promptly, then act (channel send / thread quit) afterwards.
+    ///
+    /// # Safety
+    /// lparam points to an OS-supplied MSLLHOOKSTRUCT while code is
+    /// HC_ACTION; it is only read here, never written.
+    unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let mut decision = WheelDecision::Ignore;
+        let mut tx: Option<Sender<i32>> = None;
+        let mut thread_id = 0u32;
+        let mut hhook: Option<HHOOK> = None;
+        if code == HC_ACTION as i32
+            && let Some(shared) = shared()
+        {
+            // SAFETY: WH_MOUSE_LL lparam is an MSLLHOOKSTRUCT.
+            let data = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let event = LlMouseEvent {
+                message: wparam.0 as u32,
+                x: data.pt.x,
+                y: data.pt.y,
+                wheel_delta: (data.mouseData >> 16) as i16,
+            };
+            let mut st = lock_shared(&shared);
+            if let Some(rect) = st.rect {
+                decision = decide_wheel_event(rect, &event);
+                if decision == WheelDecision::Disarm {
+                    st.rect = None;
+                }
+                tx = st.tx.clone();
+                thread_id = st.thread_id;
+                hhook = st.hhook.map(|v| HHOOK(v as *mut core::ffi::c_void));
+            }
+        }
+        let result = unsafe { CallNextHookEx(hhook, code, wparam, lparam) };
+        match decision {
+            WheelDecision::Forward(notches) => {
+                if let Some(tx) = tx {
+                    let _ = tx.send(notches);
+                }
+            }
+            WheelDecision::Disarm => {
+                if thread_id != 0 {
+                    let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                }
+            }
+            WheelDecision::Ignore => {}
+        }
+        result
+    }
+
+    /// Hook thread: create the message queue, install WH_MOUSE_LL,
+    /// signal readiness, then pump until WM_QUIT and unhook.
+    fn thread_main(shared: Arc<Mutex<SharedState>>, ready: Sender<Result<(), String>>) {
+        let mut msg = MSG::default();
+        // Create the queue up front so a racing WM_QUIT post cannot miss.
+        unsafe {
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        }
+        let thread_id = unsafe { GetCurrentThreadId() };
+        {
+            let mut st = lock_shared(&shared);
+            st.thread_id = thread_id;
+        }
+        let hhook = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) } {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = ready.send(Err(e.to_string()));
+                clear_shared(&shared);
+                return;
+            }
+        };
+        {
+            let mut st = lock_shared(&shared);
+            st.hhook = Some(hhook.0 as usize);
+        }
+        let _ = ready.send(Ok(()));
+        loop {
+            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if ret.0 != 1 {
+                break; // 0 = WM_QUIT, -1 = error
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = unsafe { UnhookWindowsHookEx(hhook) };
+        {
+            let mut st = lock_shared(&shared);
+            st.hhook = None;
+            st.thread_id = 0;
+        }
+        clear_shared(&shared);
+    }
+
+    /// Guard owning one hook thread; see the `TrayWheelHook` contract.
+    pub struct HookGuard {
+        shared: Arc<Mutex<SharedState>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl HookGuard {
+        pub fn new(tx: Sender<i32>) -> Self {
+            Self {
+                shared: Arc::new(Mutex::new(SharedState {
+                    rect: None,
+                    tx: Some(tx),
+                    thread_id: 0,
+                    hhook: None,
+                })),
+                thread: None,
+            }
+        }
+
+        pub fn arm(&mut self, rect: TrayWheelRect) {
+            {
+                let mut st = lock_shared(&self.shared);
+                st.rect = Some(rect);
+            }
+            if let Some(h) = &self.thread
+                && !h.is_finished()
+            {
+                return; // already installed; rect updated above
+            }
+            if let Some(h) = self.thread.take() {
+                let _ = h.join(); // reap a self-disarmed thread
+            }
+            if let Some(slot) = SHARED.get()
+                && let Ok(mut g) = slot.lock()
+            {
+                *g = Some(self.shared.clone());
+            }
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let shared = self.shared.clone();
+            match thread::Builder::new()
+                .name("lumos-tray-wheel".to_string())
+                .spawn(move || thread_main(shared, ready_tx))
+            {
+                Ok(h) => self.thread = Some(h),
+                Err(e) => {
+                    warn!(error = %e, "tray-wheel hook thread spawn failed");
+                    return;
+                }
+            }
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(error = %e, "tray-wheel WH_MOUSE_LL install failed");
+                    if let Some(h) = self.thread.take() {
+                        let _ = h.join();
+                    }
+                }
+                Err(_) => {
+                    warn!("tray-wheel hook thread exited before install");
+                    if let Some(h) = self.thread.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+        }
+
+        pub fn disarm(&mut self) {
+            let thread_id = {
+                let mut st = lock_shared(&self.shared);
+                st.rect = None;
+                st.thread_id
+            };
+            if thread_id != 0 {
+                let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            }
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
