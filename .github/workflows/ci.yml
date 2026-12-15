@@ -33,6 +33,8 @@ jobs:
         run: |
           if grep -rnE 'Utc::now|Local::now' crates/lumos-core/src; then echo "::error::lumos-core must use injected time (ADR-0004, injected-timestamp rule)"; exit 1; fi
           if grep -rn 'Client::new()' crates/lumos-daemon/src; then echo "::error::build reqwest clients via the builder (no-redirect local-only invariant, #84/S1)"; exit 1; fi
+          # OnceLock init guard (#83 retro): a slot read via .get() must have a same-file init site (.set(/get_or_init() — an uninitialized slot reads as empty forever and pure tests stay green.
+          for f in $(grep -rln 'OnceLock::new()' crates/*/src/*.rs); do if grep -q '\.get()' "$f" && ! grep -qE 'get_or_init\(|\.set\(' "$f"; then echo "::error::$f reads a OnceLock via .get() with no set/get_or_init init site (#83 P0 retro)"; exit 1; fi; done
 
       - name: Clippy (warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings

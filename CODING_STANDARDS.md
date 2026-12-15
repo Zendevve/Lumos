@@ -37,3 +37,16 @@ trade-offs stay in `docs/adr/`.
   unsigned zip + prepared manifests, signing deferred (#17).
 - Perf claims in `docs/PRD.md` point at measured values
   (`docs/perf-budgets.md`) or say unmeasured.
+
+## Static state handoffs
+
+- A static slot (`OnceLock`, `LazyLock`, registry) read via `.get()`
+  traces to an init site (`set`/`get_or_init`) reachable before the
+  first read on every path that arms it. An uninitialized slot reads
+  as the empty state forever: the #83 hook proc saw "disarmed"
+  permanently while pure-decision tests stayed green. The CI grep
+  guard covers same-file init presence; reachability-before-first-read
+  stays a review call.
+- Publish/init/clear seams carry a roundtrip test (publish, visible
+  via the consumer accessor, clear, gone). Pure decision tests beside
+  an adapter do not cover the wiring between the two.
