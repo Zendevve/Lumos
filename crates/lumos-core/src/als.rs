@@ -5,7 +5,7 @@
 //!
 //! The Win32 light-sensor producer (a later ticket) publishes raw lux on a
 //! watch channel; the daemon copies the latest reading into
-//! [`crate::state::StateMachine`] as an [`AlSFact`]. A Monitor participates
+//! [`crate::state::StateMachine`] as an [`AlsFact`]. A Monitor participates
 //! in the `AmbientLight` Override Source tier only when the global
 //! `[als].mode` is `auto`, its own `als_enabled` flag is set, and the fact
 //! is fresh (younger than `als.stale_secs`). `display` mode never resolves
@@ -46,7 +46,7 @@ pub const DEFAULT_ALS_MAX_BRIGHTNESS_PERCENT: u8 = 100;
 /// average estimate; `sampled_at` is the injected timestamp of the newest
 /// accepted sample and drives staleness expiry.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AlSFact {
+pub struct AlsFact {
     pub raw_lux: f64,
     pub smoothed_lux: f64,
     pub sampled_at: DateTime<Utc>,
@@ -65,11 +65,11 @@ pub struct AlSFact {
 /// clamp `dt` at zero, i.e. they seed the smoothed value like a first
 /// sample.
 pub fn apply_sample(
-    fact: Option<AlSFact>,
+    fact: Option<AlsFact>,
     lux: f64,
     now: DateTime<Utc>,
     smoothing_secs: u32,
-) -> Option<AlSFact> {
+) -> Option<AlsFact> {
     if !lux.is_finite() || lux <= 0.0 {
         return fact;
     }
@@ -82,7 +82,7 @@ pub fn apply_sample(
             prev.smoothed_lux + alpha * (lux - prev.smoothed_lux)
         }
     };
-    Some(AlSFact {
+    Some(AlsFact {
         raw_lux: lux,
         smoothed_lux: smoothed,
         sampled_at: now,
@@ -95,7 +95,7 @@ pub fn apply_sample(
 /// as fresh.
 #[must_use]
 pub fn fresh_smoothed_lux(
-    fact: Option<AlSFact>,
+    fact: Option<AlsFact>,
     now: DateTime<Utc>,
     stale_secs: u32,
 ) -> Option<f64> {
@@ -118,11 +118,11 @@ pub fn fresh_smoothed_lux(
 /// [`crate::state::StateMachine::als_preview`]).
 #[must_use]
 pub fn resolve_als_fact(
-    fact: Option<AlSFact>,
+    fact: Option<AlsFact>,
     config: &AlsConfig,
     monitor: Option<&MonitorConfig>,
     now: DateTime<Utc>,
-) -> Option<AlSFact> {
+) -> Option<AlsFact> {
     if config.mode != crate::config::AlsMode::Auto {
         return None;
     }

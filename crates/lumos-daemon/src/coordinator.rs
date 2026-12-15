@@ -16,7 +16,7 @@ use lumos_core::config::{
     TurnOffMonitorFacts, build_turn_off_intent,
 };
 use lumos_core::ipc::{
-    AlSStatus, ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
+    AlsStatus, ApplyProfileParams, ColorBackendKind, DaemonEvent, DaemonStatus, DiagnosticsReport,
     GetContrastParams, GetDiscreteVcpResponse, GetGenericVcpParams, ListHueLightsParams,
     LumosCommand, MonitorBounds, MonitorDiagnostics, MonitorStatus, PairHueBridgeParams, PauseMode,
     RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RemoveHueBridgeParams, RpcError, SetContrastParams,
@@ -149,7 +149,7 @@ fn restore_mhc2_runtime(runner: &HardwareRunner, mon: &mut MonitorRuntime) {
 fn assemble_diagnostics_report(
     monitors: &[(MonitorInfo, ColorBackendKind)],
     monitor_statuses: &[MonitorStatus],
-    als: &AlSStatus,
+    als: &AlsStatus,
     backend: &dyn DisplayBackend,
     operation_log: &[String],
     config: &LumosConfig,
@@ -405,12 +405,43 @@ pub(crate) struct Coordinator {
     /// #86: set once the ALS watch channel reports a real sensor
     /// reading; drives `sensor_available`/`sensor_source` in status.
     als_sensor_seen: bool,
-    /// #86: last lux value fed into the state machine; the watch channel
-    /// retains its newest value, so `borrow_and_update` returns it on
-    /// EVERY reconcile — re-feeding an unchanged value would keep
-    /// `sampled_at` fresh forever and the stale_secs expiry could never
-    /// fire. Only an actual lux change counts as a new sample.
-    last_als_lux: Option<f64>,
+    /// #86: producer sequence of the last sample fed into the state
+    /// machine. The watch channel retains its newest value, so
+    /// `borrow_and_update` returns it on EVERY reconcile — freshness is
+    /// keyed on the producer sequence instead: each genuinely new sample
+    /// (even at identical lux in a steady room) re-stamps `sampled_at`,
+    /// while a silent producer stops advancing the sequence and the
+    /// fact goes stale after `als.stale_secs`.
+    last_als_seq: Option<u64>,
+}
+
+/// Resolves the production smart-lighting transport (#89): the injected
+/// factory in tests, otherwise the reqwest HTTP transport. A builder
+/// failure degrades to "no transport" with a structured warning — the
+/// caller then leaves the worker absent (failure isolation, matching
+/// how optional subsystems degrade) instead of ever falling back to a
+/// redirect-following client.
+fn production_smart_transport(
+    factory: &Option<Arc<dyn Fn() -> Arc<dyn SmartTransport> + Send + Sync>>,
+) -> Option<Arc<dyn SmartTransport>> {
+    if let Some(f) = factory {
+        return Some(f());
+    }
+    match HttpSmartTransport::new() {
+        Ok(t) => Some(Arc::new(t)),
+        Err(err) => {
+            warn!(error = %err, "smart-lighting HTTP transport unavailable; worker disabled");
+            None
+        }
+    }
+}
+
+/// Dead event receiver for the structurally-absent worker state: the
+/// sender is dropped at creation so `try_recv` always yields closed.
+fn dead_smart_events() -> mpsc::UnboundedReceiver<SmartWorkerEvent> {
+    let (tx, rx) = mpsc::unbounded_channel::<SmartWorkerEvent>();
+    drop(tx);
+    rx
 }
 
 impl Coordinator {
@@ -436,19 +467,17 @@ impl Coordinator {
         // structurally-absent disabled state means zero sockets/polls
         // AND the transport factory is never invoked.
         let (smart_light_worker, smart_worker_events) = if config.smart_lighting.enabled {
-            let transport: Arc<dyn SmartTransport> = options
-                .smart_light_transport_fn
-                .as_ref()
-                .map(|f| f())
-                .unwrap_or_else(|| Arc::new(HttpSmartTransport::new()));
-            let now_fn = Arc::clone(&options.smart_light_now_fn);
-            let (worker, events) =
-                spawn_smart_light_worker(config.smart_lighting.clone(), transport, now_fn);
-            (Some(worker), events)
+            match production_smart_transport(&options.smart_light_transport_fn) {
+                Some(transport) => {
+                    let now_fn = Arc::clone(&options.smart_light_now_fn);
+                    let (worker, events) =
+                        spawn_smart_light_worker(config.smart_lighting.clone(), transport, now_fn);
+                    (Some(worker), events)
+                }
+                None => (None, dead_smart_events()),
+            }
         } else {
-            let (_tx, rx) = mpsc::unbounded_channel::<SmartWorkerEvent>();
-            drop(_tx);
-            (None, rx)
+            (None, dead_smart_events())
         };
         let hw_runner = HardwareRunner::spawn(
             backend,
@@ -537,7 +566,7 @@ impl Coordinator {
             exiting: false,
             pending_endsession_ack: None,
             als_sensor_seen: false,
-            last_als_lux: None,
+            last_als_seq: None,
         };
 
         coord.reconcile_monitors(true, true);
@@ -1136,22 +1165,24 @@ impl Coordinator {
     fn refresh_als_fact(&mut self) {
         let mut rx = self.options.als_lux_rx.clone();
         match *rx.borrow_and_update() {
-            Some(lux) => {
+            Some(sample) => {
                 self.als_sensor_seen = true;
-                // Dedup: an unchanged lux value is NOT a new sample —
-                // re-stamping `sampled_at` every reconcile would make the
-                // fact permanently fresh and defeat `stale_secs`.
-                if self.last_als_lux != Some(lux) {
-                    self.last_als_lux = Some(lux);
+                // Freshness keys on the producer sequence, stamped at
+                // receive time through the injected clock seam: repeated
+                // identical-lux samples in a steady room re-stamp
+                // `sampled_at`, while a truly silent producer leaves the
+                // fact to expire after `stale_secs`.
+                if self.last_als_seq != Some(sample.seq) {
+                    self.last_als_seq = Some(sample.seq);
                     self.state_machine.set_als_reading(
-                        lux,
+                        sample.lux,
                         utc_now(),
                         self.config.als.smoothing_secs,
                     );
                 }
             }
             None => {
-                self.last_als_lux = None;
+                self.last_als_seq = None;
                 self.state_machine.clear_als_fact();
             }
         }
@@ -1159,9 +1190,9 @@ impl Coordinator {
 
     /// Builds the daemon-wide ALS status block (#86) from the state
     /// machine's current fact plus the producer-availability flag.
-    fn build_als_status(&self) -> AlSStatus {
+    fn build_als_status(&self) -> AlsStatus {
         let fact = self.state_machine.als_fact();
-        AlSStatus {
+        AlsStatus {
             mode: self.config.als.mode,
             sensor_available: self.als_sensor_seen,
             sensor_source: self
@@ -3927,12 +3958,9 @@ impl Coordinator {
     /// factory in tests, production HTTP otherwise. Pairing may run
     /// while smart lighting is disabled; the worker itself stays
     /// structurally absent until enabled.
-    fn smart_transport(&self) -> Arc<dyn SmartTransport> {
-        self.options
-            .smart_light_transport_fn
-            .as_ref()
-            .map(|f| f())
-            .unwrap_or_else(|| Arc::new(HttpSmartTransport::new()))
+    fn smart_transport(&self) -> Result<Arc<dyn SmartTransport>, RpcError> {
+        production_smart_transport(&self.options.smart_light_transport_fn)
+            .ok_or_else(|| internal_err("smart-lighting HTTP transport unavailable"))
     }
 
     fn hue_lights_json(target: &SmartTargetConfig) -> Value {
@@ -3988,7 +4016,7 @@ impl Coordinator {
                 "smart-lighting target '{target_name}' already exists and is not a hue bridge"
             )));
         }
-        let transport = self.smart_transport();
+        let transport = self.smart_transport()?;
         let now_fn = Arc::clone(&self.options.smart_light_now_fn);
         let token = pair_hue_bridge(
             transport.as_ref(),
@@ -4082,7 +4110,7 @@ impl Coordinator {
                 "hue target '{target_name}' is not paired"
             )));
         }
-        let transport = self.smart_transport();
+        let transport = self.smart_transport()?;
         let lights = list_hue_lights(transport.as_ref(), &host, &token)
             .await
             .map_err(|e| RpcError {
@@ -4161,7 +4189,13 @@ impl Coordinator {
         if removed.is_empty() {
             return true;
         }
-        let transport = self.smart_transport();
+        let transport = match self.smart_transport() {
+            Ok(t) => t,
+            Err(err) => {
+                warn!(error = %err.message, "hue bridge user deletion skipped: no transport");
+                return false;
+            }
+        };
         let mut all_ok = true;
         for (host, token) in &removed {
             match delete_hue_bridge_user(transport.as_ref(), host, token).await {
@@ -4195,17 +4229,22 @@ impl Coordinator {
                 self.smart_pending_sync = false;
                 self.smart_target_status.clear();
                 self.smart_in_flight.clear();
-                let transport: Arc<dyn SmartTransport> = self
-                    .options
-                    .smart_light_transport_fn
-                    .as_ref()
-                    .map(|f| f())
-                    .unwrap_or_else(|| Arc::new(HttpSmartTransport::new()));
-                let now_fn = Arc::clone(&self.options.smart_light_now_fn);
-                let (worker, events) = spawn_smart_light_worker(sl.clone(), transport, now_fn);
-                self.smart_light_worker = Some(worker);
-                self.smart_worker_events = events;
-                info!("smart-lighting worker started");
+                match production_smart_transport(&self.options.smart_light_transport_fn) {
+                    Some(transport) => {
+                        let now_fn = Arc::clone(&self.options.smart_light_now_fn);
+                        let (worker, events) =
+                            spawn_smart_light_worker(sl.clone(), transport, now_fn);
+                        self.smart_light_worker = Some(worker);
+                        self.smart_worker_events = events;
+                        info!("smart-lighting worker started");
+                    }
+                    None => {
+                        // Transport builder failed: worker stays absent
+                        // (structured warn already logged); the next
+                        // config change retries.
+                        self.smart_worker_events = dead_smart_events();
+                    }
+                }
             }
         } else if let Some(old) = self.smart_light_worker.take() {
             // Disable: worker exits without sending anything.
@@ -4264,6 +4303,7 @@ impl Coordinator {
                             target: decision.target,
                             desired: decision.desired,
                             phase: outcome.evaluation_phase,
+                            skip_lights: decision.backed_off_lights,
                         }));
                 }
             }
@@ -4289,6 +4329,7 @@ impl Coordinator {
                 // light_states is recomputed below against current config;
                 // the worker's copy is advisory only.
                 light_states: _,
+                skip_lights,
                 result,
             } => {
                 self.smart_in_flight.remove(&target);
@@ -4296,11 +4337,16 @@ impl Coordinator {
                     && let Some(t) = self.config.smart_lighting.targets.get(&target)
                 {
                     // Recompute sent states against the CURRENT config so
-                    // capability/dusk facts stay truthful (#90).
+                    // capability/dusk facts stay truthful (#90), excluding
+                    // lights skipped for back-off (#91) so their standing
+                    // back-off survives a sibling's send. The send instant
+                    // comes from the injected smart-light clock seam (#89).
                     let caps = t.hue_capabilities();
-                    let states = sent_states_for_target(t, &desired, &caps);
+                    let mut states = sent_states_for_target(t, &desired, &caps);
+                    states.retain(|id, _| !skip_lights.contains(id));
+                    let now = (self.options.smart_light_now_fn)();
                     self.smart_policy
-                        .record_send(&target, &desired, states, chrono::Utc::now());
+                        .record_send(&target, &desired, states, now);
                 }
             }
             SmartWorkerEvent::Status(status) => {
@@ -6172,7 +6218,7 @@ mod tests {
         let report = assemble_diagnostics_report(
             &[(mon.clone(), ColorBackendKind::Gdi)],
             &[],
-            &AlSStatus::default(),
+            &AlsStatus::default(),
             &backend,
             &["2026-12-09T00:00:00Z rescan".to_owned()],
             &cfg,
@@ -6215,7 +6261,10 @@ mod tests {
     /// stands in for the Win32 light-sensor producer.
     fn als_test_options(
         tmp_dir: &std::path::Path,
-    ) -> (DaemonOptions, tokio::sync::watch::Sender<Option<f64>>) {
+    ) -> (
+        DaemonOptions,
+        tokio::sync::watch::Sender<Option<lumos_win32::light_sensor::AlsLuxSample>>,
+    ) {
         let (als_tx, als_rx) = tokio::sync::watch::channel(None);
         let opts = DaemonOptions {
             config_path: tmp_dir.join("config.toml"),
@@ -6288,7 +6337,12 @@ mod tests {
 
         // Mid-range reading BEFORE initialize: the first reconcile sees
         // the fact (500 lux -> ~86.5% on the log10 10..1000 lux map).
-        als_tx.send(Some(500.0)).unwrap();
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 500.0,
+                seq: 0,
+            }))
+            .unwrap();
         let mut coord = Coordinator::initialize(
             opts,
             cfg,
@@ -6345,7 +6399,12 @@ mod tests {
         let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
         let shutdown_notify = Arc::new(Notify::new());
 
-        als_tx.send(Some(500.0)).unwrap();
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 500.0,
+                seq: 0,
+            }))
+            .unwrap();
         let mut coord = Coordinator::initialize(
             opts,
             cfg,
@@ -6387,6 +6446,76 @@ mod tests {
             !wait_for_hw_percent(&backend, &mon, 55).await,
             "stale ALS fact must never produce a hardware write"
         );
+
+        call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
+        run_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// F1 regression: a steady room republishes the SAME lux with fresh
+    /// producer sequences. Each one must re-stamp the fact (stays
+    /// `ambient_light` well past `stale_secs` from the first sample);
+    /// once the producer goes silent the fact still expires to Scheduled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn als_repeated_identical_lux_stays_fresh_until_producer_silence() {
+        let mut cfg = als_test_config(AlsMode::Auto);
+        cfg.general.gamma_watchdog_interval_secs = 0;
+        cfg.als.stale_secs = 2;
+
+        let mon = test_mon(false, true);
+        let backend = Arc::new(MockDisplayBackend::with_monitors(vec![mon.clone()]));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lumos_coord_test_als_steady_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (opts, als_tx) = als_test_options(&tmp_dir);
+        let (win32_tx, win32_rx) = mpsc::unbounded_channel();
+        let (rpc_tx, rpc_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
+        let shutdown_notify = Arc::new(Notify::new());
+
+        let sample = |seq: u64| Some(lumos_win32::light_sensor::AlsLuxSample { lux: 500.0, seq });
+        als_tx.send(sample(0)).unwrap();
+        let mut coord = Coordinator::initialize(
+            opts,
+            cfg,
+            backend.clone(),
+            None,
+            win32_rx,
+            rpc_rx,
+            events_tx,
+            shutdown_watch_tx,
+            shutdown_notify.clone(),
+        )
+        .await;
+        coord.reconcile_monitors(true, true);
+
+        let run_handle = tokio::spawn(async move { coord.run().await });
+
+        als_wait_for_source(&rpc_tx, "ambient_light").await;
+        // ~1.4s in, republish the identical lux with the next sequence;
+        // ~1.4s later the fact is ~2.8s old from seq 0 (past the 2s
+        // stale bound) but only ~1.4s from seq 1, so it must still be
+        // fresh. The old lux-dedup expired it to Scheduled here.
+        tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+        als_tx.send(sample(1)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+        als_trigger(&win32_tx, "TrigSteady.exe").await;
+        let status = als_wait_for_source(&rpc_tx, "ambient_light").await;
+        assert_eq!(
+            status["als"]["raw_lux"], 500.0,
+            "steady-room resample must keep the fact fresh"
+        );
+
+        // Producer silence: no new sequence for past stale_secs -> the
+        // fact expires to Scheduled even though the channel still holds
+        // the last value.
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        als_trigger(&win32_tx, "TrigSilent.exe").await;
+        als_wait_for_source(&rpc_tx, "scheduled").await;
 
         call_rpc(&rpc_tx, LumosCommand::Shutdown).await.unwrap();
         run_handle.await.unwrap();
@@ -6481,7 +6610,12 @@ mod tests {
 
         let run_handle = tokio::spawn(async move { coord.run().await });
 
-        als_tx.send(Some(10.0)).unwrap(); // would map to 10%
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 10.0,
+                seq: 0,
+            }))
+            .unwrap(); // would map to 10%
         als_trigger(&win32_tx, "TrigTiers.exe").await;
         als_wait_for_source(&rpc_tx, "ambient_light").await;
         let hw_after_als = backend.set_hardware_call_count();
@@ -6553,7 +6687,12 @@ mod tests {
         let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
         let shutdown_notify = Arc::new(Notify::new());
 
-        als_tx.send(Some(120.0)).unwrap(); // ~11% on the 10..1000 lux map
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 120.0,
+                seq: 0,
+            }))
+            .unwrap(); // ~11% on the 10..1000 lux map
         let mut coord = Coordinator::initialize(
             opts,
             cfg,
@@ -6612,7 +6751,12 @@ mod tests {
         let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
         let shutdown_notify = Arc::new(Notify::new());
 
-        als_tx.send(Some(10.0)).unwrap(); // -> 10% floor -> sw 0.10
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 10.0,
+                seq: 0,
+            }))
+            .unwrap(); // -> 10% floor -> sw 0.10
         let mut coord = Coordinator::initialize(
             opts,
             cfg,
@@ -6666,7 +6810,12 @@ mod tests {
         let (shutdown_watch_tx, _shutdown_watch_rx) = watch::channel(false);
         let shutdown_notify = Arc::new(Notify::new());
 
-        als_tx.send(Some(500.0)).unwrap();
+        als_tx
+            .send(Some(lumos_win32::light_sensor::AlsLuxSample {
+                lux: 500.0,
+                seq: 0,
+            }))
+            .unwrap();
         let mut coord = Coordinator::initialize(
             opts,
             cfg,
@@ -10706,6 +10855,8 @@ mod tests {
                     name: "ha".to_string(),
                     url: "http://192.168.1.20/hook".to_string(),
                     bearer_secret: "sekrit".to_string(),
+                    dusk_to_dawn: false,
+                    recalibration: lumos_core::smart_lighting::SmartRecalibration::default(),
                     enabled: true,
                 },
             ),

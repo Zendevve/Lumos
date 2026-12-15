@@ -755,7 +755,7 @@ pub struct DaemonStatus {
     /// last-sample age. `None` only in payloads that predate the field —
     /// current daemons always populate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub als: Option<AlSStatus>,
+    pub als: Option<AlsStatus>,
     pub monitors: Vec<MonitorStatus>,
 }
 
@@ -814,7 +814,7 @@ pub struct SmartLightingStatus {
 /// has been published; `raw_lux`/`smoothed_lux`/`sample_age_secs` mirror
 /// the latest accepted fact and are `None`/`0` before the first sample.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct AlSStatus {
+pub struct AlsStatus {
     /// Configured `[als].mode` (`off` default).
     #[serde(default)]
     pub mode: AlsMode,
@@ -877,7 +877,7 @@ pub struct DiagnosticsReport {
     /// the already-published latest fact — zero sensor subscriptions and
     /// zero hardware writes. `None` when the daemon predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub als: Option<AlSStatus>,
+    pub als: Option<AlsStatus>,
 }
 
 impl DiagnosticsReport {
@@ -1642,7 +1642,7 @@ mod tests {
         assert_eq!(decoded.als, None);
 
         let with_als = DaemonStatus {
-            als: Some(AlSStatus {
+            als: Some(AlsStatus {
                 mode: AlsMode::Auto,
                 sensor_available: true,
                 sensor_source: Some("windows_light_sensor".to_string()),
@@ -1703,7 +1703,7 @@ mod tests {
         assert_eq!(decoded.monitors[0].als_mapped_percent, None);
 
         let populated = DiagnosticsReport {
-            als: Some(AlSStatus {
+            als: Some(AlsStatus {
                 mode: AlsMode::Display,
                 sensor_available: true,
                 sensor_source: Some("windows_light_sensor".to_string()),

@@ -6030,7 +6030,7 @@ mod tests {
         let mut status = mk_status(vec![m1], false);
         assert!(!als_controls_visible(Some(&status)));
 
-        status.als = Some(lumos_core::ipc::AlSStatus {
+        status.als = Some(lumos_core::ipc::AlsStatus {
             sensor_available: true,
             ..Default::default()
         });
