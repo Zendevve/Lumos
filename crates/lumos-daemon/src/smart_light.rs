@@ -975,6 +975,11 @@ async fn run_worker(
                 name: name.clone(),
                 kind: kind_str(target).to_string(),
                 enabled: target.enabled(),
+                credentials_configured: match target {
+                    SmartTargetConfig::Hue(t) => !t.api_user_token.trim().is_empty(),
+                    SmartTargetConfig::Webhook(t) => !t.bearer_secret.trim().is_empty(),
+                    SmartTargetConfig::Wled(_) => false,
+                },
                 hue_lights,
                 last_send_at: st
                     .and_then(|s| s.last_send_at)
