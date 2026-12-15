@@ -172,6 +172,16 @@ mod win {
         shared.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Publishes this guard's state for the hook proc, initializing the
+    /// slot on first use. An uninitialized slot would read as disarmed
+    /// forever via SHARED.get() and silently disable the producer.
+    fn publish_shared(shared: &Arc<Mutex<SharedState>>) {
+        let slot = SHARED.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(shared.clone());
+        }
+    }
+
     fn clear_shared(shared: &Arc<Mutex<SharedState>>) {
         if let Some(slot) = SHARED.get()
             && let Ok(mut g) = slot.lock()
@@ -260,8 +270,17 @@ mod win {
         let _ = ready.send(Ok(()));
         loop {
             let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if ret.0 != 1 {
-                break; // 0 = WM_QUIT, -1 = error
+            if ret.0 == -1 {
+                break; // GetMessageW error
+            }
+            if ret.0 == 0 {
+                // WM_QUIT: exit only if still disarmed. A hover re-arm
+                // during the exit window sets the rect again; honor it
+                // and keep pumping instead of losing that arm.
+                if lock_shared(&shared).rect.is_none() {
+                    break;
+                }
+                continue;
             }
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -309,11 +328,7 @@ mod win {
             if let Some(h) = self.thread.take() {
                 let _ = h.join(); // reap a self-disarmed thread
             }
-            if let Some(slot) = SHARED.get()
-                && let Ok(mut g) = slot.lock()
-            {
-                *g = Some(self.shared.clone());
-            }
+            publish_shared(&self.shared);
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let shared = self.shared.clone();
             match thread::Builder::new()
@@ -326,7 +341,10 @@ mod win {
                     return;
                 }
             }
-            match ready_rx.recv() {
+            // Bounded wait: arm() runs on the Win32 message-pump thread;
+            // on timeout the thread keeps installing async and the rect
+            // is already published for its first events.
+            match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     warn!(error = %e, "tray-wheel WH_MOUSE_LL install failed");
@@ -334,7 +352,10 @@ mod win {
                         let _ = h.join();
                     }
                 }
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    warn!("tray-wheel hook install still pending after 2s; continuing async");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     warn!("tray-wheel hook thread exited before install");
                     if let Some(h) = self.thread.take() {
                         let _ = h.join();
@@ -361,6 +382,26 @@ mod win {
     impl Drop for HookGuard {
         fn drop(&mut self) {
             self.disarm();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn publish_shared_initializes_slot_and_roundtrips() {
+            let state: Arc<Mutex<SharedState>> = Arc::new(Mutex::new(SharedState {
+                rect: None,
+                tx: None,
+                thread_id: 0,
+                hhook: None,
+            }));
+            publish_shared(&state);
+            let seen = shared().expect("published state must be visible to hook proc");
+            assert!(Arc::ptr_eq(&seen, &state));
+            clear_shared(&state);
+            assert!(shared().is_none());
         }
     }
 }
