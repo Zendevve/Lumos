@@ -26,6 +26,14 @@ jobs:
       - name: Format check
         run: cargo fmt --check
 
+      # ADR-0004 pure-core invariant + FR-19 local-only transport invariant:
+      # mechanical grep guards (clippy disallowed-methods cannot scope per crate).
+      - name: Wall-clock / bare HTTP client guards
+        shell: bash
+        run: |
+          if grep -rnE 'Utc::now|Local::now' crates/lumos-core/src; then echo "::error::lumos-core must use injected time (ADR-0004, injected-timestamp rule)"; exit 1; fi
+          if grep -rn 'Client::new()' crates/lumos-daemon/src; then echo "::error::build reqwest clients via the builder (no-redirect local-only invariant, #84/S1)"; exit 1; fi
+
       - name: Clippy (warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings
 

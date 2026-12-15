@@ -46,6 +46,11 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - Before adding a required field to a widely-constructed struct, grep-count its construction sites first.
 - Subagent gate ownership: implementers run crate-scoped tests plus fmt/clippy; the merger runs the one full workspace gate on the merged tree; marking a PR ready quotes `gh pr checks` results, not a local rerun.
 - Parallel worktrees on one machine share one `CARGO_TARGET_DIR`: cargo serializes on the build lock and reuses registry artifacts — measured 28.3 s vs 38.3 s wall for two concurrent cold `cargo check -p lumos-display` runs (2026-12-09). Divergent worktrees must NOT share a `CARGO_TARGET_DIR` — cross-contamination between different-source builds was observed in the Phase 4.1 review-fix run (stale artifacts from another tree leaking into a build); sharing is only safe for identical-source builds. Use each worktree's default target dir (`env CARGO_TARGET_DIR` unset) unless the sources are identical.
+- Long implement-spec runs integrate from a clean checkout, never the user's live tree. If the main tree is dirty, mergers advance the integration branch via plumbing merges (`git merge-tree`/`commit-tree`/`update-ref`), run the full gate in a clean `git archive HEAD` export, and hash-verify the dirty files unchanged (Phase 4.5 run: 4 such merges).
+- Subagent implementers commit per sub-slice as they go; a run never ends on an uncommitted tree or an unresolved merge without exact resume steps in its report (Phase 4.5: #86/#89 budget aborts).
+- Checkouts: prefer `ovnfs new`; when `ovnfs serve` is unavailable on the host (WinFsp / SMB port-445 bind failure observed), `git worktree add` from the integration branch is the blessed fallback — the divergent-source `CARGO_TARGET_DIR` rule above applies either way.
+- Worktree cleanup on Windows: delete each checkout's `target/` first (or `git worktree remove --force`) and budget minutes per tree — locked artifacts and multi-GB targets time out naive removals (Phase 4.5 cleanup).
+- Subagent model routing on this machine: the Devin route exhausts its daily quota mid-run and new spawns then die instantly (Phase 4.5: 3 deaths); prefer the non-Devin route for implement-spec implementers and mergers, or expect quota-dead spawns and respawn on the other route.
 
 ## Agent skills
 
