@@ -9,7 +9,8 @@ repository.workspace = true
 description = "Background coordinator daemon uniting scheduler, Win32 hooks, display HAL, and Named Pipe IPC."
 
 [dependencies]
-chrono.workspace = true
+# `clock` for Utc::now production/test stamps; core stays clock-free.
+chrono = { workspace = true, features = ["clock"] }
 lumos-core.workspace = true
 lumos-display.workspace = true
 lumos-win32.workspace = true

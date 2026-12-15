@@ -2166,6 +2166,8 @@ mod tests {
                 name: "ha".to_owned(),
                 url: "http://192.168.1.20/hook".to_owned(),
                 bearer_secret: "bearer-secret".to_owned(),
+                dusk_to_dawn: false,
+                recalibration: SmartRecalibration::default(),
                 enabled: true,
             }),
         );

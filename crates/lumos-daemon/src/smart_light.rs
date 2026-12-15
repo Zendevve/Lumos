@@ -201,6 +201,19 @@ pub const HUE_PAIR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Bridge-assigned username label sent as devicetype when pairing.
 const HUE_PAIR_DEVICETYPE: &str = "lumos#daemon";
 
+/// Single construction point for Hue Bridge API URLs (#90): normalizes
+/// the host and shapes the token-bearing base (`http://<host>/api` for
+/// pairing, `http://<host>/api/<token>` once paired) so no call site
+/// hand-formats the credential into a URL.
+fn hue_api_url(host: &str, token: &str, path: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    if token.trim().is_empty() {
+        format!("http://{host}/api{path}")
+    } else {
+        format!("http://{host}/api/{token}{path}")
+    }
+}
+
 fn hue_host_error(host: &str) -> Option<HueApiError> {
     if is_local_endpoint_host(host) {
         None
@@ -226,8 +239,7 @@ pub async fn pair_hue_bridge(
     if let Some(err) = hue_host_error(host) {
         return Err(err);
     }
-    let host = host.trim().trim_end_matches('.');
-    let endpoint = format!("http://{host}/api");
+    let endpoint = hue_api_url(host, "", "");
     let body = serde_json::json!({ "devicetype": HUE_PAIR_DEVICETYPE });
     let deadline = now_fn() + chrono::Duration::from_std(window).unwrap_or_default();
     loop {
@@ -264,8 +276,7 @@ pub async fn list_hue_lights(
     if let Some(err) = hue_host_error(host) {
         return Err(err);
     }
-    let host = host.trim().trim_end_matches('.');
-    let endpoint = format!("http://{host}/api/{token}/lights");
+    let endpoint = hue_api_url(host, token, "/lights");
     let value = transport.hue_api("GET", &endpoint, None).await?;
     Ok(parse_hue_lights_response(&value))
 }
@@ -285,8 +296,7 @@ pub async fn delete_hue_bridge_user(
     if token.trim().is_empty() {
         return Ok(());
     }
-    let host = host.trim().trim_end_matches('.');
-    let endpoint = format!("http://{host}/api/{token}/config/whitelist/{token}");
+    let endpoint = hue_api_url(host, token, &format!("/config/whitelist/{token}"));
     transport.hue_api("DELETE", &endpoint, None).await?;
     Ok(())
 }
@@ -397,14 +407,16 @@ struct WebhookPayload<'a> {
 fn webhook_body(
     target_name: &str,
     desired: &SmartDesiredState,
-    _light_recal: &SmartRecalibration,
+    light_recal: &SmartRecalibration,
 ) -> serde_json::Value {
     let [r, g, b] = kelvin_rgb255(desired.kelvin);
     serde_json::to_value(WebhookPayload {
         source: "lumos",
         name: target_name,
         on: desired.on,
-        brightness_percent: desired.brightness_percent,
+        // Per-target recalibration endpoints bound the payload percent
+        // exactly like Hue/WLED vendor scaling (#88).
+        brightness_percent: light_recal.apply(desired.brightness_percent),
         kelvin: desired.kelvin.round().clamp(1000.0, 10000.0) as u32,
         rgb: [r, g, b],
     })
@@ -425,6 +437,10 @@ pub enum SmartWorkerEvent {
         /// Per-light sent states for policy `record_send` (empty for
         /// webhook targets and on failure).
         light_states: BTreeMap<String, lumos_core::smart_lighting::SmartSentState>,
+        /// Echo of the job's per-light skip set (#91): the coordinator
+        /// excludes these lights when recording the send so a sibling's
+        /// send never clears a backed-off light's back-off.
+        skip_lights: Vec<String>,
         result: Result<(), String>,
     },
     /// Latest per-target status snapshot for `DaemonStatus`.
@@ -508,12 +524,16 @@ fn build_hue_requests(
             t.host
         )));
     }
-    let host = t.host.trim().trim_end_matches('.');
     let mut reqs = Vec::new();
     // Positive inclusion (#90): only configured+enabled lights are ever
     // addressed. Unselected lights (absent from the list or disabled)
     // receive zero calls — not even an off-send.
     for light in t.lights.iter().filter(|l| l.enabled) {
+        // Per-light back-off (#91): a backed-off light is skipped this
+        // round; its siblings on the same bridge still send.
+        if job.skip_lights.contains(&light.id) {
+            continue;
+        }
         let light_on = on_states.get(&light.id).copied().unwrap_or(false);
         // Capability facts are runtime status captured by listing (#90):
         // colour-temperature lights get clamped mirek; white-only and
@@ -529,9 +549,10 @@ fn build_hue_requests(
         reqs.push(SmartSendRequest {
             target: target_name.to_string(),
             kind: "hue",
-            endpoint: format!(
-                "http://{host}/api/{}/lights/{}/state",
-                t.api_user_token, light.id
+            endpoint: hue_api_url(
+                &t.host,
+                &t.api_user_token,
+                &format!("/lights/{}/state", light.id),
             ),
             method: "PUT",
             body: Some(body),
@@ -599,16 +620,19 @@ fn build_webhook_request(
             "webhook host '{host}' is not a local destination"
         )));
     }
+    // Dusk-to-dawn is a per-target flag (#88): a flagged webhook fires
+    // `on: false` on the day side (the pure policy already gates the
+    // desired state; re-gating at send time mirrors Hue/WLED).
+    let mut desired = job.desired.clone();
+    if t.dusk_to_dawn && !lumos_core::smart_lighting::is_night_phase(job.phase) {
+        desired.on = false;
+    }
     Ok(SmartSendRequest {
         target: target_name.to_string(),
         kind: "webhook",
         endpoint: url.to_string(),
         method: "POST",
-        body: Some(webhook_body(
-            &t.name,
-            &job.desired,
-            &SmartRecalibration::default(),
-        )),
+        body: Some(webhook_body(&t.name, &desired, &t.recalibration)),
         bearer: if t.bearer_secret.is_empty() {
             None
         } else {
@@ -852,6 +876,10 @@ pub struct SmartSendJob {
     pub desired: SmartDesiredState,
     /// Solar Phase at tick time (drives per-light dusk-to-dawn gating).
     pub phase: SolarPhase,
+    /// Lights/devices skipped this round because their manual-change
+    /// back-off is in force (#91 per-light suppression): they receive no
+    /// request and keep their policy/worker sent state untouched.
+    pub skip_lights: Vec<String>,
 }
 
 /// Commands the coordinator sends to the worker.
@@ -1116,7 +1144,9 @@ async fn run_worker(
             }
         }
 
-        // Build the policy-facing outcome: light states only on success.
+        // Build the policy-facing outcome: light states only on success,
+        // excluding lights skipped for back-off (#91) — a sibling's send
+        // must not re-stamp or clear a backed-off light's state.
         let light_states = if result.is_ok() {
             config
                 .targets
@@ -1125,7 +1155,9 @@ async fn run_worker(
                     // Capability-driven sent states (#90): kelvin is
                     // recorded only for colour-temperature lights.
                     let caps = t.hue_capabilities();
-                    sent_states_for_target(t, &job.desired, &caps)
+                    let mut states = sent_states_for_target(t, &job.desired, &caps);
+                    states.retain(|id, _| !job.skip_lights.contains(id));
+                    states
                 })
                 .unwrap_or_default()
         } else {
@@ -1133,11 +1165,20 @@ async fn run_worker(
         };
         // Remember the sent baseline for divergence polling (#91);
         // webhook targets carry no per-light states and never poll.
+        // Skipped lights keep their previous baseline (including any
+        // standing back-off) across a sibling's send.
         if result.is_ok() && !light_states.is_empty() {
             let mut stamped = light_states.clone();
             for state in stamped.values_mut() {
                 state.sent_at = Some(now);
                 state.backoff_until = None;
+            }
+            if let Some(prev) = sent_states.get(&target_name) {
+                for skipped in &job.skip_lights {
+                    if let Some(prev_state) = prev.get(skipped) {
+                        stamped.insert(skipped.clone(), prev_state.clone());
+                    }
+                }
             }
             sent_states.insert(target_name.clone(), stamped);
         }
@@ -1145,6 +1186,7 @@ async fn run_worker(
             target: target_name,
             desired: job.desired.clone(),
             light_states,
+            skip_lights: job.skip_lights.clone(),
             result,
         });
         report_status(&statuses, &config, &evt_tx, now);
@@ -1167,19 +1209,18 @@ pub struct HttpSmartTransport {
 }
 
 impl HttpSmartTransport {
-    pub fn new() -> Self {
+    /// Builds the no-redirect, connect-timeout client. A builder failure
+    /// is propagated to the caller, which disables smart lighting with a
+    /// structured warning (the same failure-isolation posture as other
+    /// optional subsystems) — never silently replaced with a default
+    /// client, which would restore redirect-following and drop the
+    /// connect timeout, breaking the local-only contract.
+    pub fn new() -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
-    }
-}
-
-impl Default for HttpSmartTransport {
-    fn default() -> Self {
-        Self::new()
+            .build()?;
+        Ok(Self { client })
     }
 }
 
@@ -1380,9 +1421,8 @@ impl SmartTransport for HttpSmartTransport {
                     if t.api_user_token.trim().is_empty() {
                         return Err(SmartSendError::fatal("hue target has no api_user_token"));
                     }
-                    let host = t.host.trim().trim_end_matches('.');
                     let endpoint =
-                        format!("http://{host}/api/{}/lights/{light_id}", t.api_user_token);
+                        hue_api_url(&t.host, &t.api_user_token, &format!("/lights/{light_id}"));
                     let value = self
                         .request_json("GET", &endpoint, None, "hue host", "bridge")
                         .await?;
@@ -1424,6 +1464,8 @@ mod tests {
             name: "ha".to_string(),
             url: url.to_string(),
             bearer_secret: secret.to_string(),
+            dusk_to_dawn: false,
+            recalibration: SmartRecalibration::default(),
             enabled: true,
         })
     }
@@ -1514,6 +1556,7 @@ mod tests {
             target: target.to_string(),
             desired: d,
             phase: SolarPhase::Night,
+            skip_lights: Vec::new(),
         }
     }
 
@@ -1699,6 +1742,58 @@ mod tests {
     }
 
     // -- WLED sends ---------------------------------------------------------
+
+    /// F3 regression: a Hue light skipped for manual-change back-off
+    /// receives no request while its sibling on the same bridge still
+    /// sends.
+    #[tokio::test]
+    async fn hue_send_skips_backed_off_light_but_sends_sibling() {
+        let transport = MockTransport::default();
+        let cfg = config_with(vec![("bridge", hue_target("192.168.1.10", "tok"))]);
+        let mut j = job("bridge", desired(true, 3000.0, 50));
+        j.skip_lights = vec!["hue-1".to_string()];
+        send_target(&transport, &cfg, "bridge", &j).await.unwrap();
+
+        let reqs = transport.requests();
+        assert_eq!(reqs.len(), 1, "only the non-backed-off sibling sends");
+        assert!(
+            reqs[0].endpoint.contains("/lights/hue-2/state"),
+            "sibling hue-2 must be addressed, got {}",
+            reqs[0].endpoint
+        );
+    }
+
+    /// F4: webhook recalibration bounds the payload percent and the
+    /// per-target dusk-to-dawn flag forces `on: false` on the day side.
+    #[tokio::test]
+    async fn webhook_send_applies_recalibration_and_dusk_gating() {
+        let transport = MockTransport::default();
+        let mut t = webhook_target("http://192.168.1.20:8123/api/webhook/lumos", "");
+        if let SmartTargetConfig::Webhook(w) = &mut t {
+            w.dusk_to_dawn = true;
+            w.recalibration = SmartRecalibration {
+                min_percent: 0,
+                max_percent: 20,
+            };
+        }
+        let cfg = config_with(vec![("ha", t)]);
+
+        // Day phase: dusk-to-dawn forces off; recalibration caps 100 -> 20.
+        let mut j = job("ha", desired(true, 6500.0, 100));
+        j.phase = SolarPhase::Day;
+        send_target(&transport, &cfg, "ha", &j).await.unwrap();
+        let body = transport.requests()[0].body.clone().unwrap();
+        assert_eq!(body["on"], false);
+        assert_eq!(body["brightness_percent"], 20);
+
+        // Night phase: on follows the Master state, recalibration applies.
+        let j = job("ha", desired(true, 6500.0, 100));
+        send_target(&transport, &cfg, "ha", &j).await.unwrap();
+        let reqs = transport.requests();
+        let body = reqs[1].body.as_ref().unwrap();
+        assert_eq!(body["on"], true);
+        assert_eq!(body["brightness_percent"], 20);
+    }
 
     #[tokio::test]
     async fn wled_send_applies_recalibration_and_dusk_gating() {
@@ -1997,15 +2092,16 @@ mod tests {
             });
         }
         let cfg = config_with(vec![("bridge", t)]);
-        // 9000K: mirek 111 clamps to hue-1's reported 153 floor; the
-        // recalibrated 90% input reaches the top of its 10..=90 range.
+        // 9000K: mirek 111 clamps to hue-1's reported 153 floor. The
+        // recalibration endpoints bound OUTPUT (F2): 90% input over
+        // 10..=90 emits 10 + 0.9 * 80 = 82%, scaling to bri 208.
         let j = job("bridge", desired(true, 9000.0, 90));
         send_target(&transport, &cfg, "bridge", &j).await.unwrap();
 
         let reqs = transport.requests();
         assert_eq!(reqs.len(), 2, "unselected hue-3 must receive zero calls");
         let b1 = reqs[0].body.as_ref().unwrap();
-        assert_eq!(b1["bri"], 254);
+        assert_eq!(b1["bri"], 208);
         assert_eq!(b1["ct"], 153);
         assert_eq!(b1["transitiontime"], 150);
         let b2 = reqs[1].body.as_ref().unwrap();

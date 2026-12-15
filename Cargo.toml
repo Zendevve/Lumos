@@ -25,7 +25,10 @@ lumos-daemon = { path = "crates/lumos-daemon" }
 lumos-ui = { path = "crates/lumos-ui" }
 
 # Pure core & serialization
-chrono = { version = "0.4.45", default-features = false, features = ["std", "serde", "clock"] }
+# No `clock` feature at the workspace level: lumos-core is pure and must
+# not pull the OS clock (ADR-0004). Consumers that call `Utc::now`
+# (lumos-daemon, lumos-ui) opt in per-crate; workspace builds unify.
+chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.3"

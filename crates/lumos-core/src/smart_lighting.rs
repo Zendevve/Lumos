@@ -88,24 +88,30 @@ impl Default for SmartRecalibration {
 }
 
 impl SmartRecalibration {
-    /// Remaps `percent` linearly from `min..=max` onto `0..=100`. An
-    /// inverted range (`min > max`) still produces a monotonic, clamped
-    /// result — validation rejects it at save, but resolution never panics.
+    /// Bounds the OUTPUT percent (#88): `min + pct/100 * (max - min)`, so
+    /// the default `0..=100` is the identity, `max_percent = 20` caps a
+    /// dim lamp at 20% output, and a nonzero `min_percent` floors the
+    /// output. An inverted range (`min > max`) is rejected by
+    /// [`Self::validate`] at save; `apply` stays total (clamped, never
+    /// panics) so resolution over an unvalidated config cannot crash.
     #[must_use]
     pub fn apply(&self, percent: u8) -> u8 {
-        let lo = f32::from(self.min_percent.min(self.max_percent));
-        let hi = f32::from(self.min_percent.max(self.max_percent));
-        if hi <= lo {
-            return percent.min(100);
-        }
-        let t = (f32::from(percent) - lo) / (hi - lo);
-        (t.clamp(0.0, 1.0) * 100.0).round() as u8
+        let pct = f32::from(percent.min(100));
+        let out = f32::from(self.min_percent)
+            + pct / 100.0 * (f32::from(self.max_percent) - f32::from(self.min_percent));
+        out.round().clamp(0.0, 100.0) as u8
     }
 
     fn validate(&self, field: &str) -> Result<(), ConfigError> {
         if self.min_percent > 100 || self.max_percent > 100 {
             return Err(ConfigError::Validation(format!(
-                "{field} recalibration endpoints must be <= 100"
+                "{field} recalibration endpoints must not exceed 100"
+            )));
+        }
+        if self.min_percent > self.max_percent {
+            return Err(ConfigError::Validation(format!(
+                "{field} recalibration min_percent ({}) must not exceed max_percent ({})",
+                self.min_percent, self.max_percent
             )));
         }
         Ok(())
@@ -365,6 +371,14 @@ pub struct WebhookTargetConfig {
     /// the local TOML file so save/load round-trips preserve it.
     #[serde(skip_serializing, default)]
     pub bearer_secret: String,
+    /// Dusk-to-dawn gating (#88 per-target options): when set, the
+    /// webhook fires `on: false` once on the day side instead of
+    /// following the Master target around the clock.
+    pub dusk_to_dawn: bool,
+    /// Brightness recalibration endpoints bounding the payload's
+    /// `brightness_percent` output (#88) — same semantics as Hue/WLED.
+    #[serde(default)]
+    pub recalibration: SmartRecalibration,
     pub enabled: bool,
 }
 
@@ -381,6 +395,8 @@ impl fmt::Debug for WebhookTargetConfig {
                     "<redacted>"
                 },
             )
+            .field("dusk_to_dawn", &self.dusk_to_dawn)
+            .field("recalibration", &self.recalibration)
             .field("enabled", &self.enabled)
             .finish()
     }
@@ -392,6 +408,8 @@ impl Default for WebhookTargetConfig {
             name: String::new(),
             url: String::new(),
             bearer_secret: String::new(),
+            dusk_to_dawn: false,
+            recalibration: SmartRecalibration::default(),
             enabled: true,
         }
     }
@@ -425,14 +443,14 @@ impl SmartTargetConfig {
         }
     }
 
-    /// Per-target dusk-to-dawn flag; webhook targets are fire-only and
-    /// have no per-light options, so they report `false`.
+    /// Per-target dusk-to-dawn flag: Hue reports whether any light is
+    /// flagged, WLED/webhook report their single per-target flag (#88).
     #[must_use]
     pub fn dusk_to_dawn(&self) -> bool {
         match self {
             Self::Hue(t) => t.lights.iter().any(|l| l.dusk_to_dawn),
             Self::Wled(t) => t.light.dusk_to_dawn,
-            Self::Webhook(_) => false,
+            Self::Webhook(t) => t.dusk_to_dawn,
         }
     }
 
@@ -597,6 +615,8 @@ impl SmartLightingConfig {
                 }
                 SmartTargetConfig::Webhook(t) => {
                     validate_webhook_url(&format!("smart_lighting.targets.{key}.url"), &t.url)?;
+                    t.recalibration
+                        .validate(&format!("smart_lighting.targets.{key}"))?;
                 }
             }
         }
@@ -660,11 +680,10 @@ impl SmartLightingConfig {
 // ---------------------------------------------------------------------------
 
 fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        // CGNAT 100.64.0.0/10 — common LAN/tailnet range, not global unicast.
-        || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+    // Private / loopback / link-local only (story 28). CGNAT
+    // 100.64.0.0/10 is shared address space, not a private LAN range,
+    // so it is deliberately NOT accepted here.
+    ip.is_private() || ip.is_loopback() || ip.is_link_local()
 }
 
 fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
@@ -1132,10 +1151,23 @@ impl SmartTargetRuntime {
         }
     }
 
+    /// Light/device ids whose manual-change back-off is still in force
+    /// at `now` (#91): suppression is per-light, so a tick skips only
+    /// these lights and still sends to their siblings.
+    #[must_use]
+    pub fn backed_off_lights(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.lights
+            .iter()
+            .filter(|(_, l)| l.backoff_until.is_some_and(|until| until > now))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Back-off expiry for the target as a whole: the latest light-level
-    /// back-off still in the future (sends are suppressed target-wide while
-    /// any selected light is backed off — conservative, matches "suppressed
-    /// sends to that light" aggregated to the target's decision).
+    /// back-off still in the future. Status surfaces aggregate per-light
+    /// back-off this way; send suppression itself is per-light (see
+    /// [`Self::backed_off_lights`]) except when every sendable light is
+    /// backed off.
     #[must_use]
     pub fn backed_off_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         self.lights
@@ -1153,6 +1185,11 @@ pub struct SmartTickDecision {
     pub decision: SmartSendDecision,
     /// The resolved desired state (for callers that will send).
     pub desired: SmartDesiredState,
+    /// Lights/devices skipped for this send because their manual-change
+    /// back-off is in force (#91 per-light suppression). Empty unless
+    /// the decision is `WouldSend` with some (not all) lights backed
+    /// off; callers must not address these lights/devices.
+    pub backed_off_lights: Vec<String>,
 }
 
 /// Result of one policy tick: the schedule evaluation that produced the
@@ -1238,10 +1275,11 @@ impl SmartLightingPolicy {
             // exposed via `per_light_on_states` for the transport. An
             // all-off resolution still sends once as a material change.
             let on_states = per_light_on_states(target, phase, true);
-            let any_on = if matches!(target, SmartTargetConfig::Webhook(_)) {
-                true
-            } else {
-                on_states.values().any(|on| *on)
+            let any_on = match target {
+                // Webhook dusk-to-dawn is a per-target flag (#88): a
+                // flagged target follows the night side only.
+                SmartTargetConfig::Webhook(t) => !t.dusk_to_dawn || is_night_phase(phase),
+                _ => on_states.values().any(|on| *on),
             };
             let desired = SmartDesiredState {
                 on: any_on,
@@ -1260,21 +1298,57 @@ impl SmartLightingPolicy {
                 // the send gates run (#91); enable gates are unaffected.
                 runtime.clear_backoff();
             }
-            let backed_off = runtime.backed_off_until(now);
+            // Per-light back-off (#91): only backed-off lights are
+            // skipped; siblings still send. The aggregated expiry only
+            // suppresses the whole target when EVERY sendable
+            // light/device is backed off.
+            let backed_off_lights = runtime.backed_off_lights(now);
+            let sendable_ids: Vec<String> = match target {
+                SmartTargetConfig::Hue(t) => t
+                    .lights
+                    .iter()
+                    .filter(|l| l.enabled)
+                    .map(|l| l.id.clone())
+                    .collect(),
+                SmartTargetConfig::Wled(t) => {
+                    if t.light.enabled {
+                        vec![if t.light.id.is_empty() {
+                            "main".to_string()
+                        } else {
+                            t.light.id.clone()
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                SmartTargetConfig::Webhook(_) => Vec::new(),
+            };
+            let all_backed_off = !sendable_ids.is_empty()
+                && sendable_ids.iter().all(|id| backed_off_lights.contains(id));
             let ctx = SmartSendContext {
                 config_enabled: sl.enabled,
                 last_sent: runtime.last_sent.as_ref(),
                 last_sent_at: runtime.last_decision_at,
                 interval: sl.effective_send_interval(),
-                backed_off_until: backed_off,
+                backed_off_until: if all_backed_off {
+                    runtime.backed_off_until(now)
+                } else {
+                    None
+                },
                 sync_now,
                 now,
             };
             let decision = evaluate_send(&ctx, target, &desired);
+            let skipped_lights = if matches!(decision, SmartSendDecision::WouldSend(_)) {
+                backed_off_lights
+            } else {
+                Vec::new()
+            };
             decisions.push(SmartTickDecision {
                 target: name.clone(),
                 decision,
                 desired,
+                backed_off_lights: skipped_lights,
             });
         }
 
@@ -1433,32 +1507,75 @@ mod tests {
     // -- recalibration + brightness scaling --------------------------------
 
     #[test]
-    fn recalibration_endpoints_remap_percent_space() {
+    fn recalibration_endpoints_bound_output_percent() {
+        // Spec (#88): endpoints bound the OUTPUT percent —
+        // out = min + pct/100 * (max - min); the default 0..=100 is identity.
         let id = SmartRecalibration::default();
         assert_eq!(id.apply(50), 50);
         assert_eq!(id.apply(0), 0);
         assert_eq!(id.apply(100), 100);
 
-        // Dark lamp only reaches 20% at the top of its range.
+        // Dark lamp (dim lamp) only reaches 20% output at full input.
         let dim = SmartRecalibration {
-            min_percent: 5,
+            min_percent: 0,
             max_percent: 20,
         };
         assert_eq!(dim.apply(0), 0);
-        assert_eq!(dim.apply(100), 100);
-        // Input 12.5% sits mid-range -> ~50%.
-        assert_eq!(dim.apply(12), 47); // t=(12-5)/15=0.4667 -> 47
-        assert_eq!(dim.apply(13), 53); // t=0.5333 -> 53
+        assert_eq!(dim.apply(50), 10); // 0 + 0.5*20
+        assert_eq!(dim.apply(100), 20);
+        assert_eq!(dim.apply(25), 5);
 
-        // Bright-biased lamp: bottom 30% of input maps to 0 output.
+        // Floor lamp never goes below 30% output.
         let biased = SmartRecalibration {
             min_percent: 30,
             max_percent: 100,
         };
-        assert_eq!(biased.apply(0), 0);
-        assert_eq!(biased.apply(30), 0);
-        assert_eq!(biased.apply(65), 50); // t=(65-30)/70=0.5 -> 50
+        assert_eq!(biased.apply(0), 30);
+        assert_eq!(biased.apply(50), 65); // 30 + 0.5*70
         assert_eq!(biased.apply(100), 100);
+
+        // Narrowed window: input sweeps the 10..=90 output band.
+        let window = SmartRecalibration {
+            min_percent: 10,
+            max_percent: 90,
+        };
+        assert_eq!(window.apply(0), 10);
+        assert_eq!(window.apply(50), 50); // 10 + 0.5*80
+        assert_eq!(window.apply(100), 90);
+    }
+
+    #[test]
+    fn recalibration_rejects_inverted_and_out_of_range_endpoints() {
+        let mut cfg = base_config();
+        enable_with_hue(&mut cfg);
+        {
+            let Some(SmartTargetConfig::Hue(t)) = cfg.smart_lighting.targets.get_mut("bridge")
+            else {
+                panic!("bridge must be hue");
+            };
+            t.lights[0].recalibration = SmartRecalibration {
+                min_percent: 60,
+                max_percent: 20,
+            };
+        }
+        assert!(
+            cfg.smart_lighting.validate().is_err(),
+            "min above max must be rejected at save"
+        );
+        {
+            let Some(SmartTargetConfig::Hue(t)) = cfg.smart_lighting.targets.get_mut("bridge")
+            else {
+                panic!("bridge must be hue");
+            };
+            t.lights[0].recalibration = SmartRecalibration {
+                min_percent: 0,
+                max_percent: 101,
+            };
+        }
+        assert!(
+            cfg.smart_lighting.validate().is_err(),
+            "endpoints above 100 must be rejected at save"
+        );
     }
 
     #[test]
@@ -1487,7 +1604,7 @@ mod tests {
             "172.16.3.4",
             "127.0.0.1",
             "169.254.10.20",
-            "100.64.0.7",
+            "[::ffff:192.168.1.1]",
             "hue-bridge",
             "wled.lan",
             "ha.home.arpa",
@@ -1506,6 +1623,11 @@ mod tests {
         for host in [
             "8.8.8.8",
             "1.1.1.1",
+            // CGNAT 100.64.0.0/10 is shared address space, not a private
+            // LAN range: story 28 accepts private/loopback/link-local only.
+            "100.64.0.7",
+            "100.127.255.255",
+            "[::ffff:100.64.0.7]",
             "example.com",
             "hue.bridge.example.org",
             "192.168.1.1:80",
@@ -1535,6 +1657,8 @@ mod tests {
                 name: "bad".to_string(),
                 url: "https://hooks.example.com/lumos".to_string(),
                 bearer_secret: String::new(),
+                dusk_to_dawn: false,
+                recalibration: SmartRecalibration::default(),
                 enabled: true,
             }),
         );
@@ -2421,6 +2545,74 @@ bearer_secret = "hook-secret"
             runtime.lights.values().all(|l| l.backoff_until.is_none()),
             "the recalibrating send must clear back-off"
         );
+    }
+
+    #[test]
+    fn backoff_suppresses_only_the_backed_off_light() {
+        // Spec (#91): suppression is per-light — a sibling light on the
+        // same Hue target still sends while one light is backed off.
+        let mut cfg = base_config();
+        enable_with_hue(&mut cfg);
+        let Some(SmartTargetConfig::Hue(t)) = cfg.smart_lighting.targets.get_mut("bridge") else {
+            panic!("bridge must be hue");
+        };
+        t.lights.push(SmartLightConfig {
+            id: "light-2".to_string(),
+            enabled: true,
+            dusk_to_dawn: false,
+            recalibration: SmartRecalibration::default(),
+        });
+        let mut sm = StateMachine::new();
+        let mut policy = SmartLightingPolicy::new();
+        let t0 = at(2026, 6, 1, 12, 0);
+
+        let out = policy.tick(&mut sm, &cfg, t0, 0, &[]);
+        let desired = out.decisions[0].desired.clone();
+        policy.record_send(
+            "bridge",
+            &desired,
+            sent_states_for_target(
+                &cfg.smart_lighting.targets["bridge"],
+                &desired,
+                &BTreeMap::new(),
+            ),
+            t0,
+        );
+
+        // Only light-1 is backed off; force a material change so the
+        // tick is not suppressed on materiality grounds.
+        let runtime = policy.runtime_mut("bridge").unwrap();
+        runtime.lights.get_mut("light-1").unwrap().backoff_until = Some(t0 + Duration::minutes(30));
+        let mut stale = desired.clone();
+        stale.kelvin -= 1000.0;
+        runtime.last_sent = Some(stale);
+
+        let out = policy.tick(&mut sm, &cfg, t0 + Duration::minutes(5), 0, &[]);
+        let decision = &out.decisions[0];
+        assert_eq!(
+            decision.decision,
+            SmartSendDecision::WouldSend(SmartSendKind::Full),
+            "sibling light must still send while light-1 is backed off"
+        );
+        assert_eq!(decision.backed_off_lights, vec!["light-1".to_string()]);
+
+        // Recording the sibling's send clears only the sibling's state;
+        // light-1 stays backed off.
+        let sent = decision.desired.clone();
+        let mut states = sent_states_for_target(
+            &cfg.smart_lighting.targets["bridge"],
+            &sent,
+            &BTreeMap::new(),
+        );
+        states.retain(|id, _| !decision.backed_off_lights.contains(id));
+        policy.record_send("bridge", &sent, states, t0 + Duration::minutes(5));
+        let runtime = policy.runtime("bridge").unwrap();
+        assert_eq!(
+            runtime.lights["light-1"].backoff_until,
+            Some(t0 + Duration::minutes(30)),
+            "backed-off light keeps its back-off across a sibling send"
+        );
+        assert!(runtime.lights["light-2"].backoff_until.is_none());
     }
 
     #[test]

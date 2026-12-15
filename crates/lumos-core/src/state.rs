@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::als::{AlSFact, map_lux_to_percent, resolve_als_fact};
+use crate::als::{AlsFact, map_lux_to_percent, resolve_als_fact};
 use crate::color::{MAX_KELVIN, MIN_KELVIN, NEUTRAL_KELVIN, kelvin_to_rgb};
 use crate::color_backend::RgbGainPercent;
 use crate::config::{
@@ -312,7 +312,7 @@ pub struct StateMachine {
     /// ALS producer on its reconcile cadence. `None` = no sensor / no
     /// reading yet; stale facts expire at resolve time via
     /// `als.stale_secs`.
-    als_fact: Option<AlSFact>,
+    als_fact: Option<AlsFact>,
     /// Previous distinct-timestamp schedule evaluation, threaded into the
     /// next evaluation for DST-offset smoothing (#56).
     pub schedule_eval_context: Option<ScheduleEvalContext>,
@@ -600,7 +600,7 @@ impl StateMachine {
     /// the diagnostics report read the already-published fact without
     /// mutating state or subscribing to anything.
     #[must_use]
-    pub fn als_fact(&self) -> Option<crate::als::AlSFact> {
+    pub fn als_fact(&self) -> Option<crate::als::AlsFact> {
         self.als_fact
     }
 

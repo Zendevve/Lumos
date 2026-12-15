@@ -35,12 +35,12 @@ use lumos_core::config_intent::{
 };
 use lumos_core::coordinates::build_map_search_url;
 use lumos_core::ipc::{
-    AlSStatus, DaemonStatus, ListHueLightsParams, PairHueBridgeParams, PauseMode,
+    AlsStatus, DaemonStatus, ListHueLightsParams, PairHueBridgeParams, PauseMode,
     RemoveHueBridgeParams, UpdateConfigParams,
 };
 use lumos_core::schedule::SolarPhase;
 use lumos_core::smart_lighting::{
-    SmartLightConfig, SmartTargetConfig, WebhookTargetConfig, WledTargetConfig,
+    SmartLightConfig, SmartRecalibration, SmartTargetConfig, WebhookTargetConfig, WledTargetConfig,
 };
 use lumos_core::state::OverrideSource;
 use lumos_display::mhc2::CustomMhc2Key;
@@ -1108,6 +1108,8 @@ impl LumosDashboardView {
                     name: name.clone(),
                     url: endpoint,
                     bearer_secret: String::new(),
+                    dusk_to_dawn: false,
+                    recalibration: SmartRecalibration::default(),
                     enabled: true,
                 }),
                 Some(secret.as_str()),
@@ -4447,7 +4449,7 @@ pub fn als_fmt_lux(value: f64) -> String {
 /// sensor availability/source, live raw + smoothed lux, and sample
 /// age. `None` status (older daemon) reads as unavailable.
 #[must_use]
-pub fn als_status_line(status: Option<&AlSStatus>) -> String {
+pub fn als_status_line(status: Option<&AlsStatus>) -> String {
     let Some(status) = status else {
         return "Ambient Light status unavailable (older daemon).".to_owned();
     };
@@ -4852,9 +4854,9 @@ mod tests {
     #[test]
     fn als_status_line_reports_sensor_and_live_lux() {
         assert!(als_status_line(None).contains("older daemon"));
-        assert!(als_status_line(Some(&AlSStatus::default())).contains("No ambient light sensor"));
+        assert!(als_status_line(Some(&AlsStatus::default())).contains("No ambient light sensor"));
 
-        let status = AlSStatus {
+        let status = AlsStatus {
             mode: AlsMode::Auto,
             sensor_available: true,
             sensor_source: Some("windows_light_sensor".to_owned()),
@@ -4869,9 +4871,9 @@ mod tests {
         assert!(line.contains("3s old"), "{line}");
 
         // Sensor seen but no sample yet: n/a readings, never a fake 0.
-        let pending = AlSStatus {
+        let pending = AlsStatus {
             sensor_available: true,
-            ..AlSStatus::default()
+            ..AlsStatus::default()
         };
         let line = als_status_line(Some(&pending));
         assert!(line.contains("sensor present"), "{line}");

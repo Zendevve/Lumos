@@ -2554,7 +2554,7 @@ mod tests {
 
         // Older daemon / no sensor / off mode: no chip.
         assert_eq!(als_flyout_chip_label(&status), None);
-        status.als = Some(lumos_core::ipc::AlSStatus {
+        status.als = Some(lumos_core::ipc::AlsStatus {
             mode: AlsMode::Display,
             sensor_available: false,
             raw_lux: Some(200.0),

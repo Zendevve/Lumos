@@ -18,10 +18,21 @@
 
 use tokio::sync::watch;
 
+/// One raw lux reading with its producer sequence number. The daemon
+/// consumer keys freshness on `seq`, not on the lux value: a steady room
+/// republishes the same lux with a fresh sequence, which must re-stamp
+/// the fact's `sampled_at`, while a silent producer (no new sequence)
+/// still goes stale after `als.stale_secs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlsLuxSample {
+    pub lux: f64,
+    pub seq: u64,
+}
+
 /// Channel element published by the ALS producer: the newest accepted raw
 /// lux reading, or `None` when no sensor is present (probe failure,
 /// `GetDefault` error, or a producer that never started).
-pub type AlsLuxChannel = watch::Receiver<Option<f64>>;
+pub type AlsLuxChannel = watch::Receiver<Option<AlsLuxSample>>;
 
 /// Human-readable sensor source label reported in `DaemonStatus.als` /
 /// `DiagnosticsReport` once a reading has actually been published.
@@ -69,7 +80,7 @@ pub fn decode_lux(lux: f32) -> Option<f64> {
 
 #[cfg(windows)]
 mod win {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -93,7 +104,7 @@ mod win {
     };
     use windows::core::h;
 
-    use super::{AlsLuxChannel, decode_lux};
+    use super::{AlsLuxChannel, AlsLuxSample, decode_lux};
 
     /// Sensor report interval floor (ms): the WinRT light sensor's minimum
     /// report interval is hardware-defined (often ~16-200 ms); we clamp to
@@ -139,7 +150,7 @@ mod win {
         /// tid handoff. Every failure path degrades to "no sensor": the
         /// channel stays at its initial `None`.
         fn new() -> Self {
-            let (tx, rx) = watch::channel(None::<f64>);
+            let (tx, rx) = watch::channel(None::<AlsLuxSample>);
 
             // The named event must exist before the thread starts so
             // `shutdown()` can always signal it.
@@ -268,7 +279,10 @@ mod win {
     /// probe -> `ReadingChanged` subscription -> initial reading ->
     /// message pump until shutdown. Every failure path leaves the channel
     /// at `None` — one structured warning, never a panic.
-    fn run_sensor_thread(tx: watch::Sender<Option<f64>>, tid_tx: std::sync::mpsc::Sender<u32>) {
+    fn run_sensor_thread(
+        tx: watch::Sender<Option<AlsLuxSample>>,
+        tid_tx: std::sync::mpsc::Sender<u32>,
+    ) {
         // SAFETY: `GetCurrentThreadId` has no preconditions.
         let tid = unsafe { GetCurrentThreadId() };
         let _ = tid_tx.send(tid);
@@ -288,17 +302,26 @@ mod win {
 
         // Event-driven delivery: publish each accepted reading. The
         // handler captures only the watch sender (`Send`); WinRT marshals
-        // invocations onto this STA thread's message queue.
+        // invocations onto this STA thread's message queue. Every
+        // accepted reading carries the next sequence number, so a steady
+        // room's repeated identical lux still reads as a fresh sample
+        // to the consumer (#86).
+        let seq = std::sync::Arc::new(AtomicU64::new(0));
         let tx_handler = tx.clone();
+        let seq_handler = std::sync::Arc::clone(&seq);
         let handler = TypedEventHandler::new(
             move |_sender: windows::core::Ref<LightSensor>,
                   args: windows::core::Ref<LightSensorReadingChangedEventArgs>|
                   -> windows::core::Result<()> {
                 let reading = args.unwrap().Reading()?;
                 if let Some(lux) = reading_lux(&reading) {
+                    let sample = AlsLuxSample {
+                        lux,
+                        seq: seq_handler.fetch_add(1, Ordering::Relaxed),
+                    };
                     // `send_replace` never blocks and keeps only the
                     // latest value — exactly the "latest fact" contract.
-                    tx_handler.send_replace(Some(lux));
+                    tx_handler.send_replace(Some(sample));
                 }
                 Ok(())
             },
@@ -327,7 +350,11 @@ mod win {
         match sensor.GetCurrentReading() {
             Ok(reading) => {
                 if let Some(lux) = reading_lux(&reading) {
-                    tx.send_replace(Some(lux));
+                    let sample = AlsLuxSample {
+                        lux,
+                        seq: seq.fetch_add(1, Ordering::Relaxed),
+                    };
+                    tx.send_replace(Some(sample));
                 }
             }
             Err(err) => {
