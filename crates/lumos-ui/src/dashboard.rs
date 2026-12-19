@@ -85,6 +85,9 @@ pub const DASHBOARD_LOGICAL_HEIGHT: f32 = 580.0;
 
 const LIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
+/// How long a transient toast stays visible before auto-dismissing.
+const TOAST_DURATION: Duration = Duration::from_secs(3);
+
 /// Reads the Dashboard window's current position for position memory
 /// (#80). Only `Windowed` bounds are remembered; a maximized/fullscreen
 /// window keeps the last windowed position instead of overwriting the
@@ -173,6 +176,13 @@ pub(crate) struct LumosDashboardView {
     lat_error: Option<String>,
     lon_error: Option<String>,
     seen_saved_revision: u64,
+    /// Transient toast feedback (message, is_error) for confirmations that
+    /// do not belong inline (schedule saved, display calibration saved):
+    /// rendered floating bottom-right and auto-dismissed.
+    toast_feedback: Option<(String, bool)>,
+    /// Bumped per toast so a superseded auto-dismiss timer never clears a
+    /// newer toast.
+    toast_generation: u64,
 
     lat_input: Entity<InputState>,
     lon_input: Entity<InputState>,
@@ -257,6 +267,29 @@ impl ProfilesTabHost for LumosDashboardView {
             hwnd: self.hwnd,
             flyout: None,
         })
+    }
+}
+
+impl LumosDashboardView {
+    /// Shows the floating toast, replacing any current one, and
+    /// auto-dismisses it after `TOAST_DURATION`. The generation guard
+    /// keeps a stale timer from clearing a newer toast.
+    fn show_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+        let generation = self.toast_generation;
+        self.toast_feedback = Some((msg, is_err));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            this.update(cx, |this, cx| {
+                if this.toast_generation == generation {
+                    this.toast_feedback = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -520,6 +553,8 @@ impl LumosDashboardView {
             lat_error: None,
             lon_error: None,
             seen_saved_revision: initial_saved_rev,
+            toast_feedback: None,
+            toast_generation: 0,
             lat_input,
             lon_input,
             place_input,
@@ -608,10 +643,10 @@ impl LumosDashboardView {
                     self.profiles.set_feedback("Saved changes", false);
                 }
                 DashboardTab::Displays => {
-                    self.local_feedback = Some(("Display calibration saved".to_owned(), false));
+                    self.show_toast("Display calibration saved".to_owned(), false, cx);
                 }
                 DashboardTab::Schedule => {
-                    self.local_feedback = Some(("Schedule saved".to_owned(), false));
+                    self.show_toast("Schedule saved".to_owned(), false, cx);
                 }
                 DashboardTab::HotkeysAndSystem => {}
             }
@@ -4422,6 +4457,31 @@ impl Render for LumosDashboardView {
                             ),
                     ),
             )
+            // Floating toast: transient confirmation pinned bottom-right,
+            // outside the tab layout so it never pushes content around.
+            .when_some(self.toast_feedback.as_ref(), |this, (msg, is_err)| {
+                let accent = if *is_err {
+                    theme::status_alert()
+                } else {
+                    theme::status_green()
+                };
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(16.0))
+                        .right(px(16.0))
+                        .max_w(px(340.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(accent)
+                        .text_xs()
+                        .text_color(accent)
+                        .child(SharedString::from(msg.clone())),
+                )
+            })
             // Opacity-only window-open fade-in (#23, ADR-0008): static id, so it
             // runs once at window creation and does not replay when an already
             // open Dashboard is merely re-focused. No translate/scale.
