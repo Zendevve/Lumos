@@ -66,6 +66,10 @@ The five canonical triage roles map to labels of the same name (`needs-triage`, 
 
 Review-time judgement calls (theme seams, documentation accuracy): `CODING_STANDARDS.md`, read by code-review agents. Implementation works from this file plus the relevant ADR.
 
+### UI map
+
+Dashboard/flyout surfaces in `crates/lumos-ui`: `docs/agents/ui-map.md` - tabs, feedback banners/toasts, theme tokens, curve math, so you do not grep the 5k-line files.
+
 ### Domain docs
 
 Single-context: one root `GLOSSARY.md` plus `docs/adr/`. See `docs/agents/domain.md`.
