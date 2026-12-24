@@ -413,6 +413,18 @@ pub fn warning_surface() -> (Hsla, Hsla) {
     )
 }
 
+/// Success counterpart of [`warning_surface`] for inline confirmations:
+/// a green-tinted fill with a full-strength [`status_green`] border,
+/// paired with the caller's message text and an icon so the state does
+/// not rely on hue alone.
+#[must_use]
+pub fn ok_surface() -> (Hsla, Hsla) {
+    (
+        bg_active_surface().blend(status_green().alpha(0.18)),
+        status_green(),
+    )
+}
+
 /// `(rest, hover, active)` for a button resting on a card surface — e.g.
 /// the HDR setup banner's action, whose banner fill already sits on the
 /// active surface, so the button rests one step below it (`bg_card`)
