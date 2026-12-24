@@ -358,6 +358,8 @@ impl LumosDashboardView {
             .new(|cx| InputState::new(window, cx).placeholder("New bearer secret (blank = keep)"));
 
         let mut subscriptions = Vec::new();
+        // Live re-theming: re-apply the palette when the OS appearance flips.
+        subscriptions.push(theme::watch_window_appearance(window, cx));
         let (profiles, profile_subs) = ProfilesTabState::new(window, cx);
         subscriptions.extend(profile_subs);
 

@@ -420,6 +420,9 @@ impl LumosFlyoutView {
 
         let mut subscriptions = Vec::new();
 
+        // Live re-theming: re-apply the palette when the OS appearance flips.
+        subscriptions.push(theme::watch_window_appearance(window, cx));
+
         subscriptions.push(cx.subscribe_in(
             &kelvin_slider,
             window,
