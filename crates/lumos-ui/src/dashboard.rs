@@ -167,6 +167,10 @@ pub(crate) struct LumosDashboardView {
     shared: Entity<UiSharedState>,
 
     active_tab: DashboardTab,
+    /// Sidebar collapsed to an icon rail (DESIGN.md §2/§10). Transient
+    /// view state only: the rail keeps every tab reachable by icon with
+    /// tooltips, and the footer status stays visible as dots + text.
+    sidebar_collapsed: bool,
     curve_edit_layer: CurveEditLayer,
     curve_drag: ScheduleCurveDragTracker,
     /// Transient time-of-day preview / compressed playback state (#59).
@@ -555,6 +559,7 @@ impl LumosDashboardView {
             hwnd,
             shared,
             active_tab: initial_tab,
+            sidebar_collapsed: false,
             curve_edit_layer: CurveEditLayer::Temperature,
             curve_drag: ScheduleCurveDragTracker::new(),
             curve_preview: SchedulePreviewTracker::new(),
@@ -2056,18 +2061,31 @@ impl LumosDashboardView {
     fn render_nav_button(&self, tab: DashboardTab, cx: &mut Context<Self>) -> Button {
         let selected = self.active_tab == tab;
         let (style, border) = pill_button_variant(selected, Some(theme::accent_cool()), cx);
-        Button::new(tab.id())
+        let button = Button::new(tab.id())
             .w_full()
-            .justify_start()
             .small()
             .custom(style)
             .border_1()
             .border_color(border)
             .icon(tab.icon())
-            .label(tab.label())
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 this.select_tab(tab, cx);
-            }))
+            }));
+        if self.sidebar_collapsed {
+            // Icon rail: no visible label, so the tooltip + accessible
+            // name carry the destination (DESIGN.md §2 collapse).
+            button
+                .justify_center()
+                .accessibility_label(tab.label())
+                .tooltip(tab.label())
+        } else {
+            button.justify_start().label(tab.label())
+        }
+    }
+
+    fn toggle_sidebar_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
     }
 
     fn render_sidebar(
@@ -2112,8 +2130,10 @@ impl LumosDashboardView {
             })
             .collect();
 
+        let collapsed = self.sidebar_collapsed;
+        let (toggle_style, toggle_border) = icon_surface_variant(collapsed, cx);
         div()
-            .w(px(220.0))
+            .w(px(if collapsed { 64.0 } else { 220.0 }))
             .flex_shrink_0()
             .h_full()
             .bg(theme::bg_card())
@@ -2124,8 +2144,36 @@ impl LumosDashboardView {
             .flex()
             .flex_col()
             .gap(theme::space_16())
+            .child(
+                Button::new("dash-sidebar-collapse-toggle")
+                    .compact()
+                    .small()
+                    .custom(toggle_style)
+                    .border_1()
+                    .border_color(toggle_border)
+                    .icon(if collapsed {
+                        IconName::PanelLeftOpen
+                    } else {
+                        IconName::PanelLeftClose
+                    })
+                    .accessibility_label(if collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar"
+                    })
+                    .tooltip(if collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar"
+                    })
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_sidebar_collapsed(cx);
+                    })),
+            )
             // Grouped navigation (DESIGN.md §2/§4): quiet uppercase group
-            // labels separated by whitespace, not cards.
+            // labels separated by whitespace, not cards. In the collapsed
+            // rail the group headings and footer text drop away, but every
+            // tab stays reachable by its icon (tooltip + accessible name).
             .child(
                 div()
                     .flex_1()
@@ -2138,14 +2186,16 @@ impl LumosDashboardView {
                             .flex()
                             .flex_col()
                             .gap(theme::space_4())
-                            .child(
-                                div()
-                                    .px(theme::space_8())
-                                    .text_size(theme::type_section_label())
-                                    .font_semibold()
-                                    .text_color(theme::text_muted())
-                                    .child(label),
-                            )
+                            .when(!collapsed, |this| {
+                                this.child(
+                                    div()
+                                        .px(theme::space_8())
+                                        .text_size(theme::type_section_label())
+                                        .font_semibold()
+                                        .text_color(theme::text_muted())
+                                        .child(label),
+                                )
+                            })
                             .children(buttons)
                     })),
             )
@@ -2183,55 +2233,63 @@ impl LumosDashboardView {
                                             .text_color(theme::accent_warm()),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(theme::text_primary())
-                                            .truncate()
-                                            .child("Lumos"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .truncate()
-                                            .child(SharedString::from(workspace_label.to_owned())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .ml_auto()
-                                    .size(px(7.0))
-                                    .flex_shrink_0()
-                                    .rounded(theme::radius_pill())
-                                    .bg(status_dot),
-                            ),
+                            // The workspace label is text the lone status dot
+                            // would otherwise be color-only without; hide both
+                            // together in the collapsed rail.
+                            .when(!collapsed, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .truncate()
+                                                .child("Lumos"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .truncate()
+                                                .child(SharedString::from(
+                                                    workspace_label.to_owned(),
+                                                )),
+                                        ),
+                                )
+                            })
+                            .when(!collapsed, |this| {
+                                this.child(
+                                    div()
+                                        .ml_auto()
+                                        .size(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded(theme::radius_pill())
+                                        .bg(status_dot),
+                                )
+                            }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(theme::space_4())
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded(theme::radius_pill())
-                                    .bg(gamma_color),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(format!("{monitor_count} monitor(s) · {footer_detail}")),
-                            ),
-                    ),
+                    .when(!collapsed, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::space_4())
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded(theme::radius_pill())
+                                        .bg(gamma_color),
+                                )
+                                .child(div().text_xs().text_color(theme::text_muted()).child(
+                                    format!("{monitor_count} monitor(s) · {footer_detail}"),
+                                )),
+                        )
+                    }),
             )
     }
 
