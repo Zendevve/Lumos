@@ -207,6 +207,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .small()
                                 .ghost()
                                 .icon(IconName::Delete)
+                                .accessibility_label("Remove Rule")
                                 .tooltip("Remove Rule")
                                 .on_click(cx.listener(move |this, _ev, window, cx| {
                                     on_remove_rule(this, exe_for_delete.clone(), window, cx);
@@ -609,8 +610,9 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                         .custom(add_rule_style)
                                         .border_1()
                                         .border_color(add_rule_border)
-                                        .icon(IconName::Plus)
-                                        .tooltip("Add Rule")
+                                    .icon(IconName::Plus)
+                                    .accessibility_label("Add Rule")
+                                    .tooltip("Add Rule")
                                         .disabled(config.is_none())
                                         .on_click(cx.listener(move |this, _ev, window, cx| {
                                             on_add_rule_input(this, window, cx);

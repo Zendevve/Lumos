@@ -1607,6 +1607,7 @@ impl ProfilesTabState {
                                             del_border
                                         })
                                         .icon(IconName::Delete)
+                                        .accessibility_label("Delete Profile")
                                         .tooltip("Delete Profile")
                                         .disabled(config.is_none())
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
@@ -2308,6 +2309,7 @@ impl ProfilesTabState {
                                             .border_1()
                                             .border_color(del_border)
                                             .icon(IconName::Delete)
+                                            .accessibility_label("Remove Rule")
                                             .tooltip("Remove Rule")
                                             .disabled(config.is_none())
                                             .on_click(cx.listener(
