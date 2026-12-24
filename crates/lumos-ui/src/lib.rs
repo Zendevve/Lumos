@@ -157,6 +157,13 @@ pub(crate) fn slider_with_wheel(
         .child(element)
 }
 
+/// Formats a slider readout as `{value} {unit}` (e.g. `6500 K`, `85 %`).
+/// Kept pure so the flyout's value typography (DESIGN.md §3 tabular
+/// numerals) is exercised by tests without a window.
+fn format_slider_value(value: u32, unit: &str) -> String {
+    format!("{value} {unit}")
+}
+
 /// Launches the on-demand GPUI flyout UI (`lumos.exe --ui`).
 pub fn run_ui() -> Result<(), Box<dyn std::error::Error>> {
     run_ui_with_target(UiLaunchTarget::Flyout)
@@ -1951,18 +1958,18 @@ impl LumosFlyoutView {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             // Kelvin card
             .child(
                 div()
-                    .p(px(10.0))
-                    .rounded(px(10.0))
+                    .p(theme::space_12())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
@@ -1972,7 +1979,7 @@ impl LumosFlyoutView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         Icon::new(if self.preview_kelvin < 5800 {
                                             IconName::Moon
@@ -1984,16 +1991,16 @@ impl LumosFlyoutView {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(theme::type_body())
                                             .font_medium()
                                             .text_color(theme::text_primary())
                                             .child("Color Temperature"),
                                     )
                                     .child(
                                         div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
+                                            .px(theme::space_4())
+                                            .py(px(2.0))
+                                            .rounded(theme::radius_small())
                                             .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -2004,10 +2011,14 @@ impl LumosFlyoutView {
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(theme::type_metadata())
                                     .font_semibold()
                                     .text_color(kelvin_color)
-                                    .child(format!("{}K", self.preview_kelvin)),
+                                    .font_features(theme::tabular_figures())
+                                    .child(format_slider_value(
+                                        u32::from(self.preview_kelvin),
+                                        "K",
+                                    )),
                             ),
                     )
                     .child(slider_with_wheel(
@@ -2024,7 +2035,7 @@ impl LumosFlyoutView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_xs()
+                            .text_size(theme::type_metadata())
                             .text_color(theme::text_muted())
                             .child("1000K Warm")
                             .child("6500K")
@@ -2033,7 +2044,7 @@ impl LumosFlyoutView {
                     .when_some(color_temp_ctrl.hint, |this, hint| {
                         this.child(
                             div()
-                                .text_xs()
+                                .text_size(theme::type_metadata())
                                 .text_color(theme::status_alert())
                                 .child(hint),
                         )
@@ -2044,10 +2055,10 @@ impl LumosFlyoutView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(theme::space_8())
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(theme::type_metadata())
                                         .text_color(theme::accent_warm())
                                         .child("GDI clamped near 2700K until registry unlocked"),
                                 )
@@ -2067,14 +2078,14 @@ impl LumosFlyoutView {
             // Brightness card
             .child(
                 div()
-                    .p(px(10.0))
-                    .rounded(px(10.0))
+                    .p(theme::space_12())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
@@ -2084,7 +2095,7 @@ impl LumosFlyoutView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         Icon::new(IconName::Sun)
                                             .size(px(13.0))
@@ -2092,16 +2103,16 @@ impl LumosFlyoutView {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(theme::type_body())
                                             .font_medium()
                                             .text_color(theme::text_primary())
                                             .child("Brightness"),
                                     )
                                     .child(
                                         div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
+                                            .px(theme::space_4())
+                                            .py(px(2.0))
+                                            .rounded(theme::radius_small())
                                             .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -2112,10 +2123,14 @@ impl LumosFlyoutView {
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(theme::type_metadata())
                                     .font_semibold()
                                     .text_color(theme::text_primary())
-                                    .child(format!("{}%", self.preview_brightness)),
+                                    .font_features(theme::tabular_figures())
+                                    .child(format_slider_value(
+                                        u32::from(self.preview_brightness),
+                                        "%",
+                                    )),
                             ),
                     )
                     .child(slider_with_wheel(
@@ -2128,21 +2143,26 @@ impl LumosFlyoutView {
                             .text_color(theme::text_primary()),
                     ))
                     .when_some(self.brightness_control.hint, |this, hint| {
-                        this.child(div().text_xs().text_color(theme::text_muted()).child(hint))
+                        this.child(
+                            div()
+                                .text_size(theme::type_metadata())
+                                .text_color(theme::text_muted())
+                                .child(hint),
+                        )
                     }),
             )
             // Grayscale card (#73): SDR/GDI only; HDR/ACM targets show the
             // explained unavailable state and stay in colour.
             .child(
                 div()
-                    .p(px(10.0))
-                    .rounded(px(10.0))
+                    .p(theme::space_12())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
@@ -2150,7 +2170,7 @@ impl LumosFlyoutView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(theme::type_body())
                                     .font_medium()
                                     .text_color(theme::text_primary())
                                     .child("Grayscale"),
@@ -2169,7 +2189,12 @@ impl LumosFlyoutView {
                             ),
                     )
                     .when_some(grayscale_ctrl.hint, |this, hint| {
-                        this.child(div().text_xs().text_color(theme::text_muted()).child(hint))
+                        this.child(
+                            div()
+                                .text_size(theme::type_metadata())
+                                .text_color(theme::text_muted())
+                                .child(hint),
+                        )
                     }),
             )
     }
@@ -2197,7 +2222,7 @@ impl LumosFlyoutView {
                 Button::new(SharedString::from(format!("preset-{key}")))
                     .flex_1()
                     .compact()
-                    .xsmall()
+                    .small()
                     .custom(btn_style)
                     .border_1()
                     .border_color(btn_border)
@@ -2212,7 +2237,7 @@ impl LumosFlyoutView {
         div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             .children(preset_buttons)
     }
 
@@ -2416,13 +2441,13 @@ impl Render for LumosFlyoutView {
                         .flex()
                         .flex_col()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(theme::space_8())
                         .overflow_y_scrollbar()
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(theme::space_8())
                                 .child(self.render_monitor_switcher(
                                     status.as_ref(),
                                     config.as_ref(),
@@ -2520,5 +2545,18 @@ fn truncate_display_name(name: &str, index: usize) -> String {
     } else {
         let short: String = trimmed.chars().take(10).collect();
         format!("{index} • {short}...")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_slider_value;
+
+    #[test]
+    fn slider_value_uses_value_space_unit_shape() {
+        assert_eq!(format_slider_value(6500, "K"), "6500 K");
+        assert_eq!(format_slider_value(85, "%"), "85 %");
+        assert_eq!(format_slider_value(0, "%"), "0 %");
+        assert_eq!(format_slider_value(u32::MAX, "K"), "4294967295 K");
     }
 }
