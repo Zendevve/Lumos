@@ -4,7 +4,7 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, IconName, Sizable, Size, StyledExt as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable, Size, StyledExt as _};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, Context, Entity, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
@@ -132,7 +132,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
             let label = format!("+ {exe}");
             Button::new(("pick-app", idx))
                 .compact()
-                .xsmall()
+                .small()
                 .custom(chip_v)
                 .border_1()
                 .border_color(chip_b)
@@ -153,9 +153,9 @@ pub(crate) fn render_settings_drawer<V: 'static>(
             let action_label = format_rule_action_label(rule);
             let (toggle_v, toggle_b) = chip_variant(false, cx);
             div()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
+                .px(theme::space_8())
+                .py(theme::space_4())
+                .rounded(theme::radius_small())
                 .bg(theme::bg_elevated())
                 .border_1()
                 .border_color(theme::border_hairline())
@@ -168,7 +168,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_xs()
+                        .text_size(theme::type_metadata())
                         .text_color(theme::text_primary())
                         .child(SharedString::from(rule.process_name.clone())),
                 )
@@ -180,7 +180,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                         .child(
                             Button::new(("rule-toggle", idx))
                                 .compact()
-                                .xsmall()
+                                .small()
+                                .when(rule.action == AppRuleAction::Pause, |this| {
+                                    this.child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(12.0))
+                                            .text_color(theme::text_primary()),
+                                    )
+                                })
                                 .custom(toggle_v)
                                 .border_1()
                                 .border_color(toggle_b)
@@ -197,7 +204,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                         .child(
                             Button::new(("rule-del", idx))
                                 .compact()
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .icon(IconName::Delete)
                                 .tooltip("Remove Rule")
@@ -218,40 +225,66 @@ pub(crate) fn render_settings_drawer<V: 'static>(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .pr(px(6.0))
-                .pb(px(4.0))
+                .gap(theme::space_24())
+                .pr(theme::space_4())
+                .pb(theme::space_4())
                 // Feedback banner (validation error or saved confirmation)
                 .when_some(props.settings_feedback, |this, (msg, is_err)| {
-                    let accent = if *is_err {
-                        theme::status_alert()
+                    let is_err = *is_err;
+                    let (fill, border) = if is_err {
+                        theme::warning_surface()
+                    } else {
+                        (
+                            theme::bg_elevated(),
+                            theme::status_green(),
+                        )
+                    };
+                    let text_color = if is_err {
+                        theme::text_primary()
                     } else {
                         theme::status_green()
                     };
                     this.child(
                         div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(theme::bg_card())
+                            .px(theme::space_12())
+                            .py(theme::space_8())
+                            .rounded(theme::radius_control())
+                            .bg(fill)
                             .border_1()
-                            .border_color(accent)
-                            .text_xs()
-                            .text_color(accent)
-                            .child(SharedString::from(msg.clone())),
+                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .gap(theme::space_8())
+                            .child(
+                                Icon::new(if is_err {
+                                    IconName::TriangleAlert
+                                } else {
+                                    IconName::Check
+                                })
+                                .size(px(12.0))
+                                .text_color(border),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(theme::type_metadata())
+                                    .text_color(text_color)
+                                    .child(SharedString::from(msg.clone())),
+                            ),
                     )
                 })
                 // 1. Schedule Mode & Coordinates / Times card
                 .child(
                     div()
-                        .p(px(10.0))
-                        .rounded(px(10.0))
+                        .p(theme::space_16())
+                        .rounded(theme::radius_card())
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(theme::space_12())
                         .child(
                             div()
                                 .flex()
@@ -259,7 +292,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(theme::type_section_label())
                                         .font_semibold()
                                         .text_color(theme::text_primary())
                                         .child("Circadian Schedule"),
@@ -267,7 +300,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .when_some(config, |this, cfg| {
                                     this.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(theme::type_metadata())
                                             .text_color(theme::text_muted())
                                             .child(format!(
                                                 "{}K -> {}K",
@@ -284,7 +317,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                     Button::new("sched-solar")
                                         .flex_1()
                                         .compact()
-                                        .xsmall()
+                                        .small()
+                                        .when(schedule_mode == ScheduleMode::Solar, |this| {
+                                            this.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(12.0))
+                                                    .text_color(theme::text_primary()),
+                                            )
+                                        })
                                         .custom(solar_style)
                                         .border_1()
                                         .border_color(solar_border)
@@ -298,7 +338,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                     Button::new("sched-manual")
                                         .flex_1()
                                         .compact()
-                                        .xsmall()
+                                        .small()
+                                        .when(schedule_mode == ScheduleMode::Manual, |this| {
+                                            this.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(12.0))
+                                                    .text_color(theme::text_primary()),
+                                            )
+                                        })
                                         .custom(manual_style)
                                         .border_1()
                                         .border_color(manual_border)
@@ -312,7 +359,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                     Button::new("sched-static")
                                         .flex_1()
                                         .compact()
-                                        .xsmall()
+                                        .small()
+                                        .when(schedule_mode == ScheduleMode::Static, |this| {
+                                            this.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(12.0))
+                                                    .text_color(theme::text_primary()),
+                                            )
+                                        })
                                         .custom(static_style)
                                         .border_1()
                                         .border_color(static_border)
@@ -326,18 +380,21 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                         .when(schedule_mode == ScheduleMode::Solar, |this| {
                             this.child(
                                 div()
+                                    .p(theme::space_8())
+                                    .rounded(theme::radius_small())
+                                    .bg(theme::bg_elevated())
                                     .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
+                                    .items_end()
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .flex_1()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(theme::space_4())
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .text_color(theme::text_muted())
                                                     .child("Latitude"),
                                             )
@@ -348,31 +405,29 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                             .flex_1()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(theme::space_4())
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .text_color(theme::text_muted())
                                                     .child("Longitude"),
                                             )
                                             .child(Input::new(props.lon_input).xsmall()),
                                     )
                                     .child(
-                                        div().pt(px(16.0)).child(
-                                            Button::new("apply-solar")
-                                                .compact()
-                                                .xsmall()
-                                                .custom(apply_solar_style)
-                                                .border_1()
-                                                .border_color(apply_solar_border)
-                                                .label("Apply")
-                                                .disabled(config.is_none())
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, window, cx| {
-                                                        on_apply_solar(this, window, cx);
-                                                    },
-                                                )),
-                                        ),
+                                        Button::new("apply-solar")
+                                            .compact()
+                                            .small()
+                                            .custom(apply_solar_style)
+                                            .border_1()
+                                            .border_color(apply_solar_border)
+                                            .label("Apply")
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(
+                                                move |this, _ev, window, cx| {
+                                                    on_apply_solar(this, window, cx);
+                                                },
+                                            )),
                                     ),
                             )
                         })
@@ -384,7 +439,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                             |this| {
                                 this.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(theme::type_metadata())
                                         .text_color(theme::text_muted())
                                         .child("No coordinates set — using fallback 06:30 / 18:00 until applied."),
                                 )
@@ -393,18 +448,21 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                         .when(schedule_mode == ScheduleMode::Manual, |this| {
                             this.child(
                                 div()
+                                    .p(theme::space_8())
+                                    .rounded(theme::radius_small())
+                                    .bg(theme::bg_elevated())
                                     .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
+                                    .items_end()
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .flex_1()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(theme::space_4())
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .text_color(theme::text_muted())
                                                     .child("Sunrise (HH:MM)"),
                                             )
@@ -415,38 +473,36 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                             .flex_1()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(theme::space_4())
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .text_color(theme::text_muted())
                                                     .child("Sunset (HH:MM)"),
                                             )
                                             .child(Input::new(props.sunset_input).xsmall()),
                                     )
                                     .child(
-                                        div().pt(px(16.0)).child(
-                                            Button::new("apply-manual")
-                                                .compact()
-                                                .xsmall()
-                                                .custom(apply_manual_style)
-                                                .border_1()
-                                                .border_color(apply_manual_border)
-                                                .label("Apply")
-                                                .disabled(config.is_none())
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, window, cx| {
-                                                        on_apply_manual(this, window, cx);
-                                                    },
-                                                )),
-                                        ),
+                                        Button::new("apply-manual")
+                                            .compact()
+                                            .small()
+                                            .custom(apply_manual_style)
+                                            .border_1()
+                                            .border_color(apply_manual_border)
+                                            .label("Apply")
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(
+                                                move |this, _ev, window, cx| {
+                                                    on_apply_manual(this, window, cx);
+                                                },
+                                            )),
                                     ),
                             )
                         })
                         .when(schedule_mode == ScheduleMode::Static, |this| {
                             this.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(theme::type_metadata())
                                     .text_color(theme::text_secondary())
                                     .child("Static mode holds your chosen Kelvin & brightness without solar transitions."),
                             )
@@ -455,14 +511,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                 // 2. App Whitelist & Rules Picker
                 .child(
                     div()
-                        .p(px(10.0))
-                        .rounded(px(10.0))
+                        .p(theme::space_16())
+                        .rounded(theme::radius_card())
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(theme::space_12())
                         .child(
                             div()
                                 .flex()
@@ -470,7 +526,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(theme::type_section_label())
                                         .font_semibold()
                                         .text_color(theme::text_primary())
                                         .child("App Whitelist & Rules"),
@@ -482,7 +538,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                         .gap(px(6.0))
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(theme::type_metadata())
                                                 .text_color(theme::text_secondary())
                                                 .child("Pause Fullscreen"),
                                         )
@@ -520,7 +576,17 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .child(
                                     Button::new("rule-action-toggle")
                                         .compact()
-                                        .xsmall()
+                                        .small()
+                                        .when(
+                                            props.pending_rule_action == AppRuleAction::Pause,
+                                            |this| {
+                                                this.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(12.0))
+                                                        .text_color(theme::text_primary()),
+                                                )
+                                            },
+                                        )
                                         .custom(action_style)
                                         .border_1()
                                         .border_color(action_border)
@@ -539,7 +605,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .child(
                                     Button::new("add-app-rule")
                                         .compact()
-                                        .xsmall()
+                                        .small()
                                         .custom(add_rule_style)
                                         .border_1()
                                         .border_color(add_rule_border)
@@ -555,7 +621,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(theme::space_4())
                                 .child(
                                     div()
                                         .flex()
@@ -563,14 +629,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(theme::type_metadata())
                                                 .text_color(theme::text_muted())
                                                 .child("Running apps quick-add:"),
                                         )
                                         .child(
                                             Button::new("refresh-running-apps")
                                                 .compact()
-                                                .xsmall()
+                                                .small()
                                                 .ghost()
                                                 .label("Scan")
                                                 .on_click(cx.listener(
@@ -588,7 +654,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                         .when(running_chip_buttons.is_empty(), |this| {
                                             this.child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .text_color(theme::text_muted())
                                                     .child("No unruled desktop windows detected"),
                                             )
@@ -600,11 +666,11 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(theme::space_4())
                                 .when(rule_rows.is_empty(), |this| {
                                     this.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(theme::type_metadata())
                                             .text_color(theme::text_muted())
                                             .child("No app exceptions configured yet."),
                                     )
@@ -615,14 +681,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                 // 3. System, Autostart & Registry Gamma Unlock card
                 .child(
                     div()
-                        .p(px(10.0))
-                        .rounded(px(10.0))
+                        .p(theme::space_16())
+                        .rounded(theme::radius_card())
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(theme::space_12())
                         .child(
                             div()
                                 .flex()
@@ -634,14 +700,14 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                         .flex_col()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(theme::type_section_label())
                                                 .font_semibold()
                                                 .text_color(theme::text_primary())
                                                 .child("Start with Windows"),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(theme::type_metadata())
                                                 .text_color(theme::text_muted())
                                                 .child("Launches lumos.exe --daemon at sign-in"),
                                         ),
@@ -665,24 +731,24 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(theme::space_8())
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(theme::space_4())
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(theme::type_section_label())
                                                 .font_semibold()
                                                 .text_color(theme::text_primary())
                                                 .child("Extended Gamma Range"),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(theme::type_metadata())
                                                 .text_color(if unlocked {
                                                     theme::status_green()
                                                 } else {
@@ -708,7 +774,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                                 .child(
                                     Button::new("unlock-gamma-btn")
                                         .compact()
-                                        .xsmall()
+                                        .small()
                                         .custom(unlock_style)
                                         .border_1()
                                         .border_color(unlock_border)
@@ -728,13 +794,13 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                         .when_some(props.gamma_notice, |this, notice| {
                             this.child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
+                                    .px(theme::space_12())
+                                    .py(theme::space_8())
+                                    .rounded(theme::radius_control())
                                     .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::accent_warm())
-                                    .text_xs()
+                                    .text_size(theme::type_metadata())
                                     .text_color(theme::text_primary())
                                     .child(SharedString::from(notice.to_owned())),
                             )
