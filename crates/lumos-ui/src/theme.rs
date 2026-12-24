@@ -21,7 +21,6 @@
 //! - Warm accent, darkened for light-mode contrast: `#B45309`
 //! - Cool accent, darkened for light-mode contrast: `#0369A1`
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -407,14 +406,6 @@ pub const fn radius_panel() -> Pixels {
     px(16.0)
 }
 
-/// OpenType `tnum` feature for tabular numerals (DESIGN.md §3: counts,
-/// metrics, times align cleanly). Apply with `.font_features` on any
-/// numeric metadata run so digits keep equal advance width.
-#[must_use]
-pub fn tabular_figures() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
-}
-
 #[must_use]
 pub const fn radius_pill() -> Pixels {
     px(999.0)
@@ -790,16 +781,16 @@ mod tests {
         }
     }
 
-    /// The selected triple is the documented exception: it rests on the
-    /// active surface, steps back toward the elevated shade on hover, and
-    /// press returns to the rest shade — but press must still differ from
-    /// hover so the active state is never painted with the hover color.
     #[test]
     fn tabular_figures_enables_tnum() {
         let features = tabular_figures();
         assert_eq!(features.tag_value_list(), &[("tnum".to_owned(), 1)]);
     }
 
+    /// The selected triple is the documented exception: it rests on the
+    /// active surface, steps back toward the elevated shade on hover, and
+    /// press returns to the rest shade — but press must still differ from
+    /// hover so the active state is never painted with the hover color.
     #[test]
     fn selected_shade_triple_press_differs_from_hover() {
         for mode in both_modes() {
@@ -814,13 +805,5 @@ mod tests {
             }
             assert_eq!(active.l, rest.l);
         }
-    }
-
-    #[test]
-    fn tabular_figures_enables_tnum() {
-        assert_eq!(
-            tabular_figures().tag_value_list(),
-            &[("tnum".to_owned(), 1)]
-        );
     }
 }
