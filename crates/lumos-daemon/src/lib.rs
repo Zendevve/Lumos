@@ -77,6 +77,11 @@ pub struct DaemonOptions {
     /// Smart-lighting wall clock (#89): production is `Utc::now`; tests
     /// inject a fixed/advancing clock for deterministic status stamps.
     pub smart_light_now_fn: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
+    /// Wall clock for schedule evaluation and reconcile (#83-class
+    /// flake fix): production is `lumos_display::guard::utc_now`; tests
+    /// inject a fixed instant so schedule-derived kelvin assertions do
+    /// not depend on the runner's real time of day.
+    pub now_fn: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
     /// Latest raw lux fact published by the ALS producer (#86): `Some`
     /// sample = sensor reading, `None` = no sensor. The default is an
     /// empty, sender-less channel: the production run path spawns the
@@ -109,6 +114,7 @@ impl Default for DaemonOptions {
             media_playing_fn: Arc::new(|| false),
             smart_light_transport_fn: None,
             smart_light_now_fn: Arc::new(chrono::Utc::now),
+            now_fn: Arc::new(lumos_display::guard::utc_now),
             // Sender-less empty channel: constructing default options
             // (every test, every `als.mode = off` run) spawns no sensor
             // thread. The production run path replaces this lazily via
