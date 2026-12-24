@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -57,13 +57,13 @@ use crate::hotkeys_tab::{
 };
 use crate::ipc_client::{ConnectionState, UiCommand};
 use crate::logic::{
-    StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
-    build_pause_on_fullscreen_patch, build_schedule_mode_patch, dashboard_tab_crossfade_duration,
-    dashboard_window_fade_in_duration, format_solar_countdown_at, format_solar_phase_label,
-    format_solar_time_at, format_status_pill, is_status_paused, merge_hue_light_selection,
-    normalize_hhmm, parse_latitude_field, parse_longitude_field, parse_smart_percent,
-    should_show_hdr_setup_banner, smart_lighting_summary_line, smart_secret_label,
-    smart_target_status_line, validate_hue_pair_draft,
+    StatusTone, active_profile_name, build_autostart_patch, build_coordinates_patch,
+    build_manual_times_patch, build_pause_on_fullscreen_patch, build_schedule_mode_patch,
+    dashboard_tab_crossfade_duration, dashboard_window_fade_in_duration, format_solar_countdown_at,
+    format_solar_phase_label, format_solar_time_at, format_status_pill, is_status_paused,
+    merge_hue_light_selection, normalize_hhmm, parse_latitude_field, parse_longitude_field,
+    parse_smart_percent, should_show_hdr_setup_banner, smart_lighting_summary_line,
+    smart_secret_label, smart_target_status_line, validate_hue_pair_draft,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
@@ -4567,12 +4567,12 @@ impl Render for LumosDashboardView {
                 this.child(
                     div()
                         .absolute()
-                        .bottom(px(16.0))
-                        .right(px(16.0))
+                        .bottom(theme::space_16())
+                        .right(theme::space_16())
                         .max_w(px(340.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
+                        .px(theme::space_12())
+                        .py(theme::space_8())
+                        .rounded(theme::radius_card())
                         .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(accent)
