@@ -154,6 +154,37 @@ palette_token!(
     alert,
     "`#F87171` (dark) / `#B91C1C` (light) — warning / error / HDR / gamma-lock alert color."
 );
+palette_token!(
+    channel_green,
+    channel_green,
+    "`#4ADE80` (dark) / `#15803D` (light) — green channel swatch for tint and \
+     RGB-gain rows. Same hex as [`status_green`]; the dedicated field keeps \
+     channel identity independent of status semantics."
+);
+palette_token!(
+    channel_blue,
+    channel_blue,
+    "`#60A5FA` (dark) / `#1D4ED8` (light) — blue channel swatch for tint and \
+     RGB-gain rows; darkened in light mode for the same contrast floor the \
+     other tokens keep."
+);
+
+/// Swatch color for one calibration channel row (#106): tint channel
+/// sliders and RGB-gain sliders share the same channel identity so a
+/// channel reads the same color in both sections. `0` = red (reuses the
+/// alert hue, which is the palette's red), `1` = green, `2` = blue, any
+/// other index (e.g. the contrast row) = the cool accent. All resolve
+/// through the active mode, so channel colors darken/lighten with the
+/// palette instead of staying fixed-hex.
+#[must_use]
+pub fn channel_color(channel: usize) -> Hsla {
+    match channel {
+        0 => status_alert(),
+        1 => channel_green(),
+        2 => channel_blue(),
+        _ => accent_cool(),
+    }
+}
 
 /// `accent_warm` lightened one step — hover shade for the warm-accent unlock
 /// button, whose base is already the saturated accent (no neutral ladder step
@@ -223,6 +254,8 @@ fn palette_for(mode: ThemeMode) -> Palette {
             cool: rgb(0x0369A1).into(),
             green: rgb(0x15803D).into(),
             alert: rgb(0xB91C1C).into(),
+            channel_green: rgb(0x15803D).into(),
+            channel_blue: rgb(0x1D4ED8).into(),
             primary_foreground: rgb(0xFFFFFF).into(),
             danger_foreground: rgb(0xFFFFFF).into(),
         }
@@ -242,6 +275,8 @@ fn palette_for(mode: ThemeMode) -> Palette {
             cool: rgb(0x7CC4FA).into(),
             green: rgb(0x4ADE80).into(),
             alert: rgb(0xF87171).into(),
+            channel_green: rgb(0x4ADE80).into(),
+            channel_blue: rgb(0x60A5FA).into(),
             primary_foreground: rgb(0x09090B).into(),
             danger_foreground: rgb(0xF4F4F6).into(),
         }
@@ -266,6 +301,8 @@ struct Palette {
     cool: Hsla,
     green: Hsla,
     alert: Hsla,
+    channel_green: Hsla,
+    channel_blue: Hsla,
     primary_foreground: Hsla,
     danger_foreground: Hsla,
 }
