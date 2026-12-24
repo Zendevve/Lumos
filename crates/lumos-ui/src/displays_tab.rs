@@ -3158,7 +3158,7 @@ impl DisplaysTabState {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(theme::space_8())
                                 .min_w_0()
                                 .flex_1()
                                 .child(
@@ -3181,7 +3181,7 @@ impl DisplaysTabState {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme::space_8())
                                 .child(
                                     Button::new("disp-prompt-install-mhc2")
                                         .compact()
@@ -3252,7 +3252,7 @@ impl DisplaysTabState {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(theme::space_8())
                             .when(any_needs_hdr_bank, |this| {
                                 this.child(
                                     Button::new("disp-global-setup-hdr")
@@ -3573,7 +3573,7 @@ impl DisplaysTabState {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(theme::space_4())
                     .child(render_rgb_gain_row(
                         "In",
                         point.input,
@@ -3668,14 +3668,20 @@ impl DisplaysTabState {
             };
             let disabled = !online || block_ddcci_flag || !generic_eligible(code);
             let mon_id_remove = mon.id.clone();
-            let mut row = div().flex().items_center().gap(px(8.0)).child(
-                div()
-                    .w(px(120.0))
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme::text_primary())
-                    .child(SharedString::from(label)),
-            );
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(theme::space_8())
+                // Same disabled treatment as the channel rows.
+                .when(disabled, |this| this.opacity(0.5))
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme::text_primary())
+                        .child(SharedString::from(label)),
+                );
             if let Some(slider) = entry.generic_sliders.get(&code) {
                 row = row.child(
                     div().flex_1().min_w_0().child(slider_with_wheel(
@@ -3684,6 +3690,7 @@ impl DisplaysTabState {
                         Slider::new(slider)
                             .horizontal()
                             .disabled(disabled)
+                            .bg(theme::channel_color(3))
                             .text_color(theme::text_primary()),
                     )),
                 );
@@ -3694,7 +3701,8 @@ impl DisplaysTabState {
                 .child(
                     div()
                         .w(px(36.0))
-                        .text_xs()
+                        .text_size(theme::type_metadata())
+                        .font_features(theme::tabular_figures())
                         .text_color(theme::text_secondary())
                         .child(SharedString::from(format!("{pct}%"))),
                 )
@@ -3734,174 +3742,158 @@ impl DisplaysTabState {
         let mon_id_als_bright = mon.id.clone();
         let mon_id_als_min = mon.id.clone();
         let mon_id_als_max = mon.id.clone();
-        let als_section = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme::text_primary())
-                                    .child("Ambient Light Sensor"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(SharedString::from(als_mapped_text)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Enabled"),
-                            )
-                            .child(
-                                Switch::new(SharedString::from(format!("disp-als-{}", mon.id)))
-                                    .checked(entry.draft.als_enabled)
+        let als_section =
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::space_12())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::space_8())
+                        .child(div().flex().flex_col().gap(theme::space_4()).child(
+                            section_heading("Ambient Light Sensor", Some(als_mapped_text)),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::space_8())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Enabled"),
+                                )
+                                .child(
+                                    Switch::new(SharedString::from(format!("disp-als-{}", mon.id)))
+                                        .checked(entry.draft.als_enabled)
+                                        .disabled(als_endpoint_disabled)
+                                        .with_size(Size::Small)
+                                        .color(theme::status_green())
+                                        .on_change(cx.listener(
+                                            move |view, checked: &bool, _window, cx| {
+                                                Self::on_toggle_als_enabled(
+                                                    view,
+                                                    &mon_id_als,
+                                                    *checked,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::space_4())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::space_8())
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Dark lux"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&entry.als_dark_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-als-dark-{}",
+                                        mon.id
+                                    )))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_tint_style)
+                                    .border_1()
+                                    .border_color(reset_tint_border)
+                                    .label("Apply")
                                     .disabled(als_endpoint_disabled)
-                                    .with_size(Size::Small)
-                                    .color(theme::accent_cool())
-                                    .on_change(cx.listener(
-                                        move |view, checked: &bool, _window, cx| {
-                                            Self::on_toggle_als_enabled(
-                                                view,
-                                                &mon_id_als,
-                                                *checked,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(88.0))
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Dark lux"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&entry.als_dark_input).xsmall()),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "disp-als-dark-{}",
-                                    mon.id
-                                )))
-                                .compact()
-                                .xsmall()
-                                .custom(reset_tint_style)
-                                .border_1()
-                                .border_color(reset_tint_border)
-                                .label("Apply")
-                                .disabled(als_endpoint_disabled)
-                                .on_click(cx.listener(
-                                    move |view, _ev, _window, cx| {
+                                    .on_click(cx.listener(move |view, _ev, _window, cx| {
                                         Self::on_commit_als_endpoint(
                                             view,
                                             &mon_id_als_dark,
                                             AlsEndpointField::DarkLux,
                                             cx,
                                         );
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(88.0))
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Bright lux"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&entry.als_bright_input).xsmall()),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "disp-als-bright-{}",
-                                    mon.id
-                                )))
-                                .compact()
-                                .xsmall()
-                                .custom(reset_tint_style)
-                                .border_1()
-                                .border_color(reset_tint_border)
-                                .label("Apply")
-                                .disabled(als_endpoint_disabled)
-                                .on_click(cx.listener(
-                                    move |view, _ev, _window, cx| {
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::space_8())
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Bright lux"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&entry.als_bright_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-als-bright-{}",
+                                        mon.id
+                                    )))
+                                    .compact()
+                                    .xsmall()
+                                    .custom(reset_tint_style)
+                                    .border_1()
+                                    .border_color(reset_tint_border)
+                                    .label("Apply")
+                                    .disabled(als_endpoint_disabled)
+                                    .on_click(cx.listener(move |view, _ev, _window, cx| {
                                         Self::on_commit_als_endpoint(
                                             view,
                                             &mon_id_als_bright,
                                             AlsEndpointField::BrightLux,
                                             cx,
                                         );
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(88.0))
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Min %"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&entry.als_min_input).xsmall()),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("disp-als-min-{}", mon.id)))
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::space_8())
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Min %"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&entry.als_min_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-als-min-{}",
+                                        mon.id
+                                    )))
                                     .compact()
                                     .xsmall()
                                     .custom(reset_tint_style)
@@ -3917,28 +3909,31 @@ impl DisplaysTabState {
                                             cx,
                                         );
                                     })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(88.0))
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Max %"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&entry.als_max_input).xsmall()),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("disp-als-max-{}", mon.id)))
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::space_8())
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Max %"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&entry.als_max_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "disp-als-max-{}",
+                                        mon.id
+                                    )))
                                     .compact()
                                     .xsmall()
                                     .custom(reset_tint_style)
@@ -3954,43 +3949,35 @@ impl DisplaysTabState {
                                             cx,
                                         );
                                     })),
-                            ),
-                    ),
-            )
-            .when(entry.als_feedback.is_some(), |this| {
-                this.child(div().text_xs().text_color(theme::text_muted()).child(
-                    SharedString::from(entry.als_feedback.clone().unwrap_or_default()),
-                ))
-            });
+                                ),
+                        ),
+                )
+                .when(entry.als_feedback.is_some(), |this| {
+                    // `als_feedback` only carries parse/validation errors, so it
+                    // uses the alert token with text — legible in both modes.
+                    this.child(
+                        div()
+                            .text_size(theme::type_metadata())
+                            .text_color(theme::status_alert())
+                            .child(SharedString::from(
+                                entry.als_feedback.clone().unwrap_or_default(),
+                            )),
+                    )
+                });
         let generic_section = div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme::text_primary())
-                            .child("Generic VCP Features"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(generic_caption),
-                    ),
-            )
+            .gap(theme::space_12())
+            .child(section_heading(
+                "Generic VCP Features",
+                Some(generic_caption),
+            ))
             .children(generic_rows)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .w(px(120.0))
@@ -4021,14 +4008,15 @@ impl DisplaysTabState {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(
-                        div()
-                            .w(px(120.0))
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme::text_primary())
-                            .child("Brightness VCP"),
+                        div().w(px(120.0)).flex_none().child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("Brightness VCP"),
+                        ),
                     )
                     .child(
                         div()
@@ -4184,7 +4172,7 @@ impl DisplaysTabState {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(theme::space_8())
                             .when(needs_hdr_setup, |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!(
@@ -4235,7 +4223,7 @@ impl DisplaysTabState {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .text_xs()
@@ -4265,12 +4253,12 @@ impl DisplaysTabState {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme::space_4())
                             .child(
                                 div()
                                     .text_xs()
@@ -4294,7 +4282,7 @@ impl DisplaysTabState {
                             .checked(sync_with_master)
                             .disabled(!online)
                             .with_size(Size::Small)
-                            .color(theme::accent_cool())
+                            .color(theme::status_green())
                             .on_change(cx.listener(move |view, checked: &bool, _window, cx| {
                                 Self::on_toggle_sync(view, &mon_id_sync, *checked, cx);
                             })),
@@ -4344,39 +4332,34 @@ impl DisplaysTabState {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(theme::space_4())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(theme::text_primary())
-                                            .child("Color Backend"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child("Select Auto, GDI Gamma Ramp, MHC2 Profile, or Disabled."),
-                                    ),
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child("Color Backend"),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .children(backend_buttons),
+                                    .text_size(theme::type_metadata())
+                                    .text_color(theme::text_muted())
+                                    .child("Select Auto, GDI Gamma Ramp, MHC2 Profile, or Disabled."),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(theme::space_8())
+                            .children(backend_buttons),
                     )
                     .when_some(backend_hint, |this, hint| {
                         this.child(
@@ -4393,33 +4376,31 @@ impl DisplaysTabState {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(theme::space_4())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(theme::space_8())
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(theme::text_primary())
-                                            .child("Temperature Offset"),
+                                        section_heading("Temperature Offset", None::<&str>),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(theme::space_8())
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .font_semibold()
+                                                    .font_features(theme::tabular_figures())
                                                     .text_color(if k_off < 0 {
                                                         theme::accent_warm()
                                                     } else if k_off > 0 {
@@ -4476,7 +4457,7 @@ impl DisplaysTabState {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_size(px(10.0))
+                                    .text_size(theme::type_metadata())
                                     .text_color(theme::text_muted())
                                     .child("-2000K")
                                     .child("0K")
@@ -4487,30 +4468,27 @@ impl DisplaysTabState {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(theme::space_4())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(theme::space_8())
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(theme::text_primary())
-                                                    .child("Brightness Offset"),
+                                                section_heading("Brightness Offset", None::<&str>),
                                             )
                                             .when(
                                                 !mon.supports_ddcci && !mon.supports_wmi_brightness,
                                                 |this| {
                                                     this.child(
                                                         div()
-                                                            .text_size(px(10.0))
+                                                            .text_xs()
                                                             .text_color(theme::text_muted())
                                                             .child("(requires DDC/CI or WMI)"),
                                                     )
@@ -4521,11 +4499,12 @@ impl DisplaysTabState {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(theme::space_8())
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .font_semibold()
+                                                    .font_features(theme::tabular_figures())
                                                     .text_color(theme::text_secondary())
                                                     .child(SharedString::from(format_signed_offset(
                                                         b_off, "%",
@@ -4572,7 +4551,7 @@ impl DisplaysTabState {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_size(px(10.0))
+                                    .text_size(theme::type_metadata())
                                     .text_color(theme::text_muted())
                                     .child("-50%")
                                     .child("0%")
@@ -4586,18 +4565,18 @@ impl DisplaysTabState {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .size(px(18.0))
@@ -4606,31 +4585,13 @@ impl DisplaysTabState {
                                             .border_1()
                                             .border_color(theme::border_strong()),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(1.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(theme::text_primary())
-                                                    .child("Custom Tint"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_muted())
-                                                    .child(tint_caption),
-                                            ),
-                                    ),
+                                    .child(section_heading("Custom Tint", Some(tint_caption))),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .when(!tint_is_unit, |this| {
                                         this.child(
                                             Button::new(SharedString::from(format!(
@@ -4664,7 +4625,7 @@ impl DisplaysTabState {
                                         .checked(tint.enabled)
                                         .disabled(!online)
                                         .with_size(Size::Small)
-                                        .color(theme::accent_cool())
+                                        .color(theme::status_green())
                                         .on_change(cx.listener(
                                             move |view, checked: &bool, _window, cx| {
                                                 Self::on_toggle_custom_tint(
@@ -4681,21 +4642,21 @@ impl DisplaysTabState {
                     .child(render_tint_channel_row(
                         "R",
                         tint.r,
-                        rgb(0xF87171).into(),
+                        theme::channel_color(0),
                         &entry.tint_sliders[0],
                         !online,
                     ))
                     .child(render_tint_channel_row(
                         "G",
                         tint.g,
-                        rgb(0x4ADE80).into(),
+                        theme::channel_color(1),
                         &entry.tint_sliders[1],
                         !online,
                     ))
                     .child(render_tint_channel_row(
                         "B",
                         tint.b,
-                        rgb(0x60A5FA).into(),
+                        theme::channel_color(2),
                         &entry.tint_sliders[2],
                         !online,
                     ))
@@ -4706,15 +4667,15 @@ impl DisplaysTabState {
                         if custom_mhc2_ready {
                             this.child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
+                                    .px(theme::space_8())
+                                    .py(theme::space_4())
+                                    .rounded(theme::radius_small())
                                     .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::status_green().opacity(0.5))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         Icon::new(IconName::Check)
                                             .size(px(12.0))
@@ -4722,7 +4683,8 @@ impl DisplaysTabState {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(theme::type_metadata())
+                                            .font_features(theme::tabular_figures())
                                             .text_color(theme::status_green())
                                             .child(SharedString::from(format!(
                                                 "Custom MHC2 profile installed ({})",
@@ -4733,21 +4695,21 @@ impl DisplaysTabState {
                         } else {
                             this.child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
+                                    .px(theme::space_8())
+                                    .py(theme::space_4())
+                                    .rounded(theme::radius_small())
                                     .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::accent_warm().opacity(0.6))
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(theme::space_8())
                                             .min_w_0()
                                             .flex_1()
                                             .child(
@@ -4757,7 +4719,7 @@ impl DisplaysTabState {
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(theme::type_metadata())
                                                     .text_color(theme::text_primary())
                                                     .truncate()
                                                     .child(SharedString::from(format!(
@@ -4794,31 +4756,15 @@ impl DisplaysTabState {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(theme::text_primary())
-                                            .child("Hardware RGB Gain"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child(rgb_gain_caption),
-                                    ),
+                                section_heading("Hardware RGB Gain", Some(rgb_gain_caption)),
                             )
                             .when(!rgb_gain_is_neutral, |this| {
                                 this.child(
@@ -4849,21 +4795,21 @@ impl DisplaysTabState {
                     .child(render_rgb_gain_row(
                         "R",
                         rgb_gain.get(RgbChannel::Red),
-                        rgb(0xF87171).into(),
+                        theme::channel_color(0),
                         &entry.rgb_gain_sliders[0],
                         rgb_gain_ch_disabled(0),
                     ))
                     .child(render_rgb_gain_row(
                         "G",
                         rgb_gain.get(RgbChannel::Green),
-                        rgb(0x4ADE80).into(),
+                        theme::channel_color(1),
                         &entry.rgb_gain_sliders[1],
                         rgb_gain_ch_disabled(1),
                     ))
                     .child(render_rgb_gain_row(
                         "B",
                         rgb_gain.get(RgbChannel::Blue),
-                        rgb(0x60A5FA).into(),
+                        theme::channel_color(2),
                         &entry.rgb_gain_sliders[2],
                         rgb_gain_ch_disabled(2),
                     )),
@@ -4874,30 +4820,15 @@ impl DisplaysTabState {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme::text_primary())
-                                        .child("Hardware Contrast"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(SharedString::from(contrast_caption.clone())),
-                                ),
-                        )
+                        .gap(theme::space_12())
+                        .child(section_heading(
+                            "Hardware Contrast",
+                            Some(contrast_caption.clone()),
+                        ))
                         .child(render_rgb_gain_row(
                             "C",
                             contrast_value,
-                            rgb(0x38BDF8).into(),
+                            theme::channel_color(3),
                             &entry.contrast_slider,
                             contrast_disabled,
                         )),
@@ -4949,38 +4880,24 @@ impl DisplaysTabState {
             })
             .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
             // 7. Ambient Light Sensor (#87), only when a sensor is available.
+            // (kept verbatim)
             .when(als_controls_visible(status), |this| this.child(als_section))
             // 6. Hardware Brightness Output Mapping (#68)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(theme::text_primary())
-                                            .child("Hardware Brightness Output"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child(hw_mapping_caption),
-                                    ),
-                            )
+                            .gap(theme::space_8())
+                            .child(section_heading(
+                                "Hardware Brightness Output",
+                                Some(hw_mapping_caption),
+                            ))
                             .when(!hw_range_is_identity, |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!(
@@ -5026,7 +4943,7 @@ impl DisplaysTabState {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "disp-curve-add-{}",
@@ -5243,7 +5160,10 @@ fn render_tint_channel_row(
     div()
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(theme::space_8())
+        // Disabled rows dim as a unit so an offline/blocked channel reads
+        // differently from an editable one in both theme modes.
+        .when(disabled, |this| this.opacity(0.5))
         .child(
             div()
                 .w(px(16.0))
@@ -5266,10 +5186,40 @@ fn render_tint_channel_row(
         .child(
             div()
                 .w(px(36.0))
-                .text_xs()
+                .text_size(theme::type_metadata())
+                .font_features(theme::tabular_figures())
                 .text_color(theme::text_secondary())
                 .child(SharedString::from(format!("{value:.2}"))),
         )
+}
+
+/// Shared title + caption block for the calibration sections (#106):
+/// section titles sit on the `type_section_label` step, captions one
+/// step quieter on `type_metadata`. Callers add their own trailing
+/// action(s) beside it.
+fn section_heading(
+    title: &'static str,
+    caption: Option<impl Into<SharedString>>,
+) -> gpui_kit::gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::space_4())
+        .child(
+            div()
+                .text_size(theme::type_section_label())
+                .font_semibold()
+                .text_color(theme::text_primary())
+                .child(title),
+        )
+        .when_some(caption, |this, caption| {
+            this.child(
+                div()
+                    .text_size(theme::type_metadata())
+                    .text_color(theme::text_muted())
+                    .child(caption.into()),
+            )
+        })
 }
 
 /// One discrete DDC section (#66): title/caption, current-value line,
@@ -5286,31 +5236,19 @@ fn render_discrete_section(
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(theme::space_12())
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(theme::space_8())
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme::text_primary())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .child(SharedString::from(caption.to_owned())),
-                        )
+                        .gap(theme::space_4())
+                        .child(section_heading(title, Some(caption)))
                         .child(
                             div()
                                 .text_xs()
@@ -5321,7 +5259,13 @@ fn render_discrete_section(
                 .child(read_button),
         )
         .when(!set_buttons.is_empty(), |this| {
-            this.child(div().flex().flex_wrap().gap(px(6.0)).children(set_buttons))
+            this.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(theme::space_8())
+                    .children(set_buttons),
+            )
         })
 }
 
@@ -5351,7 +5295,9 @@ fn render_rgb_gain_row(
     div()
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(theme::space_8())
+        // Same disabled treatment as the tint rows: the whole row dims.
+        .when(disabled, |this| this.opacity(0.5))
         .child(
             div()
                 .w(px(16.0))
@@ -5374,7 +5320,8 @@ fn render_rgb_gain_row(
         .child(
             div()
                 .w(px(36.0))
-                .text_xs()
+                .text_size(theme::type_metadata())
+                .font_features(theme::tabular_figures())
                 .text_color(theme::text_secondary())
                 .child(SharedString::from(format!("{value}%"))),
         )
