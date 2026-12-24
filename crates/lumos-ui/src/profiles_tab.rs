@@ -1265,7 +1265,7 @@ impl ProfilesTabState {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(theme::space_24())
             .when_some(self.feedback.as_ref(), |this, (msg, is_err)| {
                 this.child(render_notice_banner(msg, *is_err))
             })
@@ -1293,8 +1293,8 @@ impl ProfilesTabState {
     ) -> impl IntoElement {
         let catalog = build_profile_catalog(config, status);
         let any_overridden = config.is_some_and(any_builtin_overridden);
-        let (new_style, new_border) = pill_button_variant(false, Some(theme::accent_cool()), cx);
-        let (restore_all_style, restore_all_border) = pill_button_variant(false, None, cx);
+        let (new_style, new_border) = icon_surface_variant(false, cx);
+        let (restore_all_style, restore_all_border) = icon_surface_variant(false, cx);
 
         let rows: Vec<_> = catalog
             .into_iter()
@@ -1336,21 +1336,19 @@ impl ProfilesTabState {
                     summary.push_str(&format!(" • Tint ({r:.2}, {g:.2}, {b:.2})"));
                 }
 
-                let (apply_style, apply_border) = pill_button_variant(
-                    item.is_active,
-                    Some(if item.is_active {
-                        theme::status_green()
-                    } else {
-                        theme::accent_cool()
-                    }),
-                    cx,
-                );
+                // The already-active profile shows a muted "Active" chip instead of
+                // a competing Apply action (DESIGN.md: avoid multiple competing
+                // primary actions in one region); inactive profiles keep the
+                // cool-accent Apply as the row's one clear action.
+                let (apply_style, apply_border) = if item.is_active {
+                    icon_surface_variant(false, cx)
+                } else {
+                    pill_button_variant(false, Some(theme::accent_cool()), cx)
+                };
                 let (edit_style, edit_border) =
                     pill_button_variant(editing_this, Some(theme::accent_cool()), cx);
-                let (restore_style, restore_border) =
-                    pill_button_variant(false, Some(theme::accent_warm()), cx);
-                let (timed_style, timed_border) =
-                    pill_button_variant(false, Some(theme::accent_cool()), cx);
+                let (restore_style, restore_border) = icon_surface_variant(false, cx);
+                let (timed_style, timed_border) = icon_surface_variant(false, cx);
                 let (del_style, del_border) = icon_surface_variant(false, cx);
                 let timed_expanded = self
                     .timed_for_profile
@@ -1363,8 +1361,8 @@ impl ProfilesTabState {
                 let has_refs = !item.referencing_apps.is_empty();
 
                 div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
+                    .p(theme::space_8())
+                    .rounded(theme::radius_card())
                     .bg(if item.is_active {
                         theme::bg_active_surface()
                     } else {
@@ -1381,24 +1379,24 @@ impl ProfilesTabState {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(theme::space_4())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
-                                            .size(px(9.0))
-                                            .rounded(px(999.0))
+                                            .size(px(10.0))
+                                            .rounded(theme::radius_pill())
                                             .bg(swatch_color)
                                             .border_1()
                                             .border_color(theme::border_strong()),
@@ -1429,6 +1427,9 @@ impl ProfilesTabState {
                                     .when(item.is_active, |this| {
                                         this.child(small_tag("Active", theme::status_green()))
                                     })
+                                    .when(editing_this, |this| {
+                                        this.child(small_tag("Editing", theme::text_primary()))
+                                    })
                                     .when(has_refs, |this| {
                                         this.child(small_tag(
                                             format!("Used by {}", item.referencing_apps.join(", ")),
@@ -1451,11 +1452,10 @@ impl ProfilesTabState {
                                         let chip_name = item_for_timed_chip[chip_idx].clone();
                                         let chip_label =
                                             format_short_duration(u64::from(mins) * 60);
-                                        let (chip_style, chip_border) = pill_button_variant(
-                                            false,
-                                            Some(theme::accent_cool()),
-                                            cx,
-                                        );
+                                        // Quick timed chips are secondary actions; keep them
+                                        // quiet like the row's Timed button.
+                                        let (chip_style, chip_border) =
+                                            icon_surface_variant(false, cx);
                                         Button::new(format!("prof-timed-chip-{idx}-{chip_idx}"))
                                             .compact()
                                             .xsmall()
@@ -1475,7 +1475,7 @@ impl ProfilesTabState {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(theme::space_4())
                                         .child(Input::new(&self.timed_minutes_input).xsmall())
                                         .child(
                                             Button::new(("prof-timed-custom", idx))
@@ -1498,12 +1498,13 @@ impl ProfilesTabState {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .flex_wrap()
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(theme::space_4())
                                     .child(
                                         div()
                                             .text_xs()
@@ -1618,25 +1619,25 @@ impl ProfilesTabState {
             .collect();
 
         div()
-            .p(px(12.0))
-            .rounded(px(10.0))
+            .p(theme::space_16())
+            .rounded(theme::radius_panel())
             .bg(theme::bg_card())
             .border_1()
             .border_color(theme::border_hairline())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(theme::space_16())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme::space_4())
                             .child(
                                 div()
                                     .text_sm()
@@ -1655,7 +1656,7 @@ impl ProfilesTabState {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(theme::space_8())
                             .child(
                                 Button::new("prof-restore-all")
                                     .compact()
@@ -1686,7 +1687,7 @@ impl ProfilesTabState {
                             ),
                     ),
             )
-            .child(div().flex().flex_col().gap(px(6.0)).children(rows))
+            .child(div().flex().flex_col().gap(theme::space_8()).children(rows))
     }
 
     fn render_profile_editor_card<V: ProfilesTabHost>(
@@ -1712,11 +1713,14 @@ impl ProfilesTabState {
         .into();
 
         let (cancel_style, cancel_border) = icon_surface_variant(false, cx);
-        let (save_style, save_border) = pill_button_variant(true, Some(theme::accent_cool()), cx);
+        // One accent-colored action (Save & Apply); plain Save uses the same
+        // variant unselected so the footer does not carry two competing
+        // accent buttons.
+        let (save_style, save_border) = pill_button_variant(false, Some(theme::accent_cool()), cx);
         let (apply_style, apply_border) =
             pill_button_variant(false, Some(theme::status_green()), cx);
         let (install_icm_style, install_icm_border) =
-            pill_button_variant(false, Some(theme::accent_warm()), cx);
+            pill_button_variant(false, Some(theme::accent_cool()), cx);
 
         let advanced_targets = has_advanced_color_targets(status, config);
         let custom_key = if draft.tint_enabled {
@@ -1737,25 +1741,35 @@ impl ProfilesTabState {
             .unwrap_or(false);
 
         div()
-            .p(px(12.0))
-            .rounded(px(10.0))
+            .p(theme::space_16())
+            .rounded(theme::radius_panel())
             .bg(theme::bg_card())
             .border_1()
-            .border_color(theme::accent_cool().opacity(0.55))
+            .border_color(theme::accent_cool().opacity(0.65))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(theme::space_16())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(theme::space_8())
                     .child(
                         div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(theme::text_primary())
-                            .child(SharedString::from(title)),
+                            .flex()
+                            .items_center()
+                            .gap(theme::space_8())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child(SharedString::from(title)),
+                            )
+                            .when(draft.original_name.is_some(), |this| {
+                                this.child(small_tag("Editing", theme::text_primary()))
+                            }),
                     )
                     .child(
                         Button::new("prof-editor-cancel")
@@ -1775,17 +1789,17 @@ impl ProfilesTabState {
                     ),
             )
             // Name row
-            .child(if draft.is_builtin {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
+                    .child(if draft.is_builtin {
                         div()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child("Built-in preset name is fixed; saving stores a custom override."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::space_8())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Built-in preset name is fixed; saving stores a custom override."),
                     )
                     .child(small_tag(
                         draft.original_name.clone().unwrap_or_default(),
@@ -1796,7 +1810,7 @@ impl ProfilesTabState {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(theme::space_4())
                     .child(
                         div()
                             .text_xs()
@@ -1829,14 +1843,14 @@ impl ProfilesTabState {
             // Optional Hardware Brightness
             .child(
                 div()
-                    .p(px(8.0))
-                    .rounded(px(8.0))
+                    .p(theme::space_8())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
@@ -1895,28 +1909,29 @@ impl ProfilesTabState {
             // Optional Custom Tint RGB
             .child(
                 div()
-                    .p(px(8.0))
-                    .rounded(px(8.0))
+                    .p(theme::space_8())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .size(px(14.0))
-                                            .rounded(px(4.0))
+                                            .rounded(theme::radius_small())
                                             .bg(swatch_color)
                                             .border_1()
                                             .border_color(theme::border_strong()),
@@ -1954,7 +1969,7 @@ impl ProfilesTabState {
                                 Switch::new("prof-tint-toggle")
                                     .checked(draft.tint_enabled)
                                     .with_size(Size::Small)
-                                    .color(theme::accent_warm())
+                                    .color(theme::accent_cool())
                                     .on_change(cx.listener(|this, checked: &bool, _window, cx| {
                                         if let Some(d) = this.profiles_tab_mut().draft.as_mut() {
                                             d.tint_enabled = *checked;
@@ -1968,7 +1983,7 @@ impl ProfilesTabState {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(theme::space_8())
                                 .child(tint_channel_row(
                                     "Red",
                                     draft.tint_r,
@@ -2000,21 +2015,21 @@ impl ProfilesTabState {
                                         } else {
                                             inner.child(
                                                 div()
-                                                    .p(px(8.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(theme::bg_card())
+                                                    .p(theme::space_8())
+                                                    .rounded(theme::radius_small())
+                                                    .bg(theme::bg_elevated())
                                                     .border_1()
-                                                    .border_color(theme::accent_warm().opacity(0.6))
+                                                    .border_color(theme::status_alert().opacity(0.6))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(px(8.0))
+                                                    .gap(theme::space_8())
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
                                                             .text_xs()
-                                                            .text_color(theme::accent_warm())
+                                                            .text_color(theme::text_primary())
                                                             .child(format!(
                                                                 "HDR/ACM display detected: {filename} not yet installed (saving prompts UAC install)."
                                                             )),
@@ -2051,7 +2066,7 @@ impl ProfilesTabState {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         Button::new("prof-save-only")
                             .compact()
@@ -2103,8 +2118,10 @@ impl ProfilesTabState {
             .enumerate()
             .map(|(ix, target)| {
                 let selected = &self.pending_rule_target == target;
+                // Pause is a warning-adjacent state, profiles stay cool-accent;
+                // warm is reserved for temperature semantics.
                 let accent = match target {
-                    AppRuleTarget::Pause => Some(theme::accent_warm()),
+                    AppRuleTarget::Pause => Some(theme::status_alert()),
                     AppRuleTarget::Profile(_) => Some(theme::accent_cool()),
                 };
                 let (st, bd) = pill_button_variant(selected, accent, cx);
@@ -2167,7 +2184,7 @@ impl ProfilesTabState {
                 let (bind_style, bind_border) = pill_button_variant(
                     is_expanded,
                     Some(if is_pause {
-                        theme::accent_warm()
+                        theme::status_alert()
                     } else {
                         theme::accent_cool()
                     }),
@@ -2184,7 +2201,7 @@ impl ProfilesTabState {
                         .map(|(t_idx, target)| {
                             let selected = &current_target == target;
                             let accent = match target {
-                                AppRuleTarget::Pause => Some(theme::accent_warm()),
+                                AppRuleTarget::Pause => Some(theme::status_alert()),
                                 AppRuleTarget::Profile(_) => Some(theme::accent_cool()),
                             };
                             let (st, bd) = pill_button_variant(selected, accent, cx);
@@ -2208,8 +2225,8 @@ impl ProfilesTabState {
                 };
 
                 div()
-                    .p(px(8.0))
-                    .rounded(px(8.0))
+                    .p(theme::space_8())
+                    .rounded(theme::radius_card())
                     .bg(if is_matched {
                         theme::bg_active_surface()
                     } else {
@@ -2223,18 +2240,18 @@ impl ProfilesTabState {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .min_w_0()
                                     .flex_1()
                                     .child(
@@ -2253,7 +2270,7 @@ impl ProfilesTabState {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(theme::space_4())
                                     .child(
                                         Button::new(("rule-bind-btn", idx))
                                             .compact()
@@ -2308,13 +2325,13 @@ impl ProfilesTabState {
                     .when(is_expanded, |this| {
                         this.child(
                             div()
-                                .pt(px(4.0))
+                                .pt(theme::space_4())
                                 .border_t_1()
                                 .border_color(theme::border_hairline())
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(theme::space_4())
                                 .child(
                                     div()
                                         .text_xs()
@@ -2328,25 +2345,25 @@ impl ProfilesTabState {
             .collect();
 
         div()
-            .p(px(12.0))
-            .rounded(px(10.0))
+            .p(theme::space_16())
+            .rounded(theme::radius_panel())
             .bg(theme::bg_card())
             .border_1()
             .border_color(theme::border_hairline())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(theme::space_16())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme::space_4())
                             .child(
                                 div()
                                     .text_sm()
@@ -2365,16 +2382,16 @@ impl ProfilesTabState {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme::text_secondary())
+                                            .text_color(theme::text_muted())
                                             .child("Pause Fullscreen"),
                                     )
                                     .child(
@@ -2422,7 +2439,7 @@ impl ProfilesTabState {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         div()
                             .flex_1()
@@ -2450,7 +2467,7 @@ impl ProfilesTabState {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(theme::space_4())
                     .child(
                         div()
                             .text_xs()
@@ -2464,7 +2481,7 @@ impl ProfilesTabState {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(theme::space_4())
                     .child(
                         div()
                             .text_xs()
@@ -2475,7 +2492,7 @@ impl ProfilesTabState {
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap(px(4.0))
+                            .gap(theme::space_4())
                             .when(running_chips.is_empty(), |this| {
                                 this.child(
                                     div()
@@ -2487,13 +2504,12 @@ impl ProfilesTabState {
                             .children(running_chips),
                     ),
             )
-            .child(div().h(px(1.0)).w_full().bg(theme::border_hairline()))
             // Configured rules list
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .when(rule_rows.is_empty(), |this| {
                         this.child(
                             div()
@@ -2513,23 +2529,25 @@ fn render_notice_banner(msg: &str, is_err: bool) -> impl IntoElement {
     } else {
         theme::status_green()
     };
+    // Semantic fill + matching hairline + accent text: readable in both
+    // modes without relying on color alone (the message is explicit text).
     div()
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(8.0))
-        .bg(theme::bg_card())
+        .px(theme::space_12())
+        .py(theme::space_8())
+        .rounded(theme::radius_card())
+        .bg(accent.opacity(0.10))
         .border_1()
-        .border_color(accent)
+        .border_color(accent.opacity(0.45))
         .text_xs()
-        .text_color(accent)
+        .text_color(theme::text_primary())
         .child(SharedString::from(msg.to_owned()))
 }
 
 fn small_tag(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
     div()
-        .px(px(5.0))
+        .px(theme::space_8())
         .py(px(1.0))
-        .rounded(px(4.0))
+        .rounded(theme::radius_small())
         .bg(theme::bg_canvas())
         .border_1()
         .border_color(theme::border_hairline())
@@ -2547,14 +2565,14 @@ fn slider_row(
     hint: Option<&'static str>,
 ) -> impl IntoElement {
     div()
-        .p(px(8.0))
-        .rounded(px(8.0))
+        .p(theme::space_8())
+        .rounded(theme::radius_card())
         .bg(theme::bg_elevated())
         .border_1()
         .border_color(theme::border_hairline())
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(theme::space_8())
         .child(
             div()
                 .flex()
@@ -2597,7 +2615,7 @@ fn tint_channel_row(
     div()
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(theme::space_8())
         .child(
             div()
                 .w(px(38.0))
