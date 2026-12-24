@@ -3,7 +3,6 @@
 //! and Extended Gamma Range UAC unlock.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as CatalogIconName;
@@ -14,8 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, Context, Div, FontFeatures, Hsla, Keystroke, ParentElement, SharedString, Styled, Window,
-    div, px,
+    App, Context, Div, Hsla, Keystroke, ParentElement, SharedString, Styled, Window, div, px,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, OsdStyle};
 use lumos_core::ipc::{DaemonStatus, DiagnosticsReport};
@@ -520,11 +518,6 @@ pub fn slot_error(status: Option<&DaemonStatus>, slot: HotkeySlot) -> Option<&st
     status.and_then(|s| s.hotkey_errors.get(slot.config_key()).map(String::as_str))
 }
 
-/// OpenType `tnum` feature, shared by every keycap so bindings align on a
-/// tabular grid in both theme modes.
-static TABULAR_NUMERALS: LazyLock<FontFeatures> =
-    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
-
 /// Whether a `+`-separated binding token names a modifier rather than the
 /// final key. Aliases match `lumos-win32`'s parser case-insensitively.
 fn is_modifier_token(token: &str) -> bool {
@@ -609,7 +602,7 @@ fn binding_keycaps(cx: &App) -> impl Fn(Vec<String>) -> Div + '_ {
                     })
                     .font_family(mono.clone())
                     .text_size(mono_size)
-                    .font_features(TABULAR_NUMERALS.clone())
+                    .font_features(theme::tabular_figures())
                     .text_color(if is_key {
                         theme::text_primary()
                     } else {

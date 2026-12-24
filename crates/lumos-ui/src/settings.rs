@@ -235,10 +235,7 @@ pub(crate) fn render_settings_drawer<V: 'static>(
                     let (fill, border) = if is_err {
                         theme::warning_surface()
                     } else {
-                        (
-                            theme::bg_elevated(),
-                            theme::status_green(),
-                        )
+                        theme::ok_surface()
                     };
                     let text_color = if is_err {
                         theme::text_primary()
