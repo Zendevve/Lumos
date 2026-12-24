@@ -21,10 +21,13 @@
 //! - Warm accent, darkened for light-mode contrast: `#B45309`
 //! - Cool accent, darkened for light-mode contrast: `#0369A1`
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::gpui::{App, Context, Hsla, Pixels, Subscription, Window, WindowAppearance, px, rgb};
+use gpui_kit::gpui::{
+    App, Context, FontFeatures, Hsla, Pixels, Subscription, Window, WindowAppearance, px, rgb,
+};
 
 /// Process-wide active theme mode, kept in sync by [`apply_lumos_theme`]
 /// and the window appearance observers. Defaults to dark, the historical
@@ -402,6 +405,15 @@ pub const fn radius_card() -> Pixels {
 pub const fn radius_panel() -> Pixels {
     px(16.0)
 }
+
+/// OpenType `tnum` feature for tabular numerals (DESIGN.md §3: counts,
+/// metrics, times align cleanly). Apply with `.font_features` on any
+/// numeric metadata run so digits keep equal advance width.
+#[must_use]
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
 #[must_use]
 pub const fn radius_pill() -> Pixels {
     px(999.0)
@@ -783,5 +795,13 @@ mod tests {
             }
             assert_eq!(active.l, rest.l);
         }
+    }
+
+    #[test]
+    fn tabular_figures_enables_tnum() {
+        assert_eq!(
+            tabular_figures().tag_value_list(),
+            &[("tnum".to_owned(), 1)]
+        );
     }
 }
