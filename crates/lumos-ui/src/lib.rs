@@ -1268,6 +1268,7 @@ impl LumosFlyoutView {
         &self,
         connection: &ConnectionState,
         status: Option<&DaemonStatus>,
+        config: Option<&LumosConfig>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (pill_text, tone) = match (connection, status) {
@@ -1281,6 +1282,9 @@ impl LumosFlyoutView {
             (_, None) => ("Connecting...".to_owned(), StatusTone::Override),
         };
 
+        // The dot always pairs with the status text beside it (DESIGN.md §5:
+        // status is never color alone); the dot carries the tone, the text
+        // carries the meaning.
         let dot_color = match tone {
             StatusTone::ActiveWarm => theme::accent_warm(),
             StatusTone::ActiveCool => theme::accent_cool(),
@@ -1293,6 +1297,13 @@ impl LumosFlyoutView {
             format_solar_phase_label(s.solar_phase)
         });
         let kelvin_color = theme::kelvin_indicator_color(self.preview_kelvin);
+        let monitor_label = match &self.target {
+            TargetSelection::All => "All monitors".to_owned(),
+            TargetSelection::Monitor(id) => status
+                .and_then(|s| s.monitors.iter().find(|m| &m.id == id))
+                .map(|m| monitor_display_name_for(m, config))
+                .unwrap_or_else(|| "Monitor".to_owned()),
+        };
 
         let (retry_style, retry_border) = icon_surface_variant(false, cx);
         let (pause_style, pause_border) = icon_surface_variant(paused, cx);
@@ -1301,48 +1312,156 @@ impl LumosFlyoutView {
 
         div()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .flex_col()
+            .gap(theme::space_4())
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .min_w_0()
-                    .flex_1()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::space_8())
                     .child(
-                        div().flex().items_center().gap(px(6.0)).child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(999.0))
-                                .bg(theme::bg_card())
-                                .border_1()
-                                .border_color(theme::border_hairline())
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(div().size(px(6.0)).rounded(px(999.0)).bg(dot_color))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(theme::text_primary())
-                                        .truncate()
-                                        .child(SharedString::from(pill_text)),
-                                ),
-                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(theme::type_product())
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child("Lumos"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::type_metadata())
+                                    .text_color(theme::text_secondary())
+                                    .truncate()
+                                    .child(SharedString::from(monitor_label)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::space_4())
+                            .when(
+                                matches!(connection, ConnectionState::Disconnected(_)),
+                                |this| {
+                                    this.child(
+                                        Button::new("retry-connect")
+                                            .compact()
+                                            .small()
+                                            .custom(retry_style)
+                                            .border_1()
+                                            .border_color(retry_border)
+                                            .label("Retry")
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.shared.read(cx).reconnect_now();
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(
+                                Button::new("header-pause-toggle")
+                                    .compact()
+                                    .small()
+                                    .custom(pause_style)
+                                    .border_1()
+                                    .border_color(pause_border)
+                                    .icon(if paused {
+                                        IconName::Play
+                                    } else {
+                                        IconName::Pause
+                                    })
+                                    .label(if paused { "Resume" } else { "Pause" })
+                                    .disabled(status.is_none())
+                                    .on_click(cx.listener(Self::toggle_pause_quick)),
+                            )
+                            .child(
+                                Button::new("header-open-dashboard")
+                                    .compact()
+                                    .small()
+                                    .custom(dash_style)
+                                    .border_1()
+                                    .border_color(dash_border)
+                                    .icon(IconName::LayoutDashboard)
+                                    .tooltip("Open Dashboard")
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        let shared = this.shared.clone();
+                                        open_or_focus_dashboard(&shared, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("header-settings-toggle")
+                                    .compact()
+                                    .small()
+                                    .custom(settings_style)
+                                    .border_1()
+                                    .border_color(settings_border)
+                                    .icon(if self.settings_open {
+                                        IconName::ChevronLeft
+                                    } else {
+                                        IconName::Settings
+                                    })
+                                    .tooltip(if self.settings_open {
+                                        "Close Settings"
+                                    } else {
+                                        "Open Settings"
+                                    })
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        if this.settings_open {
+                                            this.settings_open = false;
+                                            this.local_settings_feedback = None;
+                                            cx.notify();
+                                        } else {
+                                            this.open_settings(cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::space_8())
+                    .child(
+                        div()
+                            .px(theme::space_8())
+                            .py(px(3.0))
+                            .rounded(theme::radius_pill())
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded(theme::radius_pill())
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(SharedString::from(pill_text)),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .pl(px(2.0))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(theme::type_body())
                                     .font_semibold()
                                     .text_color(kelvin_color)
                                     .child(format!("{}K", self.preview_kelvin)),
@@ -1355,95 +1474,16 @@ impl LumosFlyoutView {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .when(
-                        matches!(connection, ConnectionState::Disconnected(_)),
-                        |this| {
-                            this.child(
-                                Button::new("retry-connect")
-                                    .compact()
-                                    .xsmall()
-                                    .custom(retry_style)
-                                    .border_1()
-                                    .border_color(retry_border)
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.shared.read(cx).reconnect_now();
-                                        cx.notify();
-                                    })),
-                            )
-                        },
-                    )
-                    .child(
-                        Button::new("header-pause-toggle")
-                            .compact()
-                            .xsmall()
-                            .custom(pause_style)
-                            .border_1()
-                            .border_color(pause_border)
-                            .icon(if paused {
-                                IconName::Play
-                            } else {
-                                IconName::Pause
-                            })
-                            .label(if paused { "Resume" } else { "Pause" })
-                            .disabled(status.is_none())
-                            .on_click(cx.listener(Self::toggle_pause_quick)),
-                    )
-                    .child(
-                        Button::new("header-open-dashboard")
-                            .compact()
-                            .xsmall()
-                            .custom(dash_style)
-                            .border_1()
-                            .border_color(dash_border)
-                            .icon(IconName::LayoutDashboard)
-                            .tooltip("Open Dashboard")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                let shared = this.shared.clone();
-                                open_or_focus_dashboard(&shared, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("header-settings-toggle")
-                            .compact()
-                            .xsmall()
-                            .custom(settings_style)
-                            .border_1()
-                            .border_color(settings_border)
-                            .icon(if self.settings_open {
-                                IconName::ChevronLeft
-                            } else {
-                                IconName::Settings
-                            })
-                            .tooltip(if self.settings_open {
-                                "Close Settings"
-                            } else {
-                                "Open Settings"
-                            })
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                if this.settings_open {
-                                    this.settings_open = false;
-                                    this.local_settings_feedback = None;
-                                    cx.notify();
-                                } else {
-                                    this.open_settings(cx);
-                                }
-                            })),
-                    ),
-            )
     }
 
     /// Read-only ambient-light chip (#87, ADR-0008: no Flyout motion).
+    /// Read-only fact, so the value chip uses neutral text only — no
+    /// accent color, since nothing is being signalled.
     fn render_als_chip(&self, label: &str) -> impl IntoElement {
         div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             .child(
                 div()
                     .text_xs()
@@ -1452,9 +1492,9 @@ impl LumosFlyoutView {
             )
             .child(
                 div()
-                    .px(px(8.0))
+                    .px(theme::space_8())
                     .py(px(3.0))
-                    .rounded(px(999.0))
+                    .rounded(theme::radius_pill())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
@@ -1473,7 +1513,7 @@ impl LumosFlyoutView {
         div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             .child(
                 div()
                     .text_xs()
@@ -1482,9 +1522,9 @@ impl LumosFlyoutView {
             )
             .child(
                 div()
-                    .px(px(8.0))
+                    .px(theme::space_8())
                     .py(px(3.0))
-                    .rounded(px(999.0))
+                    .rounded(theme::radius_pill())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
@@ -1499,11 +1539,13 @@ impl LumosFlyoutView {
     }
 
     fn render_reset_offset_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (chip_style, chip_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
+        // Neutral resting chip: the "Manual offset active" label carries the
+        // meaning, so no accent border.
+        let (chip_style, chip_border) = pill_button_variant(false, None, cx);
         div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             .child(
                 div()
                     .text_xs()
@@ -1513,7 +1555,7 @@ impl LumosFlyoutView {
             .child(
                 Button::new("flyout-reset-offset")
                     .compact()
-                    .xsmall()
+                    .small()
                     .custom(chip_style)
                     .border_1()
                     .border_color(chip_border)
@@ -1555,7 +1597,7 @@ impl LumosFlyoutView {
                 let (mon_style, mon_border) = pill_button_variant(selected, accent, cx);
                 Button::new(("mon-pill", idx))
                     .compact()
-                    .xsmall()
+                    .small()
                     .custom(mon_style)
                     .border_1()
                     .border_color(mon_border)
@@ -1590,20 +1632,20 @@ impl LumosFlyoutView {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .pb(px(2.0))
                     .overflow_x_scrollbar()
                     .child(
                         Button::new("mon-all")
                             .compact()
-                            .xsmall()
+                            .small()
                             .custom(all_style)
                             .border_1()
                             .border_color(all_border)
@@ -1636,16 +1678,16 @@ impl LumosFlyoutView {
                     let (h1_style, h1_border) = pill_button_variant(false, None, cx);
                     let (sun_style, sun_border) = pill_button_variant(false, None, cx);
                     div()
-                        .px(px(8.0))
+                        .px(theme::space_8())
                         .py(px(4.0))
-                        .rounded(px(6.0))
+                        .rounded(theme::radius_control())
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(theme::space_8())
                         .child(
                             div()
                                 .text_xs()
@@ -1657,7 +1699,7 @@ impl LumosFlyoutView {
                             row.child(
                                 Button::new("mon-pause-resume")
                                     .compact()
-                                    .xsmall()
+                                    .small()
                                     .custom(r_style)
                                     .border_1()
                                     .border_color(r_border)
@@ -1677,7 +1719,7 @@ impl LumosFlyoutView {
                                     .child(
                                         Button::new("mon-pause-15m")
                                             .compact()
-                                            .xsmall()
+                                            .small()
                                             .custom(m15_style)
                                             .border_1()
                                             .border_color(m15_border)
@@ -1696,7 +1738,7 @@ impl LumosFlyoutView {
                                     .child(
                                         Button::new("mon-pause-1h")
                                             .compact()
-                                            .xsmall()
+                                            .small()
                                             .custom(h1_style)
                                             .border_1()
                                             .border_color(h1_border)
@@ -1715,7 +1757,7 @@ impl LumosFlyoutView {
                                     .child(
                                         Button::new("mon-pause-sunrise")
                                             .compact()
-                                            .xsmall()
+                                            .small()
                                             .custom(sun_style)
                                             .border_1()
                                             .border_color(sun_border)
@@ -1735,61 +1777,66 @@ impl LumosFlyoutView {
                         })
                 };
                 this.child(
-                    div().flex().flex_col().gap(px(6.0)).child(pause_row).child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(theme::bg_card())
-                            .border_1()
-                            .border_color(theme::border_hairline())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Sync this monitor with All"),
-                            )
-                            .child(
-                                Switch::new("mon-sync-toggle")
-                                    .checked(sync)
-                                    .disabled(config.is_none())
-                                    .with_size(Size::Small)
-                                    .color(theme::accent_cool())
-                                    .on_change(cx.listener(
-                                        move |this, checked: &bool, _window, cx| {
-                                            let patch = {
-                                                let s = this.shared.read(cx);
-                                                s.config.as_ref().map(|cfg| {
-                                                    build_monitor_sync_patch(
-                                                        cfg, &mon_id, &friendly, *checked,
-                                                    )
-                                                })
-                                            };
-                                            let Some(patch) = patch else {
-                                                return;
-                                            };
-                                            this.shared.update(cx, |s, _| {
-                                                apply_optimistic_monitor_sync(
-                                                    &mut s.config,
-                                                    &mon_id,
-                                                    &friendly,
-                                                    *checked,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::space_8())
+                        .child(pause_row)
+                        .child(
+                            div()
+                                .px(theme::space_8())
+                                .py(px(4.0))
+                                .rounded(theme::radius_control())
+                                .bg(theme::bg_card())
+                                .border_1()
+                                .border_color(theme::border_hairline())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Sync this monitor with All"),
+                                )
+                                .child(
+                                    Switch::new("mon-sync-toggle")
+                                        .checked(sync)
+                                        .disabled(config.is_none())
+                                        .with_size(Size::Small)
+                                        .color(theme::accent_cool())
+                                        .on_change(cx.listener(
+                                            move |this, checked: &bool, _window, cx| {
+                                                let patch = {
+                                                    let s = this.shared.read(cx);
+                                                    s.config.as_ref().map(|cfg| {
+                                                        build_monitor_sync_patch(
+                                                            cfg, &mon_id, &friendly, *checked,
+                                                        )
+                                                    })
+                                                };
+                                                let Some(patch) = patch else {
+                                                    return;
+                                                };
+                                                this.shared.update(cx, |s, _| {
+                                                    apply_optimistic_monitor_sync(
+                                                        &mut s.config,
+                                                        &mon_id,
+                                                        &friendly,
+                                                        *checked,
+                                                    );
+                                                });
+                                                this.send_ipc(
+                                                    UiCommand::UpdateConfig(UpdateConfigParams {
+                                                        patch,
+                                                    }),
+                                                    cx,
                                                 );
-                                            });
-                                            this.send_ipc(
-                                                UiCommand::UpdateConfig(UpdateConfigParams {
-                                                    patch,
-                                                }),
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        },
-                                    )),
-                            ),
-                    ),
+                                                cx.notify();
+                                            },
+                                        )),
+                                ),
+                        ),
                 )
             })
     }
@@ -1803,19 +1850,31 @@ impl LumosFlyoutView {
         let message = hdr_setup_notice
             .unwrap_or("HDR/ACM active: install MHC2 color profiles.")
             .to_owned();
-        let (btn_style, btn_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
+        // Warning pattern: alert-tinted fill + alert border + alert icon,
+        // with the message text carrying the meaning (not color alone).
+        // The button rests on the card shade (one step below the banner
+        // fill's active-surface rung) so it stays distinguishable from
+        // the banner surface in both modes.
+        let (fill, border) = theme::warning_surface();
+        let (rest, hover, active) = theme::card_shade_triple();
+        let btn_style = ButtonCustomVariant::new(cx)
+            .color(rest)
+            .foreground(theme::text_primary())
+            .hover(hover)
+            .active(active);
+        let btn_border = theme::border_hairline();
 
         div()
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(8.0))
-            .bg(theme::bg_card())
+            .px(theme::space_12())
+            .py(theme::space_8())
+            .rounded(theme::radius_control())
+            .bg(fill)
             .border_1()
-            .border_color(theme::border_hairline())
+            .border_color(border)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             .child(
                 div()
                     .flex()
@@ -1826,12 +1885,12 @@ impl LumosFlyoutView {
                     .child(
                         Icon::new(IconName::TriangleAlert)
                             .size(px(12.0))
-                            .text_color(theme::accent_warm()),
+                            .text_color(theme::status_alert()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme::text_secondary())
+                            .text_color(theme::text_primary())
                             .truncate()
                             .child(SharedString::from(message)),
                     ),
@@ -1839,7 +1898,7 @@ impl LumosFlyoutView {
             .child(
                 Button::new("hdr-setup-btn")
                     .compact()
-                    .xsmall()
+                    .small()
                     .custom(btn_style)
                     .border_1()
                     .border_color(btn_border)
@@ -2177,16 +2236,17 @@ impl LumosFlyoutView {
 
         let (p15_style, p15_border) = pill_button_variant(false, None, cx);
         let (p1h_style, p1h_border) = pill_button_variant(false, None, cx);
-        let (psun_style, psun_border) = pill_button_variant(false, Some(theme::accent_warm()), cx);
+        // Sunrise pause is a neutral action like the others; no accent border.
+        let (psun_style, psun_border) = pill_button_variant(false, None, cx);
 
         div()
-            .pt(px(6.0))
+            .pt(theme::space_8())
             .border_t_1()
             .border_color(theme::border_hairline())
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(theme::space_8())
             .child(
                 div()
                     .flex_1()
@@ -2220,11 +2280,11 @@ impl LumosFlyoutView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(3.0))
+                    .gap(theme::space_4())
                     .child(
                         Button::new("pause-15m")
                             .compact()
-                            .xsmall()
+                            .small()
                             .custom(p15_style)
                             .border_1()
                             .border_color(p15_border)
@@ -2237,7 +2297,7 @@ impl LumosFlyoutView {
                     .child(
                         Button::new("pause-1h")
                             .compact()
-                            .xsmall()
+                            .small()
                             .custom(p1h_style)
                             .border_1()
                             .border_color(p1h_border)
@@ -2250,7 +2310,7 @@ impl LumosFlyoutView {
                     .child(
                         Button::new("pause-sunrise")
                             .compact()
-                            .xsmall()
+                            .small()
                             .custom(psun_style)
                             .border_1()
                             .border_color(psun_border)
@@ -2307,12 +2367,12 @@ impl Render for LumosFlyoutView {
             .text_color(theme::text_primary())
             .border_1()
             .border_color(theme::border_hairline())
-            .rounded(px(10.0))
-            .p(px(10.0))
+            .rounded(theme::radius_card())
+            .p(theme::space_16())
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(self.render_header(&connection, status.as_ref(), cx))
+            .gap(theme::space_8())
+            .child(self.render_header(&connection, status.as_ref(), config.as_ref(), cx))
             .when(self.settings_open, |this| {
                 let props = SettingsViewProps {
                     config: config.as_ref(),
@@ -2435,10 +2495,13 @@ pub(crate) fn complete_uac_reactivation(
     }
 }
 
+/// Capability badge on a monitor pill. The text (DDC / WMI / MHC2 / OFF)
+/// is the signal; `color` only reinforces it, and badges always pair with
+/// the pill label rather than standing alone.
 pub(crate) fn cap_badge(text: &'static str, color: Hsla) -> impl IntoElement {
     div()
-        .px(px(3.0))
-        .rounded(px(3.0))
+        .px(theme::space_4())
+        .rounded(theme::radius_small())
         .bg(theme::bg_canvas())
         .text_size(px(9.0))
         .font_semibold()

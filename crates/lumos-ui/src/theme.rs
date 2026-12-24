@@ -359,6 +359,31 @@ pub fn accent_warm_shade_triple() -> (Hsla, Hsla, Hsla) {
     (accent_warm(), accent_warm_hover(), accent_warm_active())
 }
 
+/// Warning-pattern surface for the HDR setup banner: an alert-tinted
+/// fill (low alpha over the active surface) with a full-strength
+/// [`status_alert`] border and icon, so the banner reads as a warning
+/// in both modes without relying on hue alone — the icon and text
+/// carry the meaning. Returns `(fill, border)`; the caller pairs it
+/// with the TriangleAlert icon and message text.
+#[must_use]
+pub fn warning_surface() -> (Hsla, Hsla) {
+    (
+        bg_active_surface().blend(status_alert().alpha(0.18)),
+        status_alert(),
+    )
+}
+
+/// `(rest, hover, active)` for a button resting on a card surface — e.g.
+/// the HDR setup banner's action, whose banner fill already sits on the
+/// active surface, so the button rests one step below it (`bg_card`)
+/// and steps up through `bg_elevated` to `bg_active_surface`. Dark mode
+/// brightens; light mode descends along the same ladder.
+#[must_use]
+pub fn card_shade_triple() -> (Hsla, Hsla, Hsla) {
+    let p = palette_for(current_mode());
+    (p.card, p.elevated, p.active_surface)
+}
+
 /// Radius tokens (DESIGN.md §9): small controls 8–10px, navigation and
 /// medium cards 10–14px, large panels 16–20px, pills fully rounded.
 #[must_use]
@@ -642,6 +667,53 @@ mod tests {
         assert!(type_body().as_f32() >= 14.0 && type_body().as_f32() <= 16.0);
         assert!(type_section_label().as_f32() >= 11.0 && type_section_label().as_f32() <= 12.0);
         assert!(type_metadata().as_f32() >= 12.0 && type_metadata().as_f32() <= 13.0);
+    }
+
+    #[test]
+    fn warning_fill_is_alert_tinted_active_surface_in_both_modes() {
+        // The warning fill is the active surface blended toward the
+        // alert color at low alpha: it must stay strictly between the
+        // active surface and the alert token in lightness (tinted, not
+        // filled), stay opaque, and the border must be the alert token.
+        for mode in both_modes() {
+            let p = palette_for(mode);
+            let fill = p.active_surface.blend(p.alert.alpha(0.18));
+            assert_eq!(fill.a, 1.0);
+            assert!(
+                (p.active_surface.l < fill.l && fill.l < p.alert.l)
+                    || (p.active_surface.l > fill.l && fill.l > p.alert.l),
+                "{mode:?}: fill {fill:?} must sit between active {:?} and alert {:?}",
+                p.active_surface,
+                p.alert
+            );
+        }
+        let (fill, border) = warning_surface();
+        assert_eq!(border, status_alert());
+        assert_eq!(fill.a, 1.0);
+    }
+
+    #[test]
+    fn card_shade_triple_steps_through_the_ladder() {
+        // Rest (card) to hover (elevated) to press (active) must step
+        // strictly along the ladder in both modes, and press must differ
+        // from hover — the same invariant the resting triple locks.
+        for mode in both_modes() {
+            let p = palette_for(mode);
+            let (rest, hover, active) = (p.card, p.elevated, p.active_surface);
+            if mode == ThemeMode::Dark {
+                assert!(rest.l < hover.l, "{mode:?} card rest vs hover");
+                assert!(hover.l < active.l, "{mode:?} card hover vs active");
+            } else {
+                assert!(rest.l > hover.l, "{mode:?} card rest vs hover");
+                assert!(hover.l > active.l, "{mode:?} card hover vs active");
+            }
+            assert_ne!(hover, active);
+            assert_ne!(hover.l, active.l);
+        }
+        let (rest, hover, active) = card_shade_triple();
+        assert_ne!(hover, active);
+        assert_ne!(hover.l, active.l);
+        let _ = rest;
     }
 
     #[test]
