@@ -22,9 +22,12 @@
 //! - Cool accent, darkened for light-mode contrast: `#0369A1`
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::gpui::{App, Context, Hsla, Pixels, Subscription, Window, WindowAppearance, px, rgb};
+use gpui_kit::gpui::{
+    App, Context, FontFeatures, Hsla, Pixels, Subscription, Window, WindowAppearance, px, rgb,
+};
 
 /// Process-wide active theme mode, kept in sync by [`apply_lumos_theme`]
 /// and the window appearance observers. Defaults to dark, the historical
@@ -456,6 +459,18 @@ pub const fn type_metadata() -> Pixels {
     px(13.0)
 }
 
+/// OpenType `tnum` for numeric readouts (slider values, kelvin/brightness
+/// percentages): equal-width digits keep the value from shifting as it
+/// changes, per DESIGN.md §3 "use tabular numerals for counts, metrics,
+/// dates, and times where alignment matters". One shared `Arc` so every
+/// call site clones cheaply; attach with `.font_features(tabular_figures())`.
+#[must_use]
+pub fn tabular_figures() -> FontFeatures {
+    static FEATURES: LazyLock<FontFeatures> =
+        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
+    FEATURES.clone()
+}
+
 /// Registers a window appearance observer that re-applies the Lumos theme
 /// when the OS appearance changes (live re-theming, no Lumos config key).
 /// The returned subscription must be kept alive for as long as the window
@@ -769,6 +784,12 @@ mod tests {
     /// active surface, steps back toward the elevated shade on hover, and
     /// press returns to the rest shade — but press must still differ from
     /// hover so the active state is never painted with the hover color.
+    #[test]
+    fn tabular_figures_enables_tnum() {
+        let features = tabular_figures();
+        assert_eq!(features.tag_value_list(), &[("tnum".to_owned(), 1)]);
+    }
+
     #[test]
     fn selected_shade_triple_press_differs_from_hover() {
         for mode in both_modes() {
