@@ -5,12 +5,15 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName as CatalogIconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, Size, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size, StyledExt as _,
+};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Context, Div, Keystroke, ParentElement, SharedString, Styled, Window, div, px,
+    App, Context, Div, Hsla, Keystroke, ParentElement, SharedString, Styled, Window, div, px,
 };
 use lumos_core::config::{HotkeysConfig, LumosConfig, OsdStyle};
 use lumos_core::ipc::{DaemonStatus, DiagnosticsReport};
@@ -515,6 +518,112 @@ pub fn slot_error(status: Option<&DaemonStatus>, slot: HotkeySlot) -> Option<&st
     status.and_then(|s| s.hotkey_errors.get(slot.config_key()).map(String::as_str))
 }
 
+/// Whether a `+`-separated binding token names a modifier rather than the
+/// final key. Aliases match `lumos-win32`'s parser case-insensitively.
+fn is_modifier_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "shift" | "meta" | "win" | "windows"
+    )
+}
+
+/// Display label for one binding token inside a keycap.
+fn keycap_label(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    match lower.as_str() {
+        "ctrl" | "control" => "Ctrl".to_owned(),
+        "alt" => "Alt".to_owned(),
+        "shift" => "Shift".to_owned(),
+        "meta" | "win" | "windows" => "Win".to_owned(),
+        "pageup" => "Page Up".to_owned(),
+        "pagedown" => "Page Down".to_owned(),
+        "capslock" => "Caps Lock".to_owned(),
+        "numlock" => "Num Lock".to_owned(),
+        "scrolllock" => "Scroll Lock".to_owned(),
+        "printscreen" => "Print Screen".to_owned(),
+        "contextmenu" | "menu" => "Menu".to_owned(),
+        "browserback" | "back" => "Back".to_owned(),
+        "browserforward" | "forward" => "Forward".to_owned(),
+        _ if token.chars().count() == 1 => token.to_uppercase(),
+        _ => token.to_owned(),
+    }
+}
+
+/// Splits a stored `Ctrl+Alt+Key` binding into display tokens. `+` may itself
+/// be the bound key (`Ctrl++`); empty segments and a trailing `+` collapse into
+/// a literal `"+"` key token.
+fn split_binding_tokens(binding: &str) -> Vec<String> {
+    let raw: Vec<&str> = binding.split('+').collect();
+    let mut tokens: Vec<String> = Vec::with_capacity(raw.len());
+    for (i, segment) in raw.iter().enumerate() {
+        if segment.trim().is_empty() {
+            // Consecutive `+` or a trailing `+` means the key is `+` itself.
+            let is_key_position = i == raw.len() - 1 || !is_modifier_token(raw[i + 1]);
+            if is_key_position {
+                tokens.push("+".to_owned());
+            }
+        } else {
+            tokens.push(segment.trim().to_owned());
+        }
+    }
+    tokens
+}
+
+/// Renders a stored binding as a row of keycaps: modifiers muted, the final
+/// key emphasized, `+` separators quiet. Monospace + tabular numerals keep
+/// every binding on a fixed grid (DESIGN.md §3, §9 `type_metadata`).
+fn binding_keycaps(cx: &App) -> impl Fn(Vec<String>) -> Div + '_ {
+    let mono = cx.theme().mono_font_family.clone();
+    let mono_size = cx.theme().mono_font_size;
+    move |tokens: Vec<String>| {
+        let key_index = tokens
+            .iter()
+            .rposition(|t| !is_modifier_token(t))
+            .unwrap_or(tokens.len().saturating_sub(1));
+        let mut strip = div().flex().flex_wrap().items_center().gap(px(4.0));
+        for (i, token) in tokens.iter().enumerate() {
+            let is_key = i == key_index;
+            let is_modifier = is_modifier_token(token);
+            strip = strip.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .min_w(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::radius_small())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .bg(if is_modifier {
+                        theme::bg_active_surface()
+                    } else {
+                        theme::bg_elevated()
+                    })
+                    .font_family(mono.clone())
+                    .text_size(mono_size)
+                    .font_features(theme::tabular_figures())
+                    .text_color(if is_key {
+                        theme::text_primary()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .when(is_key, |this| this.font_semibold())
+                    .child(keycap_label(token)),
+            );
+            if i + 1 < tokens.len() {
+                strip = strip.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_muted())
+                        .child("+"),
+                );
+            }
+        }
+        strip
+    }
+}
+
 pub use lumos_core::config_intent::{
     build_ddcci_eeprom_delta_patch, build_ddcci_eeprom_interval_patch, build_ddcci_enabled_patch,
     build_gamma_watchdog_interval_patch, build_reset_all_patch, build_restore_gamma_on_exit_patch,
@@ -634,21 +743,32 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                 theme::border_hairline()
             };
 
-            let (slot_btn_style, slot_btn_border) = if is_capturing {
+            // State chip beside the action label: capture wins, then the
+            // live registration conflict, then the unbound state.
+            let badge: Option<(SharedString, Hsla)> = if is_capturing {
+                Some((SharedString::from("Capturing…"), theme::accent_warm()))
+            } else if slot_error.is_some() {
+                Some((SharedString::from("Conflict"), theme::status_alert()))
+            } else if is_empty {
+                Some((SharedString::from("Unbound"), theme::text_muted()))
+            } else {
+                None
+            };
+
+            let binding_tokens = if is_empty {
+                Vec::new()
+            } else {
+                split_binding_tokens(&current_binding)
+            };
+            let keycap_strip = binding_keycaps(cx)(binding_tokens);
+
+            let (change_style, change_border) = if is_capturing {
                 pill_button_variant(true, Some(theme::accent_warm()), cx)
             } else {
                 pill_button_variant(false, None, cx)
             };
             let (clear_style, clear_border) = icon_surface_variant(false, cx);
             let (cancel_style, cancel_border) = icon_surface_variant(false, cx);
-
-            let slot_btn_label = if is_capturing {
-                "Press shortcut...".to_owned()
-            } else if is_empty {
-                "Unbound — Click to bind".to_owned()
-            } else {
-                current_binding.clone()
-            };
 
             let on_begin = cb.on_begin_capture;
             let on_cancel = cb.on_cancel_capture;
@@ -688,13 +808,51 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
 
             div()
                 .p(px(10.0))
-                .rounded(px(8.0))
+                .rounded(theme::radius_small())
                 .bg(theme::bg_elevated())
                 .border_1()
                 .border_color(row_border)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
+                // Header: action name + state chip; quiet row, no buttons.
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child(slot.label()),
+                        )
+                        .when_some(badge.clone(), |this, (label, color)| {
+                            this.child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(1.0))
+                                    .rounded(theme::radius_pill())
+                                    .bg(theme::bg_canvas())
+                                    .border_1()
+                                    .border_color(color)
+                                    .text_size(px(10.0))
+                                    .font_semibold()
+                                    .text_color(color)
+                                    .child(label),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(slot.description()),
+                )
+                // Shortcut row: monospace keycap strip on the left, quiet
+                // actions on the right. Capture replaces the strip with a
+                // listening hint so the active state is unmissable.
                 .child(
                     div()
                         .flex()
@@ -706,45 +864,71 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .gap(px(8.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(theme::text_primary())
-                                                .child(slot.label()),
-                                        )
-                                        .when(is_capturing, |this| {
-                                            this.child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(theme::bg_canvas())
-                                                    .border_1()
-                                                    .border_color(theme::accent_warm())
-                                                    .text_size(px(10.0))
-                                                    .font_semibold()
-                                                    .text_color(theme::accent_warm())
-                                                    .child("Capturing"),
-                                            )
-                                        }),
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Shortcut"),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(slot.description()),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .when(is_capturing, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(theme::radius_small())
+                                                    .border_1()
+                                                    .border_color(theme::accent_warm())
+                                                    .bg(theme::bg_canvas())
+                                                    .child(
+                                                        Icon::new(IconName::Info)
+                                                            .size(px(12.0))
+                                                            .text_color(theme::accent_warm()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(theme::accent_warm())
+                                                            .child("Listening for a shortcut…"),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!is_capturing && is_empty, |this| {
+                                            this.child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(theme::radius_small())
+                                                    .border_1()
+                                                    .border_color(theme::border_hairline())
+                                                    .border_dashed()
+                                                    .bg(theme::bg_canvas())
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child("No shortcut bound"),
+                                            )
+                                        })
+                                        .when(!is_capturing && !is_empty, |this| {
+                                            this.child(keycap_strip)
+                                        }),
                                 ),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -752,11 +936,23 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                     Button::new(("dash-hk-slot", idx))
                                         .compact()
                                         .small()
-                                        .custom(slot_btn_style)
+                                        .custom(change_style)
                                         .border_1()
-                                        .border_color(slot_btn_border)
-                                        .label(SharedString::from(slot_btn_label))
-                                        .disabled(config.is_none())
+                                        .border_color(change_border)
+                                        .icon(CatalogIconName::Keyboard)
+                                        .label(SharedString::from(if is_capturing {
+                                            "Capturing…"
+                                        } else if is_empty {
+                                            "Set shortcut…"
+                                        } else {
+                                            "Change"
+                                        }))
+                                        .disabled(config.is_none() || is_capturing)
+                                        .tooltip(if is_capturing {
+                                            "Finish the current capture first"
+                                        } else {
+                                            "Capture a new shortcut for this action"
+                                        })
                                         .on_click(cx.listener(move |this, _ev, window, cx| {
                                             on_begin(this, slot, window, cx);
                                         })),
@@ -765,7 +961,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                     this.child(
                                         Button::new(("dash-hk-cancel", idx))
                                             .compact()
-                                            .xsmall()
+                                            .small()
                                             .custom(cancel_style)
                                             .border_1()
                                             .border_color(cancel_border)
@@ -778,11 +974,13 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                 .child(
                                     Button::new(("dash-hk-clear", idx))
                                         .compact()
-                                        .xsmall()
+                                        .small()
                                         .custom(clear_style)
                                         .border_1()
                                         .border_color(clear_border)
+                                        .icon(CatalogIconName::Eraser)
                                         .label("Clear")
+                                        .tooltip("Remove this shortcut binding")
                                         .disabled(config.is_none() || (is_empty && !is_capturing))
                                         .on_click(cx.listener(move |this, _ev, window, cx| {
                                             on_clear(this, slot, window, cx);
@@ -1110,7 +1308,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                         .child(
                             Switch::new("dash-diag-op-log")
                                 .checked(operation_log_visible)
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(
                                     move |this, checked: &bool, window, cx| {
@@ -1348,7 +1546,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                             Switch::new("dash-sys-autostart")
                                 .checked(autostart)
                                 .disabled(config.is_none())
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_autostart(this, *checked, window, cx);
@@ -1427,7 +1625,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                             Switch::new("dash-sys-hotkey-osd")
                                 .checked(show_hotkey_osd)
                                 .disabled(config.is_none())
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_hotkey_osd(this, *checked, window, cx);
@@ -1500,7 +1698,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                             Switch::new("dash-sys-pause-fullscreen")
                                 .checked(pause_fullscreen)
                                 .disabled(config.is_none())
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_fullscreen(this, *checked, window, cx);
@@ -1538,7 +1736,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                             Switch::new("dash-sys-dim-on-pause")
                                 .checked(dim_on_pause)
                                 .disabled(config.is_none())
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_dim_on_pause(this, *checked, window, cx);
@@ -1576,7 +1774,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                             Switch::new("dash-sys-idle-dim")
                                 .checked(idle_dim_enabled)
                                 .disabled(config.is_none())
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_idle_dim(this, *checked, window, cx);
@@ -1614,7 +1812,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                             Switch::new("dash-sys-disable-in-rdp")
                                 .checked(disable_in_rdp)
                                 .disabled(config.is_none())
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_disable_in_rdp(this, *checked, window, cx);
@@ -1652,7 +1850,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                             Switch::new("dash-sys-restore-gamma")
                                 .checked(restore_gamma)
                                 .disabled(config.is_none())
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .color(theme::accent_cool())
                                 .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                                     on_toggle_restore_gamma(this, *checked, window, cx);
@@ -1821,7 +2019,7 @@ pub(crate) fn render_hotkeys_and_system_tab<V: 'static>(
                                     Switch::new("dash-sys-ddcci-enabled")
                                         .checked(ddcci_enabled)
                                         .disabled(config.is_none())
-                                        .with_size(Size::Small)
+                                        .with_size(Size::Medium)
                                         .color(theme::accent_cool())
                                         .on_change(cx.listener(
                                             move |this, checked: &bool, window, cx| {

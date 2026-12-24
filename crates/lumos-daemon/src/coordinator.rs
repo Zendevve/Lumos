@@ -36,7 +36,7 @@ use lumos_core::state::{
     ResolvedMonitorState, StateMachine, TIMED_PROFILE_MAX_MINUTES, TIMED_PROFILE_MIN_MINUTES,
     TargetDisplayState,
 };
-use lumos_display::guard::{HardwareWriteStatus, utc_now};
+use lumos_display::guard::HardwareWriteStatus;
 use lumos_display::mhc2::{CustomMhc2Key, QuantizedMhc2Key};
 use lumos_display::{DisplayBackend, DisplayCommand, DisplayError, MonitorId, MonitorInfo};
 use lumos_win32::host::{Win32Control, Win32Event, Win32HostHandle};
@@ -496,7 +496,7 @@ impl Coordinator {
             .clone()
             .unwrap_or_else(|| Arc::new(lumos_win32::send_monitor_power_off_broadcast));
 
-        let now = utc_now();
+        let now = (options.now_fn)();
         let utc_offset = (options.utc_offset_fn)();
         let mut state_machine = StateMachine::new();
         let initial_schedule_eval = evaluate_schedule(&config.schedule, now, utc_offset);
@@ -758,13 +758,21 @@ impl Coordinator {
             .min()
     }
 
+    /// Injected wall clock (DaemonOptions::now_fn; production
+    /// `lumos_display::guard::utc_now`). Every schedule/pause/status
+    /// evaluation reads through here so tests pin a fixed instant
+    /// instead of depending on the runner's real time of day.
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        (self.options.now_fn)()
+    }
+
     /// Dim-on-pause release wakeup (#74): the wall-clock release instant
     /// from core resolution converted to a Tokio deadline, so the dip
     /// releases through a reconcile instead of waiting for the next
     /// 10 s schedule tick (the animation ticker stops once the dip
     /// transition completes).
     fn next_dim_pause_deadline(&self) -> Option<Instant> {
-        let now = utc_now();
+        let now = self.now();
         let release = self
             .state_machine
             .dim_on_pause_release_at(&self.config, now)?;
@@ -889,7 +897,7 @@ impl Coordinator {
 
     fn flush_mature_hw_debounces(&mut self) {
         let now_inst = Instant::now();
-        let now_utc = utc_now();
+        let now_utc = self.now();
         let ddcci_cfg = self.config.ddcci.clone();
 
         for idx in 0..self.monitors.len() {
@@ -1024,7 +1032,7 @@ impl Coordinator {
             mon.info.clone(),
             code,
             pending.percent,
-            utc_now(),
+            self.now(),
             pending.is_interactive,
             self.config.ddcci.clone(),
         );
@@ -1061,7 +1069,7 @@ impl Coordinator {
             seq,
             mon.info.clone(),
             pending.percent,
-            utc_now(),
+            self.now(),
             pending.is_interactive,
             self.config.ddcci.clone(),
         );
@@ -1127,7 +1135,7 @@ impl Coordinator {
             seq,
             mon.info.clone(),
             pending.percent,
-            utc_now(),
+            self.now(),
             pending.is_interactive,
             self.config.ddcci.clone(),
         );
@@ -1176,7 +1184,7 @@ impl Coordinator {
                     self.last_als_seq = Some(sample.seq);
                     self.state_machine.set_als_reading(
                         sample.lux,
-                        utc_now(),
+                        self.now(),
                         self.config.als.smoothing_secs,
                     );
                 }
@@ -1201,7 +1209,7 @@ impl Coordinator {
             raw_lux: fact.map(|f| f.raw_lux),
             smoothed_lux: fact.map(|f| f.smoothed_lux),
             sample_age_secs: fact.map_or(0, |f| {
-                let age = utc_now() - f.sampled_at;
+                let age = self.now() - f.sampled_at;
                 u64::try_from(age.num_seconds().max(0)).unwrap_or(0)
             }),
         }
@@ -1239,7 +1247,7 @@ impl Coordinator {
             return None;
         }
         self.state_machine
-            .als_preview(&self.config, utc_now())
+            .als_preview(&self.config, self.now())
             .and_then(|p| p.mapped_percents.get(&m.info.id.0).copied())
     }
 
@@ -1261,7 +1269,7 @@ impl Coordinator {
         gain_interactive: bool,
         contrast_interactive: bool,
     ) {
-        let now = utc_now();
+        let now = self.now();
         let now_inst = Instant::now();
         let utc_offset = (self.options.utc_offset_fn)();
         // Always expire timed pauses/overrides even if `self.monitors` is temporarily empty.
@@ -2012,7 +2020,7 @@ impl Coordinator {
         let mut hdr_changes = Vec::new();
         let mut topology_changed = old_by_id.len() != fresh.len();
 
-        let now = utc_now();
+        let now = self.now();
         let utc_offset = (self.options.utc_offset_fn)();
         let mut updated = Vec::with_capacity(fresh.len());
 
@@ -2692,7 +2700,7 @@ impl Coordinator {
         // are non-mutating, return early, and keep the preview.
         let mut gain_interactive = false;
         let mut interactive: InteractiveHwMode<'static> = InteractiveHwMode::None;
-        let now = utc_now();
+        let now = self.now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
 
@@ -2962,7 +2970,7 @@ impl Coordinator {
         // immediately); ToggleWindow is non-mutating, returns early
         // below, and keeps the preview.
         let osd_before = self.hotkey_osd_snapshot();
-        let now = utc_now();
+        let now = self.now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
         let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
@@ -3208,7 +3216,7 @@ impl Coordinator {
     /// Records one bounded operation-log entry for the diagnostics surface.
     /// Display-control behaviour is unaffected (log/copy surface only, #48).
     fn record_operation(&mut self, label: &str) {
-        let stamp = utc_now().format("%Y-%m-%dT%H:%M:%SZ");
+        let stamp = self.now().format("%Y-%m-%dT%H:%M:%SZ");
         self.operation_log.push_back(format!("{stamp} {label}"));
         while self.operation_log.len() > OPERATION_LOG_CAPACITY {
             self.operation_log.pop_front();
@@ -3369,7 +3377,7 @@ impl Coordinator {
             kind,
             monitor,
             value,
-            utc_now(),
+            self.now(),
             true,
             self.config.ddcci.clone(),
         );
@@ -3762,7 +3770,7 @@ impl Coordinator {
             )));
         }
 
-        let now = utc_now();
+        let now = self.now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
         let next_transition = self.last_schedule_eval.next_event.as_ref().map(|e| e.at);
@@ -3787,7 +3795,7 @@ impl Coordinator {
 
     fn rpc_set_pause(&mut self, params: SetPauseParams) -> Result<Value, RpcError> {
         self.clear_schedule_preview();
-        let now = utc_now();
+        let now = self.now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
         self.state_machine
@@ -3813,7 +3821,7 @@ impl Coordinator {
                 params.monitor_id
             )));
         }
-        let now = utc_now();
+        let now = self.now();
         let utc_offset = (self.options.utc_offset_fn)();
         self.last_schedule_eval = evaluate_schedule(&self.config.schedule, now, utc_offset);
         self.state_machine.set_monitor_pause(
@@ -3881,7 +3889,7 @@ impl Coordinator {
         };
         let gain_interactive = prof.hardware_rgb_gain.is_some();
 
-        let now = utc_now();
+        let now = self.now();
         if !self.state_machine.set_timed_profile(
             &self.config,
             params.name.clone(),
@@ -4514,7 +4522,7 @@ impl Coordinator {
     }
 
     fn build_monitor_statuses(&self) -> Vec<MonitorStatus> {
-        let now = utc_now();
+        let now = self.now();
         self.monitors
             .iter()
             .map(|m| {
@@ -4588,7 +4596,7 @@ impl Coordinator {
     }
 
     fn build_status(&self) -> DaemonStatus {
-        let now = utc_now();
+        let now = self.now();
         let monitors = self.build_monitor_statuses();
         let active_source = if let Some(primary) = monitors
             .iter()
@@ -4982,6 +4990,18 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    /// Fixed instant for schedule-sensitive coordinator tests: 12:00 UTC
+    /// with `utc_offset_fn == 0` and the shared 06:30 sunrise / 06:31
+    /// sunset fixture puts the evaluation in deep night
+    /// (`night_factor == 1.0`), so schedule kelvin resolves exactly to
+    /// `night_kelvin` instead of depending on the runner's real time.
+    fn pinned_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 24, 12, 0, 0)
+            .single()
+            .expect("valid pinned instant")
+    }
 
     fn test_mon(hdr: bool, ddcci: bool) -> MonitorInfo {
         MonitorInfo {
@@ -5668,6 +5688,7 @@ mod tests {
             install_panic_hook: false,
             enable_console_ctrl: false,
             utc_offset_fn: Arc::new(|| 0),
+            now_fn: Arc::new(pinned_now),
             ..DaemonOptions::default()
         };
 
@@ -5917,6 +5938,7 @@ mod tests {
             install_panic_hook: false,
             enable_console_ctrl: false,
             utc_offset_fn: Arc::new(|| 0),
+            now_fn: Arc::new(pinned_now),
             ..DaemonOptions::default()
         };
 
@@ -7026,6 +7048,7 @@ mod tests {
             install_panic_hook: false,
             enable_console_ctrl: false,
             utc_offset_fn: Arc::new(|| 0),
+            now_fn: Arc::new(pinned_now),
             ..DaemonOptions::default()
         };
 

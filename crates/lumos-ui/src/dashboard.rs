@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -18,8 +18,8 @@ use gpui_kit::gpui::{
     Context, Corners, DispatchPhase, Edges, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
-    Styled, Subscription, WeakEntity, Window, WindowBounds, canvas, div, ease_out_quint, fill,
-    point, px, quad, size,
+    Styled, Subscription, TextRun, WeakEntity, Window, WindowBounds, canvas, div, ease_out_quint,
+    fill, font, point, px, quad, size,
 };
 use lumos_core::config::{
     AlsMode, DashboardWindowBounds, HotkeysConfig, LumosConfig, OsdStyle, ScheduleMode,
@@ -57,13 +57,13 @@ use crate::hotkeys_tab::{
 };
 use crate::ipc_client::{ConnectionState, UiCommand};
 use crate::logic::{
-    StatusTone, build_autostart_patch, build_coordinates_patch, build_manual_times_patch,
-    build_pause_on_fullscreen_patch, build_schedule_mode_patch, dashboard_tab_crossfade_duration,
-    dashboard_window_fade_in_duration, format_solar_countdown_at, format_solar_phase_label,
-    format_solar_time_at, format_status_pill, is_status_paused, merge_hue_light_selection,
-    normalize_hhmm, parse_latitude_field, parse_longitude_field, parse_smart_percent,
-    should_show_hdr_setup_banner, smart_lighting_summary_line, smart_secret_label,
-    smart_target_status_line, validate_hue_pair_draft,
+    StatusTone, active_profile_name, build_autostart_patch, build_coordinates_patch,
+    build_manual_times_patch, build_pause_on_fullscreen_patch, build_schedule_mode_patch,
+    dashboard_tab_crossfade_duration, dashboard_window_fade_in_duration, format_solar_countdown_at,
+    format_solar_phase_label, format_solar_time_at, format_status_pill, is_status_paused,
+    merge_hue_light_selection, normalize_hhmm, parse_latitude_field, parse_longitude_field,
+    parse_smart_percent, should_show_hdr_setup_banner, smart_lighting_summary_line,
+    smart_secret_label, smart_target_status_line, validate_hue_pair_draft,
 };
 use crate::profiles_tab::{ProfilesTabHost, ProfilesTabState};
 use crate::schedule_curve::{
@@ -114,11 +114,22 @@ pub(crate) enum DashboardTab {
 }
 
 impl DashboardTab {
+    /// Display order of every tab; referenced by the nav-group coverage
+    /// test and kept as the canonical ordering for `GROUPS`.
+    #[cfg(test)]
     const ALL: [Self; 4] = [
         Self::Schedule,
         Self::Displays,
         Self::ProfilesAndApps,
         Self::HotkeysAndSystem,
+    ];
+
+    /// Sidebar nav groups (#103, DESIGN.md §4): every tab appears exactly
+    /// once under a group label, in display order.
+    const GROUPS: &[(&'static str, &[Self])] = &[
+        ("Overview", &[Self::Schedule]),
+        ("Workspace", &[Self::Displays, Self::ProfilesAndApps]),
+        ("System", &[Self::HotkeysAndSystem]),
     ];
 
     fn id(self) -> &'static str {
@@ -156,6 +167,10 @@ pub(crate) struct LumosDashboardView {
     shared: Entity<UiSharedState>,
 
     active_tab: DashboardTab,
+    /// Sidebar collapsed to an icon rail (DESIGN.md §2/§10). Transient
+    /// view state only: the rail keeps every tab reachable by icon with
+    /// tooltips, and the footer status stays visible as dots + text.
+    sidebar_collapsed: bool,
     curve_edit_layer: CurveEditLayer,
     curve_drag: ScheduleCurveDragTracker,
     /// Transient time-of-day preview / compressed playback state (#59).
@@ -358,6 +373,8 @@ impl LumosDashboardView {
             .new(|cx| InputState::new(window, cx).placeholder("New bearer secret (blank = keep)"));
 
         let mut subscriptions = Vec::new();
+        // Live re-theming: re-apply the palette when the OS appearance flips.
+        subscriptions.push(theme::watch_window_appearance(window, cx));
         let (profiles, profile_subs) = ProfilesTabState::new(window, cx);
         subscriptions.extend(profile_subs);
 
@@ -542,6 +559,7 @@ impl LumosDashboardView {
             hwnd,
             shared,
             active_tab: initial_tab,
+            sidebar_collapsed: false,
             curve_edit_layer: CurveEditLayer::Temperature,
             curve_drag: ScheduleCurveDragTracker::new(),
             curve_preview: SchedulePreviewTracker::new(),
@@ -1814,8 +1832,8 @@ impl LumosDashboardView {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .px(px(16.0))
-            .py(px(12.0))
+            .px(theme::space_16())
+            .py(theme::space_12())
             .bg(theme::bg_card())
             .border_b_1()
             .border_color(theme::border_hairline())
@@ -1824,12 +1842,12 @@ impl LumosDashboardView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(theme::space_4())
                             .min_w_0()
                             .flex_1()
                             .child(
@@ -1837,12 +1855,12 @@ impl LumosDashboardView {
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
-                                            .px(px(9.0))
-                                            .py(px(3.0))
-                                            .rounded(px(999.0))
+                                            .px(px(10.0))
+                                            .py(theme::space_4())
+                                            .rounded(theme::radius_pill())
                                             .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -1852,7 +1870,7 @@ impl LumosDashboardView {
                                             .child(
                                                 div()
                                                     .size(px(7.0))
-                                                    .rounded(px(999.0))
+                                                    .rounded(theme::radius_pill())
                                                     .bg(dot_color),
                                             )
                                             .child(
@@ -1865,9 +1883,9 @@ impl LumosDashboardView {
                                     )
                                     .child(
                                         div()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
+                                            .px(theme::space_8())
+                                            .py(theme::space_4())
+                                            .rounded(theme::radius_small())
                                             .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -1876,16 +1894,23 @@ impl LumosDashboardView {
                                             .child(format!("Override Source: {override_source}")),
                                     ),
                             )
+                            // Status subline (#103): kelvin + solar metadata
+                            // with tabular numerals so values align while
+                            // they tick.
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .gap(theme::space_4())
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_semibold()
-                                            .text_color(theme::kelvin_indicator_color(active_kelvin))
+                                            .text_color(
+                                                theme::kelvin_indicator_color(active_kelvin),
+                                            )
+                                            .font_features(theme::tabular_figures())
                                             .child(format!("{active_kelvin}K")),
                                     )
                                     .child(
@@ -1898,6 +1923,7 @@ impl LumosDashboardView {
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_muted())
+                                            .font_features(theme::tabular_figures())
                                             .truncate()
                                             .child(format!("• {countdown}")),
                                     )
@@ -1906,6 +1932,7 @@ impl LumosDashboardView {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme::text_secondary())
+                                                .font_features(theme::tabular_figures())
                                                 .child(format!("• Solar {solar}")),
                                         )
                                     }),
@@ -1915,7 +1942,7 @@ impl LumosDashboardView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(theme::space_4())
                             .when(
                                 matches!(connection, ConnectionState::Disconnected(_)),
                                 |this| {
@@ -1976,9 +2003,9 @@ impl LumosDashboardView {
                     pill_button_variant(false, Some(theme::accent_warm()), cx);
                 this.child(
                     div()
-                        .px(px(10.0))
+                        .px(theme::space_12())
                         .py(px(7.0))
-                        .rounded(px(8.0))
+                        .rounded(theme::radius_small())
                         .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(theme::accent_warm().opacity(0.45))
@@ -2027,112 +2054,242 @@ impl LumosDashboardView {
             })
     }
 
+    /// Renders one sidebar navigation row. Row shades come from the
+    /// tokenized triples (`pill_button_variant`): the active row rests on
+    /// the active surface with an accent border, inactive rows rest one
+    /// step below in quiet secondary text — no hand-rolled variants (#103).
+    fn render_nav_button(&self, tab: DashboardTab, cx: &mut Context<Self>) -> Button {
+        let selected = self.active_tab == tab;
+        let (style, border) = pill_button_variant(selected, Some(theme::accent_cool()), cx);
+        let button = Button::new(tab.id())
+            .w_full()
+            .small()
+            .custom(style)
+            .border_1()
+            .border_color(border)
+            .icon(tab.icon())
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.select_tab(tab, cx);
+            }));
+        if self.sidebar_collapsed {
+            // Icon rail: no visible label, so the tooltip + accessible
+            // name carry the destination (DESIGN.md §2 collapse).
+            button
+                .justify_center()
+                .accessibility_label(tab.label())
+                .tooltip(tab.label())
+        } else {
+            button.justify_start().label(tab.label())
+        }
+    }
+
+    fn toggle_sidebar_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
     fn render_sidebar(
         &self,
         status: Option<&DaemonStatus>,
         gamma_status: GammaRangeStatus,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let nav_buttons: Vec<_> = DashboardTab::ALL
-            .into_iter()
-            .map(|tab| {
-                let selected = self.active_tab == tab;
-                let style = ButtonCustomVariant::new(cx)
-                    .color(if selected {
-                        theme::bg_active_surface()
-                    } else {
-                        theme::bg_card()
-                    })
-                    .foreground(if selected {
-                        theme::text_primary()
-                    } else {
-                        theme::text_secondary()
-                    })
-                    .hover(theme::bg_elevated())
-                    .active(theme::bg_active_surface());
-                let border = if selected {
-                    theme::accent_cool()
-                } else {
-                    theme::border_hairline()
-                };
-                Button::new(tab.id())
-                    .w_full()
-                    .justify_start()
-                    .small()
-                    .custom(style)
-                    .border_1()
-                    .border_color(border)
-                    .icon(tab.icon())
-                    .label(tab.label())
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.select_tab(tab, cx);
-                    }))
-            })
-            .collect();
-
         let monitor_count = status.map_or(0, |s| s.monitors.len());
         let unlocked =
             gamma_status.is_unlocked() || status.is_some_and(|s| s.extended_gamma_unlocked);
+        let active_profile = status.and_then(active_profile_name);
+        let workspace_label = active_profile.as_deref().unwrap_or("Display workspace");
+        let footer_detail = if unlocked {
+            "Extended Gamma unlocked"
+        } else {
+            "Extended Gamma locked"
+        };
+        let gamma_color = if unlocked {
+            theme::status_green()
+        } else {
+            theme::accent_warm()
+        };
+        let status_dot = match status {
+            None => theme::text_muted(),
+            Some(s) if is_status_paused(s) => theme::status_alert(),
+            Some(s) if s.active_source != OverrideSource::Scheduled => theme::accent_warm(),
+            Some(_) => theme::status_green(),
+        };
 
+        // Build the grouped rows eagerly: `render_nav_button` needs
+        // `&mut Context`, which cannot be reborrowed inside nested
+        // iterator closures.
+        let nav_groups: Vec<_> = DashboardTab::GROUPS
+            .iter()
+            .map(|(label, tabs)| {
+                let buttons: Vec<_> = tabs
+                    .iter()
+                    .map(|tab| self.render_nav_button(*tab, cx))
+                    .collect();
+                (*label, buttons)
+            })
+            .collect();
+
+        let collapsed = self.sidebar_collapsed;
+        let (toggle_style, toggle_border) = icon_surface_variant(collapsed, cx);
         div()
-            .w(px(204.0))
+            .w(px(if collapsed { 64.0 } else { 220.0 }))
             .flex_shrink_0()
             .h_full()
             .bg(theme::bg_card())
             .border_r_1()
             .border_color(theme::border_hairline())
-            .p(px(12.0))
+            .px(theme::space_12())
+            .py(theme::space_16())
             .flex()
             .flex_col()
-            .justify_between()
-            .gap(px(12.0))
+            .gap(theme::space_16())
+            .child(
+                Button::new("dash-sidebar-collapse-toggle")
+                    .compact()
+                    .small()
+                    .custom(toggle_style)
+                    .border_1()
+                    .border_color(toggle_border)
+                    .icon(if collapsed {
+                        IconName::PanelLeftOpen
+                    } else {
+                        IconName::PanelLeftClose
+                    })
+                    .accessibility_label(if collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar"
+                    })
+                    .tooltip(if collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar"
+                    })
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_sidebar_collapsed(cx);
+                    })),
+            )
+            // Grouped navigation (DESIGN.md §2/§4): quiet uppercase group
+            // labels separated by whitespace, not cards. In the collapsed
+            // rail the group headings and footer text drop away, but every
+            // tab stays reachable by its icon (tooltip + accessible name).
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(
+                    .gap(theme::space_16())
+                    .children(nav_groups.into_iter().map(|(label, buttons)| {
                         div()
-                            .px(px(6.0))
-                            .pb(px(4.0))
-                            .text_size(px(10.0))
-                            .font_semibold()
-                            .text_color(theme::text_muted())
-                            .child("DASHBOARD"),
-                    )
-                    .children(nav_buttons),
+                            .flex()
+                            .flex_col()
+                            .gap(theme::space_4())
+                            .when(!collapsed, |this| {
+                                this.child(
+                                    div()
+                                        .px(theme::space_8())
+                                        .text_size(theme::type_section_label())
+                                        .font_semibold()
+                                        .text_color(theme::text_muted())
+                                        .child(label),
+                                )
+                            })
+                            .children(buttons)
+                    })),
             )
+            // Profile / workspace footer (DESIGN.md §5): visually
+            // secondary, anchored to the sidebar bottom by justify_between.
             .child(
                 div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
+                    .p(theme::space_12())
+                    .rounded(theme::radius_small())
                     .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme::text_primary())
-                            .child(format!("{monitor_count} Active Monitor(s)")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if unlocked {
-                                theme::status_green()
-                            } else {
-                                theme::accent_warm()
+                            .flex()
+                            .items_center()
+                            .gap(theme::space_8())
+                            .child(
+                                div()
+                                    .size(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme::radius_pill())
+                                    .bg(theme::bg_active_surface())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Sun)
+                                            .size(px(13.0))
+                                            .text_color(theme::accent_warm()),
+                                    ),
+                            )
+                            // The workspace label is text the lone status dot
+                            // would otherwise be color-only without; hide both
+                            // together in the collapsed rail.
+                            .when(!collapsed, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .truncate()
+                                                .child("Lumos"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .truncate()
+                                                .child(SharedString::from(
+                                                    workspace_label.to_owned(),
+                                                )),
+                                        ),
+                                )
                             })
-                            .child(if unlocked {
-                                "Extended Gamma: Unlocked"
-                            } else {
-                                "Extended Gamma: Locked"
+                            .when(!collapsed, |this| {
+                                this.child(
+                                    div()
+                                        .ml_auto()
+                                        .size(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded(theme::radius_pill())
+                                        .bg(status_dot),
+                                )
                             }),
-                    ),
+                    )
+                    .when(!collapsed, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::space_4())
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded(theme::radius_pill())
+                                        .bg(gamma_color),
+                                )
+                                .child(div().text_xs().text_color(theme::text_muted()).child(
+                                    format!("{monitor_count} monitor(s) · {footer_detail}"),
+                                )),
+                        )
+                    }),
             )
     }
 
@@ -2235,19 +2392,19 @@ impl LumosDashboardView {
         let (als_apply_style, als_apply_border) = icon_surface_variant(false, cx);
         let als_advisory = als_mode == AlsMode::Auto;
         let als_card = div()
-            .p(px(12.0))
-            .rounded(px(10.0))
+            .p(theme::space_16())
+            .rounded(theme::radius_card())
             .bg(theme::bg_card())
             .border_1()
             .border_color(theme::border_hairline())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(theme::space_12())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(theme::space_4())
                     .child(
                         div()
                             .text_xs()
@@ -2274,7 +2431,7 @@ impl LumosDashboardView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         Button::new("dash-als-off")
                             .compact()
@@ -2319,7 +2476,7 @@ impl LumosDashboardView {
                 div()
                     .flex()
                     .items_end()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(labeled_input_field(
                         "Smoothing seconds (1–300)",
                         &self.als_smoothing_input,
@@ -2344,15 +2501,8 @@ impl LumosDashboardView {
                             })),
                     ),
             )
-            .when(self.als_error.is_some(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(SharedString::from(
-                            self.als_error.clone().unwrap_or_default(),
-                        )),
-                )
+            .when_some(self.als_error.as_ref(), |this, err| {
+                this.child(inline_alert(err, true))
             });
 
         // Smart Lighting card (#92, FR-19): master enable, target rows
@@ -2369,19 +2519,19 @@ impl LumosDashboardView {
         let (sl_off_style, sl_off_border) = pill_button_variant(!sl_on, None, cx);
         let (sl_btn_style, sl_btn_border) = icon_surface_variant(false, cx);
         let mut sl_card = div()
-            .p(px(12.0))
-            .rounded(px(10.0))
+            .p(theme::space_16())
+            .rounded(theme::radius_card())
             .bg(theme::bg_card())
             .border_1()
             .border_color(theme::border_hairline())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(theme::space_12())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(theme::space_4())
                     .child(
                         div()
                             .text_xs()
@@ -2400,7 +2550,7 @@ impl LumosDashboardView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         Button::new("dash-sl-on")
                             .compact()
@@ -2469,7 +2619,7 @@ impl LumosDashboardView {
             let mut row = div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(theme::space_4())
                 .child(
                     div()
                         .text_xs()
@@ -2482,7 +2632,7 @@ impl LumosDashboardView {
                         .text_color(theme::text_muted())
                         .child(secret_note),
                 );
-            let mut buttons = div().flex().items_center().gap(px(6.0));
+            let mut buttons = div().flex().items_center().gap(theme::space_8());
             buttons = buttons.child(
                 Button::new(("dash-sl-toggle", idx))
                     .compact()
@@ -2580,7 +2730,7 @@ impl LumosDashboardView {
                 SmartTargetConfig::Wled(t) => Some(t.light.clone()),
                 SmartTargetConfig::Webhook(_) => None,
             };
-            let mut editor = div().flex().flex_col().gap(px(6.0)).child(
+            let mut editor = div().flex().flex_col().gap(theme::space_8()).child(
                 div()
                     .text_xs()
                     .font_semibold()
@@ -2589,7 +2739,7 @@ impl LumosDashboardView {
             );
             // Light selector buttons (Hue: reported lights when known,
             // else configured selection; WLED: the implicit device).
-            let mut selector = div().flex().items_center().gap(px(6.0));
+            let mut selector = div().flex().items_center().gap(theme::space_8());
             match &editor_target {
                 SmartTargetConfig::Hue(t) => {
                     let reported = sl_status
@@ -2666,7 +2816,7 @@ impl LumosDashboardView {
                     div()
                         .flex()
                         .items_end()
-                        .gap(px(8.0))
+                        .gap(theme::space_8())
                         .child(labeled_input_field(
                             if is_webhook {
                                 "Webhook URL"
@@ -2707,7 +2857,7 @@ impl LumosDashboardView {
                         .any(|l| l.id == editor_light_id && l.enabled),
                     _ => light.enabled,
                 };
-                let mut toggles = div().flex().items_center().gap(px(6.0));
+                let mut toggles = div().flex().items_center().gap(theme::space_8());
                 if matches!(editor_target, SmartTargetConfig::Hue(_)) {
                     toggles = toggles.child(
                         Button::new("dash-sl-light-include")
@@ -2770,7 +2920,7 @@ impl LumosDashboardView {
                     div()
                         .flex()
                         .items_end()
-                        .gap(px(8.0))
+                        .gap(theme::space_8())
                         .child(labeled_input_field(
                             "Recalibration min % (0–100)",
                             &self.sl_recal_min_input,
@@ -2804,7 +2954,7 @@ impl LumosDashboardView {
         let mut add_section = div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(theme::space_8())
             .child(
                 div()
                     .text_xs()
@@ -2816,7 +2966,7 @@ impl LumosDashboardView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme::space_8())
                     .child(
                         Button::new("dash-sl-kind-webhook")
                             .compact()
@@ -2848,7 +2998,7 @@ impl LumosDashboardView {
                 div()
                     .flex()
                     .items_end()
-                    .gap(px(8.0))
+                    .gap(theme::space_8())
                     .child(labeled_input_field(
                         "Target name",
                         &self.sl_name_input,
@@ -2893,7 +3043,7 @@ impl LumosDashboardView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(theme::space_8())
                 .child(
                     div()
                         .text_xs()
@@ -2905,7 +3055,7 @@ impl LumosDashboardView {
                     div()
                         .flex()
                         .items_end()
-                        .gap(px(8.0))
+                        .gap(theme::space_8())
                         .child(labeled_input_field(
                             "Bridge target name",
                             &self.sl_pair_name_input,
@@ -2942,12 +3092,7 @@ impl LumosDashboardView {
                 ),
         );
         if let Some(err) = &self.sl_error {
-            sl_card = sl_card.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::status_alert())
-                    .child(SharedString::from(err.clone())),
-            );
+            sl_card = sl_card.child(inline_alert(err, true));
         } else if let Some(fb) = &self.sl_pair_feedback
             && self.sl_pair_pending.is_none()
         {
@@ -3009,48 +3154,41 @@ impl LumosDashboardView {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(theme::space_24())
             .when_some(self.local_feedback.as_ref(), |this, (msg, is_err)| {
-                let accent = if *is_err {
-                    theme::status_alert()
-                } else {
-                    theme::status_green()
-                };
-                this.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(theme::bg_card())
-                        .border_1()
-                        .border_color(accent)
-                        .text_xs()
-                        .text_color(accent)
-                        .child(SharedString::from(msg.clone())),
-                )
+                this.child(inline_alert(msg, *is_err))
             })
-            // 1. 24h Circadian Curve Card
+            // 1. Curve preview: a card (it is a live preview worth
+            // grouping) under a quiet section label, followed by the
+            // Day/Night levels inputs as their own whitespace-defined
+            // section (DESIGN.md §2: whitespace over cards).
             .child(
                 div()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::space_12())
+                    .child(section_header("Curve"))
+                    .child(
+                div()
+                    .p(theme::space_16())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .text_sm()
@@ -3069,13 +3207,13 @@ impl LumosDashboardView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .when_some(preview_badge.as_ref(), |this, badge| {
                                         this.child(
                                             div()
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(6.0))
+                                                .px(theme::space_8())
+                                                .py(theme::space_4())
+                                                .rounded(theme::radius_pill())
                                                 .bg(theme::bg_elevated())
                                                 .border_1()
                                                 .border_color(theme::accent_warm())
@@ -3137,12 +3275,12 @@ impl LumosDashboardView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(level_readout_chip(
                                         "Day",
                                         preview_schedule.day_kelvin,
@@ -3178,14 +3316,14 @@ impl LumosDashboardView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(theme::space_12())
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(theme::space_4())
                                             .child(div().w(px(10.0)).h(px(2.0)).bg(theme::accent_warm()))
                                             .child("Kelvin"),
                                     )
@@ -3193,7 +3331,7 @@ impl LumosDashboardView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(theme::space_4())
                                             .child(div().w(px(10.0)).h(px(2.0)).bg(theme::status_green()))
                                             .child("Brightness"),
                                     )
@@ -3201,7 +3339,8 @@ impl LumosDashboardView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(theme::space_4())
+                                            .font_features(theme::tabular_figures())
                                             .child(div().w(px(2.0)).h(px(10.0)).bg(theme::text_primary()))
                                             .child(format!(
                                                 "Now {} ({:.0}K · {:.0}%)",
@@ -3217,7 +3356,7 @@ impl LumosDashboardView {
                             .w_full()
                             .flex()
                             .items_stretch()
-                            .gap(px(6.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .w(px(46.0))
@@ -3226,8 +3365,9 @@ impl LumosDashboardView {
                                     .flex_col()
                                     .justify_between()
                                     .items_end()
-                                    .text_size(px(10.0))
+                                    .text_size(theme::type_metadata())
                                     .text_color(theme::text_muted())
+                                    .font_features(theme::tabular_figures())
                                     .child("10000K")
                                     .child("6500K")
                                     .child("3200K")
@@ -3237,8 +3377,11 @@ impl LumosDashboardView {
                                 div()
                                     .flex_1()
                                     .h_full()
-                                    .rounded(px(8.0))
-                                    .bg(theme::bg_canvas())
+                                    .rounded(theme::radius_small())
+                                    // Raised surface so the darker
+                                    // bg_canvas plot reads as a recessed
+                                    // chart well inside the card.
+                                    .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::border_hairline())
                                     .overflow_hidden()
@@ -3247,6 +3390,14 @@ impl LumosDashboardView {
                                         curve_mode,
                                         curve_layer,
                                         active_drag.map(|(t, _)| t),
+                                        // Live `Now` values vs the
+                                        // preview/playback badge, drawn
+                                        // inside the canvas gutter.
+                                        Some(format!(
+                                            "Now {now_hhmm} · {:.0}K · {:.0}%",
+                                            curve.now_kelvin, curve.now_brightness
+                                        )),
+                                        preview_badge.clone(),
                                         weak_view,
                                     )),
                             )
@@ -3258,8 +3409,9 @@ impl LumosDashboardView {
                                     .flex_col()
                                     .justify_between()
                                     .items_start()
-                                    .text_size(px(10.0))
+                                    .text_size(theme::type_metadata())
                                     .text_color(theme::text_muted())
+                                    .font_features(theme::tabular_figures())
                                     .child("100%")
                                     .child("50%")
                                     .child("0%"),
@@ -3273,8 +3425,9 @@ impl LumosDashboardView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(px(10.0))
+                            .text_size(theme::type_metadata())
                             .text_color(theme::text_muted())
+                            .font_features(theme::tabular_figures())
                             .child("00:00")
                             .child("04:00")
                             .child("08:00")
@@ -3293,61 +3446,78 @@ impl LumosDashboardView {
                             })
                             .child(SharedString::from(drag_caption)),
                     )
-                    // Numeric Day/Night levels (synced with the curve readouts above;
-                    // one Apply commits a single four-field schedule patch).
+                    // Day & Night levels: plain section, not a card —
+                    // the readout chips above already summarize values.
                     .child(
                         div()
                             .flex()
-                            .items_end()
-                            .gap(px(8.0))
-                            .child(labeled_input_field(
-                                "Day Kelvin (1000–10000)",
-                                &self.day_kelvin_input,
-                                None,
-                            ))
-                            .child(labeled_input_field(
-                                "Day Brightness (10–100)",
-                                &self.day_brightness_input,
-                                None,
-                            ))
-                            .when(preview_schedule.mode != ScheduleMode::Static, |this| {
-                                this.child(labeled_input_field(
-                                    "Night Kelvin (1000–10000)",
-                                    &self.night_kelvin_input,
-                                    None,
-                                ))
-                                .child(labeled_input_field(
-                                    "Night Brightness (10–100)",
-                                    &self.night_brightness_input,
-                                    None,
-                                ))
-                            })
+                            .flex_col()
+                            .gap(theme::space_8())
+                            .child(section_header("Day & Night levels"))
                             .child(
-                                Button::new("dash-apply-day-night-levels")
-                                    .compact()
-                                    .small()
-                                    .custom(apply_levels_style)
-                                    .border_1()
-                                    .border_color(apply_levels_border)
-                                    .label("Apply Levels")
-                                    .disabled(config.is_none())
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.on_apply_day_night_levels(window, cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap(theme::space_8())
+                                    .child(labeled_input_field(
+                                        "Day Kelvin (1000–10000)",
+                                        &self.day_kelvin_input,
+                                        None,
+                                    ))
+                                    .child(labeled_input_field(
+                                        "Day Brightness (10–100)",
+                                        &self.day_brightness_input,
+                                        None,
+                                    ))
+                                    .when(preview_schedule.mode != ScheduleMode::Static, |this| {
+                                        this.child(labeled_input_field(
+                                            "Night Kelvin (1000–10000)",
+                                            &self.night_kelvin_input,
+                                            None,
+                                        ))
+                                        .child(labeled_input_field(
+                                            "Night Brightness (10–100)",
+                                            &self.night_brightness_input,
+                                            None,
+                                        ))
+                                    })
+                                    .child(
+                                        Button::new("dash-apply-day-night-levels")
+                                            .compact()
+                                            .small()
+                                            .custom(apply_levels_style)
+                                            .border_1()
+                                            .border_color(apply_levels_border)
+                                            .label("Apply Levels")
+                                            .disabled(config.is_none())
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.on_apply_day_night_levels(window, cx);
+                                            })),
+                                    ),
                             ),
                     ),
-            )
-            // 2. Schedule Mode & Coordinates / Manual Times Card
+                )
+                    )
+            // 2. Schedule section: mode card + transitions card +
+            // bedtime card grouped under one label.
             .child(
                 div()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::space_12())
+                    .child(section_header("Schedule"))
+                    .child(
+                // Mode card: the pills, coordinates and preset actions
+                // form one grouped workflow.
+                div()
+                    .p(theme::space_16())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
@@ -3364,7 +3534,7 @@ impl LumosDashboardView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         Button::new("dash-sched-solar")
                                             .compact()
@@ -3411,12 +3581,12 @@ impl LumosDashboardView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(theme::space_8())
                                 .child(
                                     div()
                                         .flex()
                                         .items_end()
-                                        .gap(px(8.0))
+                                        .gap(theme::space_8())
                                         .child(labeled_input_field(
                                             "Latitude (-90..90)",
                                             &self.lat_input,
@@ -3447,7 +3617,7 @@ impl LumosDashboardView {
                                     div()
                                         .flex()
                                         .items_end()
-                                        .gap(px(8.0))
+                                        .gap(theme::space_8())
                                         .child(labeled_input_field(
                                             "Find your place (opens browser)",
                                             &self.place_input,
@@ -3486,7 +3656,7 @@ impl LumosDashboardView {
                             div()
                                 .flex()
                                 .items_end()
-                                .gap(px(8.0))
+                                .gap(theme::space_8())
                                 .child(labeled_input_field("Manual Sunrise (HH:MM)", &self.sunrise_input, None))
                                 .child(labeled_input_field("Manual Sunset (HH:MM)", &self.sunset_input, None))
                                 .child(
@@ -3518,12 +3688,12 @@ impl LumosDashboardView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(theme::space_12())
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(theme::space_4())
                                     .child(
                                         div()
                                             .text_xs()
@@ -3542,7 +3712,7 @@ impl LumosDashboardView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         Button::new("dash-sched-preset-classic")
                                             .compact()
@@ -3577,29 +3747,31 @@ impl LumosDashboardView {
                                     ),
                             ),
                     ),
-            )
-            // 3. Transitions & Hardware Brightness Card
+                    )
+                )
+            // 3. Transitions & hardware card: standalone card —
+            // its own title carries the grouping.
             .child(
                 div()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
+                    .p(theme::space_16())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .items_end()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(theme::space_12())
                             .child(
                                 div()
                                     .flex()
                                     .items_end()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .w(px(160.0))
@@ -3627,7 +3799,7 @@ impl LumosDashboardView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(theme::space_4())
                                     .children(quick_transition_chips)
                                     .children(fast_transition_chips),
                             ),
@@ -3637,12 +3809,12 @@ impl LumosDashboardView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(theme::space_12())
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(theme::space_4())
                                     .child(
                                         div()
                                             .text_xs()
@@ -3678,7 +3850,7 @@ impl LumosDashboardView {
                         div()
                             .flex()
                             .items_end()
-                            .gap(px(8.0))
+                            .gap(theme::space_8())
                             .child(
                                 div()
                                     .w(px(160.0))
@@ -3714,12 +3886,12 @@ impl LumosDashboardView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(theme::space_12())
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(theme::space_4())
                                     .child(
                                         div()
                                             .text_xs()
@@ -3751,12 +3923,12 @@ impl LumosDashboardView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(theme::space_12())
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(theme::space_4())
                                     .child(
                                         div()
                                             .text_xs()
@@ -3788,19 +3960,19 @@ impl LumosDashboardView {
             .when(schedule_mode != ScheduleMode::Static, |this| {
                 this.child(
                     div()
-                        .p(px(12.0))
-                        .rounded(px(10.0))
+                        .p(theme::space_16())
+                        .rounded(theme::radius_card())
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(theme::space_12())
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(theme::space_4())
                                 .child(
                                     div()
                                         .text_xs()
@@ -3819,7 +3991,7 @@ impl LumosDashboardView {
                             div()
                                 .flex()
                                 .items_end()
-                                .gap(px(8.0))
+                                .gap(theme::space_8())
                                 .child(labeled_input_field(
                                     "Wake Time (HH:MM)",
                                     &self.wake_time_input,
@@ -3851,10 +4023,17 @@ impl LumosDashboardView {
                         ),
                 )
             })
-            // 5. Ambient Light Card (#87, FR-18)
-            .child(als_card)
-            // 6. Smart Lighting Card (#92, FR-19)
-            .child(sl_card)
+            // Integrations section: ambient light + smart lighting
+            // cards grouped under one label.
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::space_12())
+                    .child(section_header("Integrations"))
+                    .child(als_card)
+                    .child(sl_card),
+            )
     }
 
     fn apply_hotkey_binding_patch(
@@ -4468,12 +4647,12 @@ impl Render for LumosDashboardView {
                 this.child(
                     div()
                         .absolute()
-                        .bottom(px(16.0))
-                        .right(px(16.0))
+                        .bottom(theme::space_16())
+                        .right(theme::space_16())
                         .max_w(px(340.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
+                        .px(theme::space_12())
+                        .py(theme::space_8())
+                        .rounded(theme::radius_card())
                         .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(accent)
@@ -4581,6 +4760,53 @@ fn labeled_input_field(
     field
 }
 
+/// Quiet uppercase-style section label (DESIGN.md §3/§9) that groups
+/// Schedule-tab content with whitespace instead of another card.
+fn section_header(label: &'static str) -> impl IntoElement {
+    div()
+        .text_size(theme::type_section_label())
+        .font_semibold()
+        .text_color(theme::text_muted())
+        .child(label)
+}
+
+/// Inline alert surface (DESIGN.md §5 status indicators): a tinted fill
+/// and border from [`theme::warning_surface`] / [`theme::ok_surface`]
+/// with an icon paired to the text so the state never relies on hue
+/// alone. `is_error` selects the alert palette, otherwise success.
+fn inline_alert(message: &str, is_error: bool) -> impl IntoElement {
+    let (fill, border) = if is_error {
+        theme::warning_surface()
+    } else {
+        theme::ok_surface()
+    };
+    div()
+        .px(theme::space_12())
+        .py(theme::space_8())
+        .rounded(theme::radius_small())
+        .bg(fill)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap(theme::space_8())
+        .child(
+            Icon::new(if is_error {
+                IconName::TriangleAlert
+            } else {
+                IconName::CircleCheck
+            })
+            .size(px(13.0))
+            .text_color(border),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_primary())
+                .child(SharedString::from(message.to_owned())),
+        )
+}
+
 fn level_readout_chip(
     label: &'static str,
     kelvin: u32,
@@ -4589,9 +4815,9 @@ fn level_readout_chip(
     active: bool,
 ) -> impl IntoElement {
     div()
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
+        .px(theme::space_8())
+        .py(theme::space_4())
+        .rounded(theme::radius_small())
         .bg(if active {
             theme::bg_active_surface()
         } else {
@@ -4605,13 +4831,14 @@ fn level_readout_chip(
         })
         .flex()
         .items_center()
-        .gap(px(6.0))
-        .child(div().size(px(6.0)).rounded(px(999.0)).bg(accent))
+        .gap(theme::space_8())
+        .child(div().size(px(6.0)).rounded(theme::radius_pill()).bg(accent))
         .child(
             div()
                 .text_xs()
                 .font_semibold()
                 .text_color(theme::text_primary())
+                .font_features(theme::tabular_figures())
                 .child(format!("{label}: {kelvin}K · {brightness}%")),
         )
 }
@@ -4622,14 +4849,67 @@ fn phase_band_fill(phase: SolarPhase) -> Hsla {
         SolarPhase::SunriseTransition | SolarPhase::SunsetTransition => {
             theme::accent_warm().opacity(0.14)
         }
-        SolarPhase::Night | SolarPhase::PolarNight => Hsla {
-            h: 235.0 / 360.0,
-            s: 0.35,
-            l: 0.25,
-            a: 0.16,
-        },
+        // Muted neutral night wash on the token palette (replaces the
+        // former raw indigo HSL literal).
+        SolarPhase::Night | SolarPhase::PolarNight => theme::bg_active_surface().opacity(0.35),
         SolarPhase::Static => theme::bg_elevated().opacity(0.45),
         SolarPhase::Bedtime => theme::accent_warm().opacity(0.22),
+    }
+}
+
+/// One painted label in the canvas top gutter.
+struct CanvasLabel<'a> {
+    text: &'a str,
+    x: Pixels,
+    right_aligned: bool,
+    color: Hsla,
+    semibold: bool,
+}
+
+/// Paints one small text label into the canvas top strip (the `pad_y`
+/// gutter above the plot). Used for the live `Now` readout and the
+/// preview/playback badge so live vs preview states are legible
+/// without leaving the chart (DESIGN.md §5 charts and metrics).
+fn paint_canvas_label(
+    bounds: Bounds<Pixels>,
+    pad_y: Pixels,
+    label: &CanvasLabel,
+    window: &mut Window,
+) {
+    let text = label.text;
+    let font_size = theme::type_metadata();
+    let mut font = font(".SystemUIFont");
+    if label.semibold {
+        font.weight = gpui_kit::gpui::FontWeight::SEMIBOLD;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: label.color,
+        ..Default::default()
+    };
+    let layout = window
+        .text_system()
+        .layout_line(text, font_size, &[run], None);
+    let label_w = layout.width;
+    let origin_x = if label.right_aligned {
+        bounds.right() - px(8.0) - label_w
+    } else {
+        label.x.max(bounds.left() + px(8.0))
+    };
+    // Baseline sits optically centered in the pad_y gutter: glyph
+    // origins are baseline-relative, so center ascent within pad_y.
+    let origin_y = bounds.top() + pad_y / 2.0 + layout.ascent / 2.0 + px(0.5);
+    for shaped_run in &layout.runs {
+        for glyph in &shaped_run.glyphs {
+            let _ = window.paint_glyph(
+                point(origin_x + glyph.position.x, origin_y + glyph.position.y),
+                shaped_run.font_id,
+                glyph.id,
+                font_size,
+                label.color,
+            );
+        }
     }
 }
 
@@ -4638,12 +4918,45 @@ fn render_schedule_curve_canvas(
     mode: ScheduleMode,
     active_layer: CurveEditLayer,
     active_drag_target: Option<CurveDragTarget>,
+    live_label: Option<String>,
+    preview_label: Option<String>,
     weak_view: WeakEntity<LumosDashboardView>,
 ) -> impl IntoElement {
     canvas(
         |_bounds, _window, _cx| (),
         move |bounds: Bounds<Pixels>, (), window: &mut Window, _cx: &mut App| {
             let pad_y = px(10.0);
+            // Live/preview annotations in the top gutter: the live `Now`
+            // readout at the right, the preview/playback badge at the
+            // left, so the sampled curve's state is legible at a glance.
+            if let Some(text) = &live_label {
+                paint_canvas_label(
+                    bounds,
+                    pad_y,
+                    &CanvasLabel {
+                        text,
+                        x: bounds.left(),
+                        right_aligned: true,
+                        color: theme::text_muted().opacity(0.85),
+                        semibold: false,
+                    },
+                    window,
+                );
+            }
+            if let Some(text) = &preview_label {
+                paint_canvas_label(
+                    bounds,
+                    pad_y,
+                    &CanvasLabel {
+                        text,
+                        x: bounds.left() + px(8.0),
+                        right_aligned: false,
+                        color: theme::accent_warm(),
+                        semibold: true,
+                    },
+                    window,
+                );
+            }
             let plot_left = bounds.left();
             let plot_top = bounds.top() + pad_y;
             let plot_w = bounds.size.width;
@@ -4743,7 +5056,7 @@ fn render_schedule_curve_canvas(
                 Corners::all(px(999.0)),
                 theme::text_primary(),
                 Edges::all(px(1.5)),
-                theme::bg_canvas(),
+                theme::bg_elevated(),
                 BorderStyle::Solid,
             ));
             window.paint_quad(quad(
@@ -4751,7 +5064,7 @@ fn render_schedule_curve_canvas(
                 Corners::all(px(999.0)),
                 theme::status_green(),
                 Edges::all(px(1.0)),
-                theme::bg_canvas(),
+                theme::bg_elevated(),
                 BorderStyle::Solid,
             ));
 
@@ -4770,7 +5083,7 @@ fn render_schedule_curve_canvas(
                 let border_color = if is_active {
                     theme::text_primary()
                 } else {
-                    theme::bg_canvas()
+                    theme::bg_elevated()
                 };
                 let corner = if handle.target.is_kelvin() {
                     Corners::all(px(999.0))
@@ -4958,6 +5271,15 @@ mod tests {
         assert!(als_parse_secs("Smoothing seconds", "abc").is_err());
         assert!(als_parse_secs("Smoothing seconds", "").is_err());
         assert!(als_parse_secs("Smoothing seconds", "1.5").is_err());
+    }
+
+    #[test]
+    fn sidebar_nav_groups_cover_every_tab_once_in_order() {
+        let grouped: Vec<_> = DashboardTab::GROUPS
+            .iter()
+            .flat_map(|(_, tabs)| tabs.iter().copied())
+            .collect();
+        assert_eq!(grouped, DashboardTab::ALL.to_vec());
     }
 
     #[test]
