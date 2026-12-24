@@ -49,7 +49,9 @@ use crate::logic::{
     SliderSyncGuard, build_monitor_sync_patch, hidden_monitors, monitor_display_name_for,
     monitor_pause_label, visible_monitors,
 };
-use crate::{cap_badge, color_mode_accent, pill_button_variant, slider_with_wheel, theme};
+use crate::{
+    cap_badge, cap_badge_owned, color_mode_accent, pill_button_variant, slider_with_wheel, theme,
+};
 
 fn snap_percent(raw: f32) -> u8 {
     if !raw.is_finite() {
@@ -3075,20 +3077,20 @@ impl DisplaysTabState {
                 let mon_id = m.id.clone();
                 let mon_id_toggle = m.id.clone();
                 div()
-                    .p(px(10.0))
-                    .rounded(px(10.0))
+                    .p(theme::space_12())
+                    .rounded(theme::radius_control())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme::space_4())
                             .min_w_0()
                             .flex_1()
                             .child(
@@ -3098,20 +3100,23 @@ impl DisplaysTabState {
                                     .text_color(theme::text_primary())
                                     .child(SharedString::from(monitor_display_name_for(m, config))),
                             )
-                            .child(div().text_xs().text_color(theme::text_muted()).child(
-                                SharedString::from(format!(
-                                    "Monitor ID: {} • Connection: {} • Hidden",
-                                    m.id,
-                                    connection_label(m)
-                                )),
-                            )),
+                            .child(
+                                div()
+                                    .text_size(theme::type_metadata())
+                                    .text_color(theme::text_muted())
+                                    .child(SharedString::from(format!(
+                                        "Monitor ID: {} • Connection: {} • Hidden",
+                                        m.id,
+                                        connection_label(m)
+                                    ))),
+                            ),
                     )
                     .child(
                         Switch::new(SharedString::from(format!("disp-hidden-row-{mon_id}")))
                             .checked(true)
                             .disabled(config.is_none())
                             .with_size(Size::Small)
-                            .color(theme::accent_cool())
+                            .color(theme::status_green())
                             .on_change(cx.listener(move |view, checked: &bool, _w, cx| {
                                 Self::on_toggle_hidden(view, &mon_id_toggle, *checked, cx);
                             })),
@@ -3122,7 +3127,7 @@ impl DisplaysTabState {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(theme::space_12())
             .when_some(local_feedback, |this, (msg, is_err)| {
                 this.child(notice_banner(msg, *is_err))
             })
@@ -3139,16 +3144,16 @@ impl DisplaysTabState {
                 let fname = prompt.friendly_name.clone();
                 this.child(
                     div()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(8.0))
+                        .px(theme::space_12())
+                        .py(theme::space_8())
+                        .rounded(theme::radius_control())
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::accent_warm())
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(theme::space_12())
                         .child(
                             div()
                                 .flex()
@@ -3213,20 +3218,20 @@ impl DisplaysTabState {
             // Header overview card
             .child(
                 div()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
+                    .p(theme::space_12())
+                    .rounded(theme::radius_card())
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(theme::space_4())
                             .min_w_0()
                             .flex_1()
                             .child(
@@ -3291,8 +3296,8 @@ impl DisplaysTabState {
             .when(cards.is_empty(), |this| {
                 this.child(
                     div()
-                        .p(px(16.0))
-                        .rounded(px(10.0))
+                        .p(theme::space_16())
+                        .rounded(theme::radius_control())
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
@@ -3305,9 +3310,9 @@ impl DisplaysTabState {
             .when(!hidden_rows.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_xs()
+                        .text_size(theme::type_section_label())
                         .font_semibold()
-                        .text_color(theme::text_secondary())
+                        .text_color(theme::text_muted())
                         .child("Hidden monitors"),
                 )
                 .children(hidden_rows)
@@ -4055,26 +4060,26 @@ impl DisplaysTabState {
             ));
 
         div()
-            .p(px(12.0))
-            .rounded(px(10.0))
+            .p(theme::space_16())
+            .rounded(theme::radius_card())
             .bg(theme::bg_card())
             .border_1()
             .border_color(theme::border_hairline())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(theme::space_12())
             // 1. Monitor Header & Capability Badges
             .child(
                 div()
                     .flex()
                     .items_start()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(theme::space_4())
                             .min_w_0()
                             .flex_1()
                             .child(
@@ -4082,7 +4087,7 @@ impl DisplaysTabState {
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
-                                    .gap(px(6.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
                                             .text_sm()
@@ -4090,14 +4095,37 @@ impl DisplaysTabState {
                                             .text_color(theme::text_primary())
                                             .child(SharedString::from(display_name.clone())),
                                     )
+                                    // Operational state: tone dot always
+                                    // paired with the color-mode label text.
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::space_4())
+                                            .px(theme::space_8())
+                                            .py(theme::space_4())
+                                            .rounded(theme::radius_pill())
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded(theme::radius_pill())
+                                                    .bg(color_mode_accent(color_mode)
+                                                        .unwrap_or_else(theme::status_green)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme::text_primary())
+                                                    .child(color_mode.label()),
+                                            ),
+                                    )
                                     .when(mon.is_primary, |this| {
                                         this.child(cap_badge("Primary", theme::accent_cool()))
                                     })
-                                    .child(cap_badge(
-                                        color_mode.label(),
-                                        color_mode_accent(color_mode)
-                                            .unwrap_or_else(theme::text_secondary),
-                                    ))
                                     .when(mon.supports_ddcci, |this| {
                                         this.child(cap_badge("DDC", theme::accent_cool()))
                                     })
@@ -4127,23 +4155,28 @@ impl DisplaysTabState {
                                                 theme::accent_warm()
                                             },
                                         ))
+                                    })
+                                    .when(hidden_flag, |this| {
+                                        this.child(cap_badge("Hidden", theme::accent_warm()))
+                                    })
+                                    .when_some(monitor_pause_label(mon), |this, label| {
+                                        this.child(cap_badge_owned(
+                                            SharedString::from(label),
+                                            theme::accent_warm(),
+                                        ))
                                     }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(theme::type_metadata())
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(format!(
-                                        "Monitor ID: {} • Connection: {} • {}K • {} • {}{}",
+                                        "Monitor ID: {} • Connection: {} • {}K • {} • {}",
                                         mon.id,
                                         connection_label(mon),
                                         mon.current_kelvin,
                                         brightness_readout,
-                                        mon.override_source.label(),
-                                        monitor_pause_label(mon).map_or_else(
-                                            String::new,
-                                            |label| format!(" • {label}")
-                                        )
+                                        mon.override_source.label()
                                     ))),
                             ),
                     )
@@ -5089,56 +5122,90 @@ fn render_identity_toggle_row(
     monitor_id: String,
     cx: &mut Context<LumosDashboardView>,
 ) -> gpui_kit::gpui::Div {
+    // Selected vs available is carried by tone (green switch / primary
+    // label vs muted) and by explicit state text — never color alone.
+    let state_color = if checked {
+        theme::status_green()
+    } else {
+        theme::text_muted()
+    };
     div()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(theme::space_12())
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(theme::space_4())
                 .child(
                     div()
                         .text_xs()
                         .font_semibold()
-                        .text_color(theme::text_primary())
+                        .text_color(if checked {
+                            theme::text_primary()
+                        } else {
+                            theme::text_secondary()
+                        })
                         .child(label),
                 )
                 .child(div().text_xs().text_color(theme::text_muted()).child(hint)),
         )
         .child(
-            Switch::new(switch_id)
-                .checked(checked)
-                .disabled(disabled)
-                .with_size(Size::Small)
-                .color(theme::accent_cool())
-                .on_change(
-                    cx.listener(move |view, checked: &bool, _window, cx| match kind {
-                        IdentityFlag::Hidden => {
-                            DisplaysTabState::on_toggle_hidden(view, &monitor_id, *checked, cx);
-                        }
-                        IdentityFlag::SkipAutoApply => {
-                            DisplaysTabState::on_toggle_skip_auto_apply(
-                                view,
-                                &monitor_id,
-                                *checked,
-                                cx,
-                            );
-                        }
-                        IdentityFlag::Excluded => {
-                            DisplaysTabState::on_toggle_excluded(view, &monitor_id, *checked, cx);
-                        }
-                        IdentityFlag::BlockDdcci => {
-                            DisplaysTabState::on_toggle_block_ddcci(
-                                view,
-                                &monitor_id,
-                                *checked,
-                                cx,
-                            );
-                        }
-                    }),
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::space_8())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(state_color)
+                        .child(if checked { "On" } else { "Off" }),
+                )
+                .child(
+                    Switch::new(switch_id)
+                        .checked(checked)
+                        .disabled(disabled)
+                        .with_size(Size::Small)
+                        .color(state_color)
+                        .on_change(cx.listener(
+                            move |view, checked: &bool, _window, cx| match kind {
+                                IdentityFlag::Hidden => {
+                                    DisplaysTabState::on_toggle_hidden(
+                                        view,
+                                        &monitor_id,
+                                        *checked,
+                                        cx,
+                                    );
+                                }
+                                IdentityFlag::SkipAutoApply => {
+                                    DisplaysTabState::on_toggle_skip_auto_apply(
+                                        view,
+                                        &monitor_id,
+                                        *checked,
+                                        cx,
+                                    );
+                                }
+                                IdentityFlag::Excluded => {
+                                    DisplaysTabState::on_toggle_excluded(
+                                        view,
+                                        &monitor_id,
+                                        *checked,
+                                        cx,
+                                    );
+                                }
+                                IdentityFlag::BlockDdcci => {
+                                    DisplaysTabState::on_toggle_block_ddcci(
+                                        view,
+                                        &monitor_id,
+                                        *checked,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
                 ),
         )
 }
@@ -5320,9 +5387,9 @@ fn notice_banner(msg: &str, is_err: bool) -> impl IntoElement {
         theme::status_green()
     };
     div()
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(8.0))
+        .px(theme::space_12())
+        .py(theme::space_8())
+        .rounded(theme::radius_control())
         .bg(theme::bg_card())
         .border_1()
         .border_color(accent)

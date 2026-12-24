@@ -2499,6 +2499,12 @@ pub(crate) fn complete_uac_reactivation(
 /// is the signal; `color` only reinforces it, and badges always pair with
 /// the pill label rather than standing alone.
 pub(crate) fn cap_badge(text: &'static str, color: Hsla) -> impl IntoElement {
+    cap_badge_owned(SharedString::from(text), color)
+}
+
+/// Same styling as [`cap_badge`] for runtime-computed labels (pause
+/// countdowns, dynamic status text) that are not `'static`.
+pub(crate) fn cap_badge_owned(text: SharedString, color: Hsla) -> impl IntoElement {
     div()
         .px(theme::space_4())
         .rounded(theme::radius_small())
