@@ -114,11 +114,22 @@ pub(crate) enum DashboardTab {
 }
 
 impl DashboardTab {
+    /// Display order of every tab; referenced by the nav-group coverage
+    /// test and kept as the canonical ordering for `GROUPS`.
+    #[cfg(test)]
     const ALL: [Self; 4] = [
         Self::Schedule,
         Self::Displays,
         Self::ProfilesAndApps,
         Self::HotkeysAndSystem,
+    ];
+
+    /// Sidebar nav groups (#103, DESIGN.md §4): every tab appears exactly
+    /// once under a group label, in display order.
+    const GROUPS: &[(&'static str, &[Self])] = &[
+        ("Overview", &[Self::Schedule]),
+        ("Workspace", &[Self::Displays, Self::ProfilesAndApps]),
+        ("System", &[Self::HotkeysAndSystem]),
     ];
 
     fn id(self) -> &'static str {
@@ -1816,8 +1827,8 @@ impl LumosDashboardView {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .px(px(16.0))
-            .py(px(12.0))
+            .px(theme::space_16())
+            .py(theme::space_12())
             .bg(theme::bg_card())
             .border_b_1()
             .border_color(theme::border_hairline())
@@ -1826,12 +1837,12 @@ impl LumosDashboardView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(theme::space_12())
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(theme::space_4())
                             .min_w_0()
                             .flex_1()
                             .child(
@@ -1839,12 +1850,12 @@ impl LumosDashboardView {
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
-                                    .gap(px(8.0))
+                                    .gap(theme::space_8())
                                     .child(
                                         div()
-                                            .px(px(9.0))
-                                            .py(px(3.0))
-                                            .rounded(px(999.0))
+                                            .px(px(10.0))
+                                            .py(theme::space_4())
+                                            .rounded(theme::radius_pill())
                                             .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -1854,7 +1865,7 @@ impl LumosDashboardView {
                                             .child(
                                                 div()
                                                     .size(px(7.0))
-                                                    .rounded(px(999.0))
+                                                    .rounded(theme::radius_pill())
                                                     .bg(dot_color),
                                             )
                                             .child(
@@ -1867,9 +1878,9 @@ impl LumosDashboardView {
                                     )
                                     .child(
                                         div()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
+                                            .px(theme::space_8())
+                                            .py(theme::space_4())
+                                            .rounded(theme::radius_small())
                                             .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -1878,16 +1889,23 @@ impl LumosDashboardView {
                                             .child(format!("Override Source: {override_source}")),
                                     ),
                             )
+                            // Status subline (#103): kelvin + solar metadata
+                            // with tabular numerals so values align while
+                            // they tick.
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .gap(theme::space_4())
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_semibold()
-                                            .text_color(theme::kelvin_indicator_color(active_kelvin))
+                                            .text_color(
+                                                theme::kelvin_indicator_color(active_kelvin),
+                                            )
+                                            .font_features(theme::tabular_figures())
                                             .child(format!("{active_kelvin}K")),
                                     )
                                     .child(
@@ -1900,6 +1918,7 @@ impl LumosDashboardView {
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_muted())
+                                            .font_features(theme::tabular_figures())
                                             .truncate()
                                             .child(format!("• {countdown}")),
                                     )
@@ -1908,6 +1927,7 @@ impl LumosDashboardView {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme::text_secondary())
+                                                .font_features(theme::tabular_figures())
                                                 .child(format!("• Solar {solar}")),
                                         )
                                     }),
@@ -1917,7 +1937,7 @@ impl LumosDashboardView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(theme::space_4())
                             .when(
                                 matches!(connection, ConnectionState::Disconnected(_)),
                                 |this| {
@@ -1978,9 +1998,9 @@ impl LumosDashboardView {
                     pill_button_variant(false, Some(theme::accent_warm()), cx);
                 this.child(
                     div()
-                        .px(px(10.0))
+                        .px(theme::space_12())
                         .py(px(7.0))
-                        .rounded(px(8.0))
+                        .rounded(theme::radius_small())
                         .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(theme::accent_warm().opacity(0.45))
@@ -2029,111 +2049,188 @@ impl LumosDashboardView {
             })
     }
 
+    /// Renders one sidebar navigation row. Row shades come from the
+    /// tokenized triples (`pill_button_variant`): the active row rests on
+    /// the active surface with an accent border, inactive rows rest one
+    /// step below in quiet secondary text — no hand-rolled variants (#103).
+    fn render_nav_button(&self, tab: DashboardTab, cx: &mut Context<Self>) -> Button {
+        let selected = self.active_tab == tab;
+        let (style, border) = pill_button_variant(selected, Some(theme::accent_cool()), cx);
+        Button::new(tab.id())
+            .w_full()
+            .justify_start()
+            .small()
+            .custom(style)
+            .border_1()
+            .border_color(border)
+            .icon(tab.icon())
+            .label(tab.label())
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.select_tab(tab, cx);
+            }))
+    }
+
     fn render_sidebar(
         &self,
         status: Option<&DaemonStatus>,
         gamma_status: GammaRangeStatus,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let nav_buttons: Vec<_> = DashboardTab::ALL
-            .into_iter()
-            .map(|tab| {
-                let selected = self.active_tab == tab;
-                let style = ButtonCustomVariant::new(cx)
-                    .color(if selected {
-                        theme::bg_active_surface()
-                    } else {
-                        theme::bg_card()
-                    })
-                    .foreground(if selected {
-                        theme::text_primary()
-                    } else {
-                        theme::text_secondary()
-                    })
-                    .hover(theme::bg_elevated())
-                    .active(theme::bg_active_surface());
-                let border = if selected {
-                    theme::accent_cool()
-                } else {
-                    theme::border_hairline()
-                };
-                Button::new(tab.id())
-                    .w_full()
-                    .justify_start()
-                    .small()
-                    .custom(style)
-                    .border_1()
-                    .border_color(border)
-                    .icon(tab.icon())
-                    .label(tab.label())
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.select_tab(tab, cx);
-                    }))
-            })
-            .collect();
-
         let monitor_count = status.map_or(0, |s| s.monitors.len());
         let unlocked =
             gamma_status.is_unlocked() || status.is_some_and(|s| s.extended_gamma_unlocked);
+        let active_profile = status.and_then(active_profile_name);
+        let workspace_label = active_profile.as_deref().unwrap_or("Display workspace");
+        let footer_detail = if unlocked {
+            "Extended Gamma unlocked"
+        } else {
+            "Extended Gamma locked"
+        };
+        let gamma_color = if unlocked {
+            theme::status_green()
+        } else {
+            theme::accent_warm()
+        };
+        let status_dot = match status {
+            None => theme::text_muted(),
+            Some(s) if is_status_paused(s) => theme::status_alert(),
+            Some(s) if s.active_source != OverrideSource::Scheduled => theme::accent_warm(),
+            Some(_) => theme::status_green(),
+        };
+
+        // Build the grouped rows eagerly: `render_nav_button` needs
+        // `&mut Context`, which cannot be reborrowed inside nested
+        // iterator closures.
+        let nav_groups: Vec<_> = DashboardTab::GROUPS
+            .iter()
+            .map(|(label, tabs)| {
+                let buttons: Vec<_> = tabs
+                    .iter()
+                    .map(|tab| self.render_nav_button(*tab, cx))
+                    .collect();
+                (*label, buttons)
+            })
+            .collect();
 
         div()
-            .w(px(204.0))
+            .w(px(220.0))
             .flex_shrink_0()
             .h_full()
             .bg(theme::bg_card())
             .border_r_1()
             .border_color(theme::border_hairline())
-            .p(px(12.0))
+            .px(theme::space_12())
+            .py(theme::space_16())
             .flex()
             .flex_col()
-            .justify_between()
-            .gap(px(12.0))
+            .gap(theme::space_16())
+            // Grouped navigation (DESIGN.md §2/§4): quiet uppercase group
+            // labels separated by whitespace, not cards.
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(
+                    .gap(theme::space_16())
+                    .children(nav_groups.into_iter().map(|(label, buttons)| {
                         div()
-                            .px(px(6.0))
-                            .pb(px(4.0))
-                            .text_size(px(10.0))
-                            .font_semibold()
-                            .text_color(theme::text_muted())
-                            .child("DASHBOARD"),
-                    )
-                    .children(nav_buttons),
+                            .flex()
+                            .flex_col()
+                            .gap(theme::space_4())
+                            .child(
+                                div()
+                                    .px(theme::space_8())
+                                    .text_size(theme::type_section_label())
+                                    .font_semibold()
+                                    .text_color(theme::text_muted())
+                                    .child(label),
+                            )
+                            .children(buttons)
+                    })),
             )
+            // Profile / workspace footer (DESIGN.md §5): visually
+            // secondary, anchored to the sidebar bottom by justify_between.
             .child(
                 div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
+                    .p(theme::space_12())
+                    .rounded(theme::radius_small())
                     .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::border_hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme::text_primary())
-                            .child(format!("{monitor_count} Active Monitor(s)")),
+                            .flex()
+                            .items_center()
+                            .gap(theme::space_8())
+                            .child(
+                                div()
+                                    .size(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme::radius_pill())
+                                    .bg(theme::bg_active_surface())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Sun)
+                                            .size(px(13.0))
+                                            .text_color(theme::accent_warm()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .truncate()
+                                            .child("Lumos"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .truncate()
+                                            .child(SharedString::from(workspace_label.to_owned())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .size(px(7.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme::radius_pill())
+                                    .bg(status_dot),
+                            ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(if unlocked {
-                                theme::status_green()
-                            } else {
-                                theme::accent_warm()
-                            })
-                            .child(if unlocked {
-                                "Extended Gamma: Unlocked"
-                            } else {
-                                "Extended Gamma: Locked"
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(theme::space_4())
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme::radius_pill())
+                                    .bg(gamma_color),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{monitor_count} monitor(s) · {footer_detail}")),
+                            ),
                     ),
             )
     }
@@ -4960,6 +5057,15 @@ mod tests {
         assert!(als_parse_secs("Smoothing seconds", "abc").is_err());
         assert!(als_parse_secs("Smoothing seconds", "").is_err());
         assert!(als_parse_secs("Smoothing seconds", "1.5").is_err());
+    }
+
+    #[test]
+    fn sidebar_nav_groups_cover_every_tab_once_in_order() {
+        let grouped: Vec<_> = DashboardTab::GROUPS
+            .iter()
+            .flat_map(|(_, tabs)| tabs.iter().copied())
+            .collect();
+        assert_eq!(grouped, DashboardTab::ALL.to_vec());
     }
 
     #[test]
