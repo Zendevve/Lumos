@@ -52,7 +52,7 @@ Build **Lumos**, a Windows-first Rust + GPUI display color temperature, circadia
 - Subagent implementers commit per sub-slice as they go; a run never ends on an uncommitted tree or an unresolved merge without exact resume steps in its report (Phase 4.5: #86/#89 budget aborts).
 - Checkouts: prefer `ovnfs new`; when `ovnfs serve` is unavailable on the host (WinFsp / SMB port-445 bind failure observed), `git worktree add` from the integration branch is the blessed fallback — the divergent-source `CARGO_TARGET_DIR` rule above applies either way.
 - Worktree cleanup on Windows: delete each checkout's `target/` first (or `git worktree remove --force`) and budget minutes per tree — locked artifacts and multi-GB targets time out naive removals (Phase 4.5 cleanup).
-- Subagent model routing on this machine: the Devin route exhausts its daily quota mid-run and new spawns then die instantly (Phase 4.5: 3 deaths); prefer the non-Devin route for implement-spec implementers and mergers, or expect quota-dead spawns and respawn on the other route.
+- Subagent model routing on this machine: the Devin route exhausts its daily quota mid-run and new spawns then die instantly (Phase 4.5: 3 deaths; Phase 4.6: #109 implementer + a merger). Default implement-spec implementers and mergers to the non-Devin route (`sonic`); if a spawn dies with `failed_precondition: Your daily usage quota has been exhausted`, respawn the same slice on the other route immediately — do not retry Devin, and do not report the ticket blocked. Tracked: #111.
 
 ## Agent skills
 
