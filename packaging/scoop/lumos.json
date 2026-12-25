@@ -1,10 +1,10 @@
 {
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Windows display color temperature, circadian scheduling, and DDC/CI hardware brightness utility",
   "homepage": "https://github.com/Zendevve/Lumos",
   "license": "LicenseRef-Lumos-Proprietary",
   "url": "https://github.com/Zendevve/Lumos/releases/download/v$version/lumos-$version-windows-x64.zip",
-  "hash": "9ae9a4ff6eac2a64c062fe8548d160224f61809a0f9a9375324bdff7c291f0c2",
+  "hash": "db2caee25b18f0a7de6af5b8e7a6d3a31aca7e0703b9d865e91b981be5fe64ad",
   "bin": "lumos.exe",
   "shortcuts": [
     [
