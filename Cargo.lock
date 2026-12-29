@@ -3928,7 +3928,7 @@ dependencies = [
 
 [[package]]
 name = "lumos-bin"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "clap",
  "embed-resource",
@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "lumos-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3958,7 +3958,7 @@ dependencies = [
 
 [[package]]
 name = "lumos-daemon"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "lumos-core",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "lumos-display"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "lumos-core",
@@ -3986,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "lumos-ui"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "futures",
@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "lumos-win32"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "global-hotkey",
  "lumos-core",
