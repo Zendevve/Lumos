@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod app_state;
+pub(crate) mod brand;
 mod dashboard;
 pub mod displays_tab;
 pub mod hotkeys_tab;
@@ -48,6 +49,7 @@ use crate::app_state::{
     UacReactivateTarget, UiSharedState, apply_pending_dashboard_restore, handle_wake_target,
     open_or_focus_dashboard,
 };
+use crate::brand::lockup_icon;
 use crate::ipc_client::{ConnectionState, IpcBridge, UiCommand};
 use crate::logic::{
     BrightnessControlState, BrightnessMethod, GrayscaleControlState, HardwareDebounceTracker,
@@ -1335,10 +1337,10 @@ impl LumosFlyoutView {
                             .flex_1()
                             .child(
                                 div()
-                                    .text_size(theme::type_product())
-                                    .font_semibold()
-                                    .text_color(theme::text_primary())
-                                    .child("Lumos"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::space_8())
+                                    .child(lockup_icon(22.0)),
                             )
                             .child(
                                 div()
