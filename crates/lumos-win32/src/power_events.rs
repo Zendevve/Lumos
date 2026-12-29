@@ -11,6 +11,7 @@ pub enum PowerWindowEvent {
     SessionLocked,
     SessionUnlocked,
     TaskbarCreated,
+    TaskbarThemeChanged,
     TrayRetryTimer,
     CloseRequested,
     EndSessionRequested(Option<SyncSender<()>>),
@@ -81,8 +82,8 @@ mod win {
         PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, WM_APP, WM_CLOSE, WM_DESTROY,
         WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-        WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_LOCK,
+        WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_LOCK,
         WTS_SESSION_UNLOCK,
     };
     use windows::core::PCWSTR;
@@ -354,6 +355,35 @@ mod win {
             WM_APP_TASKBAR_CREATED => {
                 // SAFETY: `ptr` is valid on this thread.
                 unsafe { emit_event(ptr, PowerWindowEvent::TaskbarCreated) };
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                // `lparam` carries the changed setting name; only theme
+                // (immersive color) changes need a tray icon swap.
+                let lparam_str = if lparam.0 != 0 {
+                    // SAFETY: Windows sends a null-terminated UTF-16 name.
+                    let ptr = lparam.0 as *const u16;
+                    let mut len = 0usize;
+                    // SAFETY: read-only scan of the message-provided string.
+                    unsafe {
+                        while *ptr.add(len) != 0 && len < 64 {
+                            len += 1;
+                        }
+                    }
+                    if len == 0 {
+                        String::new()
+                    } else {
+                        // SAFETY: bounded scan above found the terminator.
+                        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                        String::from_utf16_lossy(slice)
+                    }
+                } else {
+                    String::new()
+                };
+                if lparam_str.eq_ignore_ascii_case("ImmersiveColorSet") {
+                    // SAFETY: `ptr` is valid on this thread.
+                    unsafe { emit_event(ptr, PowerWindowEvent::TaskbarThemeChanged) };
+                }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TRAY_RETRY_TIMER_ID => {

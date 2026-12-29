@@ -3931,6 +3931,7 @@ name = "lumos-bin"
 version = "0.10.0"
 dependencies = [
  "clap",
+ "embed-resource",
  "lumos-core",
  "lumos-daemon",
  "lumos-display",

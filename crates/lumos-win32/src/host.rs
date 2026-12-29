@@ -352,6 +352,12 @@ mod win {
                         handle.schedule_tray_retry(TRAY_TOOLTIP_RETRY_DELAY_MS);
                     }
                 }
+                PowerWindowEvent::TaskbarThemeChanged => {
+                    let st = pump_for_cb.borrow();
+                    if let Some(tray) = &st.tray {
+                        tray.refresh_taskbar_theme();
+                    }
+                }
                 PowerWindowEvent::TrayRetryTimer => {
                     let st = pump_for_cb.borrow();
                     if let Some(tray) = &st.tray

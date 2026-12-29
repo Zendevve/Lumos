@@ -360,45 +360,126 @@ pub fn format_tray_tooltip(text: &str) -> String {
     out
 }
 
-/// Generates a crisp 32x32 RGBA warm-amber sun glyph for the system tray icon.
-pub fn create_default_tray_icon() -> Result<Icon, Win32Error> {
-    const SIZE: u32 = 32;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    let center = (SIZE as f32 - 1.0) / 2.0;
+/// Taskbar theme variant of the brand mark: dark mark for a light taskbar,
+/// light mark for a dark taskbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarTheme {
+    Light,
+    Dark,
+}
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
+/// Resolves the tray icon variant from the Windows `SystemUsesLightTheme`
+/// value. `Some(1)` selects the light-taskbar variant, anything else
+/// (including an unreadable registry value) falls back to the
+/// dark-taskbar variant, which reads best on the default dark taskbar.
+pub fn resolve_taskbar_theme(system_uses_light_theme: Option<u32>) -> TaskbarTheme {
+    if system_uses_light_theme == Some(1) {
+        TaskbarTheme::Light
+    } else {
+        TaskbarTheme::Dark
+    }
+}
 
-            // Outer warm glow ring + crisp amber sun core
-            if dist <= 10.2 {
-                let edge_alpha = ((10.2 - dist).clamp(0.0, 1.2) / 1.2 * 255.0).round() as u8;
-                // Radial gradient from bright warm gold (#FFD166) to rich amber (#F5A623)
-                let t = (dist / 10.2).clamp(0.0, 1.0);
-                let r = (255.0 - 10.0 * t).round() as u8;
-                let g = (212.0 - 46.0 * t).round() as u8;
-                let b = (102.0 - 67.0 * t).round() as u8;
-                rgba.extend_from_slice(&[r, g, b, edge_alpha]);
-            } else if (11.5..=14.5).contains(&dist) {
-                // 8 subtle sun rays around perimeter
-                let angle = dy.atan2(dx);
-                let ray_wave = (angle * 8.0).cos();
-                let alpha = if ray_wave > 0.55 {
-                    (((ray_wave - 0.55) / 0.45) * 210.0).round() as u8
-                } else {
-                    0
-                };
-                rgba.extend_from_slice(&[245, 166, 35, alpha]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        }
+/// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\`
+/// `SystemUsesLightTheme` (1 = light taskbar, 0 = dark). Returns `None`
+/// when the key or value is missing or unreadable; callers fall back via
+/// [`resolve_taskbar_theme`].
+#[cfg(windows)]
+fn read_system_uses_light_theme() -> Option<u32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
-    Icon::from_rgba(rgba, SIZE, SIZE)
-        .map_err(|e| Win32Error::Platform(format!("failed to create tray icon: {e}")))
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = to_wide_null("SystemUsesLightTheme");
+
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    // SAFETY: valid null-terminated wide strings; `hkey` is valid out storage.
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_err != ERROR_SUCCESS {
+        return None;
+    }
+
+    let mut value = 0u32;
+    let mut cb_data = std::mem::size_of::<u32>() as u32;
+    let mut val_type = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+    // SAFETY: `hkey` is open; buffer is exactly 4 bytes.
+    let query_err = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut cb_data),
+        )
+    };
+    // SAFETY: `hkey` was opened above.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if query_err == ERROR_SUCCESS && val_type == REG_DWORD && cb_data == 4 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn read_system_uses_light_theme() -> Option<u32> {
+    None
+}
+
+/// Resolves the current taskbar theme from the registry.
+pub fn current_taskbar_theme() -> TaskbarTheme {
+    resolve_taskbar_theme(read_system_uses_light_theme())
+}
+
+/// Builds the 32x32 brand-mark tray icon for the given taskbar theme
+/// from the generated RGBA sources in `assets/branding`.
+pub fn create_brand_tray_icon(theme: TaskbarTheme) -> Result<Icon, Win32Error> {
+    const SIZE: u32 = 32;
+    let rgba: &[u8] = match theme {
+        TaskbarTheme::Light => {
+            include_bytes!("../../../assets/branding/tray-mark-light-taskbar.rgba")
+        }
+        TaskbarTheme::Dark => {
+            include_bytes!("../../../assets/branding/tray-mark-dark-taskbar.rgba")
+        }
+    };
+    if rgba.len() != (SIZE * SIZE * 4) as usize {
+        return Err(Win32Error::Platform(format!(
+            "brand tray asset has {} bytes, expected {}",
+            rgba.len(),
+            SIZE * SIZE * 4
+        )));
+    }
+    Icon::from_rgba(rgba.to_vec(), SIZE, SIZE)
+        .map_err(|e| Win32Error::Platform(format!("failed to create brand tray icon: {e}")))
+}
+
+/// Builds the brand-mark tray icon for the taskbar theme currently in effect.
+pub fn create_default_tray_icon() -> Result<Icon, Win32Error> {
+    create_brand_tray_icon(current_taskbar_theme())
 }
 
 /// Returns the CLI flags passed when launching the `--ui` process for `target`.
@@ -479,6 +560,8 @@ pub struct LumosTray {
     tooltip_sync: RefCell<TooltipSyncState>,
     wheel_hook: RefCell<TrayWheelHook>,
     wheel_rx: Receiver<i32>,
+    /// Taskbar theme the currently displayed tray icon was built for.
+    icon_theme: Cell<TaskbarTheme>,
 }
 
 impl LumosTray {
@@ -566,7 +649,8 @@ impl LumosTray {
         let open_id = open_item.id().clone();
         let dashboard_id = dashboard_item.id().clone();
         let exit_id = exit_item.id().clone();
-        let icon = create_default_tray_icon()?;
+        let initial_theme = current_taskbar_theme();
+        let icon = create_brand_tray_icon(initial_theme)?;
         let initial_tooltip = format_tray_tooltip(&initial.tooltip);
         let taskbar_present = is_taskbar_present();
 
@@ -603,6 +687,7 @@ impl LumosTray {
                 wake.unwrap_or_else(|| Arc::new(|| {})),
             )),
             wheel_rx,
+            icon_theme: Cell::new(initial_theme),
         };
         this.apply_menu_state(initial);
         Ok(this)
@@ -794,6 +879,32 @@ impl LumosTray {
         self.tooltip_sync.borrow().has_pending()
     }
 
+    /// Re-reads the taskbar theme and swaps the tray icon when it changed
+    /// (Windows `WM_SETTINGCHANGE` / `ImmersiveColorSet`). Returns `true`
+    /// when the icon was updated.
+    pub fn refresh_taskbar_theme(&self) -> bool {
+        let theme = current_taskbar_theme();
+        if theme == self.icon_theme.get() {
+            return false;
+        }
+        match create_brand_tray_icon(theme) {
+            Ok(icon) => match self.tray.set_icon(Some(icon)) {
+                Ok(()) => {
+                    self.icon_theme.set(theme);
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to update tray icon for taskbar theme");
+                    false
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to build tray icon for taskbar theme");
+                false
+            }
+        }
+    }
+
     /// Flushes any pending tooltip update after Windows broadcasts `TaskbarCreated`.
     /// Returns `true` if a short retry timer should be scheduled.
     pub fn on_taskbar_created(&self) -> bool {
@@ -894,6 +1005,22 @@ mod tests {
     fn default_tray_icon_generates_valid_32x32_rgba_asset() {
         let icon = create_default_tray_icon().expect("create_default_tray_icon");
         let _ = icon;
+    }
+
+    #[test]
+    fn brand_tray_icon_builds_for_both_taskbar_themes() {
+        for theme in [TaskbarTheme::Light, TaskbarTheme::Dark] {
+            let icon = create_brand_tray_icon(theme).expect("brand tray icon");
+            let _ = icon;
+        }
+    }
+
+    #[test]
+    fn taskbar_theme_resolution_falls_back_to_dark() {
+        assert_eq!(resolve_taskbar_theme(Some(1)), TaskbarTheme::Light);
+        assert_eq!(resolve_taskbar_theme(Some(0)), TaskbarTheme::Dark);
+        assert_eq!(resolve_taskbar_theme(Some(2)), TaskbarTheme::Dark);
+        assert_eq!(resolve_taskbar_theme(None), TaskbarTheme::Dark);
     }
 
     #[test]
