@@ -1,6 +1,15 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/lumos-lockup-dark.svg">
+    <img alt="Lumos" src="assets/branding/lumos-lockup-light.svg" width="360">
+  </picture>
+</p>
+
 # Lumos
 
 Windows-first Rust utility for display comfort and hardware control: circadian Color Temperature scheduling, per-Monitor calibration, and EEPROM Guard Hardware Brightness — one binary (`lumos.exe`), GPUI (`gpui-kit`) front end.
+
+Brand assets and usage: [docs/BRAND.md](docs/BRAND.md).
 
 ## Process split
 

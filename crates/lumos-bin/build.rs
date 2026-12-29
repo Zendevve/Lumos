@@ -7,7 +7,7 @@ fn main() {
     {
         // 0.10.0 -> 0,10,0,0 ; 0.11.0-rc.1 -> 0,11,0,1
         let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.10.0".to_string());
-        let parts: Vec<&str> = version.split(|c: char| c == '.' || c == '-').collect();
+        let parts: Vec<&str> = version.split(['.', '-']).collect();
         let numeric: Vec<u32> = parts
             .iter()
             .take(4)
