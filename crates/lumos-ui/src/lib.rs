@@ -1938,8 +1938,8 @@ impl LumosFlyoutView {
     ) -> impl IntoElement {
         let kelvin_color = theme::kelvin_indicator_color(self.preview_kelvin);
         let online = status.is_some();
-        let color_temp_ctrl = status.map_or_else(
-            || crate::logic::ColorTempControlState {
+        let color_temp_ctrl = status.map_or(
+            crate::logic::ColorTempControlState {
                 enabled: false,
                 backend_label: "None",
                 show_gdi_clamp_warning: false,
@@ -1954,8 +1954,8 @@ impl LumosFlyoutView {
 
         let brightness_method_label = self.brightness_control.method.label();
         let brightness_enabled = online && self.brightness_control.enabled;
-        let grayscale_ctrl = status.map_or_else(
-            || GrayscaleControlState {
+        let grayscale_ctrl = status.map_or(
+            GrayscaleControlState {
                 checked: false,
                 enabled: false,
                 hint: None,
