@@ -47,6 +47,7 @@ use lumos_display::mhc2::CustomMhc2Key;
 use lumos_display::registry::GammaRangeStatus;
 
 use crate::app_state::{CustomMhc2InstallTarget, UacReactivateTarget, UiSharedState};
+use crate::brand::{lockup_icon, mark_icon};
 use crate::displays_tab::DisplaysTabState;
 use crate::hotkeys_tab::{
     HotkeySlot, HotkeysTabCallbacks, HotkeysTabKeyResult, HotkeysTabProps, HotkeysTabState,
@@ -2227,11 +2228,7 @@ impl LumosDashboardView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Sun)
-                                            .size(px(13.0))
-                                            .text_color(theme::accent_warm()),
-                                    ),
+                                    .child(mark_icon(16.0)),
                             )
                             // The workspace label is text the lone status dot
                             // would otherwise be color-only without; hide both
@@ -4534,18 +4531,7 @@ impl Render for LumosDashboardView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            Icon::new(IconName::Sun)
-                                .size(px(14.0))
-                                .text_color(theme::accent_warm()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme::text_primary())
-                                .child("Lumos Dashboard"),
-                        )
+                        .child(lockup_icon(18.0))
                         .when(!version_badge.is_empty(), |this| {
                             this.child(
                                 div()

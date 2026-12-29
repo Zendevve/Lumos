@@ -1,0 +1,30 @@
+#include <windows.h>
+#include <winresrc.h>
+
+1 ICON "../../assets/branding/app-icon.ico"
+
+1 VERSIONINFO
+FILEVERSION LUMOS_VERSION_NUM
+PRODUCTVERSION LUMOS_VERSION_NUM
+FILEOS VOS__WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Lumos Contributors"
+            VALUE "FileDescription", L"Lumos - display comfort and hardware control"
+            VALUE "FileVersion", LUMOS_VERSION_STR
+            VALUE "InternalName", "lumos"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Zendevve. All rights reserved."
+            VALUE "OriginalFilename", "lumos.exe"
+            VALUE "ProductName", "Lumos"
+            VALUE "ProductVersion", LUMOS_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

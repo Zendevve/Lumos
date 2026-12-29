@@ -27,5 +27,8 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
 [lints]
 workspace = true
